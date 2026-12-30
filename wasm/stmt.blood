@@ -1,0 +1,186 @@
+/// Statements.
+namespace wasm
+
+/// A block whose value is wanted as `ty`. One without a value is unit, or does not finish.
+fn block(p: Program, mut w: Gen, mut f: Fn, b: types.TBlock, ty: types.Ty) {
+    for s in b.stmts { stmt(p, mut w, mut f, s) }
+    if b.tail is .Some(e) { expr_as(p, mut w, mut f, e.view(), ty) } else if is_unit(ty) { f.i32(0) } else { f.op(0x00) }
+}
+
+priv fn stmt(p: Program, mut w: Gen, mut f: Fn, s: types.TStmt) {
+    match s.kind {
+        .Let { pattern, value, otherwise } => {
+            expr(p, mut w, mut f, value)
+            if pattern.kind is .Bind { local } { bind_local(mut w, mut f, local); return }
+            let t = f.keep(val_of(f.ty(value.ty)))
+            if !matches(p, mut w, mut f, pattern, t) { return }
+            let .Some(b) = otherwise else { f.op(0x1A); return }
+            f.op(0x45)
+            let _ = f.open(0x04)
+            block(p, mut w, mut f, b, .Never)
+            f.close()
+        }
+        .Assign { target, op, value } => stmt_assign(p, mut w, mut f, target, op, value, s.span),
+        .Return { value } => {
+            let ret = f.ret.clone()
+            if value is .Some(e) { expr_as(p, mut w, mut f, e, ret) } else { f.i32(0) }
+            f.op(0x0F)
+        }
+        .Fail { value } => {
+            expr(p, mut w, mut f, value)
+            match val_of(f.ty(value.ty)) { .I32 => f.op(0xAD), .F64 => f.op(0xBD), .I64 => {} }
+            f.set_global(global_failed())
+            f.i32(1); f.set_global(global_failing())
+            fail_out(mut f)
+        }
+        .Break => { let n = f.breaks[f.breaks.len() - 1].0; f.br(n) }
+        .Continue => { let n = f.breaks[f.breaks.len() - 1].1; f.br(n) }
+        .For { pattern, iter, body } => stmt_for(p, mut w, mut f, pattern, iter, body),
+        .While { cond, body } => {
+            let end = f.open(0x02)
+            let again = f.open(0x03)
+            expr(p, mut w, mut f, cond)
+            f.op(0x45); f.br_if(end)
+            f.breaks.push((end, again))
+            block(p, mut w, mut f, body, .Unit)
+            let _ = f.breaks.pop() ?? (0, 0)
+            f.op(0x1A)
+            f.br(again)
+            f.close(); f.close()
+        }
+        .Expr { value } => { expr(p, mut w, mut f, value); f.op(0x1A) }
+        .Reactive { .. } | .Effect { .. } | .Error => { w.fail(f, "E_WASM_TYPE", s.span, "signals cannot be used in WebAssembly"); f.op(0x00) }
+    }
+}
+
+/// Go to the nearest `catch`, or to the caller, which looks at the flag.
+fn fail_out(mut f: Fn) { if f.fail_to is .Some(label) { f.br(label) } else { f.give_up() } }
+
+priv fn stmt_assign(p: Program, mut w: Gen, mut f: Fn, target: types.TExpr, op: syntax.AssignOp, value: types.TExpr, span: syntax.Span) {
+    let bin: Option<syntax.BinOp> = match op {
+        .Set => .None, .Add => .Some(.Add), .Sub => .Some(.Sub), .Mul => .Some(.Mul), .Div => .Some(.Div), .Rem => .Some(.Rem),
+    }
+    let ty = f.ty(target.ty)
+    let v = val_of(ty)
+    if target.kind is .Index { target: list, index } {
+        let of = f.ty(list.view().ty)
+        w.note_change(f, of)
+        let site = w.site(p, f, span)
+        expr(p, mut w, mut f, list.view())
+        let xs = f.keep(.I32)
+        expr(p, mut w, mut f, index.view())
+        let i = f.keep(.I32)
+        if bin is .Some(b) {
+            f.get(xs); f.get(i)
+            element_address(w, mut f, of, site)
+            element_load(mut f, of)
+            expr(p, mut w, mut f, value)
+            arith(p, mut w, mut f, b, ty, span)
+        } else {
+            expr(p, mut w, mut f, value)
+        }
+        let new = f.keep(v)
+        f.get(xs); f.get(i)
+        element_address(w, mut f, of, site)
+        if builtin_name(of) == "Bytes" {
+            f.get(new); f.i32(255); f.op(0x4B)
+            let _ = f.open(0x04)
+            trap_at(w, mut f, "convert", site)
+            f.close()
+        }
+        f.get(new)
+        element_store(mut f, of)
+        return
+    }
+    let .Local { id } = target.kind else { f.op(0x00); return }
+    if bin is .Some(b) {
+        read_local(mut f, id)
+        expr(p, mut w, mut f, value)
+        arith(p, mut w, mut f, b, ty, span)
+    } else {
+        expr(p, mut w, mut f, value)
+    }
+    let .Some(at) = f.places.lookup(id) else { f.op(0x00); return }
+    if !at.boxed { f.set(at.at); return }
+    let new = f.keep(v)
+    f.get(at.at); f.get(new); f.store(v, 0)
+}
+
+/// Bind the names of a `for` to the item on the stack.
+priv fn for_item(p: Program, mut w: Gen, mut f: Fn, pattern: types.TPattern, v: Val) {
+    let t = f.keep(v)
+    if matches(p, mut w, mut f, pattern, t) { f.op(0x1A) }
+}
+
+/// The body, which `continue` leaves at its end.
+priv fn for_body(p: Program, mut w: Gen, mut f: Fn, end: u64, body: types.TBlock) {
+    let next = f.open(0x02)
+    f.breaks.push((end, next))
+    block(p, mut w, mut f, body, .Unit)
+    f.op(0x1A)
+    let _ = f.breaks.pop() ?? (0, 0)
+    f.close()
+}
+
+priv fn stmt_for(p: Program, mut w: Gen, mut f: Fn, pattern: types.TPattern, iter: types.TExpr, body: types.TBlock) {
+    let ty = f.ty(iter.ty)
+    let kind = builtin_name(ty)
+    if kind == "Range" { return for_range(p, mut w, mut f, pattern, iter, body, type_args(ty)[0].clone()) }
+    expr(p, mut w, mut f, iter)
+    let xs = f.keep(.I32)
+    let i = f.temp(.I32)
+    f.i32(0); f.set(i)
+    let end = f.open(0x02)
+    let again = f.open(0x03)
+    if kind is "Map" | "Set" {
+        // Entries added while the loop runs are visited, and removed ones are not, as in JavaScript.
+        let args = type_args(ty)
+        f.get(xs); f.get(i); f.call(std_fn(p, mut w, "${kind}_next", args))
+        f.tee(i); f.i32(0); f.op(0x48); f.br_if(end)
+        f.get(xs); f.get(i); f.call(std_fn(p, mut w, "${kind}_item", args))
+        for_item(p, mut w, mut f, pattern, if kind == "Map" { Val.I32 } else { val_of(args[0]) })
+    } else {
+        f.get(i); f.get(xs); f.load(.I32, 0); f.op(0x4F); f.br_if(end)
+        element_at(mut f, ty, xs, i)
+        element_load(mut f, ty)
+        for_item(p, mut w, mut f, pattern, val_of(element_ty(ty)))
+    }
+    for_body(p, mut w, mut f, end, body)
+    f.get(i); f.i32(1); f.op(0x6A); f.set(i)
+    f.br(again)
+    f.close(); f.close()
+}
+
+priv fn for_range(p: Program, mut w: Gen, mut f: Fn, pattern: types.TPattern, iter: types.TExpr, body: types.TBlock, of: types.Ty) {
+    let v = val_of(of)
+    let i = f.temp(v)
+    let to = f.temp(v)
+    let inclusive = f.temp(.I32)
+    if iter.kind is .Binary { op, left, right } {
+        expr(p, mut w, mut f, left.view()); f.set(i)
+        expr(p, mut w, mut f, right.view()); f.set(to)
+        f.i32(if op == .RangeInclusive { 1 } else { 0 }); f.set(inclusive)
+    } else {
+        let shape = record_shape(p.env, f.ty(iter.ty))
+        expr(p, mut w, mut f, iter)
+        let r = f.keep(.I32)
+        for (s, t) in [(0u64, i), (1u64, to), (2u64, inclusive)] { f.get(r); f.load(val_of(shape.slots[s].ty), shape.slots[s].at); f.set(t) }
+    }
+    let wide = v == .I64
+    let signed = of is .I32 | .I64
+    let less: u8 = (if wide { 0x53 } else { 0x48 }) + (if signed { 0 } else { 1 })
+    let end = f.open(0x02)
+    // The last item is compared after the body, so that a range may end at the largest number.
+    f.get(i); f.get(to); f.op(less)
+    f.get(i); f.get(to); f.op(if wide { 0x51 } else { 0x46 }); f.get(inclusive); f.op(0x71)
+    f.op(0x72); f.op(0x45); f.br_if(end)
+    let again = f.open(0x03)
+    f.get(i)
+    for_item(p, mut w, mut f, pattern, v)
+    for_body(p, mut w, mut f, end, body)
+    f.get(i); f.get(to); f.op(if wide { 0x51 } else { 0x46 }); f.br_if(end)
+    f.get(i); if wide { f.i64(1); f.op(0x7C) } else { f.i32(1); f.op(0x6A) }
+    f.tee(i); f.get(to); f.op(less); f.br_if(again)
+    f.get(i); f.get(to); f.op(if wide { 0x51 } else { 0x46 }); f.get(inclusive); f.op(0x71); f.br_if(again)
+    f.close(); f.close()
+}

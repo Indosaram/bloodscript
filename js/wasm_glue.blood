@@ -1,0 +1,76 @@
+/// Calls from JavaScript into the program's WebAssembly module.
+namespace js
+
+/// `path` is the output path of the file that loads the module.
+pub struct WasmCode { pub built: wasm.Built, pub path: str }
+
+/// The file that loads `url`, both relative to where it is. `runtime` is the runtime's `index.js`.
+pub fn wasm_loader(code: WasmCode, runtime: str, url: str) -> str {
+    let from = json_quote(runtime.replace("index.js", "wasm.js"))
+    let sites: Vec<str> = []
+    for s in code.built.sites { sites.push(json_quote(s)) }
+    "import { load } from $from;\nexport * from $from;\nexport const io = await load(new URL(${json_quote(url)}, import.meta.url), [${std.text.join(sites, ", ")}]);\n"
+}
+
+/// The JavaScript side of a `@wasm` function.
+fn glue_fn(env: types.Env, mut g: Gen, code: WasmCode, name: str, info: types.FnInfo, export_name: str) {
+    let params: Vec<str> = []
+    let codecs: Vec<str> = []
+    for i in 0..info.sig.params.len() { params.push("$$a$i"); codecs.push(glue_codec(env, mut g, code, info.sig.params[i])) }
+    let ret = glue_codec(env, mut g, code, info.sig.ret)
+    let fail = if info.sig.fails is .Some(e) { ", ${glue_codec(env, mut g, code, e)}" } else { "" }
+    let inner = dict_reserve(mut g, "wasm $export_name")
+    g.maker_code.push("const $inner = /*#__PURE__*/ $$w.wrap($$w.io, ${json_quote(export_name)}, [${std.text.join(codecs, ", ")}], $ret$fail);\n")
+    g.line("export function $name(${std.text.join(params, ", ")}) { return $inner(${std.text.join(params, ", ")}); }")
+}
+
+/// How values of the type are written to and read from the module's memory.
+priv fn glue_codec(env: types.Env, mut g: Gen, code: WasmCode, ty: types.Ty) -> str {
+    match ty {
+        .Bool | .I32 | .U32 | .I64 | .U64 | .F64 | .Str => return "$$w.${types.show_ty(ty)}",
+        .Unit | .Never => return "$$w.unit",
+        _ => {}
+    }
+    let key = "codec $ty"
+    if g.autos.get_view(key) is .Some(name) { return name.to_owned() }
+    // Named before its parts are visited, so that a type may contain itself.
+    let name = dict_reserve(mut g, key)
+    let changes = "${code.built.changed.contains("$ty")}"
+    let args = wasm.type_args(ty)
+    let made = match wasm.builtin_name(ty) {
+        "List" => "list(() => ${glue_codec(env, mut g, code, args[0])}, $changes)",
+        "Bytes" => "bytes($changes)",
+        "F64Array" => "floats($changes)",
+        "Map" => glue_keyed(env, mut g, code, "map", ty, .Tuple { items: args.clone() }, args[0]),
+        "Set" => glue_keyed(env, mut g, code, "set", ty, args[0], args[0]),
+        _ => {
+            let variants = wasm.enum_variants(env, ty)
+            if variants.is_empty() {
+                let shape = wasm.record_shape(env, ty)
+                let tuple = ty is .Tuple { .. }
+                "${if tuple { "tuple" } else { "record" }}(() => ${glue_fields(env, mut g, code, shape, tuple)}, ${shape.size})"
+            } else {
+                let all: Vec<str> = []
+                for v in variants { all.push("[${glue_fields(env, mut g, code, v.shape, false)}, ${v.shape.size}]") }
+                "choice(() => [${std.text.join(all, ", ")}])"
+            }
+        }
+    }
+    g.maker_code.push("const $name = /*#__PURE__*/ $$w.$made;\n")
+    name
+}
+
+priv fn glue_keyed(env: types.Env, mut g: Gen, code: WasmCode, kind: str, ty: types.Ty, entry: types.Ty, key: types.Ty) -> str {
+    let changes = code.built.changed.contains("$ty")
+    let entries = glue_codec(env, mut g, code, types.std_ty("List", [entry.clone()]))
+    let dict = dict_expr(env, mut g, key, types.std_id("Key"))
+    let into = json_quote(code.built.exports.lookup("in $ty") ?? "")
+    let from = json_quote(code.built.exports.lookup("out $ty") ?? "")
+    "$kind($entries, () => $dict, $into, $from, $changes)"
+}
+
+priv fn glue_fields(env: types.Env, mut g: Gen, code: WasmCode, shape: wasm.Shape, tuple: bool) -> str {
+    let out: Vec<str> = []
+    for s in shape.slots { out.push("[${gen_quote(if tuple { s.name.clone() } else { gen_prop(s.name) })}, ${s.at}, ${glue_codec(env, mut g, code, s.ty)}]") }
+    "[${std.text.join(out, ", ")}]"
+}

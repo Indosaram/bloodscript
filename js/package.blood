@@ -6,5 +6,6 @@ Package {
         Dep { name: "hir", caps: [.Fs] },
         Dep { name: "syntax" },
         Dep { name: "types", caps: [.Fs] },
+        Dep { name: "wasm", caps: [.Fs] },
     ]
 }

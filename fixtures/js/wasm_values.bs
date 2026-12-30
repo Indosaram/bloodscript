@@ -1,0 +1,150 @@
+// Values that cross between JavaScript and WebAssembly. The test also runs this file without its marks, as JavaScript.
+struct Point { x: i32, tag: str, at: (f64, i64) }
+enum Shape { Dot, Circle(f64), Box { w: i32, h: u64, label: Option<str> } }
+enum Tree { Leaf, Node { left: List<Tree>, value: i32 } }
+struct Name { text: str }
+impl Key for Name { fn key(self: Name) -> str { self.text.to_lower() } }
+impl Show for Name { fn show(self: Name) -> str { "<${self.text}>" } }
+trait Area { fn area(self: Self) -> f64 }
+impl Area for Shape {
+    fn area(self: Shape) -> f64 {
+        match self {
+            Dot => 0.0,
+            Circle(r) => 3.0 * r * r,
+            Box { w, h, label: _ } => w.to_f64() * h.to_f64(),
+        }
+    }
+}
+impl Area for Point { fn area(self: Point) -> f64 { self.at.0 } }
+
+@wasm
+fn numbers(a: bool, b: i32, c: u32, d: i64, e: u64, f: f64) -> (bool, i32, u32, i64, u64, f64) { (!a, b - 1, c + 1, d - 1, e + 1, -f) }
+@wasm
+fn echo_u32(n: u32) -> u32 { n }
+@wasm
+fn echo_u64(n: u64) -> u64 { n }
+@wasm
+fn text(s: str) -> str { "[${s}|${s.len()}|${s.to_upper()}|${s.replace("a", "🙂")}|${s.trim()}]" }
+@wasm
+fn move_point(p: Point) -> Point { Point { x: p.x + 1, at: (p.at.0 * 2.0, p.at.1), ..p } }
+@wasm
+fn shapes(all: List<Shape>) -> List<Shape> { all.map(fn(s) { match s {
+    Dot => Shape.Circle(1.5),
+    Circle(r) => Shape.Box { w: r.to_i32(), h: 18446744073709551615, label: Some("was ${r}") },
+    Box { label, .. } => if label.is_some() { Shape.Dot } else { s },
+} }) }
+@wasm
+fn sum(t: Tree) -> i32 { match t {
+    Leaf => 0,
+    Node { left, value } => left.fold(value, fn(a, x) { a + sum(x) }),
+} }
+@wasm
+fn grow(t: i32) -> Tree { if t == 0 { Leaf } else { Node { left: [grow(t - 1), grow(t - 1)], value: t } } }
+@wasm
+fn change(xs: List<i32>, names: Map<Name, List<i32>>, seen: Set<(i32, str)>, raw: Bytes, ys: F64Array) -> List<i32> {
+    xs.push(4)
+    xs[0] = 10
+    let _ = xs.remove(1)
+    names.set(Name { text: "ADA" }, xs)
+    names.set(Name { text: "new" }, [7])
+    let _ = names.delete(Name { text: "Bob" })
+    let _ = seen.add((1, "a"))
+    let _ = seen.add((2, "b"))
+    raw[0] = 255
+    ys[1] = ys[0] / 0.0
+    xs
+}
+@wasm
+fn same(a: List<i32>, b: List<i32>) -> bool { a.push(1)
+    a.len() == b.len() }
+@wasm
+fn risky(n: i32) -> i32 fails Shape {
+    if n == 0 { fail Circle(2.5) }
+    if n == 1 { fail Dot }
+    let xs: List<i32> = [1, 2, 3]
+    xs[n]
+}
+@wasm
+fn half(xs: List<i32>) { xs.push(9)
+    xs[9] = 1 }
+@wasm
+fn total(xs: F64Array) -> f64 {
+    var t = 0.0
+    for i in 0..xs.len() { t += xs[i] }
+    t
+}
+@wasm
+fn words(source: str) -> List<(str, i32)> {
+    let counts: Map<str, i32> = Map.new()
+    for w in source.split(" ") { counts.set(w, (counts.get(w) ?? 0) + 1) }
+    let out = counts.entries()
+    out.sort_by(fn(a, b) { if a.1 == b.1 { if a.0 < b.0 { -1 } else { 1 } } else { b.1 - a.1 } })
+}
+@wasm
+fn dynamic() -> str {
+    let all: List<Area> = [Shape.Circle(1.0), Point { x: 1, tag: "p", at: (7.5, 0) }, Shape.Box { w: 2, h: 3, label: None }]
+    let shown: List<Show> = ["q\"", 5, Name { text: "N" }, 1.0, (true, "x"), 2]
+    "${all.map(fn(a) { a.area() })} ${shown}"
+}
+@wasm
+fn build(n: i32) -> i32 {
+    var s = ""
+    for i in 0..n { s += "${i}," }
+    var found = 0
+    for i in 0..s.len() { if s.code_unit(i) == 44 { found += 1 } }
+    found
+}
+@wasm
+fn nested_calls(n: i32) -> i32 {
+    var k = 0
+    let add = fn(by: i32) { k += by }
+    for i in 0..=n { if i % 2 == 0 { continue }
+        if i > 90 { break }
+        add(i) }
+    let twice = fn(f: Fn(i32) -> i32, x: i32) -> i32 { f(f(x)) }
+    twice(fn(x) { x * 3 + k }, 1)
+}
+@wasm
+fn keys(n: i32) -> str {
+    let m: Map<i64, str> = Map.new()
+    for i in 0..n { m.set(i.to_i64() * 1000003, "${i}") }
+    for i in 0..n { if i % 3 != 0 { let _ = m.delete(i.to_i64() * 1000003) } }
+    var last = ""
+    for (k, v) in m { if v.len() > 3 { last = "${k}=${v}" } }
+    "${m.len()} ${m.get(2997 * 1000003)} ${m.has(5)} ${last}"
+}
+@wasm
+fn wide(a: i64, b: i64) -> List<i64> { [a / b, a % b, a.wrapping_mul(b), a >> 3, a & b] }
+
+export fn main() {
+    print("${numbers(true, -5, 4294967294, -9223372036854775807, 18446744073709551614, 0.0)}")
+    print("${echo_u32(4000000000)} ${echo_u64(18446744073709551615)}")
+    print(text(" añ🙂a "))
+    print(text("${"long ".replace(" ", "가나다")}${"x".replace("x", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")}"))
+    print("${move_point(Point { x: 1, tag: "t", at: (0.25, -1) })}")
+    print("${shapes([Dot, Circle(2.0), Box { w: 1, h: 2, label: None }, Box { w: 1, h: 2, label: Some("") }])}")
+    print("${sum(Node { left: [Leaf, Node { left: [], value: 3 }], value: 4 })} ${sum(grow(5))}")
+    let xs = [1, 2, 3]
+    let alias = xs
+    let names: Map<Name, List<i32>> = Map.new()
+    names.set(Name { text: "Ada" }, [0])
+    names.set(Name { text: "bob" }, xs)
+    let seen: Set<(i32, str)> = Set.new()
+    let _ = seen.add((1, "a"))
+    let raw = Bytes.new(2)
+    let ys = F64Array.from_list([1.0, 2.0])
+    let back = change(xs, names, seen, raw, ys)
+    back.push(5)
+    print("${xs} ${alias} ${names} ${seen} ${raw} ${ys}")
+    print("${same(xs, xs)} ${same([1], [1])}")
+    print("${risky(2) ?? -1} ${try { "${risky(0)?}" } catch { Circle(r) => "circle ${r}", s => "other ${s}" }} ${try { "${risky(1)?}" } catch { s => "${s}" }}")
+    print("${total(F64Array.from_list([0.1, 0.2, 0.3]))}")
+    print("${words("b a c a b a")}")
+    print(dynamic())
+    print("${build(3000)} ${nested_calls(100)} ${keys(3000)}")
+    print("${wide(-9223372036854775807, 7)}")
+    var n = 0
+    for i in 0..10000 { n += words("some words to count some").len() + move_point(Point { x: i, tag: "abc", at: (1.0, 2) }).x }
+    print("${n}")
+    half(xs)
+}

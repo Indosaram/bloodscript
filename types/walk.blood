@@ -2,18 +2,19 @@
 namespace types
 
 /// `scopes` are the parts of the text outside which the names declared in them are unknown.
-struct Walk { at: u64, ending: bool, best: Option<TExpr>, scopes: Vec<syntax.Span> }
+/// `used` are the locals that expressions name; with `closures`, only those named inside one.
+struct Walk { at: u64, ending: bool, best: Option<TExpr>, scopes: Vec<syntax.Span>, closures: bool, inside: u64, used: Vec<u64> }
 
 /// The smallest expression that contains `at`, or with `ending`, that ends there.
 pub fn expr_at(b: TBody, at: u64, ending: bool) -> Option<TExpr> {
-    let w = Walk { at, ending, best: .None, scopes: [] }
+    let w = Walk { at, ending, best: .None, scopes: [], closures: false, inside: 0, used: [] }
     walk_block(mut w, b.body)
     w.best
 }
 
 /// The locals that can be used at `at`, in the order they are declared.
 pub fn locals_at(b: TBody, at: u64) -> Vec<Local> {
-    let w = Walk { at, ending: false, best: .None, scopes: [] }
+    let w = Walk { at, ending: false, best: .None, scopes: [], closures: false, inside: 0, used: [] }
     walk_block(mut w, b.body)
     let out: Vec<Local> = []
     for l in b.locals {
@@ -23,6 +24,13 @@ pub fn locals_at(b: TBody, at: u64) -> Vec<Local> {
         if seen { out.push(l.clone()) }
     }
     out
+}
+
+/// The locals named in a block, or only those named in the closures in it.
+pub fn locals_used(b: TBlock, closures: bool) -> Vec<u64> {
+    let w = Walk { at: 0, ending: false, best: .None, scopes: [], closures, inside: 0, used: [] }
+    walk_block(mut w, b)
+    w.used
 }
 
 pub fn span_has(s: syntax.Span, at: u64) -> bool { s.start <= at && at <= s.end }
@@ -70,7 +78,8 @@ priv fn walk_expr(mut w: Walk, e: TExpr) {
         if smaller { w.best = .Some(e.clone()) }
     }
     match e.kind {
-        .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } | .Unit | .Local { .. } | .Const { .. } | .Error => {}
+        .Local { id } => { if (w.inside > 0 || !w.closures) && !w.used.contains(id) { w.used.push(id) } }
+        .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } | .Unit | .Const { .. } | .Error => {}
         .FnRef { callee } => walk_callee(mut w, callee),
         .Interp { parts } => { for p in parts { if p is .Show { value } { walk_expr(mut w, value) } } }
         .Tuple { items } | .List { items } => walk_all(mut w, items),
@@ -91,7 +100,12 @@ priv fn walk_expr(mut w: Walk, e: TExpr) {
             if otherwise is .Some(o) { walk_expr(mut w, o.view()) }
         }
         .Match { subject, arms } => { walk_expr(mut w, subject.view()); walk_arms(mut w, arms) }
-        .Closure { body, .. } => { w.scopes.push(e.span); walk_block(mut w, body) }
+        .Closure { body, .. } => {
+            w.scopes.push(e.span)
+            w.inside += 1
+            walk_block(mut w, body)
+            w.inside -= 1
+        }
         .Provide { body, .. } => walk_block(mut w, body),
         .Try { body, arms, .. } => { walk_block(mut w, body); walk_arms(mut w, arms) }
         .Block { block } => walk_block(mut w, block),

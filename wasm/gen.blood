@@ -1,0 +1,280 @@
+/// What is kept while a module is made. One function is made for each definition and choice of type arguments.
+namespace wasm
+
+struct Program { env: types.Env, modules: Vec<hir.Module>, at: Map<str, (u64, u64)> }
+
+/// A function that has a number but no code yet.
+enum Job {
+    /// `method` is "" for a plain function.
+    Body { at: u64, id: hir.DefId, method: str, types: Map<str, types.Ty> },
+    /// Something derived from a type: "eq", "show", "nested", "hash", or "same".
+    Auto { at: u64, kind: str, ty: types.Ty },
+}
+
+struct Gen {
+    out: Binary,
+    jobs: Vec<Job>,
+    /// Function numbers by what they are, and addresses of data by content.
+    made: Map<str, u64>,
+    typed: Map<str, types.TypedDef>,
+    /// Types whose values the program changes, so that the caller's own must be updated.
+    changed: Set<str>,
+    /// Where traps can happen, as "module.bs:line:column".
+    sites: Vec<str>,
+    diags: Vec<hir.ModuleDiag>,
+}
+
+/// `boxed` locals are assigned and also used by a closure, so they live in memory.
+@derive(Copy) struct Place { at: u64, boxed: bool }
+
+/// A function being written.
+struct Fn {
+    module: str,
+    types: Map<str, types.Ty>,
+    vars: Vec<types.Local>,
+    boxed: Vec<u64>,
+    places: Map<u64, Place>,
+    params: Vec<Val>, locals: Vec<Val>, code: Vec<u8>,
+    /// Open blocks. A label is the number of blocks open once its own is.
+    depth: u64,
+    breaks: Vec<(u64, u64)>,
+    /// Where an expected failure goes; None leaves the function.
+    fail_to: Option<u64>,
+    ret: types.Ty,
+}
+
+/// The data starts here, so that no address is 0.
+fn base_address() -> u64 { 16 }
+fn global_heap() -> u64 { 0 }
+fn global_failing() -> u64 { 1 }
+fn global_site() -> u64 { 2 }
+fn global_failed() -> u64 { 3 }
+
+fn Fn.new(module: str, params: Vec<Val>, ret: types.Ty) -> Fn {
+    Fn {
+        module: module.clone(), types: Map.new(), vars: [], boxed: [], places: Map.new(), params: params.clone(), locals: [], code: [],
+        depth: 0, breaks: [], fail_to: .None, ret: ret.clone(),
+    }
+}
+
+fn Fn.op(mut f: Fn, byte: u8) { f.code.push(byte) }
+fn Fn.ops(mut f: Fn, bytes: Vec<u8>) { put_all(mut f.code, bytes) }
+priv fn Fn.op_u(mut f: Fn, byte: u8, n: u64) { f.code.push(byte); put_u(mut f.code, n) }
+fn Fn.get(mut f: Fn, local: u64) { f.op_u(0x20, local) }
+fn Fn.set(mut f: Fn, local: u64) { f.op_u(0x21, local) }
+fn Fn.tee(mut f: Fn, local: u64) { f.op_u(0x22, local) }
+fn Fn.global(mut f: Fn, at: u64) { f.op_u(0x23, at) }
+fn Fn.set_global(mut f: Fn, at: u64) { f.op_u(0x24, at) }
+fn Fn.call(mut f: Fn, at: u64) { f.op_u(0x10, at) }
+/// `bits` is a 32-bit pattern.
+fn Fn.i32(mut f: Fn, bits: u64) {
+    f.op(0x41)
+    put_s(mut f.code, if bits >= 0x80000000 { bits + 0xFFFFFFFF00000000 } else { bits })
+}
+fn Fn.i64(mut f: Fn, bits: u64) { f.op(0x42); put_s(mut f.code, bits) }
+fn Fn.f64(mut f: Fn, x: f64) {
+    f.op(0x44)
+    let bits = x.to_bits()
+    put_u32(mut f.code, bits % 0x100000000)
+    put_u32(mut f.code, bits / 0x100000000)
+}
+fn Fn.zero(mut f: Fn, v: Val) { match v { .I32 => f.i32(0), .I64 => f.i64(0), .F64 => f.f64(0.0) } }
+fn Fn.temp(mut f: Fn, v: Val) -> u64 {
+    f.locals.push(v)
+    f.params.len() + f.locals.len() - 1
+}
+/// Keep the value on the stack in a new local.
+fn Fn.keep(mut f: Fn, v: Val) -> u64 { let t = f.temp(v); f.set(t); t }
+fn Fn.load(mut f: Fn, v: Val, offset: u64) {
+    match v { .I32 => f.ops([0x28, 2]), .I64 => f.ops([0x29, 3]), .F64 => f.ops([0x2B, 3]) }
+    put_u(mut f.code, offset)
+}
+fn Fn.store(mut f: Fn, v: Val, offset: u64) {
+    match v { .I32 => f.ops([0x36, 2]), .I64 => f.ops([0x37, 3]), .F64 => f.ops([0x39, 3]) }
+    put_u(mut f.code, offset)
+}
+
+/// Open a block (0x02), loop (0x03), or if (0x04) without a value, and return its label.
+fn Fn.open(mut f: Fn, kind: u8) -> u64 { f.op(kind); f.op(0x40); f.depth += 1; f.depth }
+/// The same with a value. A value of type `Never` is none.
+fn Fn.open_as(mut f: Fn, kind: u8, ty: types.Ty) -> u64 {
+    if ty == .Never { return f.open(kind) }
+    f.op(kind)
+    f.op(val_byte(val_of(ty)))
+    f.depth += 1
+    f.depth
+}
+fn Fn.otherwise(mut f: Fn) { f.op(0x05) }
+fn Fn.close(mut f: Fn) { f.op(0x0B); f.depth -= 1 }
+fn Fn.close_as(mut f: Fn, ty: types.Ty) { f.close(); if ty == .Never { f.op(0x00) } }
+fn Fn.br(mut f: Fn, label: u64) { let n = f.depth - label; f.op_u(0x0C, n) }
+fn Fn.br_if(mut f: Fn, label: u64) { let n = f.depth - label; f.op_u(0x0D, n) }
+
+/// Leave the function without a result that anyone reads.
+fn Fn.give_up(mut f: Fn) { let v = val_of(f.ret); f.zero(v); f.op(0x0F) }
+
+/// The type with the function's own type arguments filled in.
+fn Fn.ty(f: Fn, ty: types.Ty) -> types.Ty { if f.types.is_empty() { ty.clone() } else { types.subst(ty, f.types, Map.new()) } }
+
+/// How a value of the type is held: numbers as themselves, everything else as an address.
+fn val_of(ty: types.Ty) -> Val {
+    match ty { .I64 | .U64 => .I64, .F64 => .F64, _ => .I32 }
+}
+
+fn Gen.new() -> Gen {
+    let i: Val = .I32
+    let d: Val = .F64
+    let imports: Vec<(str, Vec<Val>, bool, Val)> = [
+        ("trap", [i, i, i], false, i), ("print", [i], false, i), ("rem", [d, d], true, d), ("f64_text", [d], true, i), ("quote", [i], true, i),
+        ("lower", [i], true, i), ("upper", [i], true, i), ("parse_f64", [i], true, d), ("from_text", [i], true, i), ("to_text", [i], true, i),
+    ]
+    Gen {
+        out: Binary { imports, funcs: [], results: [], table: [], data: [], exports: [], types: Map.new(), type_bytes: [] },
+        jobs: [], made: Map.new(), typed: Map.new(), changed: Set.new(), sites: [], diags: [],
+    }
+}
+
+fn Gen.imported(w: Gen, name: str) -> u64 {
+    for i in 0..w.out.imports.len() { if w.out.imports[i].0 == name { return i } }
+    0
+}
+
+/// A number for a function whose code comes later.
+fn Gen.reserve(mut w: Gen, name: str, ret: types.Ty) -> u64 {
+    w.out.funcs.push(Func { name: name.clone(), params: [], locals: [], code: [0x00] })
+    w.out.results.push(val_of(ret))
+    w.out.imports.len() + w.out.funcs.len() - 1
+}
+fn Gen.finish(mut w: Gen, at: u64, f: Fn) {
+    let i = at - w.out.imports.len()
+    w.out.funcs[i].params = f.params.clone()
+    w.out.funcs[i].locals = f.locals.clone()
+    w.out.funcs[i].code = f.code.clone()
+}
+
+/// The address of bytes that never change.
+fn Gen.constant(mut w: Gen, key: str, bytes: Vec<u8>) -> u64 {
+    if w.made.lookup(key) is .Some(at) { return at }
+    while w.out.data.len() % 8 != 0 { w.out.data.push(0) }
+    let at = base_address() + w.out.data.len()
+    put_all(mut w.out.data, bytes)
+    w.made.insert(key.clone(), at)
+    at
+}
+
+priv fn put_unit(mut out: Vec<u8>, unit: u64) { out.push((unit % 256).to_u8()); out.push((unit / 256).to_u8()) }
+
+/// Text is its length in UTF-16 code units, the address of those, and the buffer they are in, or 0 when nothing may be
+/// added behind them.
+fn Gen.text(mut w: Gen, text: str) -> u64 {
+    let units: Vec<u8> = []
+    for c: u32 in text.chars() {
+        let code = c.to_u64()
+        if code >= 0x10000 {
+            put_unit(mut units, 0xD800 + (code - 0x10000) / 1024)
+            put_unit(mut units, 0xDC00 + (code - 0x10000) % 1024)
+        } else { put_unit(mut units, code) }
+    }
+    let n = units.len() / 2
+    let data = if n == 0 { base_address() } else { w.constant("units ${text}", units) }
+    let head: Vec<u8> = []
+    put_u32(mut head, n)
+    put_u32(mut head, data)
+    put_u32(mut head, 0)
+    w.constant("text ${text}", head)
+}
+
+/// A variant without fields.
+fn Gen.empty_variant(mut w: Gen, index: u64) -> u64 {
+    let bytes: Vec<u8> = []
+    put_u32(mut bytes, index)
+    w.constant("tag ${index}", bytes)
+}
+
+/// The place in the table of a function that is called through a value.
+fn Gen.table_of(mut w: Gen, func: u64) -> u64 { w.out.table.push(func); w.out.table.len() - 1 }
+
+fn Gen.fail(mut w: Gen, f: Fn, code: str, span: syntax.Span, message: str) {
+    let d = hir.ModuleDiag { module: f.module.clone(), diag: syntax.Diag { code: code.clone(), span, message: message.clone() } }
+    if !w.diags.contains(d) { w.diags.push(d) }
+}
+
+/// The number of a source position, for traps.
+fn Gen.site(mut w: Gen, p: Program, f: Fn, span: syntax.Span) -> u64 {
+    let key = "site ${f.module} ${span.start}"
+    if w.made.lookup(key) is .Some(n) { return n }
+    let line: u64 = 1
+    let column: u64 = 1
+    for m in p.modules {
+        if m.path != f.module { continue }
+        for i in 0..std.num.min(span.start, m.source.len()) { if m.source.byte(i) == 10 { line += 1; column = 1 } else { column += 1 } }
+    }
+    w.sites.push("${f.module}:${line}:${column}")
+    w.made.insert(key, w.sites.len() - 1)
+    w.sites.len() - 1
+}
+
+/// The checked body of a definition.
+fn Gen.def(mut w: Gen, p: Program, id: hir.DefId) -> types.TypedDef {
+    let key = types.def_key(id)
+    if w.typed.get_view(key) is .Some(t) { return t.to_owned() }
+    let t = if p.at.lookup(key) is .Some((m, d)) { types.check_def(p.env, p.modules[m], p.modules[m].defs[d]) } else { types.TypedDef { id: id.clone(), bodies: [], diags: [], asked: [] } }
+    w.typed.insert(key, t.clone())
+    t
+}
+
+/// One field in memory.
+pub struct Slot { pub name: str, pub ty: types.Ty, pub at: u64 }
+/// `size` counts from the start of the value.
+pub struct Shape { pub slots: Vec<Slot>, pub size: u64 }
+
+priv fn shape_of(start: u64, names: Vec<str>, tys: Vec<types.Ty>) -> Shape {
+    let at = start
+    let slots: Vec<Slot> = []
+    for i in 0..tys.len() {
+        let size = val_size(val_of(tys[i]))
+        while at % size != 0 { at += 1 }
+        slots.push(Slot { name: names[i].clone(), ty: tys[i].clone(), at })
+        at += size
+    }
+    Shape { slots, size: at }
+}
+
+fn tuple_shape(items: Vec<types.Ty>) -> Shape {
+    let names: Vec<str> = []
+    for i in 0..items.len() { names.push("${i}") }
+    shape_of(0, names, items)
+}
+
+priv fn shape_fields(start: u64, fields: Vec<types.FieldInfo>, map: Map<str, types.Ty>) -> Shape {
+    let names: Vec<str> = []
+    let tys: Vec<types.Ty> = []
+    for x in fields { names.push(x.name.clone()); tys.push(types.subst(x.ty, map, Map.new())) }
+    shape_of(start, names, tys)
+}
+
+/// The fields of a struct, tuple, or range.
+pub fn record_shape(env: types.Env, ty: types.Ty) -> Shape {
+    if ty is .Tuple { items } { return tuple_shape(items) }
+    let .Named { id, args } = ty else { return Shape { slots: [], size: 0 } }
+    if id == types.std_id("Range") { return shape_of(0, ["start", "end", "inclusive"], [args[0].clone(), args[0].clone(), .Bool]) }
+    let .Some(m) = env.meanings.get_view(types.def_key(id)) else { return Shape { slots: [], size: 0 } }
+    let .Struct { info } = m.to_owned() else { return Shape { slots: [], size: 0 } }
+    shape_fields(0, info.fields, types.zip_types(info.generics, args))
+}
+
+pub struct Variant { pub name: str, pub tuple: bool, pub shape: Shape }
+/// The variants of an enum; none for other types. The tag comes first in memory.
+pub fn enum_variants(env: types.Env, ty: types.Ty) -> Vec<Variant> {
+    let out: Vec<Variant> = []
+    let .Named { id, args } = ty else { return out }
+    let .Some(m) = env.meanings.get_view(types.def_key(id)) else { return out }
+    let .Enum { info } = m.to_owned() else { return out }
+    let map = types.zip_types(info.generics, args)
+    for v in info.variants { out.push(Variant { name: v.name.clone(), tuple: v.shape == .Tuple, shape: shape_fields(4, v.fields, map) }) }
+    out
+}
+
+/// The name of a type that the prelude declares, or "".
+pub fn builtin_name(ty: types.Ty) -> str { if ty is .Named { id, .. } && id.module == "std" { id.name.clone() } else { "" } }
+pub fn type_args(ty: types.Ty) -> Vec<types.Ty> { if ty is .Named { args, .. } { args.clone() } else { [] } }

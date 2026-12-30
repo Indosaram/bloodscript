@@ -74,14 +74,42 @@ fn build_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pr
         std.sys.IoError { path, .. } => "cannot read or write `$path`",
         std.Malformed { .. } => "a JavaScript file is not UTF-8",
     }
-    if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
-    if !problem.is_empty() { return main_failed(problem) }
+    if !problem.is_empty() {
+        if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
+        return main_failed(problem)
+    }
     let written: Vec<str> = []
     for f in files {
+        if !f.data.is_empty() {
+            let smaller = build_optimize(stage, f)?
+            if smaller is .Some(data) { build_write(o.out, driver.OutFile { path: f.path.clone(), text: "", data })? } else {
+                r.warning = "wasm-opt $WASM_OPT was not used, so ${f.path} is larger and slower than it could be: npm install -g binaryen@$WASM_OPT.0.0"
+                build_write(o.out, f)?
+            }
+            written.push("${o.out}/${f.path}")
+            continue
+        }
         build_write(o.out, f)?
         written.push("${o.out}/${f.path}")
     }
+    if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
     print_report(o, r, written)?
+}
+
+/// The version of wasm-opt that the output is tested with.
+const WASM_OPT: str = "134"
+
+/// None when that version is not installed.
+priv fn build_optimize(stage: str, f: driver.OutFile) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let version = std.sys.command("wasm-opt")
+    std.sys.arg(mut version, "--version")
+    let found = try { std.sys.Process.run_status(version)?.stdout } catch { std.sys.IoError { .. } => return .None }
+    if !found.starts_with("wasm-opt version $WASM_OPT") { return .None }
+    build_write(stage, driver.OutFile { path: "in.wasm", text: "", data: f.data.clone() })?
+    let cmd = std.sys.command("wasm-opt")
+    for a in ["$stage/in.wasm", "-O3", "--enable-bulk-memory", "--enable-mutable-globals", "-o", "$stage/out.wasm"] { std.sys.arg(mut cmd, a) }
+    if !(std.sys.Process.run_status(cmd)?.status is std.sys.Exit.Code { code: 0 }) { return .None }
+    .Some(std.sys.Fs.read("$stage/out.wasm")?)
 }
 
 fn build_write(dir: str, f: driver.OutFile) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -89,13 +117,13 @@ fn build_write(dir: str, f: driver.OutFile) needs { std.sys.Fs } fails { std.sys
     let parent: Vec<str> = []
     for i in 0..parts.len() - 1 { parent.push(parts[i].clone()) }
     std.sys.Fs.make_dir_all(std.text.join(parent, "/"))?
-    write_shared("$dir/${f.path}", f.text)?
+    if f.data.is_empty() { write_shared("$dir/${f.path}", std.bytes.of_str(f.text))? } else { write_shared("$dir/${f.path}", f.data)? }
 }
 
 /// Like `Fs.write`, which makes files only their owner can read; a web server is often another user.
-priv fn write_shared(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_shared(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, 420)?
-    let wrote = try { std.sys.Fs.write_all(fd, std.bytes.of_str(text))?; Option<std.sys.IoError>.None } catch { e => Option.Some(e) }
+    let wrote = try { std.sys.Fs.write_all(fd, data)?; Option<std.sys.IoError>.None } catch { e => Option.Some(e) }
     std.sys.Fs.close(move fd)?
     if wrote is .Some(e) { fail e.clone() }
 }
@@ -182,7 +210,7 @@ const { serverServices, Fail } = await import(\"./runtime/server.js\");
 try {
   await (main.takesServices ? main(serverServices()) : main());
 } catch (e) {
-  console.error(e instanceof Fail ? \"main failed:\" : \"main stopped:\", e instanceof Fail ? e.value : e);
+  console.error(e instanceof Fail ? \"main failed:\" : \"main stopped:\", e instanceof Fail ? e.value : e?.site ? e.stack : e);
   process.exitCode = 1;
 }
 "
@@ -204,7 +232,11 @@ priv fn build_bundle(
     g: hir.Graph, entry: str, stage: str, mut files: Vec<driver.OutFile>,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let made = driver.emit_all(g, "modules", "../runtime/index.js", js.Mode.Browser)
-    for f in made.files { build_write(stage, f)? }
+    for f in made.files {
+        build_write(stage, f)?
+        // The bundle looks for it beside itself.
+        if !f.data.is_empty() { files.push(driver.OutFile { path: f.path.replace("modules/", ""), text: "", data: f.data.clone() }) }
+    }
     for (path, text) in runtime_files() { build_write(stage, driver.OutFile { path: "runtime/$path", text: text.clone() })? }
     for x in extern_files(g)? { build_write(stage, driver.OutFile { path: "modules/$x", text: std.sys.Fs.read_text(x)? })? }
     let stem = build_stem(entry)

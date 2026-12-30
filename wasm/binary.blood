@@ -1,0 +1,147 @@
+/// The WebAssembly binary format.
+namespace wasm
+
+@derive(Copy, Eq, Show) pub enum Val { I32, I64, F64 }
+
+struct Func { name: str, params: Vec<Val>, locals: Vec<Val>, code: Vec<u8> }
+/// Every function gives one value. `table` and `funcs` hold function numbers, which start after the imports.
+struct Binary {
+    imports: Vec<(str, Vec<Val>, bool, Val)>, funcs: Vec<Func>, results: Vec<Val>, table: Vec<u64>, data: Vec<u8>, exports: Vec<(str, u64)>,
+    types: Map<str, u64>, type_bytes: Vec<Vec<u8>>,
+}
+
+fn val_byte(v: Val) -> u8 { match v { .I32 => 0x7F, .I64 => 0x7E, .F64 => 0x7C } }
+fn val_size(v: Val) -> u64 { if v == .I32 { 4 } else { 8 } }
+
+fn put_u(mut out: Vec<u8>, n: u64) {
+    let rest = n
+    while rest >= 128 {
+        out.push((rest % 128 + 128).to_u8())
+        rest = rest / 128
+    }
+    out.push(rest.to_u8())
+}
+
+/// `bits` is a 64-bit two's complement number.
+fn put_s(mut out: Vec<u8>, bits: u64) {
+    let rest = bits
+    let minus = bits >= 0x8000000000000000
+    while true {
+        let low = rest % 128
+        rest = rest / 128
+        if minus { rest = rest + 0xFE00000000000000 }
+        let done = if minus { rest == 0xFFFFFFFFFFFFFFFF && low >= 64 } else { rest == 0 && low < 64 }
+        if done { out.push(low.to_u8()); return }
+        out.push((low + 128).to_u8())
+    }
+}
+
+fn put_all(mut out: Vec<u8>, bytes: Vec<u8>) { for b in bytes { out.push(b) } }
+fn put_name(mut out: Vec<u8>, name: str) {
+    put_u(mut out, name.len())
+    for i in 0..name.len() { out.push(name.byte(i)) }
+}
+fn put_u32(mut out: Vec<u8>, n: u64) {
+    let rest = n
+    for _ in 0..4 { out.push((rest % 256).to_u8()); rest = rest / 256 }
+}
+
+priv fn binary_section(mut out: Vec<u8>, id: u8, body: Vec<u8>) {
+    out.push(id)
+    put_u(mut out, body.len())
+    put_all(mut out, body)
+}
+
+fn Binary.type_of(mut b: Binary, params: Vec<Val>, has_result: bool, result: Val) -> u64 {
+    let key = "$params $has_result $result"
+    if b.types.lookup(key) is .Some(n) { return n }
+    let bytes: Vec<u8> = [0x60]
+    put_u(mut bytes, params.len())
+    for p in params { bytes.push(val_byte(p)) }
+    if has_result { bytes.push(1); bytes.push(val_byte(result)) } else { bytes.push(0) }
+    b.type_bytes.push(bytes)
+    b.types.insert(key, b.type_bytes.len() - 1)
+    b.type_bytes.len() - 1
+}
+
+/// `globals` are 32-bit starting values followed by one 64-bit zero. The data starts at `base`.
+fn Binary.write(mut b: Binary, globals: Vec<(str, u64)>, base: u64) -> Vec<u8> {
+    let imports: Vec<u8> = []
+    put_u(mut imports, b.imports.len())
+    for i in 0..b.imports.len() {
+        let (name, params, has, result) = b.imports[i].clone()
+        put_name(mut imports, "bs")
+        put_name(mut imports, name)
+        imports.push(0)
+        put_u(mut imports, b.type_of(params, has, result))
+    }
+    let kinds: Vec<u8> = []
+    put_u(mut kinds, b.funcs.len())
+    for i in 0..b.funcs.len() {
+        let params = b.funcs[i].params.clone()
+        let result = b.results[i]
+        put_u(mut kinds, b.type_of(params, true, result))
+    }
+    let types: Vec<u8> = []
+    put_u(mut types, b.type_bytes.len())
+    for t in b.type_bytes { put_all(mut types, t) }
+    let table: Vec<u8> = [1, 0x70, 0]
+    put_u(mut table, b.table.len())
+    // At most 65,535 pages, so that sizes in bytes fit in 32 bits.
+    let pages = (base + b.data.len()) / 65536 + 1
+    let memory: Vec<u8> = [1, 1]
+    put_u(mut memory, pages)
+    put_u(mut memory, 65535)
+    let global: Vec<u8> = []
+    put_u(mut global, globals.len() + 1)
+    for (_, value) in globals {
+        global.push(0x7F); global.push(1); global.push(0x41)
+        put_s(mut global, value)
+        global.push(0x0B)
+    }
+    put_all(mut global, [0x7E, 1, 0x42, 0, 0x0B])
+    let exports: Vec<u8> = []
+    put_u(mut exports, b.exports.len() + globals.len() + 2)
+    put_name(mut exports, "memory"); exports.push(2); exports.push(0)
+    for i in 0..globals.len() { put_name(mut exports, globals[i].0); exports.push(3); put_u(mut exports, i) }
+    put_name(mut exports, "failed"); exports.push(3); put_u(mut exports, globals.len())
+    for (name, at) in b.exports { put_name(mut exports, name); exports.push(0); put_u(mut exports, at) }
+    let elems: Vec<u8> = [1, 0, 0x41, 0, 0x0B]
+    put_u(mut elems, b.table.len())
+    for t in b.table { put_u(mut elems, t) }
+    let codes: Vec<u8> = []
+    put_u(mut codes, b.funcs.len())
+    for f in b.funcs {
+        let body: Vec<u8> = []
+        put_u(mut body, f.locals.len())
+        for l in f.locals { body.push(1); body.push(val_byte(l)) }
+        put_all(mut body, f.code)
+        body.push(0x0B)
+        put_u(mut codes, body.len())
+        put_all(mut codes, body)
+    }
+    let data: Vec<u8> = [1, 0, 0x41]
+    put_s(mut data, base)
+    data.push(0x0B)
+    put_u(mut data, b.data.len())
+    put_all(mut data, b.data)
+    let names: Vec<u8> = []
+    put_u(mut names, b.funcs.len())
+    for i in 0..b.funcs.len() { put_u(mut names, b.imports.len() + i); put_name(mut names, b.funcs[i].name) }
+    let custom: Vec<u8> = []
+    put_name(mut custom, "name")
+    binary_section(mut custom, 1, names)
+    let out: Vec<u8> = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+    binary_section(mut out, 1, types)
+    binary_section(mut out, 2, imports)
+    binary_section(mut out, 3, kinds)
+    binary_section(mut out, 4, table)
+    binary_section(mut out, 5, memory)
+    binary_section(mut out, 6, global)
+    binary_section(mut out, 7, exports)
+    if !b.table.is_empty() { binary_section(mut out, 9, elems) }
+    binary_section(mut out, 10, codes)
+    binary_section(mut out, 11, data)
+    binary_section(mut out, 0, custom)
+    out
+}

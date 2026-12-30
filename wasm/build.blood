@@ -1,0 +1,138 @@
+/// One module for all functions marked `@wasm` in a program.
+namespace wasm
+
+/// `exports` maps "module#name" to the export's name, and "in TYPE" and "out TYPE" to what turns a list of entries into
+/// a map or set and back. `changed` are the types whose values the module may change.
+pub struct Built {
+    pub bytes: Vec<u8>, pub exports: Map<str, str>, pub changed: Set<str>, pub sites: Vec<str>, pub diags: Vec<hir.ModuleDiag>,
+}
+
+/// Whether type arguments have grown past anything a person would write.
+priv fn is_endless(map: Map<str, types.Ty>) -> bool {
+    for (_, ty) in map.entries() { if types.show_ty(ty).len() > 2000 { return true } }
+    false
+}
+
+/// None when nothing is marked. Call only when the program has no mistakes.
+pub fn build_module(g: hir.Graph) -> Option<Built> {
+    let marked: Vec<(str, hir.Def)> = []
+    for m in g.modules { for d in m.defs { if is_marked(m, d) { marked.push((m.path.clone(), d.clone())) } } }
+    if marked.is_empty() { return .None }
+    let modules = g.modules.clone()
+    modules.push(std_module())
+    let env = types.Env.build(hir.Graph { modules: modules.clone(), externs: g.externs.clone(), diags: [] })
+    let at: Map<str, (u64, u64)> = Map.new()
+    for i in 0..modules.len() { for k in 0..modules[i].defs.len() { at.insert(types.def_key(modules[i].defs[k].id), (i, k)) } }
+    let p = Program { env, modules, at }
+    let w = Gen.new()
+    let exports: Map<str, str> = Map.new()
+    for (path, d) in marked {
+        let key = types.def_key(d.id)
+        let .Some(m) = p.env.meanings.get_view(key) else { continue }
+        let .Fn { info } = m.to_owned() else { continue }
+        let f = Fn.new(path, [], .Unit)
+        let span = syntax.Span { start: d.start, end: d.start }
+        for m in p.modules { if m.path == path { if m.file.items[d.item].kind is .Fn { decl } { span = decl.name.span } } }
+        if !info.generics.is_empty() { w.fail(f, "E_WASM_GENERIC", span, "a `@wasm` function cannot have type parameters") ; continue }
+        if info.sig.is_async { w.fail(f, "E_WASM_ASYNC", span, "a `@wasm` function cannot be async"); continue }
+        let crossing = info.sig.params.clone()
+        crossing.push(info.sig.ret.clone())
+        if info.sig.fails is .Some(e) { crossing.push(e.clone()) }
+        for t in crossing {
+            let seen: Map<str, types.Ty> = Map.new()
+            let bad = check_crossing(p, t, mut seen)
+            if !bad.is_empty() { w.fail(f, "E_WASM_TYPE", span, "`$bad` cannot be passed between JavaScript and WebAssembly"); continue }
+            for (key, ty) in seen.entries() {
+                let kind = builtin_name(ty)
+                if !(kind is "Map" | "Set") || exports.contains("in $key") { continue }
+                for (way, made) in [("in", "${kind}_from"), ("out", if kind == "Map" { "Map_entries" } else { "Set_values" })] {
+                    let name = "f${exports.len()}"
+                    w.out.exports.push((name.clone(), std_fn(p, mut w, made, type_args(ty))))
+                    exports.insert("$way $key", name)
+                }
+            }
+        }
+        let name = "f${exports.len()}"
+        w.out.exports.push((name.clone(), fn_instance(p, mut w, d.id, [])))
+        exports.insert(key, name)
+    }
+    for name in ["alloc", "reset"] { w.out.exports.push((name.clone(), helper(mut w, name))) }
+    while !w.jobs.is_empty() {
+        let job = w.jobs.pop() ?? Job.Auto { at: 0, kind: "", ty: .Unit }
+        if job is .Body { id, types: map, .. } {
+            if is_endless(map) {
+                let start = if p.at.lookup(types.def_key(id)) is .Some((i, k)) { p.modules[i].defs[k].start } else { 0u64 }
+                w.fail(Fn.new(id.module, [], .Unit), "E_WASM_GENERIC", syntax.Span { start, end: start + 2 }, "`${id.name}` calls itself with a larger type each time, so WebAssembly would need endless copies of it")
+                break
+            }
+        }
+        match job {
+            .Auto { at, kind, ty } => write_auto(p, mut w, at, kind, ty),
+            .Body { at, id, method, types: map } => write_body(p, mut w, at, id, method, map),
+        }
+    }
+    let end = (base_address() + w.out.data.len() + 7) / 8 * 8
+    let bytes = w.out.write([("heap", end), ("failing", 0), ("site", 0)], base_address())
+    .Some(Built { bytes, exports, changed: w.changed, sites: w.sites, diags: w.diags })
+}
+
+pub fn is_marked(m: hir.Module, d: hir.Def) -> bool {
+    if d.kind != .Fn { return false }
+    for a in m.file.items[d.item].attrs { if a.name.text == "wasm" { return true } }
+    false
+}
+
+/// Whether the type has values that several names can share and change.
+fn holds_shared(p: Program, ty: types.Ty, mut seen: Set<str>) -> bool {
+    if builtin_name(ty) is "List" | "Map" | "Set" | "Bytes" | "F64Array" { return true }
+    if !seen.insert("$ty") { return false }
+    for s in record_shape(p.env, ty).slots { if holds_shared(p, s.ty, mut seen) { return true } }
+    for v in enum_variants(p.env, ty) { for s in v.shape.slots { if holds_shared(p, s.ty, mut seen) { return true } } }
+    false
+}
+
+priv fn is_struct(p: Program, ty: types.Ty) -> bool {
+    if ty is .Named { id, .. } { if p.env.meanings.get_view(types.def_key(id)) is .Some(m) { if m.to_owned() is .Struct { info } { return !info.builtin } } }
+    ty is .Tuple { .. }
+}
+
+priv fn write_body(p: Program, mut w: Gen, at: u64, id: hir.DefId, method: str, map: Map<str, types.Ty>) {
+    let d = w.def(p, id)
+    for b in d.bodies {
+        if !method.is_empty() && b.name != method { continue }
+        let f = Fn.new(id.module, [], .Unit)
+        f.types = map.clone()
+        f.vars = b.locals.clone()
+        f.ret = f.ty(b.sig.ret)
+        for i in 0..b.params.len() {
+            f.params.push(val_of(f.ty(b.sig.params[i])))
+            f.places.insert(b.params[i], Place { at: i, boxed: false })
+        }
+        for x in types.locals_used(b.body, true) { if b.locals[x].kind == .Var { f.boxed.push(x) } }
+        let ret = f.ret.clone()
+        block(p, mut w, mut f, b.body, ret)
+        w.finish(at, f)
+        return
+    }
+}
+
+/// The first type that JavaScript and WebAssembly cannot exchange, or "". `seen` collects every type on the way.
+priv fn check_crossing(p: Program, ty: types.Ty, mut seen: Map<str, types.Ty>) -> str {
+    match ty {
+        .Bool | .I32 | .U32 | .I64 | .U64 | .F64 | .Str | .Unit | .Never => return "",
+        .Tuple { .. } | .Named { .. } => {}
+        _ => return types.show_ty(ty),
+    }
+    if seen.contains("$ty") { return "" }
+    seen.insert("$ty", ty.clone())
+    let parts: Vec<types.Ty> = []
+    let name = builtin_name(ty)
+    if name is "List" | "Map" | "Set" | "Bytes" | "F64Array" { parts = type_args(ty) } else {
+        for s in record_shape(p.env, ty).slots { parts.push(s.ty.clone()) }
+        let variants = enum_variants(p.env, ty)
+        for v in variants { for s in v.shape.slots { parts.push(s.ty.clone()) } }
+        if parts.is_empty() && variants.is_empty() && !is_struct(p, ty) { return types.show_ty(ty) }
+    }
+    for t in parts { let bad = check_crossing(p, t, mut seen); if !bad.is_empty() { return bad } }
+    ""
+}

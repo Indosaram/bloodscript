@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { extname, join, normalize } from "node:path";
 const { chromium } = createRequire(process.env.BS_PLAYWRIGHT ?? process.cwd() + "/")("playwright-core");
 
-const types = { ".js": "text/javascript", ".mjs": "text/javascript", ".html": "text/html; charset=utf-8" };
+const types = { ".js": "text/javascript", ".mjs": "text/javascript", ".html": "text/html; charset=utf-8", ".wasm": "application/wasm" };
 const server = createServer(async (req, res) => {
   const path = normalize(decodeURIComponent(new URL(req.url, "http://x").pathname));
   try {

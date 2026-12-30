@@ -2,7 +2,7 @@
 # Runs one job inside CI: check | test FILTER | build
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-export PATH="$HOME/tools/node/bin:$HOME/tools/bun/bin:$PATH"
+export PATH="$HOME/tools/node/bin:$HOME/tools/bun/bin:$HOME/tools/binaryen/node_modules/.bin:$PATH"
 export BS_PLAYWRIGHT="$HOME/tools/pw/"
 mode="$1"; filter="${2:-}"
 case "$mode" in
@@ -14,6 +14,7 @@ case "$mode" in
       npm install --silent --no-save --prefix "$BS_PLAYWRIGHT" playwright-core@1.66.1
       node "$BS_PLAYWRIGHT/node_modules/playwright-core/cli.js" install --with-deps --only-shell chromium >/dev/null
     fi
+    [ -d "$HOME/tools/binaryen/node_modules/binaryen" ] || npm install --silent --no-save --prefix "$HOME/tools/binaryen" binaryen@134.0.0
     case "$filter" in t1[0-9]*) blood build cli.main -o out/test-bs ;; esac
     n="$(blood test --list -k "$filter" --no-color | grep -c -F -- "$filter" || true)"
     [ "$n" -gt 0 ] || { echo "no test matches '$filter'" >&2; exit 1; }

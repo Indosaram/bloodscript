@@ -1,0 +1,63 @@
+wrote a/package.json
+wrote a/main.js
+wrote b/package.json
+wrote b/page.wasm
+wrote b/page.js
+wrote b/page.js.map
+wrote b/page.html
+wrote b/page.server.js
+modules
+package.json
+page.html
+page.js
+page.js.map
+page.server.js
+page.wasm
+runtime
+[Stat { word: "a", count: 2 }, Stat { word: "b", count: 1 }]
+4
+main stopped: Trap: index
+    at main.bs:10:5
+[Stat { word: "a", count: 2 }, Stat { word: "b", count: 1 }]
+4
+main stopped: Trap: index
+    at main.bs:10:5
+55 610
+ok   main.bs: counts add up
+1 passed, 0 failed, 0 unchanged
+0 passed, 0 failed, 1 unchanged
+bad.bs:5:10: E_WASM_SERVICE WebAssembly code cannot use services
+  @wasm fn a() -> f64 needs { Clock } { now() }
+           ^
+1 mistake
+exit 1
+worse.bs:6:10: E_WASM_TYPE `Fn(i32) -> i32` cannot be passed between JavaScript and WebAssembly
+  @wasm fn c(f: Fn(i32) -> i32) -> i32 { f(1) }
+           ^
+worse.bs:7:10: E_WASM_GENERIC a `@wasm` function cannot have type parameters
+  @wasm fn d<T>(x: T) -> T { x }
+           ^
+worse.bs:8:16: E_WASM_ASYNC a `@wasm` function cannot be async
+  @wasm async fn e() {}
+                 ^
+worse.bs:9:23: E_WASM_TYPE a constant that can be changed cannot be used in WebAssembly; pass it as an argument
+  @wasm fn f() -> i32 { TABLE[0] }
+                        ^^^^^
+worse.bs:3:22: E_WASM_EXTERN WebAssembly code cannot call imported JavaScript
+  fn helper() -> i32 { outside() }
+                       ^^^^^^^^^
+5 mistakes
+exit 1
+endless.bs:1:1: E_WASM_GENERIC `forever` calls itself with a larger type each time, so WebAssembly would need endless copies of it
+  fn forever<T>(x: T, n: i32) -> i32 { if n == 0 { 0 } else { forever([x], n - 1) } }
+  ^^
+1 mistake
+exit 1
+marks.bs:1:1: E_ATTRIBUTE unknown attribute `fast`
+  @fast fn a() {}
+  ^^^^^
+marks.bs:2:1: E_ATTRIBUTE write `@wasm` or `@wasm(mode = "linear")`
+  @wasm(mode = "quick") fn b() {}
+  ^^^^^^^^^^^^^^^^^^^^^
+2 mistakes
+exit 1

@@ -1,0 +1,461 @@
+/// Expressions. Each leaves its value on the stack; one of type `Never` leaves nothing and does not return.
+namespace wasm
+
+/// Whether the type can only be read as unit.
+fn is_unit(ty: types.Ty) -> bool { ty == .Unit }
+
+fn expr_all(p: Program, mut w: Gen, mut f: Fn, items: Vec<types.TExpr>) { for e in items { expr(p, mut w, mut f, e) } }
+
+fn expr(p: Program, mut w: Gen, mut f: Fn, e: types.TExpr) {
+    match e.kind {
+        .Bool { value } => f.i32(if value { 1 } else { 0 }),
+        .Int { text } => { let ty = f.ty(e.ty); expr_int(mut f, text, ty) }
+        .Float { text } => f.f64(expr_float(text)),
+        .Str { value } => f.i32(w.text(value)),
+        .Unit => f.i32(0),
+        .Interp { parts } => expr_interp(p, mut w, mut f, parts),
+        .Local { id } => read_local(mut f, id),
+        .Const { id } => {
+            if holds_shared(p, f.ty(e.ty), mut Set.new()) { w.fail(f, "E_WASM_TYPE", e.span, "a constant that can be changed cannot be used in WebAssembly; pass it as an argument"); f.op(0x00); return }
+            let d = w.def(p, id)
+            if d.bodies.is_empty() { f.op(0x00); return }
+            if d.bodies[0].body.tail is .Some(v) { expr(p, mut w, mut f, v.view()) }
+        }
+        .FnRef { callee } => closure_of_fn(p, mut w, mut f, callee, e),
+        .Tuple { items } => {
+            let tys: Vec<types.Ty> = []
+            for i in items { tys.push(f.ty(i.ty)) }
+            build(p, mut w, mut f, tuple_shape(tys), items, .None)
+        }
+        .List { items } => expr_list(p, mut w, mut f, items, f.ty(e.ty)),
+        .Struct { fields, base, .. } => {
+            let shape = record_shape(p.env, f.ty(e.ty))
+            let slots: Vec<Slot> = []
+            let values: Vec<types.TExpr> = []
+            for x in fields {
+                for s in shape.slots { if s.name == x.name { slots.push(Slot { name: s.name.clone(), ty: s.ty.clone(), at: s.at }) } }
+                values.push(x.value.clone())
+            }
+            if base is .Some(from) {
+                values.push(from.view().to_owned())
+                build_from(p, mut w, mut f, shape, slots, values)
+            } else {
+                build(p, mut w, mut f, Shape { slots, size: shape.size }, values, .None)
+            }
+        }
+        .Variant { index, fields, .. } => {
+            if fields.is_empty() { f.i32(w.empty_variant(index)); return }
+            let variants = enum_variants(p.env, f.ty(e.ty))
+            let slots: Vec<Slot> = []
+            let values: Vec<types.TExpr> = []
+            for x in fields {
+                for s in variants[index].shape.slots { if s.name == x.name || s.name == "_${x.name}" { slots.push(Slot { name: s.name.clone(), ty: s.ty.clone(), at: s.at }) } }
+                values.push(x.value.clone())
+            }
+            build(p, mut w, mut f, Shape { slots, size: variants[index].shape.size }, values, .Some(index))
+        }
+        .Field { target, name } => {
+            expr(p, mut w, mut f, target.view())
+            for s in record_shape(p.env, f.ty(target.view().ty)).slots { if s.name == name { f.load(val_of(s.ty), s.at) } }
+        }
+        .Index { target, index } => {
+            expr_all(p, mut w, mut f, [target.view().to_owned(), index.view().to_owned()])
+            let ty = f.ty(target.view().ty)
+            let site = w.site(p, f, e.span)
+            element_address(w, mut f, ty, site)
+            element_load(mut f, ty)
+        }
+        .Call { callee, args, sig } => call(p, mut w, mut f, callee, args, sig.view(), e),
+        .Propagate { inner, leave } => {
+            expr(p, mut w, mut f, inner.view())
+            // A failing call has already left.
+            if leave == .Fails { return }
+            let t = f.keep(.I32)
+            let wrong: u64 = if leave == .Option { 0 } else { 1 }
+            f.get(t); f.load(.I32, 0); f.i32(wrong); f.op(0x46)
+            let _ = f.open(0x04)
+            f.get(t); f.op(0x0F)
+            f.close()
+            payload(p, mut f, t, f.ty(inner.view().ty), 1 - wrong)
+        }
+        .Coalesce { left, right, leave } => {
+            let ty = f.ty(e.ty)
+            if leave == .Fails {
+                let end = f.open_as(0x02, ty)
+                let fail = f.open(0x02)
+                let outer = f.fail_to
+                f.fail_to = .Some(fail)
+                expr(p, mut w, mut f, left.view())
+                f.br(end)
+                f.close()
+                f.fail_to = outer
+                f.i32(0); f.set_global(global_failing())
+                expr(p, mut w, mut f, right.view())
+                f.close_as(ty)
+                return
+            }
+            expr(p, mut w, mut f, left.view())
+            let t = f.keep(.I32)
+            let good: u64 = if leave == .Option { 1 } else { 0 }
+            f.get(t); f.load(.I32, 0); f.i32(good); f.op(0x46)
+            let _ = f.open_as(0x04, ty)
+            payload(p, mut f, t, f.ty(left.view().ty), good)
+            f.otherwise()
+            expr(p, mut w, mut f, right.view())
+            f.close_as(ty)
+        }
+        .Not { inner } => { expr(p, mut w, mut f, inner.view()); f.op(0x45) }
+        .Neg { inner } => {
+            let ty = f.ty(e.ty)
+            if ty == .F64 { expr(p, mut w, mut f, inner.view()); f.op(0x9A); return }
+            f.zero(val_of(ty))
+            expr(p, mut w, mut f, inner.view())
+            arith(p, mut w, mut f, .Sub, ty, e.span)
+        }
+        .Binary { op, left, right } => expr_binary(p, mut w, mut f, op, left.view(), right.view(), e),
+        .If { cond, then, otherwise } => {
+            let ty = f.ty(e.ty)
+            match cond.view() {
+                .Expr { value } => expr(p, mut w, mut f, value)
+                .Let { pattern, value } => {
+                    expr(p, mut w, mut f, value)
+                    let t = f.keep(val_of(f.ty(value.ty)))
+                    if !matches(p, mut w, mut f, pattern, t) { f.i32(1) }
+                }
+            }
+            let _ = f.open_as(0x04, ty)
+            block(p, mut w, mut f, then, ty)
+            f.otherwise()
+            if otherwise is .Some(o) { expr_as(p, mut w, mut f, o.view(), ty) } else { f.i32(0) }
+            f.close_as(ty)
+        }
+        .Match { subject, arms } => {
+            expr(p, mut w, mut f, subject.view())
+            let t = f.keep(val_of(f.ty(subject.view().ty)))
+            expr_arms(p, mut w, mut f, arms, t, f.ty(e.ty))
+        }
+        .Closure { params, sig, body } => closure(p, mut w, mut f, params, sig.view(), body, e.span),
+        .Try { body, error, arms } => {
+            let ty = f.ty(e.ty)
+            let end = f.open_as(0x02, ty)
+            let fail = f.open(0x02)
+            let outer = f.fail_to
+            f.fail_to = .Some(fail)
+            block(p, mut w, mut f, body, ty)
+            f.br(end)
+            f.close()
+            f.fail_to = outer
+            f.i32(0); f.set_global(global_failing())
+            f.global(global_failed())
+            let v = val_of(f.ty(error))
+            match v { .I32 => f.op(0xA7), .F64 => f.op(0xBF), .I64 => {} }
+            let t = f.keep(v)
+            expr_arms(p, mut w, mut f, arms, t, ty)
+            f.close_as(ty)
+        }
+        .Block { block: b } => block(p, mut w, mut f, b, f.ty(e.ty)),
+        .ToDyn { inner, owner } => {
+            let ty = f.ty(inner.view().ty)
+            expr(p, mut w, mut f, inner.view())
+            let v = f.keep(val_of(ty))
+            let table = dyn_table(p, mut w, f, ty, owner, e.span)
+            f.i32(16); f.call(helper(mut w, "alloc"))
+            let t = f.temp(.I32)
+            f.tee(t); f.i32(table); f.store(.I32, 0)
+            f.get(t); f.get(v); f.store(val_of(ty), 8)
+            f.get(t)
+        }
+        .Provide { .. } => { w.fail(f, "E_WASM_SERVICE", e.span, "WebAssembly code cannot provide services"); f.op(0x00) }
+        .Await { .. } => { w.fail(f, "E_WASM_ASYNC", e.span, "WebAssembly code cannot wait"); f.op(0x00) }
+        .Markup { .. } | .Error => { w.fail(f, "E_WASM_TYPE", e.span, "this cannot be used in WebAssembly"); f.op(0x00) }
+    }
+}
+
+/// An expression where a value of type `ty` is expected: unit when the value is not used.
+fn expr_as(p: Program, mut w: Gen, mut f: Fn, e: types.TExpr, ty: types.Ty) {
+    expr(p, mut w, mut f, e)
+    if is_unit(ty) && !(f.ty(e.ty) is .Unit | .Never) { f.op(0x1A); f.i32(0) }
+}
+
+fn read_local(mut f: Fn, id: u64) {
+    let .Some(at) = f.places.lookup(id) else { f.op(0x00); return }
+    f.get(at.at)
+    if at.boxed { let v = val_of(f.ty(f.vars[id].ty)); f.load(v, 0) }
+}
+
+/// Give a new local the value on the stack.
+fn bind_local(mut w: Gen, mut f: Fn, id: u64) {
+    let v = val_of(f.ty(f.vars[id].ty))
+    if !f.boxed.contains(id) {
+        let at = if f.places.lookup(id) is .Some(old) { old.at } else { f.temp(v) }
+        f.set(at)
+        f.places.insert(id, Place { at, boxed: false })
+        return
+    }
+    let value = f.keep(v)
+    f.i32(8); f.call(helper(mut w, "alloc"))
+    let at = if f.places.lookup(id) is .Some(old) { old.at } else { f.temp(.I32) }
+    f.tee(at); f.get(value); f.store(v, 0)
+    f.places.insert(id, Place { at, boxed: true })
+}
+
+priv fn expr_int(mut f: Fn, text: str, ty: types.Ty) {
+    let minus = text.starts_with("-")
+    let n: u64 = 0
+    for i in 0..text.len() { let c = text.byte(i); if c >= 48 && c <= 57 { n = n * 10 + (c - 48).to_u64() } }
+    let bits = if minus && n > 0 { 0xFFFFFFFFFFFFFFFF - n + 1 } else { n }
+    match val_of(ty) { .I32 => f.i32(bits % 0x100000000), .I64 => f.i64(bits), .F64 => f.f64(expr_float(text)) }
+}
+priv fn expr_float(text: str) -> f64 { try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => 0.0 } }
+
+/// The value of variant `index` in local `t`.
+priv fn payload(p: Program, mut f: Fn, t: u64, ty: types.Ty, index: u64) {
+    let variants = enum_variants(p.env, ty)
+    let s = variants[index].shape.slots
+    f.get(t); f.load(val_of(s[0].ty), s[0].at)
+}
+
+/// Make a record from values in the order they are written.
+priv fn build(p: Program, mut w: Gen, mut f: Fn, shape: Shape, values: Vec<types.TExpr>, tag: Option<u64>) {
+    let temps: Vec<u64> = []
+    for i in 0..values.len() {
+        expr(p, mut w, mut f, values[i])
+        temps.push(f.keep(val_of(shape.slots[i].ty)))
+    }
+    build_kept(mut w, mut f, shape, temps, tag)
+}
+fn build_kept(mut w: Gen, mut f: Fn, shape: Shape, temps: Vec<u64>, tag: Option<u64>) {
+    f.i32(shape.size); f.call(helper(mut w, "alloc"))
+    let at = f.keep(.I32)
+    if tag is .Some(n) { f.get(at); f.i32(n); f.store(.I32, 0) }
+    for i in 0..temps.len() { f.get(at); f.get(temps[i]); f.store(val_of(shape.slots[i].ty), shape.slots[i].at) }
+    f.get(at)
+}
+/// `Name { x: 1, ..old }`, with `old` as the last value.
+priv fn build_from(p: Program, mut w: Gen, mut f: Fn, shape: Shape, slots: Vec<Slot>, values: Vec<types.TExpr>) {
+    let temps: Vec<u64> = []
+    for i in 0..slots.len() { expr(p, mut w, mut f, values[i]); temps.push(f.keep(val_of(slots[i].ty))) }
+    expr(p, mut w, mut f, values[slots.len()])
+    let old = f.keep(.I32)
+    f.i32(shape.size); f.call(helper(mut w, "alloc"))
+    let at = f.keep(.I32)
+    for s in shape.slots {
+        let v = val_of(s.ty)
+        f.get(at)
+        let given: Option<u64> = .None
+        for i in 0..slots.len() { if slots[i].name == s.name { given = .Some(temps[i]) } }
+        if given is .Some(t) { f.get(t) } else { f.get(old); f.load(v, s.at) }
+        f.store(v, s.at)
+    }
+    f.get(at)
+}
+
+/// The type of what a list or buffer holds, and how its size in bytes is written as a shift.
+fn element_ty(ty: types.Ty) -> types.Ty { match builtin_name(ty) { "Bytes" => .U32, "F64Array" => .F64, _ => type_args(ty)[0].clone() } }
+fn element_bits(ty: types.Ty) -> u64 { if builtin_name(ty) == "Bytes" { 0 } else if val_of(element_ty(ty)) == .I32 { 2 } else { 3 } }
+
+/// From the address of a list or buffer in local `xs` and an index in local `i` to the address of the element.
+fn element_at(mut f: Fn, ty: types.Ty, xs: u64, i: u64) {
+    f.get(xs)
+    if builtin_name(ty) == "List" { f.load(.I32, 8) } else { f.i32(8); f.op(0x6A) }
+    f.get(i)
+    let bits = element_bits(ty)
+    if bits > 0 { f.i32(bits); f.op(0x74) }
+    f.op(0x6A)
+}
+/// The same for a list and an index on the stack, which may be out of range.
+fn element_address(w: Gen, mut f: Fn, ty: types.Ty, site: u64) {
+    let i = f.keep(.I32)
+    let xs = f.keep(.I32)
+    element_check(w, mut f, xs, i, site)
+    element_at(mut f, ty, xs, i)
+}
+priv fn element_check(w: Gen, mut f: Fn, xs: u64, i: u64, site: u64) {
+    f.get(i); f.get(xs); f.load(.I32, 0); f.op(0x4F)
+    let _ = f.open(0x04)
+    trap_at(w, mut f, "index", site)
+    f.close()
+}
+fn trap_at(w: Gen, mut f: Fn, code: str, site: u64) { f.i32(trap_number(code)); f.i32(0); f.i32(site); f.call(w.imported("trap")); f.op(0x00) }
+fn element_load(mut f: Fn, ty: types.Ty) { if builtin_name(ty) == "Bytes" { f.ops([0x2D, 0, 0]) } else { f.load(val_of(element_ty(ty)), 0) } }
+fn element_store(mut f: Fn, ty: types.Ty) { if builtin_name(ty) == "Bytes" { f.ops([0x3A, 0, 0]) } else { f.store(val_of(element_ty(ty)), 0) } }
+
+fn list_push(mut w: Gen, of: types.Ty) -> u64 { helper(mut w, "push ${match val_of(of) { .I32 => "i32", .I64 => "i64", .F64 => "f64" }}") }
+fn list_new(mut w: Gen, mut f: Fn, room: u64, of: types.Ty) -> u64 {
+    let size = val_size(val_of(of))
+    f.i32(16 + room * size); f.call(helper(mut w, "alloc"))
+    let at = f.keep(.I32)
+    f.get(at); f.i32(0); f.store(.I32, 0)
+    f.get(at); f.i32(room); f.store(.I32, 4)
+    f.get(at); f.get(at); f.i32(16); f.op(0x6A); f.store(.I32, 8)
+    at
+}
+priv fn expr_list(p: Program, mut w: Gen, mut f: Fn, items: Vec<types.TExpr>, ty: types.Ty) {
+    let of = element_ty(ty)
+    let v = val_of(of)
+    let temps: Vec<u64> = []
+    for i in items { expr(p, mut w, mut f, i); temps.push(f.keep(v)) }
+    let at = list_new(mut w, mut f, items.len(), of)
+    for i in 0..temps.len() { f.get(at); f.get(temps[i]); f.store(v, 16 + i * val_size(v)) }
+    f.get(at); f.i32(items.len()); f.store(.I32, 0)
+    f.get(at)
+}
+
+priv fn expr_interp(p: Program, mut w: Gen, mut f: Fn, parts: Vec<types.TStrPart>) {
+    for i in 0..parts.len() {
+        match parts[i] {
+            .Text { value } => f.i32(w.text(value)),
+            // Shown before the next value is computed, which may change this one.
+            .Show { value } => { expr(p, mut w, mut f, value); derived(p, mut w, mut f, "show", f.ty(value.ty), value.span) }
+        }
+        if i > 0 { f.call(helper(mut w, "concat")) }
+    }
+    if parts.is_empty() { f.i32(w.text("")) }
+}
+
+/// Arithmetic on the two values on the stack.
+fn arith(p: Program, mut w: Gen, mut f: Fn, op: syntax.BinOp, ty: types.Ty, span: syntax.Span) {
+    if ty == .Str { f.call(helper(mut w, "concat")); return }
+    if ty == .F64 {
+        match op { .Add => f.op(0xA0), .Sub => f.op(0xA1), .Mul => f.op(0xA2), .Div => f.op(0xA3), _ => f.call(w.imported("rem")) }
+        return
+    }
+    let wide = val_of(ty) == .I64
+    let unsigned = ty is .U32 | .U64
+    let simple: u8 = match op { .BitAnd => 0x71, .BitOr => 0x72, .BitXor => 0x73, .Shl => 0x74, .Shr => if unsigned { 0x76 } else { 0x75 }, _ => 0 }
+    if simple > 0 { f.op(if wide { simple + 0x12 } else { simple }); return }
+    let unchecked = f.module == std_path()
+    if unchecked {
+        let first: u8 = match op { .Add => 0x6A, .Sub => 0x6B, .Mul => 0x6C, .Div => if unsigned { 0x6E } else { 0x6D }, _ => if unsigned { 0x70 } else { 0x6F } }
+        f.op(if wide { first + 0x12 } else { first })
+        return
+    }
+    let name = match op { .Add => "add", .Sub => "sub", .Mul => "mul", .Div => "div", _ => "rem" }
+    f.i32(w.site(p, f, span))
+    f.call(helper(mut w, "arith $name ${types.show_ty(ty)}"))
+}
+
+/// Whether the two values on the stack are in the order `op` asks for.
+priv fn compare(p: Program, mut w: Gen, mut f: Fn, op: syntax.BinOp, ty: types.Ty, span: syntax.Span) {
+    // Lt, Gt, Le, Ge
+    let n: u8 = match op { .Lt => 0, .Gt => 1, .Le => 2, _ => 3 }
+    match ty {
+        .F64 => f.op(0x63 + n),
+        .I32 => f.op(0x48 + n * 2),
+        .U32 | .Bool => f.op(0x49 + n * 2),
+        .I64 => f.op(0x53 + n * 2),
+        .U64 => f.op(0x54 + n * 2),
+        _ => {
+            if ty == .Str { f.call(helper(mut w, "text_cmp")) } else { method_of(p, mut w, mut f, ty, types.std_id("Ord"), "cmp", [], span) }
+            f.i32(0)
+            f.op(0x48 + n * 2)
+        }
+    }
+}
+
+priv fn expr_binary(p: Program, mut w: Gen, mut f: Fn, op: syntax.BinOp, left: types.TExpr, right: types.TExpr, e: types.TExpr) {
+    if op is .And | .Or {
+        expr(p, mut w, mut f, left)
+        let _ = f.open_as(0x04, .Bool)
+        if op == .And { expr(p, mut w, mut f, right); f.otherwise(); f.i32(0) } else { f.i32(1); f.otherwise(); expr(p, mut w, mut f, right) }
+        f.close()
+        return
+    }
+    if op is .Range | .RangeInclusive {
+        let shape = record_shape(p.env, f.ty(e.ty))
+        expr(p, mut w, mut f, left)
+        let a = f.keep(val_of(shape.slots[0].ty))
+        expr(p, mut w, mut f, right)
+        let b = f.keep(val_of(shape.slots[0].ty))
+        f.i32(if op == .RangeInclusive { 1 } else { 0 })
+        let c = f.keep(.I32)
+        build_kept(mut w, mut f, shape, [a, b, c], .None)
+        return
+    }
+    expr(p, mut w, mut f, left)
+    expr(p, mut w, mut f, right)
+    let ty = f.ty(left.ty)
+    match op {
+        .Eq | .Ne => {
+            derived(p, mut w, mut f, "eq", ty, e.span)
+            if op == .Ne { f.op(0x45) }
+        }
+        .Lt | .Le | .Gt | .Ge => compare(p, mut w, mut f, op, ty, e.span),
+        _ => arith(p, mut w, mut f, op, f.ty(e.ty), e.span),
+    }
+}
+
+/// Run the first arm that matches the value in local `t`. The checker has made sure there is one.
+priv fn expr_arms(p: Program, mut w: Gen, mut f: Fn, arms: Vec<types.TArm>, t: u64, ty: types.Ty) {
+    let end = f.open_as(0x02, ty)
+    for a in arms {
+        let next = f.open(0x02)
+        if matches(p, mut w, mut f, a.pattern, t) { f.op(0x45); f.br_if(next) }
+        if a.guard is .Some(g) { expr(p, mut w, mut f, g); f.op(0x45); f.br_if(next) }
+        expr_as(p, mut w, mut f, a.body, ty)
+        f.br(end)
+        f.close()
+    }
+    f.op(0x00)
+    f.close_as(ty)
+}
+
+/// Bind the names of a pattern to the value in local `t`. Leaves whether it matched, unless that is certain: then
+/// returns false and leaves nothing. Names of a pattern that did not match are never read.
+fn matches(p: Program, mut w: Gen, mut f: Fn, pat: types.TPattern, t: u64) -> bool {
+    match pat.kind {
+        .Wild | .Error => false,
+        .Bind { local } => { f.get(t); bind_local(mut w, mut f, local); false }
+        .Literal { value } => {
+            let ty = f.ty(value.view().ty)
+            if is_unit(ty) { return false }
+            f.get(t)
+            expr(p, mut w, mut f, value.view())
+            derived(p, mut w, mut f, "eq", ty, pat.span)
+            true
+        }
+        .Tuple { items } => {
+            let of = record_shape(p.env, f.ty(pat.ty))
+            let parts: Vec<types.TFieldPattern> = []
+            for i in 0..items.len() { parts.push(types.TFieldPattern { name: "$i", pattern: items[i].clone() }) }
+            matches_fields(p, mut w, mut f, of, parts, t)
+        }
+        .Struct { fields, .. } => matches_fields(p, mut w, mut f, record_shape(p.env, f.ty(pat.ty)), fields, t),
+        .Variant { index, fields, .. } => {
+            f.get(t); f.load(.I32, 0); f.i32(index); f.op(0x46)
+            if fields.is_empty() { return true }
+            let _ = f.open_as(0x04, .Bool)
+            if !matches_fields(p, mut w, mut f, enum_variants(p.env, f.ty(pat.ty))[index].shape, fields, t) { f.i32(1) }
+            f.otherwise()
+            f.i32(0)
+            f.close()
+            true
+        }
+        .Or { options } => {
+            let end = f.open_as(0x02, .Bool)
+            for o in options {
+                if matches(p, mut w, mut f, o, t) { let _ = f.open(0x04); f.i32(1); f.br(end); f.close() } else { f.i32(1); f.br(end) }
+            }
+            f.i32(0)
+            f.close()
+            true
+        }
+    }
+}
+
+priv fn matches_fields(p: Program, mut w: Gen, mut f: Fn, shape: Shape, fields: Vec<types.TFieldPattern>, t: u64) -> bool {
+    let open: u64 = 0
+    for x in fields {
+        if x.pattern.kind is .Wild { continue }
+        for s in shape.slots {
+            if s.name != x.name && s.name != "_${x.name}" { continue }
+            f.get(t); f.load(val_of(s.ty), s.at)
+            let part = f.keep(val_of(s.ty))
+            if matches(p, mut w, mut f, x.pattern, part) { let _ = f.open_as(0x04, .Bool); open += 1 }
+        }
+    }
+    if open == 0 { return false }
+    f.i32(1)
+    for _ in 0..open { f.otherwise(); f.i32(0); f.close() }
+    true
+}

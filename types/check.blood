@@ -28,12 +28,23 @@ priv fn check_order(diags: Vec<syntax.Diag>) -> Vec<syntax.Diag> {
     out
 }
 
+/// `@wasm` or `@wasm(mode = "linear")`.
+priv fn check_wasm_mode(mut cx: Cx, a: syntax.Attribute) {
+    for arg in a.args {
+        let named = if arg.name is .Some(n) { n.text == "mode" } else { false }
+        let known = if arg.value.kind is .Str { parts } { parts == [syntax.StrPart.Text { value: "linear" }] } else { false }
+        if !named || !known { cx.error("E_ATTRIBUTE", a.span, "write `@wasm` or `@wasm(mode = \"linear\")`") }
+    }
+}
+
 priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax.Item, mut bodies: Vec<TBody>) {
+    if !(item.kind is .Fn { .. }) { for a in item.attrs { cx.error("E_ATTRIBUTE", a.span, "attributes can only be written on functions of a module") } }
     match item.kind {
         .Fn { decl } => {
             let .Some(.Fn { info }) = env.get(mut cx, d.id) else { return }
             if d.exported { check_private_sig(mut cx, m, info.sig, decl.name.span) }
             for a in item.attrs {
+                if a.name.text == "wasm" { check_wasm_mode(mut cx, a) } else { cx.error("E_ATTRIBUTE", a.span, "unknown attribute `${a.name.text}`") }
                 if a.name.text == "wasm" && info.sig.needs != Needs.none() {
                     cx.error("E_WASM_SERVICE", decl.name.span, "WebAssembly code cannot use services")
                 }

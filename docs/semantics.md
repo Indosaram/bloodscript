@@ -76,6 +76,14 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - A test replaces a service with `provide Fake { .. }`. One that lists services in `needs` gets the real ones and runs every time.
 - `bs test` skips a test that passed when nothing it can reach has changed: definitions, impls of the types and traits they use, all constants, the compiler, the engine, imported JavaScript files, and package lock files. What imported JavaScript reads while running is not seen; use `--all` for that.
 
+## WebAssembly
+- `@wasm` compiles a function, and all it calls, to one WebAssembly module per program. `@wasm(mode = "linear")` means the same. Results, failures, traps, and output are those of the JavaScript version.
+- It must be a plain function of a module: no type parameters (`E_WASM_GENERIC`), not async (`E_WASM_ASYNC`), no services (`E_WASM_SERVICE`), and nothing it reaches may call imported JavaScript (`E_WASM_EXTERN`). Inside, closures, generics, and traits work as usual.
+- Numbers, text, tuples, structs, enums, `List`, `Map`, `Set`, `Bytes`, and `F64Array` can be passed and returned. Functions and trait values cannot (`E_WASM_TYPE`).
+- Every call copies its arguments in and its result out, so many small calls with large values are slower than JavaScript. Collections that the function changes are copied back, also when it traps.
+- Memory is reused by the next call from JavaScript and never freed during one. A single long call keeps everything it made until it returns.
+- `bs build` makes the module smaller with `wasm-opt` 134 and warns when that is not installed.
+
 ## JavaScript imports
 - `extern module "./tools.js"` and `"package"` import a module's exports. `"global"` and `"global:Math"` read functions of `globalThis` or of an object in it.
 - JavaScript sees `Option` as the value or `undefined`, `Map` and `Set` as its own, a variant without fields as its name, any other as `{ tag: "Name", ... }` with tuple fields `_0`, `_1`. Values are copied both ways, so neither side can change the other's; only `Bytes`, `F64Array`, and external types are shared.

@@ -14,6 +14,11 @@ fn operands(env: types.Env, mut g: Gen, items: Vec<types.TExpr>) -> Vec<Val> {
         if !text.is_empty() { last = i }
         before.push(text)
     }
+    operands_in_order(mut g, vals, before, last)
+}
+
+/// `before` has the statements each value needs; `last` is the last value that needs any.
+priv fn operands_in_order(mut g: Gen, vals: Vec<Val>, before: Vec<str>, last: u64) -> Vec<Val> {
     let out: Vec<Val> = []
     for i in 0..vals.len() {
         g.put(before[i])
@@ -164,24 +169,28 @@ priv fn expr_float(text: str) -> str {
 }
 
 priv fn expr_interp(env: types.Env, mut g: Gen, parts: Vec<types.TStrPart>) -> Val {
-    let values: Vec<types.TExpr> = []
-    for p in parts { if p is .Show { value } { values.push(value.clone()) } }
-    let vals = operands(env, mut g, values)
+    // A value is shown before the next one is computed, which may change it.
+    let shown: Vec<Val> = []
+    let before: Vec<str> = []
+    let last: u64 = 0
+    for p in parts {
+        let .Show { value } = p else { continue }
+        g.open()
+        let v = expr(env, mut g, value)
+        let plain = value.ty is .Str | .Bool | .I32 | .U32 | .I64 | .U64
+        if plain { shown.push(v) } else { shown.push(gen_val("${dict_expr(env, mut g, value.ty, types.std_id("Show"))}.show(${v.code})")) }
+        let text = g.close()
+        if !text.is_empty() { last = shown.len() - 1 }
+        before.push(text)
+    }
+    let vals = operands_in_order(mut g, shown, before, last)
     // Starting with text makes every + a concatenation.
     let out = "(\"\""
     let next: u64 = 0
     for i in 0..parts.len() {
         match parts[i] {
             .Text { value } => { if i == 0 { out = "(${gen_quote(value)}" } else { out.push(" + ${gen_quote(value)}") } }
-            .Show { value } => {
-                let code = vals[next].code.clone()
-                next += 1
-                if value.ty is .Str | .Bool | .I32 | .U32 | .I64 | .U64 {
-                    out.push(" + $code")
-                } else {
-                    out.push(" + ${dict_expr(env, mut g, value.ty, types.std_id("Show"))}.show($code)")
-                }
-            }
+            .Show { .. } => { out.push(" + ${vals[next].code}"); next += 1 }
         }
     }
     gen_val("$out)")

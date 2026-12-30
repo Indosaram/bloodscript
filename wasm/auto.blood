@@ -1,0 +1,165 @@
+/// What every type can do without being told: equality, text, and keys.
+namespace wasm
+
+/// Use the values on the stack. "eq" and "same" take two and leave whether they are equal, by `Eq` and by `Key`;
+/// "show" and "nested" leave text, on its own and inside another value; "hash" leaves a number that is the same for the
+/// same key.
+fn derived(p: Program, mut w: Gen, mut f: Fn, kind: str, ty: types.Ty, span: syntax.Span) {
+    match (kind, ty) {
+        ("eq", .Str) | ("same", .Str) => f.call(helper(mut w, "text_eq")),
+        ("eq", .I64) | ("eq", .U64) | ("same", .I64) | ("same", .U64) => f.op(0x51),
+        ("eq", .F64) => f.op(0x61),
+        ("eq", .Unit) | ("same", .Unit) => { f.op(0x1A); f.op(0x1A); f.i32(1) }
+        ("eq", .Bool) | ("eq", .I32) | ("eq", .U32) | ("same", .Bool) | ("same", .I32) | ("same", .U32) => f.op(0x46),
+        ("show", .Str) => {}
+        ("nested", .Str) => f.call(w.imported("quote")),
+        (_, .Str) => f.call(std_fn(p, mut w, "str_hash", [])),
+        ("hash", .Unit) => {}
+        ("hash", .I64) | ("hash", .U64) => {
+            let x = f.keep(.I64)
+            f.get(x); f.get(x); f.i64(32); f.op(0x88); f.op(0x85); f.op(0xA7)
+            derived_mix(mut f)
+        }
+        ("hash", .Bool) | ("hash", .I32) | ("hash", .U32) => derived_mix(mut f),
+        (_, .Bool) => {
+            let x = f.keep(.I32)
+            f.i32(w.text("true")); f.i32(w.text("false")); f.get(x); f.op(0x1B)
+        }
+        (_, .I32) => { f.op(0xAC); f.call(std_fn(p, mut w, "i64_text", [])) }
+        (_, .U32) => { f.op(0xAD); f.call(std_fn(p, mut w, "i64_text", [])) }
+        (_, .I64) => f.call(std_fn(p, mut w, "i64_text", [])),
+        (_, .U64) => { f.i32(0); f.call(std_fn(p, mut w, "int_text", [])) }
+        (_, .F64) => f.call(w.imported("f64_text")),
+        (_, .Unit) => { f.op(0x1A); f.i32(w.text("()")) }
+        _ => derived_other(p, mut w, mut f, kind, ty, span),
+    }
+}
+
+priv fn derived_mix(mut f: Fn) {
+    f.i32(0x9E3779B1); f.op(0x6C)
+    let h = f.keep(.I32)
+    f.get(h); f.get(h); f.i32(15); f.op(0x76); f.op(0x73)
+}
+
+priv fn derived_other(p: Program, mut w: Gen, mut f: Fn, kind: str, ty: types.Ty, span: syntax.Span) {
+    let trait_id = types.std_id(match kind { "eq" => "Eq", "hash" | "same" => "Key", _ => "Show" })
+    let found = types.find_impl(p.env, ty, trait_id)
+    if found is .User { .. } {
+        match kind {
+            "eq" => method_of(p, mut w, mut f, ty, trait_id, "eq", [], span),
+            "hash" => { method_of(p, mut w, mut f, ty, trait_id, "key", [], span); f.call(std_fn(p, mut w, "str_hash", [])) }
+            "same" => {
+                let b = f.keep(val_of(ty))
+                method_of(p, mut w, mut f, ty, trait_id, "key", [], span)
+                f.get(b)
+                method_of(p, mut w, mut f, ty, trait_id, "key", [], span)
+                f.call(helper(mut w, "text_eq"))
+            }
+            _ => method_of(p, mut w, mut f, ty, trait_id, "show", [], span),
+        }
+        return
+    }
+    if found is .Dyn { method_of(p, mut w, mut f, ty, trait_id, if kind == "nested" { "nested" } else { "show" }, [], span); return }
+    let what = if kind == "nested" { "show" } else { kind.clone() }
+    let name = builtin_name(ty)
+    if name is "List" | "Map" | "Set" | "Bytes" | "F64Array" { f.call(std_fn(p, mut w, "${name}_$what", type_args(ty))); return }
+    let key = "auto $what $ty"
+    if w.made.lookup(key) is .Some(at) { f.call(at); return }
+    let at = w.reserve("$what ${types.show_ty(ty)}", match what { "show" => .Str, "hash" => .I32, _ => .Bool })
+    w.made.insert(key, at)
+    w.jobs.push(.Auto { at, kind: what, ty: ty.clone() })
+    f.call(at)
+}
+
+fn write_auto(p: Program, mut w: Gen, at: u64, kind: str, ty: types.Ty) {
+    let two = kind is "eq" | "same"
+    let params: Vec<Val> = if two { [.I32, .I32] } else { [.I32] }
+    let f = Fn.new("", params, .I32)
+    let variants = enum_variants(p.env, ty)
+    if variants.is_empty() {
+        let shape = record_shape(p.env, ty)
+        if kind == "show" { auto_show(p, mut w, mut f, ty, shape) } else { auto_fields(p, mut w, mut f, kind, shape) }
+        w.finish(at, f)
+        return
+    }
+    if two {
+        f.get(0); f.load(.I32, 0); f.get(1); f.load(.I32, 0); f.op(0x47)
+        let _ = f.open(0x04)
+        f.i32(0); f.op(0x0F)
+        f.close()
+    }
+    for i in 0..variants.len() {
+        let v = variants[i]
+        if v.shape.slots.is_empty() && kind != "show" { continue }
+        f.get(0); f.load(.I32, 0); f.i32(i); f.op(0x46)
+        let _ = f.open(0x04)
+        if kind == "show" { auto_show_variant(p, mut w, mut f, v) } else { auto_fields(p, mut w, mut f, kind, v.shape) }
+        if kind == "hash" { f.i32(i); f.op(0x6A) }
+        f.op(0x0F)
+        f.close()
+    }
+    if two { f.i32(1) } else { f.get(0); f.load(.I32, 0) }
+    w.finish(at, f)
+}
+
+priv fn auto_fields(p: Program, mut w: Gen, mut f: Fn, kind: str, shape: Shape) {
+    let none = syntax.Span { start: 0, end: 0 }
+    if kind == "hash" {
+        f.i32(17)
+        for s in shape.slots {
+            f.i32(31); f.op(0x6C)
+            f.get(0); f.load(val_of(s.ty), s.at)
+            derived(p, mut w, mut f, kind, s.ty, none)
+            f.op(0x73)
+        }
+        return
+    }
+    for s in shape.slots {
+        f.get(0); f.load(val_of(s.ty), s.at)
+        f.get(1); f.load(val_of(s.ty), s.at)
+        derived(p, mut w, mut f, kind, s.ty, none)
+        f.op(0x45)
+        let _ = f.open(0x04)
+        f.i32(0); f.op(0x0F)
+        f.close()
+    }
+    f.i32(1)
+}
+
+priv fn auto_text(mut w: Gen, mut f: Fn, text: str) { f.i32(w.text(text)); f.call(helper(mut w, "concat")) }
+priv fn auto_nested(p: Program, mut w: Gen, mut f: Fn, s: Slot) {
+    f.get(0); f.load(val_of(s.ty), s.at)
+    derived(p, mut w, mut f, "nested", s.ty, syntax.Span { start: 0, end: 0 })
+}
+
+/// The start, the fields, and the end of a text. `named` fields have their name in front.
+priv fn auto_list(p: Program, mut w: Gen, mut f: Fn, open: str, shape: Shape, named: bool, end: str) {
+    f.i32(w.text(open))
+    for i in 0..shape.slots.len() {
+        let s = shape.slots[i]
+        let before = "${if i > 0 { ", " } else { "" }}${if named { "${s.name}: " } else { "" }}"
+        if !before.is_empty() { auto_text(mut w, mut f, before) }
+        auto_nested(p, mut w, mut f, s)
+        f.call(helper(mut w, "concat"))
+    }
+    auto_text(mut w, mut f, end)
+}
+
+priv fn auto_show(p: Program, mut w: Gen, mut f: Fn, ty: types.Ty, shape: Shape) {
+    if ty is .Tuple { .. } { auto_list(p, mut w, mut f, "(", shape, false, ")"); return }
+    if builtin_name(ty) == "Range" {
+        auto_nested(p, mut w, mut f, shape.slots[0])
+        f.i32(w.text("..=")); f.i32(w.text("..")); f.get(0); f.load(.I32, shape.slots[2].at); f.op(0x1B)
+        f.call(helper(mut w, "concat"))
+        auto_nested(p, mut w, mut f, shape.slots[1])
+        f.call(helper(mut w, "concat"))
+        return
+    }
+    let name = if ty is .Named { id, .. } { id.name.clone() } else { "" }
+    if shape.slots.is_empty() { f.i32(w.text("$name {}")) } else { auto_list(p, mut w, mut f, "$name { ", shape, true, " }") }
+}
+priv fn auto_show_variant(p: Program, mut w: Gen, mut f: Fn, v: Variant) {
+    if v.shape.slots.is_empty() { f.i32(w.text(v.name)) }
+    else if v.tuple { auto_list(p, mut w, mut f, "${v.name}(", v.shape, false, ")") }
+    else { auto_list(p, mut w, mut f, "${v.name} { ", v.shape, true, " }") }
+}

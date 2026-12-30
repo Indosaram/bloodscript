@@ -16,7 +16,7 @@ pub fn output_path(module: str) -> str {
 /// What the code is for. `Test` is server code that also exports the tests.
 @derive(Copy, Eq, Show) pub enum Mode { Browser, Server, Test }
 
-pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, mode: Mode) -> JsModule {
+pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, mode: Mode, code: Option<WasmCode>) -> JsModule {
     let g = Gen.new(m.path)
     g.server = mode != .Browser
     if mode == .Test { g.tests = .Some([]) }
@@ -28,10 +28,21 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
     for item in m.file.items { if item.kind is .Extern { source, members } { extern_module(env, mut g, source, members) } }
     let consts = g.close()
     g.open()
-    for d in defs { module_def(env, mut g, module_kind(m, d), d) }
+    let uses_wasm = false
+    for d in defs {
+        if code is .Some(c) {
+            if c.built.exports.lookup(types.def_key(d.id)) is .Some(name) {
+                if env.meanings.get_view(types.def_key(d.id)) is .Some(x) { if x.to_owned() is .Fn { info } { glue_fn(env, mut g, c, gen_ident(d.id.name), info, name) } }
+                uses_wasm = true
+                continue
+            }
+        }
+        module_def(env, mut g, module_kind(m, d), d)
+    }
     if g.tests is .Some(list) { g.line("export const __bs_tests = [${std.text.join(list, ", ")}];") }
     let functions = g.close()
     let head = "import * as $$ from ${gen_quote(module_relative(m.path, runtime))};\n"
+    if code is .Some(c) { if uses_wasm { head.push("import * as $$w from ${gen_quote(module_relative(m.path, c.path))};\n") } }
     for i in 0..g.imports.len() {
         head.push("import * as $$m$i from ${gen_quote(module_relative(m.path, output_path(g.imports[i])))};\n")
     }

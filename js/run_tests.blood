@@ -7,6 +7,17 @@ priv fn run_compile(root: str, entry: str, out: str, runtime: str, server: bool,
     let problems: Vec<str> = []
     for d in g.diags { problems.push("${d.module}@${d.diag.span.start} ${d.diag.code} ${d.diag.message}") }
     for d in env.diags { problems.push("${d.module}@${d.diag.span.start} ${d.diag.code} ${d.diag.message}") }
+    let code: Option<WasmCode> = .None
+    if g.diags.is_empty() && env.diags.is_empty() {
+        if wasm.build_module(g) is .Some(built) {
+            for d in built.diags { problems.push("${d.module}@${d.diag.span.start} ${d.diag.code} ${d.diag.message}") }
+            let name = entry.split(".")[0].clone()
+            std.sys.Fs.write("$out/$name.wasm", built.bytes)?
+            let made = WasmCode { built, path: "$name.wasm.js" }
+            std.sys.Fs.write("$out/$name.wasm.js", std.bytes.of_str(wasm_loader(made, runtime, "./$name.wasm")))?
+            code = .Some(made)
+        }
+    }
     for m in g.modules {
         let defs: Vec<types.TypedDef> = []
         for d in m.defs {
@@ -15,7 +26,7 @@ priv fn run_compile(root: str, entry: str, out: str, runtime: str, server: bool,
             defs.push(move t)
         }
         if !problems.is_empty() { continue }
-        let js = emit_module(env, m, defs, runtime, if server { Mode.Server } else { Mode.Browser })
+        let js = emit_module(env, m, defs, runtime, if server { Mode.Server } else { Mode.Browser }, code)
         for x in js.diags { problems.push("${m.path}@${x.span.start} ${x.code} ${x.message}") }
         let rendered = render_marked(js.code, m.source)
         std.sys.Fs.write("$out/${js.path}", std.bytes.of_str(rendered.code))?
@@ -34,6 +45,10 @@ priv fn run_program(tool: str, args: Vec<str>) -> str needs { std.sys.Process } 
     "${r.stdout}${r.stderr}"
 }
 
+priv fn run_starter(name: str) -> str {
+    "import { main } from \"./$name.js\";\nimport { serverServices, Trap } from \"../../runtime/server.js\";\ntry { await (main.takesServices ? main(serverServices()) : main()); } catch (e) { if (e instanceof Trap) console.log(\"trap: \" + e.code); else throw e; }\n"
+}
+
 /// Run fixtures/js/NAME.bs on Node and on Bun; both must print exactly NAME.out. Returns the differences.
 priv fn run_compare(names: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let out = "out/test-js"
@@ -43,8 +58,7 @@ priv fn run_compare(names: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process 
         let maps: Map<str, ModuleMap> = Map.new()
         let problems = run_compile("fixtures/js", "$name.bs", out, "../../runtime/index.js", false, mut maps)?
         if !problems.is_empty() { failures.push("== $name does not compile\n$problems"); continue }
-        let runner = "import { main } from \"./$name.js\";\nimport { serverServices, Trap } from \"../../runtime/server.js\";\ntry { await (main.takesServices ? main(serverServices()) : main()); } catch (e) { if (e instanceof Trap) console.log(\"trap: \" + e.code); else throw e; }\n"
-        std.sys.Fs.write("$out/$name.run.mjs", std.bytes.of_str(runner))?
+        std.sys.Fs.write("$out/$name.run.mjs", std.bytes.of_str(run_starter(name)))?
         let want = std.sys.Fs.read_text("fixtures/js/$name.out")?
         for tool in ["node", "bun"] {
             let got = run_program(tool, ["$out/$name.run.mjs"])?
@@ -59,6 +73,53 @@ test "t6_programs_print_what_was_recorded" {
         let names: Vec<str> = ["closures_capture", "collections", "div_by_zero", "enums", "eval_order", "expr_early_return", "f64_edge", "failures",
             "int_arith", "int_overflow", "loops_match", "names", "services", "str_methods", "surrogate_slice", "traits"]
         assert run_compare(names)? == ""
+    }
+}
+
+/// The same programs with `main` in WebAssembly print the same.
+test "t13_programs_print_the_same_in_wasm" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = "out/test-wasm"
+        std.sys.Fs.make_dir_all("$out/from")?
+        let failures: Vec<str> = []
+        for name in ["closures_capture", "collections", "div_by_zero", "enums", "eval_order", "expr_early_return", "f64_edge", "failures",
+            "int_arith", "int_overflow", "loops_match", "str_methods", "surrogate_slice", "traits"] {
+            let source = std.sys.Fs.read_text("fixtures/js/$name.bs")?.replace("export fn main()", "fn main()").replace("fn main()", "@wasm\nexport fn main()")
+            std.sys.Fs.write("$out/from/$name.bs", std.bytes.of_str(source))?
+            let maps: Map<str, ModuleMap> = Map.new()
+            let problems = run_compile("$out/from", "$name.bs", out, "../../runtime/index.js", false, mut maps)?
+            if !problems.is_empty() { failures.push("== $name does not compile\n$problems"); continue }
+            std.sys.Fs.write("$out/$name.run.mjs", std.bytes.of_str(run_starter(name)))?
+            if !std.sys.Fs.read_text("$out/$name.js")?.contains("$$w.wrap(") { failures.push("== $name was not made as WebAssembly"); continue }
+            let want = std.sys.Fs.read_text("fixtures/js/$name.out")?
+            for tool in ["node", "bun"] {
+                let got = run_program(tool, ["$out/$name.run.mjs"])?
+                if got != want { failures.push("== $name on $tool\n$got-- expected\n$want") }
+            }
+        }
+        assert std.text.join(failures, "\n") == ""
+    }
+}
+
+/// Values cross both ways without a difference, and ten thousand calls need no more memory than the first hundred.
+test "t13_values_cross_unchanged" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = "out/test-wasm"
+        std.sys.Fs.make_dir_all("$out/plain/from")?
+        let source = std.sys.Fs.read_text("fixtures/js/wasm_values.bs")?
+        std.sys.Fs.write("$out/plain/from/wasm_values.bs", std.bytes.of_str(source.replace("@wasm\n", "")))?
+        let maps: Map<str, ModuleMap> = Map.new()
+        assert run_compile("$out/plain/from", "wasm_values.bs", "$out/plain", "../../../runtime/index.js", false, mut maps)? == ""
+        assert run_compile("fixtures/js", "wasm_values.bs", out, "../../runtime/index.js", false, mut maps)? == ""
+        let start = run_starter("wasm_values")
+        std.sys.Fs.write("$out/plain/run.mjs", std.bytes.of_str(start.replace("../../runtime", "../../../runtime")))?
+        let memory = "\nimport { io } from \"./wasm_values.wasm.js\";\nconsole.log(io.x.memory.buffer.byteLength < 2 ** 21 ? \"memory stayed small\" : \"memory grew to \" + io.x.memory.buffer.byteLength);\n"
+        std.sys.Fs.write("$out/run.mjs", std.bytes.of_str("$start$memory"))?
+        let want = std.sys.Fs.read_text("fixtures/js/wasm_values.out")?
+        for tool in ["node", "bun"] {
+            assert run_program(tool, ["$out/plain/run.mjs"])? == want
+            assert run_program(tool, ["$out/run.mjs"])? == "${want}memory stayed small\n"
+        }
     }
 }
 
