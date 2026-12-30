@@ -15,7 +15,7 @@ case "$mode" in
       node "$BS_PLAYWRIGHT/node_modules/playwright-core/cli.js" install --with-deps --only-shell chromium webkit >/dev/null
     fi
     [ -d "$HOME/tools/binaryen/node_modules/binaryen" ] || npm install --silent --no-save --prefix "$HOME/tools/binaryen" binaryen@134.0.0
-    case "$filter" in t1[0-9]*) blood build cli.main -o out/test-bs ;; esac
+    case "$filter" in t[3-9]_*) ;; *) blood build cli.main -o out/test-bs ;; esac
     n="$(blood test --list -k "$filter" --no-color | grep -c -F -- "$filter" || true)"
     [ "$n" -gt 0 ] || { echo "no test matches '$filter'" >&2; exit 1; }
     echo "matched tests: $n"
