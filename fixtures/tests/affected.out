@@ -1,0 +1,77 @@
+== first
+ok   shape.bs: dynamic
+ok   shape.bs: javascript
+ok   shape.bs: mock
+ok   shape.bs: real clock
+ok   shape.bs: plain
+ok   lib_test.bs: f0
+ok   lib_test.bs: f1
+ok   lib_test.bs: f2
+ok   lib_test.bs: f3
+ok   lib_test.bs: f4
+ok   lib_test.bs: f5
+ok   lib_test.bs: f6
+ok   lib_test.bs: f7
+ok   lib_test.bs: f8
+ok   lib_test.bs: f9
+15 passed, 0 failed, 0 unchanged
+exit 0
+== nothing changed
+ok   shape.bs: real clock
+1 passed, 0 failed, 14 unchanged
+exit 0
+== f4 changed, still right
+ok   shape.bs: real clock
+ok   lib_test.bs: f4
+2 passed, 0 failed, 13 unchanged
+exit 0
+== an impl behind a trait value broke
+FAIL shape.bs: dynamic
+    assert: 6 is not 9
+    at shape.bs:12:18
+ok   shape.bs: real clock
+1 passed, 1 failed, 13 unchanged
+exit 1
+== a failure runs again
+FAIL shape.bs: dynamic
+    assert: 6 is not 9
+    at shape.bs:12:18
+ok   shape.bs: real clock
+1 passed, 1 failed, 13 unchanged
+exit 1
+== fixed
+ok   shape.bs: dynamic
+ok   shape.bs: real clock
+2 passed, 0 failed, 13 unchanged
+exit 0
+== JavaScript two imports away
+ok   shape.bs: dynamic
+FAIL shape.bs: javascript
+    assert: 6 is not 4
+    at shape.bs:13:21
+ok   shape.bs: mock
+ok   shape.bs: real clock
+ok   shape.bs: plain
+4 passed, 1 failed, 10 unchanged
+exit 1
+== and back
+ok   shape.bs: dynamic
+ok   shape.bs: javascript
+ok   shape.bs: mock
+ok   shape.bs: real clock
+ok   shape.bs: plain
+ok   lib_test.bs: f0
+ok   lib_test.bs: f1
+ok   lib_test.bs: f2
+ok   lib_test.bs: f3
+ok   lib_test.bs: f4
+ok   lib_test.bs: f5
+ok   lib_test.bs: f6
+ok   lib_test.bs: f7
+ok   lib_test.bs: f8
+ok   lib_test.bs: f9
+15 passed, 0 failed, 0 unchanged
+exit 0
+== one file
+{"passed":10,"failed":[],"unchanged":0}
+exit 0

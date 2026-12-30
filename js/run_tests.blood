@@ -15,7 +15,7 @@ priv fn run_compile(root: str, entry: str, out: str, runtime: str, server: bool,
             defs.push(move t)
         }
         if !problems.is_empty() { continue }
-        let js = emit_module(env, m, defs, runtime, server)
+        let js = emit_module(env, m, defs, runtime, if server { Mode.Server } else { Mode.Browser })
         for x in js.diags { problems.push("${m.path}@${x.span.start} ${x.code} ${x.message}") }
         let rendered = render_marked(js.code, m.source)
         std.sys.Fs.write("$out/${js.path}", std.bytes.of_str(rendered.code))?

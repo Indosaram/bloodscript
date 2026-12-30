@@ -22,6 +22,21 @@ test "t17_editor_session" {
     }
 }
 
+/// What runs again after an edit, and what a failure says.
+test "t16_affected_tests" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("affected", std.sys.Fs.read_text("fixtures/tests/affected.sh")?)?
+        assert got == std.sys.Fs.read_text("fixtures/tests/affected.out")?
+    }
+}
+
+test "t16_properties" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("property", std.sys.Fs.read_text("fixtures/tests/property.sh")?)?
+        assert got == std.sys.Fs.read_text("fixtures/tests/property.out")?
+    }
+}
+
 test "t10_new_project_builds_and_runs" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
         let got = cli_run("new", "$$bs new demo && cd demo && $$bs check && $$bs build && node out/main.js && bun out/main.js && ls out && find . -name \"*.js\" ! -perm 644

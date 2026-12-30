@@ -8,6 +8,7 @@ priv const USAGE: str = "usage:
   bs new DIR                      start a project
   bs check [FILE] [options]       report mistakes
   bs build [FILE] [options]       check, then write JavaScript
+  bs test [FILE...] [options]     run the tests that a change can affect
   bs lsp                          run the language server for an editor
   bs --version
 
@@ -17,9 +18,12 @@ options:
   --target browser|server|shared  where the code runs; .bsx files default to browser, others to server
   --out DIR                       where bs build writes (default: out)
   --format text|json              how to report
+  --engine node|bun               what runs the tests (default: node)
+  --seed N                        try properties with these values only
+  --all                           also run tests that nothing has changed for
 "
 
-struct Options { files: Vec<str>, target: Option<types.Target>, out: str, json: bool }
+struct Options { files: Vec<str>, target: Option<types.Target>, out: str, json: bool, engine: str, seed: str, all: bool }
 
 /// Exit codes: 0 fine, 1 mistakes in the program, 2 the command could not run.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
@@ -46,12 +50,13 @@ priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             return 0
         }
         "lsp" => { return lsp.serve(SOURCE_HASH)? }
-        "check" | "build" => {}
+        "check" | "build" | "test" => {}
         other => { return main_failed("unknown command `$other`\n${USAGE}") }
     }
-    let options = Options { files: [], target: .None, out: "out", json: false }
+    let options = Options { files: [], target: .None, out: "out", json: false, engine: "node", seed: "", all: false }
     let problem = main_options(args, mut options)
     if !problem.is_empty() { return main_failed(problem) }
+    if args[0] == "test" { return test_command(options)? }
     if options.files.is_empty() {
         for f in ["main.bs", "app.bsx"] { if std.sys.Fs.exists(f)? { options.files.push(f.clone()) } }
         if options.files.is_empty() { return main_failed("there is no main.bs or app.bsx here; name a file") }
@@ -66,16 +71,25 @@ priv fn main_options(args: Vec<str>, mut o: Options) -> str {
         let a = args[i].clone()
         i += 1
         if !a.starts_with("-") {
-            if !o.files.is_empty() { return "only one file can be named" }
+            if !o.files.is_empty() && args[0] != "test" { return "only one file can be named" }
             if !(a.ends_with(".bs") || a.ends_with(".bsx")) { return "`$a` is not a .bs or .bsx file" }
             o.files.push(a)
             continue
         }
-        if !(a == "--target" || a == "--out" || a == "--format") { return "unknown option `$a`" }
+        if a == "--all" || a == "--engine" || a == "--seed" { if args[0] != "test" { return "`$a` is only for bs test" } }
+        if a == "--all" { o.all = true; continue }
+        if !(a == "--engine" || a == "--seed" || a == "--target" || a == "--out" || a == "--format") { return "unknown option `$a`" }
         if i == args.len() { return "`$a` needs a value" }
         let v = args[i].clone()
         i += 1
-        if a == "--out" {
+        if a == "--engine" {
+            if v != "node" && v != "bun" { return "unknown engine `$v`" }
+            o.engine = v
+        } else if a == "--seed" {
+            for b in std.bytes.of_str(v) { if b < 48 || b > 57 { return "`--seed` needs a number" } }
+            if v.is_empty() || v.len() > 10 { return "`--seed` needs a number" }
+            o.seed = v
+        } else if a == "--out" {
             if v.is_empty() { return "`--out` needs a directory" }
             o.out = v
         } else if a == "--format" {

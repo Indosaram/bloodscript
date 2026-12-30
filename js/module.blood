@@ -13,9 +13,13 @@ pub fn output_path(module: str) -> str {
 
 /// Turn a checked module into an ES module. `runtime` is where the runtime's
 /// `index.js` is, relative to the output directory. For the server, views become text.
-pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, server: bool) -> JsModule {
+/// What the code is for. `Test` is server code that also exports the tests.
+@derive(Copy, Eq, Show) pub enum Mode { Browser, Server, Test }
+
+pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, mode: Mode) -> JsModule {
     let g = Gen.new(m.path)
-    g.server = server
+    g.server = mode != .Browser
+    if mode == .Test { g.tests = .Some([]) }
     // Constants run when the module loads, so what they may read comes first.
     for d in defs { module_types(env, mut g, d) }
     let types_code = g.close()
@@ -25,6 +29,7 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
     let consts = g.close()
     g.open()
     for d in defs { module_def(env, mut g, module_kind(m, d), d) }
+    if g.tests is .Some(list) { g.line("export const __bs_tests = [${std.text.join(list, ", ")}];") }
     let functions = g.close()
     let head = "import * as $$ from ${gen_quote(module_relative(m.path, runtime))};\n"
     for i in 0..g.imports.len() {
@@ -37,6 +42,7 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
 /// The mistakes in one definition that only show when it is turned into JavaScript.
 pub fn check_emit(env: types.Env, m: hir.Module, d: hir.Def, typed: types.TypedDef) -> Vec<syntax.Diag> {
     let g = Gen.new(m.path)
+    g.tests = .Some([])
     g.open()
     if d.kind == .Const { module_const(env, mut g, typed) } else { module_def(env, mut g, d.kind, typed) }
     g.diags.clone()
@@ -168,8 +174,38 @@ priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.Typed
                 }
             }
         }
+        .Test => {
+            let .Some(list) = g.tests.clone() else { return }
+            for b in d.bodies {
+                let name = "__bs_test$$${list.len()}"
+                module_fn(env, mut g, name, true, [], [], b)
+                let names: Vec<str> = []
+                let kinds: Vec<str> = []
+                for i in 0..b.params.len() {
+                    names.push(json_quote(b.locals[b.params[i]].name))
+                    kinds.push(module_kind_of(b.sig.params[i]))
+                }
+                let values = if names.is_empty() { "" } else { ", names: [${std.text.join(names, ", ")}], types: [${std.text.join(kinds, ", ")}]" }
+                list.push("{ name: ${json_quote(d.id.name)}, run: $name$values }")
+            }
+            g.tests = .Some(list)
+        }
         .View => { for b in d.bodies { view_fn(env, mut g, b, gen_ident(d.id.name)) } }
         _ => {}
+    }
+}
+
+/// A type that random values can be made of, for runtime/testing.js.
+priv fn module_kind_of(ty: types.Ty) -> str {
+    match ty {
+        .Tuple { items } => {
+            let out: Vec<str> = []
+            for i in items { out.push(module_kind_of(i)) }
+            "[\"Tuple\", [${std.text.join(out, ", ")}]]"
+        }
+        .Named { id, args } => "[${json_quote(id.name)}, ${module_kind_of(args[0])}]",
+        .Unit => "\"unit\"",
+        _ => json_quote(types.show_ty(ty)),
     }
 }
 
