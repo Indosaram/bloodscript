@@ -1,7 +1,7 @@
 namespace js
 
 /// Compile a program and everything it imports into `out`, and record its maps by output path. Returns the mistakes.
-priv fn run_compile(root: str, entry: str, out: str, mut maps: Map<str, ModuleMap>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn run_compile(root: str, entry: str, out: str, runtime: str, server: bool, mut maps: Map<str, ModuleMap>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let g = hir.load(root, entry)
     let env = types.Env.build(g)
     let problems: Vec<str> = []
@@ -15,7 +15,7 @@ priv fn run_compile(root: str, entry: str, out: str, mut maps: Map<str, ModuleMa
             defs.push(move t)
         }
         if !problems.is_empty() { continue }
-        let js = emit_module(env, m, defs, "../../runtime/index.js")
+        let js = emit_module(env, m, defs, runtime, server)
         for x in js.diags { problems.push("${m.path}@${x.span.start} ${x.code} ${x.message}") }
         let rendered = render_marked(js.code, m.source)
         std.sys.Fs.write("$out/${js.path}", std.bytes.of_str(rendered.code))?
@@ -41,7 +41,7 @@ priv fn run_compare(names: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process 
     let failures: Vec<str> = []
     for name in names {
         let maps: Map<str, ModuleMap> = Map.new()
-        let problems = run_compile("fixtures/js", "$name.bs", out, mut maps)?
+        let problems = run_compile("fixtures/js", "$name.bs", out, "../../runtime/index.js", false, mut maps)?
         if !problems.is_empty() { failures.push("== $name does not compile\n$problems"); continue }
         let runner = "import { main } from \"./$name.js\";\nimport { serverServices, Trap } from \"../../runtime/server.js\";\ntry { await (main.takesServices ? main(serverServices()) : main()); } catch (e) { if (e instanceof Trap) console.log(\"trap: \" + e.code); else throw e; }\n"
         std.sys.Fs.write("$out/$name.run.mjs", std.bytes.of_str(runner))?
@@ -68,7 +68,7 @@ test "t8_views_in_a_browser" {
         let out = "out/test-dom"
         std.sys.Fs.make_dir_all(out)?
         let maps: Map<str, ModuleMap> = Map.new()
-        assert run_compile("fixtures/dom", "app.bsx", out, mut maps)? == ""
+        assert run_compile("fixtures/dom", "app.bsx", out, "../../runtime/index.js", false, mut maps)? == ""
         std.sys.Fs.write("$out/page.js", std.sys.Fs.read("fixtures/dom/page.js")?)?
         assert run_program("node", ["scripts/dom.mjs", "$out/page.js"])? == std.sys.Fs.read_text("fixtures/dom/page.out")?
     }
@@ -78,6 +78,24 @@ test "t8_signal_tests_pass" {
     provide { std.sys.SystemProcess } {
         assert run_program("node", ["--test", "--test-reporter=tap", "runtime/ui.test.js"])?.contains("# pass 5\n")
         assert run_program("bun", ["test", "runtime/ui.test.js"])?.contains(" 5 pass")
+    }
+}
+
+/// A page rendered on Node and on Bun, and taken over by Chromium without a change.
+test "t9_browser_takes_over_the_page" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = "out/test-ssr"
+        std.sys.Fs.make_dir_all("$out/server")?
+        std.sys.Fs.make_dir_all("$out/browser")?
+        let maps: Map<str, ModuleMap> = Map.new()
+        assert run_compile("fixtures/dom", "page_two.bsx", "$out/server", "../../../runtime/index.js", true, mut maps)? == ""
+        assert run_compile("fixtures/dom", "page_two.bsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
+        for f in ["render.mjs", "hydrate.js", "main.js"] { std.sys.Fs.write("$out/$f", std.sys.Fs.read("fixtures/dom/$f")?)? }
+        for tool in ["node", "bun"] {
+            std.sys.Fs.write("$out/$tool.html", std.bytes.of_str(run_program(tool, ["$out/render.mjs"])?))?
+            let seen = run_program("node", ["scripts/dom.mjs", "$out/hydrate.js", "$out/$tool.html"])?
+            assert seen == std.sys.Fs.read_text("fixtures/dom/hydrate.out")?
+        }
     }
 }
 
@@ -101,7 +119,7 @@ test "t6_bundled_error_maps_to_the_source" {
         let out = "out/test-bundle"
         std.sys.Fs.make_dir_all("$out/lib")?
         let maps: Map<str, ModuleMap> = Map.new()
-        assert run_compile("fixtures/bundle", "main.bs", out, mut maps)? == ""
+        assert run_compile("fixtures/bundle", "main.bs", out, "../../runtime/index.js", false, mut maps)? == ""
         std.sys.Fs.write("$out/entry.js", std.bytes.of_str("import { main } from \"./main.js\";\nmain();\n"))?
         let log = run_program("bun", ["build", "$out/entry.js", "--outdir=$out/dist", "--minify", "--sourcemap=linked", "--target=node"])?
         let map = std.sys.Fs.read_text("$out/dist/entry.js.map")?
@@ -122,7 +140,7 @@ test "t6_unsupported_is_an_error" {
     provide { std.sys.SystemFs } {
         std.sys.Fs.make_dir_all("out/test-js")?
         let maps: Map<str, ModuleMap> = Map.new()
-        let found = run_compile("fixtures/bundle", "view.bsx", "out/test-js", mut maps)?
+        let found = run_compile("fixtures/bundle", "view.bsx", "out/test-js", "../../runtime/index.js", false, mut maps)?
         assert found == "view.bsx@35 E_JS_UNSUPPORTED <Suspense> cannot be turned into JavaScript yet"
     }
 }

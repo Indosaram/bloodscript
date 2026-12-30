@@ -1,6 +1,6 @@
 // Event values, inputs bound to signals, and async data.
 import { onTaskError, str_parse_f64, str_parse_i32 } from "./core.js";
-import { adopt, batch, on, render, signal, untrack } from "./ui.js";
+import { adopt, batch, isHydrating, on, render, signal, untrack } from "./ui.js";
 
 export const readStr = (el) => ({ tag: 1, _0: el.value });
 export const readI32 = (el) => str_parse_i32(el.value.trim());
@@ -11,6 +11,11 @@ export function bind(el, name, sig, read) {
     const v = read(el);
     if (v.tag) sig.set(v._0);
   });
+  // What a person typed before the page was ready counts.
+  if (isHydrating() && (name === "checked" ? el.checked !== el.defaultChecked : el.defaultValue !== undefined && el.value !== el.defaultValue)) {
+    const v = read(el);
+    if (v.tag) sig.set(v._0);
+  }
   render(() => {
     const v = sig.get(), shown = read(el);
     // "1." already stands for 1; writing "1" would fight the person typing.

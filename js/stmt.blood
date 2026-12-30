@@ -162,10 +162,11 @@ fn stmt(env: types.Env, mut g: Gen, s: types.TStmt) {
             match g.locals[local].kind {
                 .Signal => { let v = expr(env, mut g, value); g.line("const $name = $$.signal(${v.code});") }
                 .Derived => g.line("const $name = $$.derived(${view_thunk(env, mut g, value).code});"),
-                _ => g.line("const $name = $$.resource(${view_thunk(env, mut g, value).code});"),
+                _ => g.line(if g.server { "const $name = $$.waiting();" } else { "const $name = $$.resource(${view_thunk(env, mut g, value).code});" }),
             }
         }
         .Effect { body } => {
+            if g.server { return }
             g.open()
             block(env, mut g, body, .Discard)
             let text = g.close()

@@ -1,0 +1,182 @@
+/// Views as text for the server. The result has the same nodes as the template in view.blood, so the browser can take
+/// them over. Handlers and effects are left out.
+namespace js
+
+/// Text waits in `text` until code has to run.
+struct Page { text: str }
+
+priv fn Page.flush(mut p: Page, mut g: Gen) {
+    if !p.text.is_empty() { g.line("out.push(${gen_quote(p.text)});") }
+    p.text = ""
+}
+/// Write a value after the text so far.
+priv fn Page.value(mut p: Page, mut g: Gen, code: str) {
+    if p.text.is_empty() { g.line("out.push($code);") } else { g.line("out.push(${gen_quote(p.text)} + $code);") }
+    p.text = ""
+}
+
+fn server_block(env: types.Env, mut g: Gen, nodes: Vec<types.TMarkup>) -> str {
+    let items: Vec<types.TMarkup> = []
+    view_flatten(nodes, mut items)
+    let p = Page { text: "" }
+    g.open()
+    server_children(env, mut g, mut p, items, "")
+    if items.is_empty() || items[items.len() - 1] is .Text { .. } { p.text.push("<!---->") }
+    p.flush(mut g)
+    "((out) => {\n${g.close()}})"
+}
+
+priv fn server_children(env: types.Env, mut g: Gen, mut p: Page, items: Vec<types.TMarkup>, parent: str) {
+    for i in items {
+        match i {
+            .Text { value } => p.text.push(if html_is_raw(parent) { value.clone() } else { html_text(value) }),
+            .Element { tag, attrs, children, span } => {
+                let why = html_misplaced(parent, tag)
+                if !why.is_empty() { view_error(mut g, "E_HTML_NESTING", span, why) }
+                server_element(env, mut g, mut p, tag, attrs, children, span)
+            }
+            _ => {
+                p.text.push("<!--[-->")
+                server_part(env, mut g, mut p, i)
+                p.text.push("<!--]-->")
+            }
+        }
+    }
+}
+
+priv fn server_element(
+    env: types.Env, mut g: Gen, mut p: Page, tag: str, attrs: Vec<types.TAttr>, children: Vec<types.TMarkup>, span: syntax.Span,
+) {
+    view_attr_rules(mut g, attrs)
+    p.text.push("<$tag")
+    let toggles: Vec<types.TAttr> = []
+    for a in attrs { if a.space == .Class { toggles.push(a.clone()) } }
+    let content: Option<types.TExpr> = .None
+    let chosen: Option<types.TExpr> = .None
+    let class: Option<types.TExpr> = .None
+    for a in attrs {
+        let is_value = a.name == "value" && a.space is .Plain | .Bind
+        if a.space is .On | .Class { continue }
+        if a.space == .Plain && a.name == "class" && !toggles.is_empty() { class = .Some(a.value.clone()); continue }
+        // A textarea shows its content and a select its chosen option.
+        if is_value && tag == "textarea" { content = .Some(a.value.clone()); continue }
+        if is_value && tag == "select" { chosen = .Some(a.value.clone()); continue }
+        if a.space == .Plain && view_is_fixed(a.value) {
+            p.text.push(view_fixed_attr(a))
+            if is_value && tag == "option" { p.value(mut g, "$$.selectedOut(out, ${gen_quote(server_fixed_text(a.value))})") }
+            continue
+        }
+        p.flush(mut g)
+        let v = expr(env, mut g, a.value)
+        let text = view_attr_text(mut g, g.keep(v), a.value.ty, a.name)
+        if is_value && tag == "option" { p.value(mut g, "$$.selectedOut(out, $text)") }
+        p.value(mut g, "$$.attrOut(${gen_quote(a.name)}, $text)")
+    }
+    if !toggles.is_empty() {
+        p.flush(mut g)
+        let text = view_class_text(env, mut g, class, toggles)
+        p.value(mut g, "$$.attrOut(\"class\", $text)")
+    }
+    p.text.push(">")
+    let items: Vec<types.TMarkup> = []
+    view_flatten(children, mut items)
+    if content is .Some(c) {
+        p.text.push("\n")
+        server_text(env, mut g, mut p, [types.TMarkup.Dynamic { value: c }])
+    } else {
+        if chosen is .Some(c) {
+            p.flush(mut g)
+            let v = expr(env, mut g, c)
+            g.line("out.select.push(${view_attr_text(mut g, v.code, c.ty, "value")});")
+        }
+        server_content(env, mut g, mut p, tag, items, span)
+        if chosen.is_some() {
+            p.flush(mut g)
+            g.line("out.select.pop();")
+        }
+    }
+    if !html_is_void(tag) { p.text.push("</$tag>") }
+}
+
+priv fn server_fixed_text(e: types.TExpr) -> str {
+    match e.kind {
+        .Str { value } => value.clone(),
+        .Int { text } => text.clone(),
+        _ => "",
+    }
+}
+
+priv fn server_content(env: types.Env, mut g: Gen, mut p: Page, tag: str, items: Vec<types.TMarkup>, span: syntax.Span) {
+    let changes = false
+    for i in items { if view_changes(i) { changes = true } }
+    if !view_content_rules(mut g, tag, items, changes, span) { return }
+    if html_drops_newline(tag) && !items.is_empty() { p.text.push("\n") }
+    if changes && (items.len() == 1 || html_is_text_only(tag)) {
+        if view_is_all_text(items) {
+            server_text(env, mut g, mut p, items)
+            return
+        }
+        if !(items[0] is .Element { .. }) {
+            server_part(env, mut g, mut p, items[0])
+            return
+        }
+    }
+    server_children(env, mut g, mut p, items, tag)
+}
+
+priv fn server_text(env: types.Env, mut g: Gen, mut p: Page, items: Vec<types.TMarkup>) {
+    for i in items {
+        match i {
+            .Text { value } => p.text.push(html_text(value)),
+            .Dynamic { value } => {
+                p.flush(mut g)
+                let v = expr(env, mut g, value)
+                p.value(mut g, "$$.textOut(${view_show(v.code, value.ty)})")
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn server_part(env: types.Env, mut g: Gen, mut p: Page, n: types.TMarkup) {
+    if n is .Dynamic { value } && view_is_text(value.ty) {
+        server_text(env, mut g, mut p, [n.clone()])
+        return
+    }
+    p.flush(mut g)
+    match n {
+        .Dynamic { value } => {
+            let v = expr(env, mut g, value)
+            g.line("$$.putOut(out, ${v.code});")
+        }
+        .View { id, props, .. } => {
+            let call = view_call(env, mut g, id, props)
+            g.line("$call(out);")
+        }
+        .Show { when, fallback, children } => {
+            let cond = expr(env, mut g, when)
+            g.line("if (${cond.code}) {")
+            g.line("${server_block(env, mut g, children)}(out);")
+            g.line("} else {")
+            if fallback is .Some(f) {
+                let v = expr(env, mut g, f)
+                g.line("$$.putOut(out, ${v.code});")
+            } else {
+                g.line("$$.putOut(out, []);")
+            }
+            g.line("}")
+        }
+        .For { each, key, body } => {
+            let vals = operands(env, mut g, [each.clone(), key.clone(), body.clone()])
+            let call = "${g.keep(vals[1])}(${g.ctx}, x)"
+            if key.ty is .Fn { sig } && !gen_is_prim(sig.view().ret) {
+                call = "${dict_expr(env, mut g, sig.view().ret, types.std_id("Key"))}.key($call)"
+            }
+            let row = g.keep(vals[2])
+            g.line("$$.eachOut(out, ${vals[0].code}, (x) => $call, (x) => $row(${g.ctx}, x));")
+        }
+        .Suspense { fallback, .. } => { let _ = g.unsupported(fallback.span, "<Suspense>") }
+        .Portal { target, .. } => { let _ = g.unsupported(target.span, "<Portal>") }
+        _ => {}
+    }
+}

@@ -1,0 +1,37 @@
+import { Clock } from "std/shared"
+
+export struct Post { id: i32, title: str, tags: Set<str> }
+
+view Stamp() needs { Clock } { <time>{Clock.now_ms()}</time> }
+
+export view Page(posts: List<Post>, big: i64, by: Map<str, f64>, note: str) needs { Clock } {
+    signal name = "ann"
+    signal pick = "b"
+    signal on = true
+    signal open = false
+    signal list = posts
+    derived upper = name.to_upper()
+    effect { print("effect ${upper}") }
+    <main class:open={open} data-note={note}>
+        <Stamp/>
+        <input id="name" bind:value={name}/>
+        <input id="on" type="checkbox" bind:checked={on}/>
+        <select id="pick" bind:value={pick}><option value="a">a</option><option value="b">b</option></select>
+        <textarea>
+{note}</textarea>
+        <pre>
+{note}</pre>
+        <p>{if open { "[" } else { "" }}{name}{upper} and {big}</p>
+        <b>{by.get("x") ?? 0.0}</b>
+        <Show when={open} fallback={<i>closed</i>}><u>open</u></Show>
+        <Show when={open}><u>nothing here</u></Show>
+        <button on:click={fn() { open = !open
+            list = list.reverse() }}>toggle</button>
+        <ul><For each={list} key={fn(p: Post) -> i32 { p.id }}>{fn(p: Post) -> ViewNode {
+            <li title={p.title}>{p.title}: {p.tags.len()}<Show when={p.tags.has("new")}> new</Show></li>
+        }}</For></ul>
+        <table><tbody><For each={list} key={fn(p: Post) -> i32 { p.id }}>{fn(p: Post) -> ViewNode { <tr><td>{p.id}</td></tr> }}</For></tbody></table>
+        {if open { "yes" } else { "" }}
+        <svg><circle r="1"/></svg>
+    </main>
+}

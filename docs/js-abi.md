@@ -52,6 +52,11 @@ A built-in method is `Type_method`: `str_len(s)`, `i32_to_u32(x)`, `i64_wrapping
 ## Views
 A view is `(ctx, props) => block`; props that can change are getters. A block is `(parent, before) => first node` and always starts and ends with a node that stays. Its static HTML is a template; `<!--[-->` and `<!--]-->` enclose each part whose nodes can change, unless the part is all an element contains. `$.renderTo(element, view, ctx, props)` shows a view and returns a function that removes it.
 
+## Server rendering
+For the server, the same view compiles to `(out) => void`, which adds HTML text to `out`; handlers and effects are left out. `renderToString(view, ctx, props, { id, nonce, script })` returns the page part: an element with the HTML, a JSON script with the props and the time of rendering, and the script that starts the app. Every inline or linked script carries the nonce.
+
+In the browser, `hydrate(view, ctx, { id })` runs the browser build over those nodes without changing them. During this first run `Clock` returns the time of rendering. Text typed before the page was ready is kept. If the page does not match the view, an error is logged and the view is shown from scratch. Props must be data: functions cannot be sent.
+
 ## Imports
 An imported function is a constant made by `$.importSync` or `$.importAsync` from the place it lives and one converter per parameter, result, and failure. It always takes `__bs_ctx` first, passes it to callbacks, and never to JavaScript. Converters are `{ in(value, where), out(value, ctx) }` objects in `runtime/ffi.js`; results go through `__bs_marshal_in`.
 

@@ -1,0 +1,27 @@
+before: <main data-note="
+&lt;/script&gt;&lt;!--&lt;script&gt;alert(1)&lt;/script&gt;[CR]
+&quot; &amp; ' é😀 [LS] &lt;b&gt;" class=""><time/><input id="name" value="ann"><input id="on" type="checkbox" checked=""><select id="pick"><option value="a">a</option><option value="b" selected="">b</option></select><textarea>
+&lt;/script&gt;&lt;!--&lt;script&gt;alert(1)&lt;/script&gt;[CR]
+" &amp; ' é😀 [LS] &lt;b&gt;</textarea><pre>
+&lt;/script&gt;&lt;!--&lt;script&gt;alert(1)&lt;/script&gt;[CR]
+" &amp; ' é😀 [LS] &lt;b&gt;</pre><p>annANN and 9007199254740993</p><b>-0.0</b><i>closed</i><button>toggle</button><ul><li title="&lt;/script&gt;&lt;!--&lt;script&gt;alert(1)&lt;/script&gt;[CR]
+&quot; &amp; ' é😀 [LS] &lt;b&gt;">&lt;/script&gt;&lt;!--&lt;script&gt;alert(1)&lt;/script&gt;[CR]
+" &amp; ' é😀 [LS] &lt;b&gt;: 2 new</li><li title="">: 0</li></ul><table><tbody><tr><td>1</td></tr><tr><td>2</td></tr></tbody></table><svg><circle r="1"></circle></svg></main>
+skew: 60 minutes
+mutations: 0
+same nodes: true
+effects: effect ANN
+after click: <main data-note="
+&lt;/script&gt;&lt;!--&lt;script&gt;alert(1)&lt;/script&gt;[CR]
+&quot; &amp; ' é😀 [LS] &lt;b&gt;" class=" open"><time/><input id="name" value="ann"><input id="on" type="checkbox" checked=""><select id="pick"><option value="a">a</option><option value="b" selected="">b</option></select><textarea>
+&lt;/script&gt;&lt;!--&lt;script&gt;alert(1)&lt;/script&gt;[CR]
+" &amp; ' é😀 [LS] &lt;b&gt;</textarea><pre>
+&lt;/script&gt;&lt;!--&lt;script&gt;alert(1)&lt;/script&gt;[CR]
+" &amp; ' é😀 [LS] &lt;b&gt;</pre><p>[annANN and 9007199254740993</p><b>-0.0</b><u>open</u><u>nothing here</u><button>toggle</button><ul><li title="">: 0</li><li title="&lt;/script&gt;&lt;!--&lt;script&gt;alert(1)&lt;/script&gt;[CR]
+&quot; &amp; ' é😀 [LS] &lt;b&gt;">&lt;/script&gt;&lt;!--&lt;script&gt;alert(1)&lt;/script&gt;[CR]
+" &amp; ' é😀 [LS] &lt;b&gt;: 2 new</li></ul><table><tbody><tr><td>2</td></tr><tr><td>1</td></tr></tbody></table>yes<svg><circle r="1"></circle></svg></main>
+after typing: [bobBOB and 9007199254740993 effect ANN,effect BOB
+typed early: effect EARLY
+wrong page: 1 true 2 true
+still works: open
+ran: 1

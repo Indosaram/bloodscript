@@ -79,6 +79,7 @@ priv fn view_node(mut g: Gen) -> str {
 
 /// A block: a function that puts the nodes at a place.
 fn view_block(env: types.Env, mut g: Gen, nodes: Vec<types.TMarkup>) -> str {
+    if g.server { return server_block(env, mut g, nodes) }
     let items: Vec<types.TMarkup> = []
     view_flatten(nodes, mut items)
     let single = items.len() == 1 && items[0] is .Element { .. }
@@ -100,7 +101,7 @@ fn view_block(env: types.Env, mut g: Gen, nodes: Vec<types.TMarkup>) -> str {
 }
 
 /// Children in order without fragments; neighbouring text becomes one.
-priv fn view_flatten(nodes: Vec<types.TMarkup>, mut out: Vec<types.TMarkup>) {
+fn view_flatten(nodes: Vec<types.TMarkup>, mut out: Vec<types.TMarkup>) {
     for n in nodes {
         match n {
             .Fragment { children } => view_flatten(children, mut out),
@@ -129,7 +130,7 @@ priv fn view_add_text(mut out: Vec<types.TMarkup>, text: str) {
 }
 
 /// Whether code has to find this node.
-priv fn view_changes(n: types.TMarkup) -> bool {
+fn view_changes(n: types.TMarkup) -> bool {
     match n {
         .Text { .. } => false,
         .Element { attrs, children, .. } => {
@@ -142,7 +143,49 @@ priv fn view_changes(n: types.TMarkup) -> bool {
         _ => true,
     }
 }
-priv fn view_is_fixed(e: types.TExpr) -> bool { e.kind is .Str { .. } | .Bool { .. } | .Int { .. } }
+/// An attribute written out in the view.
+fn view_fixed_attr(a: types.TAttr) -> str {
+    let text = match a.value.kind {
+        .Str { value } => Option.Some(value.clone()),
+        .Int { text } => Option.Some(text.clone()),
+        .Bool { value } => if html_is_true_false(a.name) { Option.Some("$value") } else if value { Option.Some("") } else { Option<str>.None },
+        _ => Option<str>.None,
+    }
+    let .Some(t) = text else { return "" }
+    if t.is_empty() { " ${a.name}" } else { " ${a.name}=\"${html_attr(t)}\"" }
+}
+
+fn view_is_all_text(items: Vec<types.TMarkup>) -> bool {
+    for i in items { if !(i is .Text { .. }) && !(i is .Dynamic { value } && view_is_text(value.ty)) { return false } }
+    !items.is_empty()
+}
+
+fn view_attr_rules(mut g: Gen, attrs: Vec<types.TAttr>) {
+    for a in attrs {
+        if a.space != .Plain { continue }
+        if a.name == "srcdoc" { view_error(mut g, "E_URL", a.span, "`srcdoc` would run its text as a page") }
+        if a.value.kind is .Str { value } && html_is_url(a.name) && html_runs_code(value) { view_error(mut g, "E_URL", a.span, "this URL would run code") }
+    }
+}
+
+/// False when the content cannot be written at all.
+fn view_content_rules(mut g: Gen, tag: str, items: Vec<types.TMarkup>, changes: bool, span: syntax.Span) -> bool {
+    let is_text = view_is_all_text(items)
+    if html_is_raw(tag) && changes {
+        view_error(mut g, "E_HTML_NESTING", span, "the content of <$tag> cannot change")
+        return false
+    }
+    if html_is_text_only(tag) && !is_text && !items.is_empty() {
+        view_error(mut g, "E_HTML_NESTING", span, "<$tag> can only contain text")
+        return false
+    }
+    if is_text && tag is "table" | "thead" | "tbody" | "tfoot" | "tr" | "select" {
+        view_error(mut g, "E_HTML_NESTING", span, "text cannot be directly inside <$tag>")
+    }
+    true
+}
+
+fn view_is_fixed(e: types.TExpr) -> bool { e.kind is .Str { .. } | .Bool { .. } | .Int { .. } }
 
 /// Write the items into the template and find the nodes that need code. `first` is the first item's node. Returns an
 /// expression for the last one.
@@ -180,42 +223,38 @@ priv fn view_find(mut g: Gen, mut v: View, at: str) -> str {
     n
 }
 
-priv fn view_error(mut g: Gen, code: str, span: syntax.Span, message: str) {
+fn view_error(mut g: Gen, code: str, span: syntax.Span, message: str) {
     g.diags.push(syntax.Diag { code: code.clone(), span, message: message.clone() })
 }
 
-priv fn view_is_text(ty: types.Ty) -> bool { ty is .Str | .I32 | .U32 | .I64 | .U64 | .F64 }
+fn view_is_text(ty: types.Ty) -> bool { ty is .Str | .I32 | .U32 | .I64 | .U64 | .F64 }
 
 priv fn view_element(
     env: types.Env, mut g: Gen, mut v: View, tag: str, attrs: Vec<types.TAttr>, children: Vec<types.TMarkup>, at: str, span: syntax.Span,
 ) {
     v.html.push("<$tag")
+    view_attr_rules(mut g, attrs)
     let later: Vec<types.TAttr> = []
     let toggles: Vec<types.TAttr> = []
-    let class: Option<types.TAttr> = .None
+    let class: Option<types.TExpr> = .None
     for a in attrs {
-        if a.space == .Class { toggles.push(a.clone()) } else if a.space == .Plain && a.name == "class" { class = .Some(a.clone()) }
+        if a.space == .Class { toggles.push(a.clone()) } else if a.space == .Plain && a.name == "class" { class = .Some(a.value.clone()) }
     }
     for a in attrs {
-        if a.space == .Plain && a.name == "srcdoc" { view_error(mut g, "E_URL", a.span, "`srcdoc` would run its text as a page") }
         if a.space == .Class || (a.name == "class" && a.space == .Plain && !toggles.is_empty()) { continue }
         if a.space == .Plain && view_is_fixed(a.value) {
-            if a.value.kind is .Str { value } && html_is_url(a.name) && html_runs_code(value) {
-                view_error(mut g, "E_URL", a.span, "this URL would run code")
-            }
-            let text = match a.value.kind {
-                .Str { value } => Option.Some(value.clone()),
-                .Int { text } => Option.Some(text.clone()),
-                .Bool { value } => if html_is_true_false(a.name) { Option.Some("$value") } else if value { Option.Some("") } else { Option<str>.None },
-                _ => Option<str>.None,
-            }
-            if text is .Some(t) { v.html.push(if t.is_empty() { " ${a.name}" } else { " ${a.name}=\"${html_attr(t)}\"" }) }
+            v.html.push(view_fixed_attr(a))
         } else {
             later.push(a.clone())
         }
     }
     v.html.push(">")
-    if !toggles.is_empty() { view_class(env, mut g, mut v, class, toggles, at) }
+    if !toggles.is_empty() {
+        let outer = view_begin(mut g)
+        let text = view_class_text(env, mut g, class, toggles)
+        g.line("$$.attr($at, \"class\", $text);")
+        view_step(mut g, mut v, outer)
+    }
     // A select shows an option, so its options come first.
     if tag != "select" { for a in later { view_attr(env, mut g, mut v, tag, a, at) } }
     let items: Vec<types.TMarkup> = []
@@ -228,19 +267,8 @@ priv fn view_element(
 priv fn view_content(env: types.Env, mut g: Gen, mut v: View, tag: str, items: Vec<types.TMarkup>, at: str, span: syntax.Span) {
     let changes = false
     for i in items { if view_changes(i) { changes = true } }
-    let is_text = !items.is_empty()
-    for i in items { if !(i is .Text { .. }) && !(i is .Dynamic { value } && view_is_text(value.ty)) { is_text = false } }
-    if html_is_raw(tag) && changes {
-        view_error(mut g, "E_HTML_NESTING", span, "the content of <$tag> cannot change")
-        return
-    }
-    if html_is_text_only(tag) && !is_text && !items.is_empty() {
-        view_error(mut g, "E_HTML_NESTING", span, "<$tag> can only contain text")
-        return
-    }
-    if is_text && tag is "table" | "thead" | "tbody" | "tfoot" | "tr" | "select" {
-        view_error(mut g, "E_HTML_NESTING", span, "text cannot be directly inside <$tag>")
-    }
+    let is_text = view_is_all_text(items)
+    if !view_content_rules(mut g, tag, items, changes, span) { return }
     if !changes {
         if html_drops_newline(tag) && !items.is_empty() { v.html.push("\n") }
         let _ = view_children(env, mut g, mut v, items, tag, "$at.firstChild")
@@ -318,10 +346,10 @@ priv fn view_text(env: types.Env, mut g: Gen, mut v: View, items: Vec<types.TMar
     view_step(mut g, mut v, outer)
 }
 
-priv fn view_show(code: str, ty: types.Ty) -> str { if ty == .F64 { "$$.showF64.show($code)" } else { code.clone() } }
+fn view_show(code: str, ty: types.Ty) -> str { if ty == .F64 { "$$.showF64.show($code)" } else { code.clone() } }
 
 /// An attribute's text, or null to leave it out.
-priv fn view_attr_text(mut g: Gen, code: str, ty: types.Ty, name: str) -> str {
+fn view_attr_text(mut g: Gen, code: str, ty: types.Ty, name: str) -> str {
     match ty {
         .Bool => if html_is_true_false(name) { "\"\" + $code" } else { "($code ? \"\" : null)" },
         .Named { args, .. } => {
@@ -365,25 +393,23 @@ priv fn view_attr(env: types.Env, mut g: Gen, mut v: View, tag: str, a: types.TA
 }
 
 /// `class` together with every `class:name`, so that one does not undo the other.
-priv fn view_class(env: types.Env, mut g: Gen, mut v: View, class: Option<types.TAttr>, toggles: Vec<types.TAttr>, at: str) {
-    let outer = view_begin(mut g)
+fn view_class_text(env: types.Env, mut g: Gen, class: Option<types.TExpr>, toggles: Vec<types.TAttr>) -> str {
     let values: Vec<types.TExpr> = []
-    if class is .Some(c) { values.push(c.value.clone()) }
+    if class is .Some(c) { values.push(c.clone()) }
     for t in toggles { values.push(t.value.clone()) }
     let vals = operands(env, mut g, values)
     let out = "\"\""
     let next: u64 = 0
     if class is .Some(c) {
-        let text = view_attr_text(mut g, vals[0].code, c.value.ty, "class")
-        out = if c.value.ty == .Str { text } else { "($text ?? \"\")" }
+        let text = view_attr_text(mut g, vals[0].code, c.ty, "class")
+        out = if c.ty == .Str { text } else { "($text ?? \"\")" }
         next = 1
     }
     for t in toggles {
         out.push(" + (${vals[next].code} ? ${gen_quote(" ${t.name}")} : \"\")")
         next += 1
     }
-    g.line("$$.attr($at, \"class\", $out);")
-    view_step(mut g, mut v, outer)
+    out
 }
 
 /// A part whose nodes can change: all of `el`, or what follows the comment `start`.
@@ -446,7 +472,7 @@ priv fn view_for(env: types.Env, mut g: Gen, each: types.TExpr, key: types.TExpr
 }
 
 /// A view with its props. A prop that may change is read again each time.
-priv fn view_call(env: types.Env, mut g: Gen, id: hir.DefId, props: Vec<types.TField>) -> str {
+fn view_call(env: types.Env, mut g: Gen, id: hir.DefId, props: Vec<types.TField>) -> str {
     let parts: Vec<str> = []
     for p in props {
         let name = gen_prop(p.name)

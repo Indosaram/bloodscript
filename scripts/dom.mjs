@@ -1,4 +1,4 @@
-// Runs a page in headless Chromium: node scripts/dom.mjs PAGE.js. The page's default export returns lines to print.
+// Runs a page in headless Chromium: node scripts/dom.mjs PAGE.js [DOCUMENT.html]. The page's default export returns lines to print.
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -18,7 +18,7 @@ try {
   const page = await browser.newPage();
   page.on("pageerror", (e) => console.log("pageerror: " + (e.message ?? e)));
   page.on("console", (m) => { if (m.type() === "error") console.log("console: " + m.text()); });
-  await page.goto("http://localhost:" + server.address().port + "/");
+  await page.goto("http://localhost:" + server.address().port + "/" + (process.argv[3] ?? ""));
   const lines = await page.evaluate(async (file) => (await import(file)).default(), "/" + process.argv[2]);
   console.log(lines.join("\n"));
 } finally {

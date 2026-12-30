@@ -150,7 +150,11 @@ function parse(t) {
   return (t.node = t.single ? content.firstChild : content);
 }
 export function open(t) {
-  if (cursor !== undefined) return cursor;
+  if (cursor !== undefined) {
+    const tag = /^<([\w-]+)/.exec(t.html);
+    if (!cursor || (tag && tag[1] !== cursor.nodeName.toLowerCase())) throw new Error("expected " + (tag ? "<" + tag[1] + ">" : "a node") + ", found " + cursor?.nodeName);
+    return cursor;
+  }
   const node = document.importNode(t.node ?? parse(t), true);
   return t.single ? node : node.firstChild;
 }
@@ -297,13 +301,24 @@ function longest(xs) {
   return out;
 }
 
-// The text inside an element whose only child is text. An empty one has no node after parsing.
-export const textIn = (el) => el.firstChild ?? el.appendChild(document.createTextNode(""));
+// The text inside an element whose only child is text. An empty one has no node after parsing; while hydrating it stays
+// out of the page until there is something to show.
+export const textIn = (el) => el.firstChild ?? emptyText(el, null);
 export function textAt(start) {
   const next = start.nextSibling;
-  return next.nodeType === 3 ? next : start.parentNode.insertBefore(document.createTextNode(""), next);
+  return next.nodeType === 3 ? next : emptyText(start.parentNode, next);
 }
-export function text(node, v) { v += ""; if (node.data !== v) node.data = v; }
+function emptyText(parent, before) {
+  const node = document.createTextNode("");
+  if (cursor === undefined) parent.insertBefore(node, before); else node.put = () => parent.insertBefore(node, before);
+  return node;
+}
+export function text(node, v) {
+  v += "";
+  if (node.data === v) return;
+  node.data = v;
+  if (node.put) { node.put(); node.put = null; }
+}
 export function attr(el, name, v) {
   if (v === null) el.removeAttribute(name);
   else if (el.getAttribute(name) !== v) el.setAttribute(name, v);
@@ -320,11 +335,34 @@ export function on(el, name, f, ctx) {
   adopt(() => el.removeEventListener(name, listener));
 }
 // Show a view in an element. Returns a function that takes it away.
-export function renderTo(el, view, ctx, props = {}) {
+export function renderTo(el, view, ctx, props = {}, done) {
   let root;
-  batch(() => { root = scope(() => view(ctx, props)(el, null)); });
+  try {
+    batch(() => {
+      scope((node) => {
+        root = node;
+        view(ctx, props)(el, null);
+      });
+      done?.();
+    });
+  } catch (e) {
+    if (root) dispose(root);
+    throw e;
+  }
   return () => {
     dispose(root);
     el.textContent = "";
   };
 }
+// The same, with the nodes the server already made.
+export function hydrateIn(el, view, ctx, props, done) {
+  cursor = el.firstChild;
+  try {
+    return renderTo(el, view, ctx, props, () => {
+      if (cursor) throw new Error("unexpected " + cursor.nodeName);
+      cursor = undefined;
+      done();
+    });
+  } finally { cursor = undefined; }
+}
+export const isHydrating = () => cursor !== undefined;

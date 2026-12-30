@@ -12,9 +12,10 @@ pub fn output_path(module: str) -> str {
 }
 
 /// Turn a checked module into an ES module. `runtime` is where the runtime's
-/// `index.js` is, relative to the output directory.
-pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str) -> JsModule {
+/// `index.js` is, relative to the output directory. For the server, views become text.
+pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, server: bool) -> JsModule {
     let g = Gen.new(m.path)
+    g.server = server
     // Constants run when the module loads, so what they may read comes first.
     for d in defs { module_types(env, mut g, d) }
     let types_code = g.close()
