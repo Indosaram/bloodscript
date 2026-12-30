@@ -1,0 +1,14 @@
+namespace cache
+
+test "t1_sqlite_round_trip" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_writer(":memory:", "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")?
+        let _ = db.exec("INSERT INTO items (id, name) VALUES (1, 'hello')")?
+        let rows = db.query("SELECT id, name FROM items")?
+        assert rows.len() == 1
+        assert rows.rows[0].vals[0] is .Int(id) && id == 1
+        assert rows.rows[0].vals[1] is .Text(name) && name == std.bytes.of_str("hello")
+    }
+}
