@@ -1,76 +1,102 @@
 /// Calls from JavaScript into the program's WebAssembly module.
 namespace js
 
-/// `path` is the output path of the file that loads the module.
-pub struct WasmCode { pub built: wasm.Built, pub path: str }
+/// `built` keeps values in memory and has every function. `gc` is the same with the engine's objects, without the functions
+/// that ask for `mode = "linear"`. `path` is the output path of the file that loads them.
+pub struct WasmCode { pub built: wasm.Built, pub gc: Option<wasm.Built>, pub linear: Set<str>, pub path: str }
 
-/// The file that loads `url`, both relative to where it is. `runtime` is the runtime's `index.js`.
-pub fn wasm_loader(code: WasmCode, runtime: str, url: str) -> str {
+/// The WebAssembly of a program, as files beside its other output, and None when it has none.
+pub fn wasm_code(g: hir.Graph, stem: str) -> Option<WasmCode> {
+    let .Some(built) = wasm.build_module(g, false) else { return .None }
+    let linear: Set<str> = Set.new()
+    for m in g.modules { for d in m.defs { if wasm.is_linear(m, d) { let _ = linear.insert(types.def_key(d.id)) } } }
+    .Some(WasmCode { built, gc: wasm.build_module(g, true), linear, path: "$stem.wasm.js" })
+}
+/// The modules' names and contents.
+pub fn wasm_files(code: WasmCode, stem: str) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = [("$stem.wasm", code.built.bytes.clone())]
+    if code.gc is .Some(b) { out.push(("$stem.gc.wasm", b.bytes.clone())) }
+    out
+}
+
+/// The file that loads the modules, which are beside it. `runtime` is the runtime's `index.js`. An engine without GC gets
+/// the module that does not need it.
+pub fn wasm_loader(code: WasmCode, runtime: str, stem: str) -> str {
     let from = json_quote(runtime.replace("index.js", "wasm.js"))
-    let sites: Vec<str> = []
-    for s in code.built.sites { sites.push(json_quote(s)) }
-    "import { load } from $from;\nexport * from $from;\nexport const io = await load(new URL(${json_quote(url)}, import.meta.url), [${std.text.join(sites, ", ")}]);\n"
+    let linear = "{ ...linearKit, io: await linearKit.load(new URL(${json_quote("./$stem.wasm")}, import.meta.url), ${glue_texts(code.built.sites)}) }"
+    let .Some(b) = code.gc else { return "import * as linearKit from $from;\nexport const linear = $linear;\n" }
+    let from_gc = json_quote(runtime.replace("index.js", "wasm_gc.js"))
+    let gc = "{ ...gcKit, io: await gcKit.load(new URL(${json_quote("./$stem.gc.wasm")}, import.meta.url), ${glue_texts(b.sites)}, ${glue_texts(b.texts)}) }"
+    let head = "import * as linearKit from $from;\nimport * as gcKit from $from_gc;\nconst makeLinear = async () => ($linear);\n"
+    let last = if code.linear.is_empty() { "" } else { "export const linear = auto.supported ? await makeLinear() : auto;\n" }
+    "${head}export const auto = gcKit.supported() ? $gc : await makeLinear();\n$last"
+}
+priv fn glue_texts(texts: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for s in texts { out.push(json_quote(s)) }
+    "[${std.text.join(out, ", ")}]"
 }
 
 /// The JavaScript side of a `@wasm` function.
 fn glue_fn(env: types.Env, mut g: Gen, code: WasmCode, name: str, info: types.FnInfo, export_name: str) {
+    let on = if code.linear.contains(types.def_key(info.id)) { "linear" } else { "auto" }
     let params: Vec<str> = []
     let codecs: Vec<str> = []
-    for i in 0..info.sig.params.len() { params.push("$$a$i"); codecs.push(glue_codec(env, mut g, code, info.sig.params[i])) }
-    let ret = glue_codec(env, mut g, code, info.sig.ret)
-    let fail = if info.sig.fails is .Some(e) { ", ${glue_codec(env, mut g, code, e)}" } else { "" }
+    for i in 0..info.sig.params.len() { params.push("$$a$i"); codecs.push(glue_codec(env, mut g, code, on, info.sig.params[i])) }
+    let ret = glue_codec(env, mut g, code, on, info.sig.ret)
+    let fail = if info.sig.fails is .Some(e) { ", ${glue_codec(env, mut g, code, on, e)}" } else { "" }
     let inner = dict_reserve(mut g, "wasm $export_name")
-    g.maker_code.push("const $inner = /*#__PURE__*/ $$w.wrap($$w.io, ${json_quote(export_name)}, [${std.text.join(codecs, ", ")}], $ret$fail);\n")
+    g.maker_code.push("const $inner = /*#__PURE__*/ $$w.$on.wrap($$w.$on.io, ${json_quote(export_name)}, [${std.text.join(codecs, ", ")}], $ret$fail);\n")
     g.line("export function $name(${std.text.join(params, ", ")}) { return $inner(${std.text.join(params, ", ")}); }")
 }
 
 /// How values of the type are written to and read from the module's memory.
-priv fn glue_codec(env: types.Env, mut g: Gen, code: WasmCode, ty: types.Ty) -> str {
+priv fn glue_codec(env: types.Env, mut g: Gen, code: WasmCode, on: str, ty: types.Ty) -> str {
     match ty {
-        .Bool | .I32 | .U32 | .I64 | .U64 | .F64 | .Str => return "$$w.${types.show_ty(ty)}",
-        .Unit | .Never => return "$$w.unit",
+        .Bool | .I32 | .U32 | .I64 | .U64 | .F64 | .Str => return "$$w.$on.${types.show_ty(ty)}",
+        .Unit | .Never => return "$$w.$on.unit",
         _ => {}
     }
-    let key = "codec $ty"
+    let key = "codec $on $ty"
     if g.autos.get_view(key) is .Some(name) { return name.to_owned() }
     // Named before its parts are visited, so that a type may contain itself.
     let name = dict_reserve(mut g, key)
     let changes = "${code.built.changed.contains("$ty")}"
     let args = wasm.type_args(ty)
     let made = match wasm.builtin_name(ty) {
-        "List" => "list(() => ${glue_codec(env, mut g, code, args[0])}, $changes)",
+        "List" => "list(() => ${glue_codec(env, mut g, code, on, args[0])}, $changes)",
         "Bytes" => "bytes($changes)",
         "F64Array" => "floats($changes)",
-        "Map" => glue_keyed(env, mut g, code, "map", ty, .Tuple { items: args.clone() }, args[0]),
-        "Set" => glue_keyed(env, mut g, code, "set", ty, args[0], args[0]),
+        "Map" => glue_keyed(env, mut g, code, on, "map", ty, .Tuple { items: args.clone() }, args[0]),
+        "Set" => glue_keyed(env, mut g, code, on, "set", ty, args[0], args[0]),
         _ => {
             let variants = wasm.enum_variants(env, ty)
             if variants.is_empty() {
                 let shape = wasm.record_shape(env, ty)
                 let tuple = ty is .Tuple { .. }
-                "${if tuple { "tuple" } else { "record" }}(() => ${glue_fields(env, mut g, code, shape, tuple)}, ${shape.size})"
+                "${if tuple { "tuple" } else { "record" }}(() => ${glue_fields(env, mut g, code, on, shape, tuple)}, ${shape.size})"
             } else {
                 let all: Vec<str> = []
-                for v in variants { all.push("[${glue_fields(env, mut g, code, v.shape, false)}, ${v.shape.size}]") }
+                for v in variants { all.push("[${glue_fields(env, mut g, code, on, v.shape, false)}, ${v.shape.size}]") }
                 "choice(() => [${std.text.join(all, ", ")}])"
             }
         }
     }
-    g.maker_code.push("const $name = /*#__PURE__*/ $$w.$made;\n")
+    g.maker_code.push("const $name = /*#__PURE__*/ $$w.$on.$made;\n")
     name
 }
 
-priv fn glue_keyed(env: types.Env, mut g: Gen, code: WasmCode, kind: str, ty: types.Ty, entry: types.Ty, key: types.Ty) -> str {
+priv fn glue_keyed(env: types.Env, mut g: Gen, code: WasmCode, on: str, kind: str, ty: types.Ty, entry: types.Ty, key: types.Ty) -> str {
     let changes = code.built.changed.contains("$ty")
-    let entries = glue_codec(env, mut g, code, types.std_ty("List", [entry.clone()]))
+    let entries = glue_codec(env, mut g, code, on, types.std_ty("List", [entry.clone()]))
     let dict = dict_expr(env, mut g, key, types.std_id("Key"))
     let into = json_quote(code.built.exports.lookup("in $ty") ?? "")
     let from = json_quote(code.built.exports.lookup("out $ty") ?? "")
     "$kind($entries, () => $dict, $into, $from, $changes)"
 }
 
-priv fn glue_fields(env: types.Env, mut g: Gen, code: WasmCode, shape: wasm.Shape, tuple: bool) -> str {
+priv fn glue_fields(env: types.Env, mut g: Gen, code: WasmCode, on: str, shape: wasm.Shape, tuple: bool) -> str {
     let out: Vec<str> = []
-    for s in shape.slots { out.push("[${gen_quote(if tuple { s.name.clone() } else { gen_prop(s.name) })}, ${s.at}, ${glue_codec(env, mut g, code, s.ty)}]") }
+    for s in shape.slots { out.push("[${gen_quote(if tuple { s.name.clone() } else { gen_prop(s.name) })}, ${s.at}, ${glue_codec(env, mut g, code, on, s.ty)}]") }
     "[${std.text.join(out, ", ")}]"
 }

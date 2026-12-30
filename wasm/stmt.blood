@@ -28,9 +28,7 @@ priv fn stmt(p: Program, mut w: Gen, mut f: Fn, s: types.TStmt) {
         }
         .Fail { value } => {
             expr(p, mut w, mut f, value)
-            match val_of(f.ty(value.ty)) { .I32 => f.op(0xAD), .F64 => f.op(0xBD), .I64 => {} }
-            f.set_global(global_failed())
-            f.i32(1); f.set_global(global_failing())
+            put_failed(mut f, val_of(f.ty(value.ty)))
             fail_out(mut f)
         }
         .Break => { let n = f.breaks[f.breaks.len() - 1].0; f.br(n) }
@@ -67,13 +65,13 @@ priv fn stmt_assign(p: Program, mut w: Gen, mut f: Fn, target: types.TExpr, op: 
         w.note_change(f, of)
         let site = w.site(p, f, span)
         expr(p, mut w, mut f, list.view())
-        let xs = f.keep(.I32)
+        let xs = f.keep(.Ref)
         expr(p, mut w, mut f, index.view())
         let i = f.keep(.I32)
         if bin is .Some(b) {
             f.get(xs); f.get(i)
-            element_address(w, mut f, of, site)
-            element_load(mut f, of)
+            element_address(mut w, mut f, of, site)
+            element_load(mut w, mut f, of)
             expr(p, mut w, mut f, value)
             arith(p, mut w, mut f, b, ty, span)
         } else {
@@ -81,7 +79,7 @@ priv fn stmt_assign(p: Program, mut w: Gen, mut f: Fn, target: types.TExpr, op: 
         }
         let new = f.keep(v)
         f.get(xs); f.get(i)
-        element_address(w, mut f, of, site)
+        element_address(mut w, mut f, of, site)
         if builtin_name(of) == "Bytes" {
             f.get(new); f.i32(255); f.op(0x4B)
             let _ = f.open(0x04)
@@ -89,12 +87,12 @@ priv fn stmt_assign(p: Program, mut w: Gen, mut f: Fn, target: types.TExpr, op: 
             f.close()
         }
         f.get(new)
-        element_store(mut f, of)
+        element_store(mut w, mut f, of)
         return
     }
     let .Local { id } = target.kind else { f.op(0x00); return }
     if bin is .Some(b) {
-        read_local(mut f, id)
+        read_local(mut w, mut f, id)
         expr(p, mut w, mut f, value)
         arith(p, mut w, mut f, b, ty, span)
     } else {
@@ -103,7 +101,7 @@ priv fn stmt_assign(p: Program, mut w: Gen, mut f: Fn, target: types.TExpr, op: 
     let .Some(at) = f.places.lookup(id) else { f.op(0x00); return }
     if !at.boxed { f.set(at.at); return }
     let new = f.keep(v)
-    f.get(at.at); f.get(new); f.store(v, 0)
+    set_slot(mut w, mut f, box_shape(v), 0, at.at, new)
 }
 
 /// Bind the names of a `for` to the item on the stack.
@@ -127,7 +125,7 @@ priv fn stmt_for(p: Program, mut w: Gen, mut f: Fn, pattern: types.TPattern, ite
     let kind = builtin_name(ty)
     if kind == "Range" { return for_range(p, mut w, mut f, pattern, iter, body, type_args(ty)[0].clone()) }
     expr(p, mut w, mut f, iter)
-    let xs = f.keep(.I32)
+    let xs = f.keep(.Ref)
     let i = f.temp(.I32)
     f.i32(0); f.set(i)
     let end = f.open(0x02)
@@ -138,11 +136,11 @@ priv fn stmt_for(p: Program, mut w: Gen, mut f: Fn, pattern: types.TPattern, ite
         f.get(xs); f.get(i); f.call(std_fn(p, mut w, "${kind}_next", args))
         f.tee(i); f.i32(0); f.op(0x48); f.br_if(end)
         f.get(xs); f.get(i); f.call(std_fn(p, mut w, "${kind}_item", args))
-        for_item(p, mut w, mut f, pattern, if kind == "Map" { Val.I32 } else { val_of(args[0]) })
+        for_item(p, mut w, mut f, pattern, if kind == "Map" { Val.Ref } else { val_of(args[0]) })
     } else {
-        f.get(i); f.get(xs); f.load(.I32, 0); f.op(0x4F); f.br_if(end)
-        element_at(mut f, ty, xs, i)
-        element_load(mut f, ty)
+        f.get(i); f.get(xs); get_length(mut w, mut f, ty); f.op(0x4F); f.br_if(end)
+        element_at(mut w, mut f, ty, xs, i)
+        element_load(mut w, mut f, ty)
         for_item(p, mut w, mut f, pattern, val_of(element_ty(ty)))
     }
     for_body(p, mut w, mut f, end, body)
@@ -163,8 +161,8 @@ priv fn for_range(p: Program, mut w: Gen, mut f: Fn, pattern: types.TPattern, it
     } else {
         let shape = record_shape(p.env, f.ty(iter.ty))
         expr(p, mut w, mut f, iter)
-        let r = f.keep(.I32)
-        for (s, t) in [(0u64, i), (1u64, to), (2u64, inclusive)] { f.get(r); f.load(val_of(shape.slots[s].ty), shape.slots[s].at); f.set(t) }
+        let r = f.keep(.Ref)
+        for (s, t) in [(0u64, i), (1u64, to), (2u64, inclusive)] { f.get(r); get_slot(mut w, mut f, shape, s); f.set(t) }
     }
     let wide = v == .I64
     let signed = of is .I32 | .I64

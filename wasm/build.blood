@@ -4,7 +4,8 @@ namespace wasm
 /// `exports` maps "module#name" to the export's name, and "in TYPE" and "out TYPE" to what turns a list of entries into
 /// a map or set and back. `changed` are the types whose values the module may change.
 pub struct Built {
-    pub bytes: Vec<u8>, pub exports: Map<str, str>, pub changed: Set<str>, pub sites: Vec<str>, pub diags: Vec<hir.ModuleDiag>,
+    pub bytes: Vec<u8>, pub exports: Map<str, str>, pub changed: Set<str>, pub sites: Vec<str>, pub texts: Vec<str>,
+    pub diags: Vec<hir.ModuleDiag>,
 }
 
 /// Whether type arguments have grown past anything a person would write.
@@ -13,10 +14,12 @@ priv fn is_endless(map: Map<str, types.Ty>) -> bool {
     false
 }
 
-/// None when nothing is marked. Call only when the program has no mistakes.
-pub fn build_module(g: hir.Graph) -> Option<Built> {
+/// None when nothing is marked. A GC module leaves out what asks for `mode = "linear"`; the other module has that last, so
+/// that both use the same names for the rest. Call only when the program has no mistakes.
+pub fn build_module(g: hir.Graph, gc: bool) -> Option<Built> {
     let marked: Vec<(str, hir.Def)> = []
-    for m in g.modules { for d in m.defs { if is_marked(m, d) { marked.push((m.path.clone(), d.clone())) } } }
+    for m in g.modules { for d in m.defs { if is_marked(m, d) && !is_linear(m, d) { marked.push((m.path.clone(), d.clone())) } } }
+    if !gc { for m in g.modules { for d in m.defs { if is_linear(m, d) { marked.push((m.path.clone(), d.clone())) } } } }
     if marked.is_empty() { return .None }
     let modules = g.modules.clone()
     modules.push(std_module())
@@ -24,13 +27,13 @@ pub fn build_module(g: hir.Graph) -> Option<Built> {
     let at: Map<str, (u64, u64)> = Map.new()
     for i in 0..modules.len() { for k in 0..modules[i].defs.len() { at.insert(types.def_key(modules[i].defs[k].id), (i, k)) } }
     let p = Program { env, modules, at }
-    let w = Gen.new()
+    let w = Gen.new(gc)
     let exports: Map<str, str> = Map.new()
     for (path, d) in marked {
         let key = types.def_key(d.id)
         let .Some(m) = p.env.meanings.get_view(key) else { continue }
         let .Fn { info } = m.to_owned() else { continue }
-        let f = Fn.new(path, [], .Unit)
+        let f = Fn.new(gc, path, [], .Unit)
         let span = syntax.Span { start: d.start, end: d.start }
         for m in p.modules { if m.path == path { if m.file.items[d.item].kind is .Fn { decl } { span = decl.name.span } } }
         if !info.generics.is_empty() { w.fail(f, "E_WASM_GENERIC", span, "a `@wasm` function cannot have type parameters") ; continue }
@@ -43,6 +46,7 @@ pub fn build_module(g: hir.Graph) -> Option<Built> {
             let bad = check_crossing(p, t, mut seen)
             if !bad.is_empty() { w.fail(f, "E_WASM_TYPE", span, "`$bad` cannot be passed between JavaScript and WebAssembly"); continue }
             for (key, ty) in seen.entries() {
+                if gc { export_access(p, mut w, ty) }
                 let kind = builtin_name(ty)
                 if !(kind is "Map" | "Set") || exports.contains("in $key") { continue }
                 for (way, made) in [("in", "${kind}_from"), ("out", if kind == "Map" { "Map_entries" } else { "Set_values" })] {
@@ -56,13 +60,13 @@ pub fn build_module(g: hir.Graph) -> Option<Built> {
         w.out.exports.push((name.clone(), fn_instance(p, mut w, d.id, [])))
         exports.insert(key, name)
     }
-    for name in ["alloc", "reset"] { w.out.exports.push((name.clone(), helper(mut w, name))) }
+    if !gc { for name in ["alloc", "reset"] { w.out.exports.push((name.clone(), helper(mut w, name))) } }
     while !w.jobs.is_empty() {
         let job = w.jobs.pop() ?? Job.Auto { at: 0, kind: "", ty: .Unit }
         if job is .Body { id, types: map, .. } {
             if is_endless(map) {
                 let start = if p.at.lookup(types.def_key(id)) is .Some((i, k)) { p.modules[i].defs[k].start } else { 0u64 }
-                w.fail(Fn.new(id.module, [], .Unit), "E_WASM_GENERIC", syntax.Span { start, end: start + 2 }, "`${id.name}` calls itself with a larger type each time, so WebAssembly would need endless copies of it")
+                w.fail(Fn.new(gc, id.module, [], .Unit), "E_WASM_GENERIC", syntax.Span { start, end: start + 2 }, "`${id.name}` calls itself with a larger type each time, so WebAssembly would need endless copies of it")
                 break
             }
         }
@@ -72,13 +76,20 @@ pub fn build_module(g: hir.Graph) -> Option<Built> {
         }
     }
     let end = (base_address() + w.out.data.len() + 7) / 8 * 8
-    let bytes = w.out.write([("heap", end), ("failing", 0), ("site", 0)], base_address())
-    .Some(Built { bytes, exports, changed: w.changed, sites: w.sites, diags: w.diags })
+    let bytes = w.out.write([("heap", end), ("failing", 0), ("site", 0)], base_address(), w.texts.len())
+    .Some(Built { bytes, exports, changed: w.changed, sites: w.sites, texts: w.texts, diags: w.diags })
 }
 
 pub fn is_marked(m: hir.Module, d: hir.Def) -> bool {
     if d.kind != .Fn { return false }
     for a in m.file.items[d.item].attrs { if a.name.text == "wasm" { return true } }
+    false
+}
+
+/// Whether the function is written `@wasm(mode = "linear")`.
+pub fn is_linear(m: hir.Module, d: hir.Def) -> bool {
+    if d.kind != .Fn { return false }
+    for a in m.file.items[d.item].attrs { if a.name.text == "wasm" && !a.args.is_empty() { return true } }
     false
 }
 
@@ -100,7 +111,7 @@ priv fn write_body(p: Program, mut w: Gen, at: u64, id: hir.DefId, method: str, 
     let d = w.def(p, id)
     for b in d.bodies {
         if !method.is_empty() && b.name != method { continue }
-        let f = Fn.new(id.module, [], .Unit)
+        let f = Fn.new(w.out.gc, id.module, [], .Unit)
         f.types = map.clone()
         f.vars = b.locals.clone()
         f.ret = f.ty(b.sig.ret)

@@ -8,7 +8,7 @@ const TRAPS = ["overflow", "divide_by_zero", "convert", "index", "surrogate", "l
 const VIEWS = { i32: Int32Array, u32: Uint32Array, i64: BigInt64Array, u64: BigUint64Array, f64: Float64Array };
 const utf16 = new TextDecoder("utf-16le", { ignoreBOM: true });
 
-class Io {
+export class Io {
   constructor(sites) {
     this.sites = sites;
     this.depth = 0;
@@ -31,7 +31,16 @@ class Io {
     const raw = codec.put(this, x), d = this.data;
     if (codec.wasm === "i32") d.setInt32(at, raw, true); else if (codec.wasm === "i64") d.setBigInt64(at, raw, true); else d.setFloat64(at, raw, true);
   }
-  enter() { if (this.depth++ === 0) this.x.reset(this.base); }
+  // The key by which a value of the module is known here.
+  id(at) { return at >>> 0; }
+  clear() { this.x.reset(this.base); }
+  // The expected failure that the last call ended with.
+  failure(codec) {
+    const bits = new DataView(new ArrayBuffer(8));
+    bits.setBigInt64(0, this.x.failed.value);
+    return codec.take(this, codec.wasm === "i32" ? bits.getInt32(4) : codec.wasm === "i64" ? bits.getBigInt64(0) : bits.getFloat64(0));
+  }
+  enter() { if (this.depth++ === 0) this.clear(); }
   // Shows the caller what the module changed.
   leave() {
     if (--this.depth > 0) return;
@@ -103,7 +112,7 @@ export function choice(parts) {
 }
 
 // A collection keeps its identity: the same one sent twice is one in the module, and one that comes back is the caller's.
-const shared = (changes, { make, fill, update }) => {
+export const shared = (changes, { make, fill, update }) => {
   const codec = {
     wasm: "i32",
     changes,
@@ -112,7 +121,7 @@ const shared = (changes, { make, fill, update }) => {
       return sent ? sent[0] : fill(io, x, codec);
     },
     take(io, at) {
-      at >>>= 0;
+      at = io.id(at);
       if (io.known.has(at)) return io.known.get(at);
       const x = make(io, at);
       io.known.set(at, x);
@@ -172,7 +181,7 @@ export const floats = buffer(Float64Array);
 // of the keys.
 const keyed = (Type, entryKey) => (entries, key, into, from, changes) => shared(changes, {
   make: () => new Type(),
-  fill(io, m, me) { const at = io.x[into](entries.put(io, Array.from(m))) >>> 0; io.share(m, at, me); return at; },
+  fill(io, m, me) { const at = io.id(io.x[into](entries.put(io, Array.from(m)))); io.share(m, at, me); return at; },
   update(io, m, at) {
     const all = entries.take(io, io.x[from](at)), d = key();
     m.entries.clear();
@@ -186,7 +195,7 @@ export function wrap(io, name, params, ret, fail) {
   const f = io.x[name];
   if (!fail && ret.plain && params.every((p) => p.plain)) {
     return (...args) => {
-      if (io.depth === 0) io.x.reset(io.base);
+      if (io.depth === 0) io.clear();
       for (let i = 0; i < args.length; i++) args[i] = params[i].put(io, args[i]);
       return ret.take(io, f(...args));
     };
@@ -197,14 +206,13 @@ export function wrap(io, name, params, ret, fail) {
       for (let i = 0; i < args.length; i++) args[i] = params[i].put(io, args[i]);
       const r = f(...args);
       if (!fail || io.x.failing.value === 0) return ret.take(io, r);
-      const bits = new DataView(new ArrayBuffer(8));
-      bits.setBigInt64(0, io.x.failed.value);
-      throw new Fail(fail.take(io, fail.wasm === "i32" ? bits.getInt32(4) : fail.wasm === "i64" ? bits.getBigInt64(0) : bits.getFloat64(0)));
+      throw new Fail(io.failure(fail));
     } finally { io.leave(); }
   };
 }
 
-const imports = (io) => ({
+// `str` is how the module holds text.
+export const imports = (io, str) => ({
   trap(code, message, site) {
     const e = new Trap(TRAPS[code], message ? str.take(io, message) : undefined), where = io.sites[site];
     e.site = where;
@@ -218,6 +226,10 @@ const imports = (io) => ({
   lower: (s) => str.put(io, str.take(io, s).toLowerCase()),
   upper: (s) => str.put(io, str.take(io, s).toUpperCase()),
   parse_f64: (s) => { const x = str_parse_f64(str.take(io, s)); return x.tag === 1 ? x._0 : NaN; },
+});
+
+const memoryImports = (io) => ({
+  ...imports(io, str),
   from_text(s) {
     const b = Bytes_from_text(str.take(io, s)), at = io.alloc(8 + b.length);
     io.setInt(at, b.length);
@@ -227,22 +239,27 @@ const imports = (io) => ({
   to_text(at) { const x = Bytes_to_text(new Uint8Array(io.x.memory.buffer, (at >>> 0) + 8, io.int(at >>> 0)).slice()); return x.tag === 1 ? str.put(io, x._0) : 0; },
 });
 
-// `sites` are the source positions that the module's traps name by number.
-export async function load(url, sites) {
-  const io = new Io(sites), given = { bs: imports(io) };
+// `given` is what the module imports, `options` what the engine provides.
+export async function instantiate(url, given, options) {
   let made;
   if (url.protocol === "file:") {
     // Named in a variable so that bundlers for the browser leave it alone.
     const files = "node:fs/promises";
-    made = await WebAssembly.instantiate(await (await import(files)).readFile(url), given);
+    made = await WebAssembly.instantiate(await (await import(files)).readFile(url), given, options);
   } else {
     const response = await fetch(url);
     if (!response.ok) throw new Error(url + " answered " + response.status);
     // Streaming works only when the server names the type.
     made = response.headers.get("content-type")?.startsWith("application/wasm")
-      ? await WebAssembly.instantiateStreaming(response, given)
-      : await WebAssembly.instantiate(await response.arrayBuffer(), given);
+      ? await WebAssembly.instantiateStreaming(response, given, options)
+      : await WebAssembly.instantiate(await response.arrayBuffer(), given, options);
   }
-  io.start(made.instance.exports);
+  return made.instance.exports;
+}
+
+// `sites` are the source positions that the module's traps name by number.
+export async function load(url, sites) {
+  const io = new Io(sites);
+  io.start(await instantiate(url, { bs: memoryImports(io) }));
   return io;
 }

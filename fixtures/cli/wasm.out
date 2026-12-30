@@ -2,12 +2,14 @@ wrote a/package.json
 wrote a/main.js
 wrote b/package.json
 wrote b/page.wasm
+wrote b/page.gc.wasm
 wrote b/page.js
 wrote b/page.js.map
 wrote b/page.html
 wrote b/page.server.js
 modules
 package.json
+page.gc.wasm
 page.html
 page.js
 page.js.map

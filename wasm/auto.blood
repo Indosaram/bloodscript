@@ -23,17 +23,24 @@ fn derived(p: Program, mut w: Gen, mut f: Fn, kind: str, ty: types.Ty, span: syn
         ("hash", .Bool) | ("hash", .I32) | ("hash", .U32) => derived_mix(mut f),
         (_, .Bool) => {
             let x = f.keep(.I32)
-            f.i32(w.text("true")); f.i32(w.text("false")); f.get(x); f.op(0x1B)
+            f.text(mut w, "true"); f.text(mut w, "false"); f.get(x); auto_pick(mut f)
         }
+        (_, .I32) if f.gc => { f.op(0xAC); f.call(w.imported("i64_text")) }
+        (_, .U32) if f.gc => { f.op(0xAD); f.call(w.imported("i64_text")) }
+        (_, .I64) if f.gc => f.call(w.imported("i64_text")),
+        (_, .U64) if f.gc => f.call(w.imported("u64_text")),
         (_, .I32) => { f.op(0xAC); f.call(std_fn(p, mut w, "i64_text", [])) }
         (_, .U32) => { f.op(0xAD); f.call(std_fn(p, mut w, "i64_text", [])) }
         (_, .I64) => f.call(std_fn(p, mut w, "i64_text", [])),
         (_, .U64) => { f.i32(0); f.call(std_fn(p, mut w, "int_text", [])) }
         (_, .F64) => f.call(w.imported("f64_text")),
-        (_, .Unit) => { f.op(0x1A); f.i32(w.text("()")) }
+        (_, .Unit) => { f.op(0x1A); f.text(mut w, "()") }
         _ => derived_other(p, mut w, mut f, kind, ty, span),
     }
 }
+
+/// One of two texts, by the number above them.
+priv fn auto_pick(mut f: Fn) { if f.gc { f.ops([0x1C, 1, 0x6F]) } else { f.op(0x1B) } }
 
 priv fn derived_mix(mut f: Fn) {
     f.i32(0x9E3779B1); f.op(0x6C)
@@ -73,8 +80,8 @@ priv fn derived_other(p: Program, mut w: Gen, mut f: Fn, kind: str, ty: types.Ty
 
 fn write_auto(p: Program, mut w: Gen, at: u64, kind: str, ty: types.Ty) {
     let two = kind is "eq" | "same"
-    let params: Vec<Val> = if two { [.I32, .I32] } else { [.I32] }
-    let f = Fn.new("", params, .I32)
+    let params: Vec<Val> = if two { [.Ref, .Ref] } else { [.Ref] }
+    let f = Fn.new(w.out.gc, "", params, .I32)
     let variants = enum_variants(p.env, ty)
     if variants.is_empty() {
         let shape = record_shape(p.env, ty)
@@ -83,7 +90,7 @@ fn write_auto(p: Program, mut w: Gen, at: u64, kind: str, ty: types.Ty) {
         return
     }
     if two {
-        f.get(0); f.load(.I32, 0); f.get(1); f.load(.I32, 0); f.op(0x47)
+        f.get(0); get_tag(mut w, mut f); f.get(1); get_tag(mut w, mut f); f.op(0x47)
         let _ = f.open(0x04)
         f.i32(0); f.op(0x0F)
         f.close()
@@ -91,14 +98,14 @@ fn write_auto(p: Program, mut w: Gen, at: u64, kind: str, ty: types.Ty) {
     for i in 0..variants.len() {
         let v = variants[i]
         if v.shape.slots.is_empty() && kind != "show" { continue }
-        f.get(0); f.load(.I32, 0); f.i32(i); f.op(0x46)
+        f.get(0); get_tag(mut w, mut f); f.i32(i); f.op(0x46)
         let _ = f.open(0x04)
         if kind == "show" { auto_show_variant(p, mut w, mut f, v) } else { auto_fields(p, mut w, mut f, kind, v.shape) }
         if kind == "hash" { f.i32(i); f.op(0x6A) }
         f.op(0x0F)
         f.close()
     }
-    if two { f.i32(1) } else { f.get(0); f.load(.I32, 0) }
+    if two { f.i32(1) } else if kind == "show" { f.op(0x00) } else { f.get(0); get_tag(mut w, mut f) }
     w.finish(at, f)
 }
 
@@ -108,15 +115,15 @@ priv fn auto_fields(p: Program, mut w: Gen, mut f: Fn, kind: str, shape: Shape) 
         f.i32(17)
         for s in shape.slots {
             f.i32(31); f.op(0x6C)
-            f.get(0); f.load(val_of(s.ty), s.at)
+            f.get(0); get_slot(mut w, mut f, shape, s.index)
             derived(p, mut w, mut f, kind, s.ty, none)
             f.op(0x73)
         }
         return
     }
     for s in shape.slots {
-        f.get(0); f.load(val_of(s.ty), s.at)
-        f.get(1); f.load(val_of(s.ty), s.at)
+        f.get(0); get_slot(mut w, mut f, shape, s.index)
+        f.get(1); get_slot(mut w, mut f, shape, s.index)
         derived(p, mut w, mut f, kind, s.ty, none)
         f.op(0x45)
         let _ = f.open(0x04)
@@ -126,20 +133,20 @@ priv fn auto_fields(p: Program, mut w: Gen, mut f: Fn, kind: str, shape: Shape) 
     f.i32(1)
 }
 
-priv fn auto_text(mut w: Gen, mut f: Fn, text: str) { f.i32(w.text(text)); f.call(helper(mut w, "concat")) }
-priv fn auto_nested(p: Program, mut w: Gen, mut f: Fn, s: Slot) {
-    f.get(0); f.load(val_of(s.ty), s.at)
+priv fn auto_text(mut w: Gen, mut f: Fn, text: str) { f.text(mut w, text); f.call(helper(mut w, "concat")) }
+priv fn auto_nested(p: Program, mut w: Gen, mut f: Fn, shape: Shape, s: Slot) {
+    f.get(0); get_slot(mut w, mut f, shape, s.index)
     derived(p, mut w, mut f, "nested", s.ty, syntax.Span { start: 0, end: 0 })
 }
 
 /// The start, the fields, and the end of a text. `named` fields have their name in front.
 priv fn auto_list(p: Program, mut w: Gen, mut f: Fn, open: str, shape: Shape, named: bool, end: str) {
-    f.i32(w.text(open))
+    f.text(mut w, open)
     for i in 0..shape.slots.len() {
         let s = shape.slots[i]
         let before = "${if i > 0 { ", " } else { "" }}${if named { "${s.name}: " } else { "" }}"
         if !before.is_empty() { auto_text(mut w, mut f, before) }
-        auto_nested(p, mut w, mut f, s)
+        auto_nested(p, mut w, mut f, shape, s)
         f.call(helper(mut w, "concat"))
     }
     auto_text(mut w, mut f, end)
@@ -148,18 +155,18 @@ priv fn auto_list(p: Program, mut w: Gen, mut f: Fn, open: str, shape: Shape, na
 priv fn auto_show(p: Program, mut w: Gen, mut f: Fn, ty: types.Ty, shape: Shape) {
     if ty is .Tuple { .. } { auto_list(p, mut w, mut f, "(", shape, false, ")"); return }
     if builtin_name(ty) == "Range" {
-        auto_nested(p, mut w, mut f, shape.slots[0])
-        f.i32(w.text("..=")); f.i32(w.text("..")); f.get(0); f.load(.I32, shape.slots[2].at); f.op(0x1B)
+        auto_nested(p, mut w, mut f, shape, shape.slots[0])
+        f.text(mut w, "..="); f.text(mut w, ".."); f.get(0); get_slot(mut w, mut f, shape, 2); auto_pick(mut f)
         f.call(helper(mut w, "concat"))
-        auto_nested(p, mut w, mut f, shape.slots[1])
+        auto_nested(p, mut w, mut f, shape, shape.slots[1])
         f.call(helper(mut w, "concat"))
         return
     }
     let name = if ty is .Named { id, .. } { id.name.clone() } else { "" }
-    if shape.slots.is_empty() { f.i32(w.text("$name {}")) } else { auto_list(p, mut w, mut f, "$name { ", shape, true, " }") }
+    if shape.slots.is_empty() { f.text(mut w, "$name {}") } else { auto_list(p, mut w, mut f, "$name { ", shape, true, " }") }
 }
 priv fn auto_show_variant(p: Program, mut w: Gen, mut f: Fn, v: Variant) {
-    if v.shape.slots.is_empty() { f.i32(w.text(v.name)) }
+    if v.shape.slots.is_empty() { f.text(mut w, v.name) }
     else if v.tuple { auto_list(p, mut w, mut f, "${v.name}(", v.shape, false, ")") }
     else { auto_list(p, mut w, mut f, "${v.name} { ", v.shape, true, " }") }
 }

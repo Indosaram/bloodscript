@@ -30,7 +30,7 @@ pub fn check_types(
         if c.reused { out.reused += 1 } else { out.checked.push(c.id.clone()) }
     }
     // What a `@wasm` function reaches is only known for the whole program.
-    if out.diags.is_empty() { if wasm.build_module(g) is .Some(built) { for d in built.diags { out.diags.push(d.clone()) } } }
+    if out.diags.is_empty() { if wasm.build_module(g, false) is .Some(built) { for d in built.diags { out.diags.push(d.clone()) } } }
     out
 }
 

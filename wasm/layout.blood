@@ -1,0 +1,278 @@
+/// How values that are not numbers are held. A linear module holds them as addresses in memory that is only freed when
+/// the next call from JavaScript starts. A GC module holds text as JavaScript strings and the rest as the engine's objects:
+///   record           struct of its fields
+///   variant, closure, trait value   struct of a number and its fields, all of them subtypes of a struct of one number
+///   list             struct of its length and an array with room to grow
+///   Bytes, F64Array  array
+/// References are `eqref` everywhere else, and cast where they are used.
+namespace wasm
+
+fn kind_name(v: Val) -> str { match v { .I32 => "i32", .I64 => "i64", .F64 => "f64", .Text => "text", _ => "ref" } }
+
+/// The number of a type in the module.
+fn Gen.define(mut w: Gen, bytes: Vec<u8>) -> u64 {
+    let key = "$bytes"
+    if w.out.types.lookup(key) is .Some(n) { return n }
+    w.out.type_bytes.push(bytes.clone())
+    w.out.types.insert(key, w.out.type_bytes.len() - 1)
+    w.out.type_bytes.len() - 1
+}
+fn Gen.struct_of(mut w: Gen, vals: Vec<Val>, tagged: bool) -> u64 {
+    let bytes: Vec<u8> = []
+    if tagged {
+        let base = w.define([0x50, 0, 0x5F, 1, 0x7F, 0])
+        if vals.is_empty() { return base }
+        bytes = [0x4F, 1]
+        put_u(mut bytes, base)
+        bytes.push(0x5F)
+        put_u(mut bytes, vals.len() + 1)
+        put_all(mut bytes, [0x7F, 0])
+    } else {
+        bytes = [0x5F]
+        put_u(mut bytes, vals.len())
+    }
+    for v in vals { put_val(mut bytes, true, v); bytes.push(1) }
+    w.define(bytes)
+}
+fn Gen.array_of(mut w: Gen, ty: types.Ty) -> u64 {
+    if builtin_name(ty) == "Bytes" { return w.define([0x5E, 0x78, 1]) }
+    w.array_of_val(val_of(element_ty(ty)))
+}
+fn Gen.array_of_val(mut w: Gen, v: Val) -> u64 {
+    let bytes: Vec<u8> = [0x5E]
+    put_val(mut bytes, true, v)
+    bytes.push(1)
+    w.define(bytes)
+}
+fn Gen.list_of(mut w: Gen, v: Val) -> u64 {
+    let array = w.array_of_val(v)
+    let bytes: Vec<u8> = [0x5F, 2, 0x7F, 1, 0x63]
+    put_s(mut bytes, array)
+    bytes.push(1)
+    w.define(bytes)
+}
+
+/// An instruction on objects of type `t`.
+fn Fn.object(mut f: Fn, op: u8, t: u64) { f.op(0xFB); f.op(op); put_u(mut f.code, t) }
+fn Fn.cast(mut f: Fn, t: u64) { f.op(0xFB); f.op(0x16); put_s(mut f.code, t) }
+
+fn shape_vals(shape: Shape) -> Vec<Val> {
+    let out: Vec<Val> = []
+    for s in shape.slots { out.push(s.val) }
+    out
+}
+/// What closures and trait values have after their number.
+fn held_shape(vals: Vec<Val>) -> Shape {
+    let slots: Vec<Slot> = []
+    for i in 0..vals.len() { slots.push(Slot { name: "", ty: .Unit, val: vals[i], index: i, at: 8 + i * 8 }) }
+    Shape { slots, size: 8 + vals.len() * 8, tagged: true }
+}
+/// Where a local lives that a closure and its surroundings both change.
+fn box_shape(v: Val) -> Shape { Shape { slots: [Slot { name: "", ty: .Unit, val: v, index: 0, at: 0 }], size: 8, tagged: false } }
+
+/// From a value on the stack to one of its fields.
+fn get_slot(mut w: Gen, mut f: Fn, shape: Shape, i: u64) {
+    if !f.gc { f.load(shape.slots[i].val, shape.slots[i].at); return }
+    let t = w.struct_of(shape_vals(shape), shape.tagged)
+    f.cast(t)
+    f.object(0x02, t)
+    put_u(mut f.code, if shape.tagged { i + 1 } else { i })
+}
+/// Give a field of the value in local `at` the value of local `from`.
+fn set_slot(mut w: Gen, mut f: Fn, shape: Shape, i: u64, at: u64, from: u64) {
+    f.get(at)
+    if !f.gc { f.get(from); f.store(shape.slots[i].val, shape.slots[i].at); return }
+    let t = w.struct_of(shape_vals(shape), shape.tagged)
+    f.cast(t); f.get(from); f.object(0x05, t)
+    put_u(mut f.code, if shape.tagged { i + 1 } else { i })
+}
+/// The number of a variant, or the place in the table of a closure or trait value.
+fn get_tag(mut w: Gen, mut f: Fn) {
+    if !f.gc { f.load(.I32, 0); return }
+    let t = w.struct_of([], true)
+    f.cast(t); f.object(0x02, t); f.op(0)
+}
+
+/// Make a value from locals. They may be in another order than the fields, but all fields must be there.
+fn build_kept(mut w: Gen, mut f: Fn, shape: Shape, temps: Vec<u64>, tag: Option<u64>) {
+    if f.gc {
+        if tag is .Some(n) { f.i32(n) }
+        let vals: Vec<Val> = []
+        for k in 0..temps.len() { for i in 0..temps.len() { if shape.slots[i].index == k { f.get(temps[i]); vals.push(shape.slots[i].val) } } }
+        f.object(0x00, w.struct_of(vals, tag.is_some()))
+        return
+    }
+    f.i32(shape.size); f.call(helper(mut w, "alloc"))
+    let at = f.keep(.Ref)
+    if tag is .Some(n) { f.get(at); f.i32(n); f.store(.I32, 0) }
+    for i in 0..temps.len() { f.get(at); f.get(temps[i]); f.store(shape.slots[i].val, shape.slots[i].at) }
+    f.get(at)
+}
+/// A value with only a number: a variant without fields, or a closure that uses nothing from outside.
+fn build_tag(mut w: Gen, mut f: Fn, tag: u64) {
+    if f.gc { f.i32(tag); f.object(0x00, w.struct_of([], true)); return }
+    f.i32(w.empty_variant(tag))
+}
+
+/// Text that is written in the program.
+fn Fn.text(mut f: Fn, mut w: Gen, text: str) {
+    if !f.gc { f.i32(w.text(text)); return }
+    let key = "text $text"
+    if !w.made.contains(key) { w.texts.push(text.clone()); w.made.insert(key.clone(), w.texts.len() - 1) }
+    f.op(0x23)
+    put_u(mut f.code, w.made.lookup(key) ?? 0)
+}
+
+/// The length of the text, list, or buffer on the stack.
+fn get_length(mut w: Gen, mut f: Fn, ty: types.Ty) {
+    if !f.gc { f.load(.I32, 0); return }
+    if ty == .Str { f.call(w.imported("length")); return }
+    if builtin_name(ty) == "List" { let t = w.list_of(val_of(element_ty(ty))); f.cast(t); f.object(0x02, t); f.op(0); return }
+    f.cast(w.array_of(ty)); f.op(0xFB); f.op(0x0F)
+}
+/// Give the list in local `xs` the length in local `n`.
+fn set_length(mut w: Gen, mut f: Fn, v: Val, xs: u64, n: u64) {
+    f.get(xs)
+    if !f.gc { f.get(n); f.store(.I32, 0); return }
+    let t = w.list_of(v)
+    f.cast(t); f.get(n); f.object(0x05, t); f.op(0)
+}
+
+/// Keep an expected failure of the value on the stack until its `catch`.
+fn put_failed(mut f: Fn, v: Val) {
+    if f.gc && v == .Ref { f.set_global(global_failed_ref()) }
+    else if f.gc && v == .Text { f.set_global(global_failed_text()) }
+    else {
+        match v { .F64 => f.op(0xBD), .I64 => {}, _ => f.op(0xAD) }
+        f.set_global(global_failed())
+    }
+    f.i32(1); f.set_global(global_failing())
+}
+fn get_failed(mut f: Fn, v: Val) {
+    f.i32(0); f.set_global(global_failing())
+    if f.gc && v == .Ref { f.global(global_failed_ref()); return }
+    if f.gc && v == .Text { f.global(global_failed_text()); return }
+    f.global(global_failed())
+    match v { .F64 => f.op(0xBF), .I64 => {}, _ => f.op(0xA7) }
+}
+
+/// A new list with the length `n` in a local and as much room.
+fn object_list(mut w: Gen, mut f: Fn, v: Val, n: u64) {
+    f.get(n); f.get(n); f.object(0x07, w.array_of_val(v)); f.object(0x00, w.list_of(v))
+}
+
+/// push(list, value)
+fn object_push(mut w: Gen, v: Val) -> (Fn, types.Ty) {
+    let list = w.list_of(v)
+    let array = w.array_of_val(v)
+    let f = Fn.new(true, "", [.Ref, v], .Unit)
+    let n = f.temp(.I32)
+    let more = f.temp(.Ref)
+    f.get(0); f.cast(list); f.object(0x02, list); f.op(0); f.tee(n)
+    f.get(0); f.cast(list); f.object(0x02, list); f.op(1); f.op(0xFB); f.op(0x0F); f.op(0x46)
+    let _ = f.open(0x04)
+    f.get(n); f.i32(1); f.op(0x74); f.i32(4); f.op(0x6A); f.object(0x07, array); f.set(more)
+    f.get(more); f.cast(array); f.i32(0); f.get(0); f.cast(list); f.object(0x02, list); f.op(1); f.i32(0); f.get(n)
+    f.object(0x11, array); put_u(mut f.code, array)
+    f.get(0); f.cast(list); f.get(more); f.cast(array); f.object(0x05, list); f.op(1)
+    f.close()
+    f.get(0); f.cast(list); f.object(0x02, list); f.op(1); f.get(n); f.get(1); f.object(0x0E, array)
+    f.get(0); f.cast(list); f.get(n); f.i32(1); f.op(0x6A); f.object(0x05, list); f.op(0)
+    f.i32(0)
+    (f, .Unit)
+}
+
+/// from_text(text): JavaScript turns the text into bytes and hands them over one at a time.
+fn object_from_text(mut w: Gen) -> (Fn, types.Ty) {
+    let array = w.define([0x5E, 0x78, 1])
+    let f = Fn.new(true, "", [.Text], types.std_ty("Bytes", []))
+    let n = f.temp(.I32)
+    let out = f.temp(.Ref)
+    f.get(0); f.call(w.imported("utf8")); f.tee(n); f.object(0x07, array); f.set(out)
+    let done = f.open(0x02)
+    let again = f.open(0x03)
+    f.get(n); f.op(0x45); f.br_if(done)
+    f.get(n); f.i32(1); f.op(0x6B); f.set(n)
+    f.get(out); f.cast(array); f.get(n); f.get(n); f.call(w.imported("utf8_at")); f.object(0x0E, array)
+    f.br(again)
+    f.close(); f.close()
+    f.get(out)
+    (f, types.std_ty("Bytes", []))
+}
+fn object_to_text(mut w: Gen) -> (Fn, types.Ty) {
+    let array = w.define([0x5E, 0x78, 1])
+    let f = Fn.new(true, "", [.Ref], .Str)
+    let i = f.temp(.I32)
+    let done = f.open(0x02)
+    let again = f.open(0x03)
+    f.get(i); f.get(0); f.cast(array); f.op(0xFB); f.op(0x0F); f.op(0x4F); f.br_if(done)
+    f.get(0); f.cast(array); f.get(i); f.object(0x0D, array); f.call(w.imported("byte"))
+    f.get(i); f.i32(1); f.op(0x6A); f.set(i)
+    f.br(again)
+    f.close(); f.close()
+    f.call(w.imported("bytes_text"))
+    (f, .Str)
+}
+
+/// What JavaScript, which cannot look into the objects, uses to make and read values of the type. The names say what
+/// the parts are; runtime/wasm_gc.js puts them together in the same way.
+fn export_access(p: Program, mut w: Gen, ty: types.Ty) {
+    let name = builtin_name(ty)
+    if name is "Map" | "Set" {
+        let args = type_args(ty)
+        let entry: types.Ty = if name == "Map" { .Tuple { items: args } } else { args[0].clone() }
+        if name == "Map" { export_access(p, mut w, entry) }
+        export_access(p, mut w, types.std_ty("List", [entry]))
+        return
+    }
+    if name is "List" | "Bytes" | "F64Array" {
+        let v = val_of(element_ty(ty))
+        let of = if name == "List" { kind_name(v) } else { name.clone() }
+        let f = Fn.new(true, "", [.I32], ty)
+        if name == "List" { object_list(mut w, mut f, v, 0) } else { f.get(0); f.object(0x07, w.array_of(ty)) }
+        export_as(mut w, "list $of", f)
+        let f = Fn.new(true, "", [.Ref], .I32)
+        f.get(0); get_length(mut w, mut f, ty)
+        export_as(mut w, "len $of", f)
+        let f = Fn.new(true, "", [.Ref, .I32], element_ty(ty))
+        element_at(mut w, mut f, ty, 0, 1); element_load(mut w, mut f, ty)
+        export_as(mut w, "at $of", f)
+        let f = Fn.new(true, "", [.Ref, .I32, v], .Unit)
+        element_at(mut w, mut f, ty, 0, 1); f.get(2); element_store(mut w, mut f, ty); f.i32(0)
+        export_as(mut w, "put $of", f)
+        return
+    }
+    let shapes: Vec<Shape> = []
+    for v in enum_variants(p.env, ty) { shapes.push(v.shape.clone()) }
+    if shapes.is_empty() { shapes.push(record_shape(p.env, ty)) }
+    for shape in shapes {
+        let vals = shape_vals(shape)
+        let names: Vec<str> = []
+        for v in vals { names.push(kind_name(v)) }
+        let key = "${if shape.tagged { "#" } else { "" }}${std.text.join(names, ",")}"
+        let params: Vec<Val> = if shape.tagged { [.I32] } else { [] }
+        for v in vals { params.push(v) }
+        let f = Fn.new(true, "", params, ty)
+        for i in 0..params.len() { f.get(i) }
+        f.object(0x00, w.struct_of(vals, shape.tagged))
+        export_as(mut w, "new $key", f)
+        for i in 0..vals.len() {
+            let f = Fn.new(true, "", [.Ref], shape.slots[i].ty)
+            f.get(0); get_slot(mut w, mut f, shape, i)
+            export_as(mut w, "get$i $key", f)
+        }
+        if shape.tagged {
+            let f = Fn.new(true, "", [.Ref], .I32)
+            f.get(0); get_tag(mut w, mut f)
+            export_as(mut w, "tag", f)
+        }
+    }
+}
+priv fn export_as(mut w: Gen, name: str, f: Fn) {
+    let key = "export $name"
+    if w.made.contains(key) { return }
+    let at = w.reserve(name, f.ret)
+    w.finish(at, f)
+    w.made.insert(key, at)
+    w.out.exports.push((name.clone(), at))
+}

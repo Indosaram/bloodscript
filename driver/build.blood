@@ -12,13 +12,12 @@ pub fn emit_all(g: hir.Graph, dir: str, runtime: str, mode: js.Mode) -> Emitted 
     let env = types.Env.build(g)
     let out = Emitted { files: [], maps: Map.new(), diags: [] }
     let code: Option<js.WasmCode> = .None
-    if wasm.build_module(g) is .Some(built) {
-        for d in built.diags { out.diags.push(d.clone()) }
-        // Named after the entry, so that programs built side by side keep their own.
-        let entry = g.modules[g.modules.len() - 1].path.split(".")[0].replace("/", "_")
-        out.files.push(OutFile { path: "$dir/$entry.wasm", text: "", data: built.bytes.clone() })
-        let made = js.WasmCode { built, path: "$entry.wasm.js" }
-        out.files.push(OutFile { path: "$dir/${made.path}", text: js.wasm_loader(made, runtime, "./$entry.wasm") })
+    // Named after the entry, so that programs built side by side keep their own.
+    let entry = g.modules[g.modules.len() - 1].path.split(".")[0].replace("/", "_")
+    if js.wasm_code(g, entry) is .Some(made) {
+        for d in made.built.diags { out.diags.push(d.clone()) }
+        for (name, data) in js.wasm_files(made, entry) { out.files.push(OutFile { path: "$dir/$name", text: "", data: data.clone() }) }
+        out.files.push(OutFile { path: "$dir/${made.path}", text: js.wasm_loader(made, runtime, entry) })
         code = .Some(made)
     }
     for m in g.modules {

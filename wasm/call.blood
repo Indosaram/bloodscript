@@ -81,11 +81,11 @@ fn call(p: Program, mut w: Gen, mut f: Fn, callee: types.Callee, args: Vec<types
         .Extern { .. } => { w.fail(f, "E_WASM_EXTERN", e.span, "WebAssembly code cannot call imported JavaScript"); f.op(0x00); return }
         .Value { callee: target } => {
             expr(p, mut w, mut f, target.view())
-            let c = f.keep(.I32)
+            let c = f.keep(.Ref)
             f.get(c)
-            let params: Vec<Val> = [.I32]
+            let params: Vec<Val> = [.Ref]
             for a in args { expr(p, mut w, mut f, a); params.push(val_of(f.ty(a.ty))) }
-            f.get(c); f.load(.I32, 0)
+            f.get(c); get_tag(mut w, mut f)
             call_table(mut w, mut f, params, val_of(f.ty(sig.ret)))
         }
     }
@@ -113,7 +113,7 @@ priv fn call_std(p: Program, mut w: Gen, mut f: Fn, name: str, args: Vec<types.T
     match name {
         "print" => { f.call(w.imported("print")); f.i32(0) }
         "panic" => {
-            let text = f.keep(.I32)
+            let text = f.keep(.Text)
             f.i32(trap_number("panic")); f.get(text); f.i32(site); f.call(w.imported("trap")); f.op(0x00)
         }
         "assert" => {
@@ -132,10 +132,10 @@ priv fn call_std(p: Program, mut w: Gen, mut f: Fn, name: str, args: Vec<types.T
             f.op(0x45)
             let _ = f.open(0x04)
             f.get(a); derived(p, mut w, mut f, "nested", tys[0], e.span)
-            f.i32(w.text(" is not ")); f.call(helper(mut w, "concat"))
+            f.text(mut w, " is not "); f.call(helper(mut w, "concat"))
             f.get(b); derived(p, mut w, mut f, "nested", tys[0], e.span)
             f.call(helper(mut w, "concat"))
-            let text = f.keep(.I32)
+            let text = f.keep(.Text)
             f.i32(trap_number("assert")); f.get(text); f.i32(site); f.call(w.imported("trap")); f.op(0x00)
             f.close()
             f.i32(0)
@@ -147,15 +147,17 @@ priv fn call_std(p: Program, mut w: Gen, mut f: Fn, name: str, args: Vec<types.T
 priv fn call_raw(p: Program, mut w: Gen, mut f: Fn, name: str, tys: Vec<types.Ty>, e: types.TExpr) {
     let list = if tys.is_empty() { types.Ty.Unit } else { types.std_ty("List", [tys[0].clone()]) }
     match name {
-        "raw_at" => { let i = f.keep(.I32); let xs = f.keep(.I32); element_at(mut f, list, xs, i); element_load(mut f, list) }
+        "raw_at" => { let i = f.keep(.I32); let xs = f.keep(.Ref); element_at(mut w, mut f, list, xs, i); element_load(mut w, mut f, list) }
         "raw_put" => {
             let x = f.keep(val_of(tys[0]))
             let i = f.keep(.I32)
-            let xs = f.keep(.I32)
-            element_at(mut f, list, xs, i); f.get(x); element_store(mut f, list)
+            let xs = f.keep(.Ref)
+            element_at(mut w, mut f, list, xs, i); f.get(x); element_store(mut w, mut f, list)
             f.i32(0)
         }
-        "raw_shrink" => { f.store(.I32, 0); f.i32(0) }
+        "raw_shrink" => { let n = f.keep(.I32); let xs = f.keep(.Ref); set_length(mut w, mut f, val_of(tys[0]), xs, n); f.i32(0) }
+        "raw_unit" if f.gc => f.call(w.imported("charCodeAt")),
+        "raw_slice" if f.gc => f.call(w.imported("substring")),
         "raw_unit" | "raw_set_unit" => {
             let unit = if name == "raw_unit" { 0 } else { f.keep(.I32) }
             let i = f.keep(.I32)
@@ -174,7 +176,7 @@ priv fn call_raw(p: Program, mut w: Gen, mut f: Fn, name: str, tys: Vec<types.Ty
         "raw_slice" => {
             let end = f.keep(.I32)
             let start = f.keep(.I32)
-            let s = f.keep(.I32)
+            let s = f.keep(.Text)
             f.i32(12); f.call(helper(mut w, "alloc"))
             let at = f.keep(.I32)
             f.get(at); f.i32(0); f.store(.I32, 8)
@@ -195,8 +197,8 @@ priv fn call_raw(p: Program, mut w: Gen, mut f: Fn, name: str, tys: Vec<types.Ty
             trap_here(w, mut f, if name == "raw_index_trap" { "index" } else { "surrogate" }, site)
         }
         "raw_parse_f64" => f.call(w.imported("parse_f64")),
-        "raw_to_text" => f.call(w.imported("to_text")),
-        "raw_is_missing" => f.op(0x45),
+        "raw_to_text" => f.call(if f.gc { helper(mut w, "to_text") } else { w.imported("to_text") }),
+        "raw_is_missing" => f.op(if f.gc { 0xD1 } else { 0x45 }),
         // The others only say that a value has another type.
         _ => {}
     }
@@ -220,30 +222,38 @@ priv fn call_builtin(p: Program, mut w: Gen, mut f: Fn, ty: str, name: str, tys:
         ("f64", "floor") => f.op(0x9C),
         ("f64", "ceil") => f.op(0x9B),
         ("f64", "is_nan") => { let x = f.keep(.F64); f.get(x); f.get(x); f.op(0x62) }
-        ("str", "len") | ("List", "len") | ("Bytes", "len") | ("F64Array", "len") => f.load(.I32, 0),
+        ("str", "len") | ("List", "len") | ("Bytes", "len") | ("F64Array", "len") => get_length(mut w, mut f, on),
         ("str", "code_unit") => {
             let i = f.keep(.I32)
-            let s = f.keep(.I32)
-            f.get(i); f.get(s); f.load(.I32, 0); f.op(0x4F)
+            let s = f.keep(.Text)
+            f.get(i); f.get(s); get_length(mut w, mut f, .Str); f.op(0x4F)
             let _ = f.open(0x04)
             trap_at(w, mut f, "index", w.site(p, f, span))
             f.close()
-            f.get(s); f.load(.I32, 4); f.get(i); f.i32(1); f.op(0x74); f.op(0x6A); f.ops([0x2F, 1, 0])
+            f.get(s)
+            if f.gc { f.get(i); f.call(w.imported("charCodeAt")); return }
+            f.load(.I32, 4); f.get(i); f.i32(1); f.op(0x74); f.op(0x6A); f.ops([0x2F, 1, 0])
         }
         ("str", "to_lower") => f.call(w.imported("lower")),
         ("str", "to_upper") => f.call(w.imported("upper")),
-        ("Option", "is_some") | ("Result", "is_err") => f.load(.I32, 0),
-        ("Option", "is_none") | ("Result", "is_ok") => { f.load(.I32, 0); f.op(0x45) }
-        ("List", "new") => { let at = list_new(mut w, mut f, 4, tys[0]); f.get(at) }
-        ("List", "is_empty") => { f.load(.I32, 0); f.op(0x45) }
+        ("Option", "is_some") | ("Result", "is_err") => get_tag(mut w, mut f),
+        ("Option", "is_none") | ("Result", "is_ok") => { get_tag(mut w, mut f); f.op(0x45) }
+        ("List", "new") => list_new(mut w, mut f, [], tys[0])
+        ("List", "is_empty") => { get_length(mut w, mut f, on); f.op(0x45) }
         ("List", "push") => { w.note_change(f, on); f.call(list_push(mut w, tys[0])) }
-        ("List", "clear") => { w.note_change(f, on); f.i32(0); f.store(.I32, 0); f.i32(0) }
+        ("List", "clear") => { w.note_change(f, on)
+            let xs = f.keep(.Ref)
+            f.i32(0)
+            let n = f.keep(.I32)
+            set_length(mut w, mut f, val_of(tys[0]), xs, n)
+            f.i32(0)
+        }
         ("Bytes", "new") | ("F64Array", "new") => {
             f.i32(if ty == "Bytes" { 0 } else { 3 })
             f.i32(w.site(p, f, span))
             f.call(helper(mut w, "zeroed"))
         }
-        ("Bytes", "from_text") => f.call(w.imported("from_text")),
+        ("Bytes", "from_text") => f.call(if f.gc { helper(mut w, "from_text") } else { w.imported("from_text") }),
         _ => {
             if (ty == "List" && name is "pop" | "insert" | "remove") || (ty is "Map" | "Set" && name is "set" | "add" | "delete" | "clear") { w.note_change(f, on) }
             if name is "slice" | "insert" | "remove" { f.i32(w.site(p, f, span)); f.set_global(global_site()) }
@@ -300,10 +310,10 @@ fn dyn_table(p: Program, mut w: Gen, f: Fn, ty: types.Ty, trait_id: hir.DefId, s
     for name in names {
         let info = if trait_method(p, trait_id, if name == "nested" { "show" } else { name }) is .Some((_, x)) { x } else { return 0 }
         if !info.generics.is_empty() { w.fail(f, "E_WASM_TYPE", span, "WebAssembly cannot call the generic method `$name` on a trait value") }
-        let params: Vec<Val> = [.I32]
+        let params: Vec<Val> = [.Ref]
         for i in 1..info.sig.params.len() { params.push(val_of(info.sig.params[i])) }
-        let t = Fn.new(f.module, params, info.sig.ret)
-        t.get(0); t.load(val_of(ty), 8)
+        let t = Fn.new(w.out.gc, f.module, params, info.sig.ret)
+        t.get(0); get_slot(mut w, mut t, held_shape([val_of(ty)]), 0)
         for i in 1..params.len() { t.get(i) }
         if name == "nested" { derived(p, mut w, mut t, "nested", ty, span) } else { method_of(p, mut w, mut t, ty, trait_id, name, [], span) }
         let at = w.reserve("${trait_id.name}.$name", info.sig.ret)
@@ -321,44 +331,47 @@ priv fn call_dyn(p: Program, mut w: Gen, mut f: Fn, trait_id: hir.DefId, name: s
     let .Some((index, info)) = trait_method(p, trait_id, if name == "nested" { "show" } else { name }) else { f.op(0x00); return }
     if trait_id == types.std_id("Key") { w.fail(f, "E_WASM_TYPE", span, "a `Key` value cannot be used in WebAssembly; use its own type"); f.op(0x00); return }
     let at = if name == "nested" { index + 1 } else { index }
-    let params: Vec<Val> = [.I32]
+    let params: Vec<Val> = [.Ref]
     for i in 1..info.sig.params.len() { params.push(val_of(info.sig.params[i])) }
     let temps: Vec<u64> = []
     for i in 0..params.len() { temps.push(f.keep(params[params.len() - 1 - i])) }
     for i in 0..params.len() { f.get(temps[params.len() - 1 - i]) }
-    f.get(temps[params.len() - 1]); f.load(.I32, 0); f.i32(at); f.op(0x6A)
+    f.get(temps[params.len() - 1]); get_tag(mut w, mut f); f.i32(at); f.op(0x6A)
     call_table(mut w, mut f, params, val_of(info.sig.ret))
 }
 
 /// A closure is its place in the table, then what it uses from outside: values, or the addresses of boxed locals.
 fn closure(p: Program, mut w: Gen, mut f: Fn, params: Vec<u64>, sig: types.FnTy, body: types.TBlock, span: syntax.Span) {
     if sig.is_async { w.fail(f, "E_WASM_ASYNC", span, "WebAssembly code cannot contain async functions"); f.op(0x00); return }
-    let kinds: Vec<Val> = [.I32]
+    let kinds: Vec<Val> = [.Ref]
     for x in params { kinds.push(val_of(f.ty(f.vars[x].ty))) }
-    let g = Fn.new(f.module, kinds, f.ty(sig.ret))
+    let g = Fn.new(w.out.gc, f.module, kinds, f.ty(sig.ret))
     g.types = f.types.clone()
     g.vars = f.vars.clone()
     g.boxed = f.boxed.clone()
     for i in 0..params.len() { g.places.insert(params[i], Place { at: i + 1, boxed: false }) }
-    let held: Vec<(u64, Val)> = []
+    let used: Vec<u64> = []
+    let vals: Vec<Val> = []
+    let temps: Vec<u64> = []
     for id in types.locals_used(body, false) {
         if params.contains(id) { continue }
         let .Some(from) = f.places.lookup(id) else { continue }
-        let v = if from.boxed { Val.I32 } else { val_of(f.ty(f.vars[id].ty)) }
-        g.get(0); g.load(v, 8 + held.len() * 8)
-        g.places.insert(id, Place { at: g.keep(v), boxed: from.boxed })
-        held.push((from.at, v))
+        used.push(id)
+        vals.push(if from.boxed { Val.Ref } else { val_of(f.ty(f.vars[id].ty)) })
+        temps.push(from.at)
+    }
+    let shape = held_shape(vals)
+    for i in 0..used.len() {
+        g.get(0); get_slot(mut w, mut g, shape, i)
+        let .Some(from) = f.places.lookup(used[i]) else { continue }
+        g.places.insert(used[i], Place { at: g.keep(vals[i]), boxed: from.boxed })
     }
     let ret = g.ret.clone()
     block(p, mut w, mut g, body, ret)
     let func = w.reserve("closure", ret)
     w.finish(func, g)
     let table = w.table_of(func)
-    f.i32(8 + held.len() * 8); f.call(helper(mut w, "alloc"))
-    let at = f.keep(.I32)
-    f.get(at); f.i32(table); f.store(.I32, 0)
-    for i in 0..held.len() { f.get(at); f.get(held[i].0); f.store(held[i].1, 8 + i * 8) }
-    f.get(at)
+    if temps.is_empty() { build_tag(mut w, mut f, table) } else { build_kept(mut w, mut f, shape, temps, .Some(table)) }
 }
 
 /// A named function as a value.
@@ -366,13 +379,13 @@ fn closure_of_fn(p: Program, mut w: Gen, mut f: Fn, callee: types.Callee, e: typ
     let .Fn { sig } = f.ty(e.ty) else { f.op(0x00); return }
     let s = sig.view().to_owned()
     if s.is_async { w.fail(f, "E_WASM_ASYNC", e.span, "WebAssembly code cannot use async functions"); f.op(0x00); return }
-    let kinds: Vec<Val> = [.I32]
+    let kinds: Vec<Val> = [.Ref]
     let args: Vec<types.TExpr> = []
     for i in 0..s.params.len() {
         kinds.push(val_of(s.params[i]))
         args.push(types.TExpr { kind: .Local { id: i }, ty: s.params[i].clone(), span: e.span })
     }
-    let g = Fn.new(f.module, kinds, s.ret)
+    let g = Fn.new(w.out.gc, f.module, kinds, s.ret)
     g.types = f.types.clone()
     for i in 0..s.params.len() {
         g.vars.push(types.Local { name: "", ty: s.params[i].clone(), kind: .Param, span: e.span })
@@ -381,7 +394,6 @@ fn closure_of_fn(p: Program, mut w: Gen, mut f: Fn, callee: types.Callee, e: typ
     call(p, mut w, mut g, callee, args, s, types.TExpr { kind: .Unit, ty: s.ret.clone(), span: e.span })
     let func = w.reserve("closure", s.ret)
     w.finish(func, g)
-    let bytes: Vec<u8> = []
-    put_u32(mut bytes, w.table_of(func))
-    f.i32(w.constant("closure $func", bytes))
+    let table = w.table_of(func)
+    build_tag(mut w, mut f, table)
 }

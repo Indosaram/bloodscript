@@ -1,17 +1,31 @@
 /// The WebAssembly binary format.
 namespace wasm
 
-@derive(Copy, Eq, Show) pub enum Val { I32, I64, F64 }
+@derive(Copy, Eq, Show) pub enum Val {
+    I32, I64, F64,
+    /// Text, and any other value that is not a number.
+    Text, Ref,
+    /// Text that is never missing, as JavaScript's own string functions return it.
+    Solid,
+}
 
-struct Func { name: str, params: Vec<Val>, locals: Vec<Val>, code: Vec<u8> }
-/// Every function gives one value. `table` and `funcs` hold function numbers, which start after the imports.
+struct Func { name: str, params: Vec<Val>, locals: Vec<Val>, code: Vec<u8>, patches: Vec<u64> }
+/// Every function gives one value. With `gc`, the program's `texts` are imported as constants. `table` and `funcs` hold function numbers, which start after the imports.
 struct Binary {
+    gc: bool,
     imports: Vec<(str, Vec<Val>, bool, Val)>, funcs: Vec<Func>, results: Vec<Val>, table: Vec<u64>, data: Vec<u8>, exports: Vec<(str, u64)>,
     types: Map<str, u64>, type_bytes: Vec<Vec<u8>>,
 }
 
-fn val_byte(v: Val) -> u8 { match v { .I32 => 0x7F, .I64 => 0x7E, .F64 => 0x7C } }
-fn val_size(v: Val) -> u64 { if v == .I32 { 4 } else { 8 } }
+fn put_val(mut out: Vec<u8>, gc: bool, v: Val) {
+    match v {
+        .I32 => out.push(0x7F), .I64 => out.push(0x7E), .F64 => out.push(0x7C),
+        .Text => out.push(if gc { 0x6F } else { 0x7F }),
+        .Ref => out.push(if gc { 0x6D } else { 0x7F }),
+        .Solid => { out.push(0x64); out.push(0x6F) }
+    }
+}
+fn val_size(v: Val) -> u64 { if v is .I64 | .F64 { 8 } else { 4 } }
 
 fn put_u(mut out: Vec<u8>, n: u64) {
     let rest = n
@@ -57,20 +71,22 @@ fn Binary.type_of(mut b: Binary, params: Vec<Val>, has_result: bool, result: Val
     if b.types.lookup(key) is .Some(n) { return n }
     let bytes: Vec<u8> = [0x60]
     put_u(mut bytes, params.len())
-    for p in params { bytes.push(val_byte(p)) }
-    if has_result { bytes.push(1); bytes.push(val_byte(result)) } else { bytes.push(0) }
+    for p in params { put_val(mut bytes, b.gc, p) }
+    if has_result { bytes.push(1); put_val(mut bytes, b.gc, result) } else { bytes.push(0) }
     b.type_bytes.push(bytes)
     b.types.insert(key, b.type_bytes.len() - 1)
     b.type_bytes.len() - 1
 }
 
-/// `globals` are 32-bit starting values followed by one 64-bit zero. The data starts at `base`.
-fn Binary.write(mut b: Binary, globals: Vec<(str, u64)>, base: u64) -> Vec<u8> {
+/// `globals` are 32-bit starting values followed by one 64-bit zero, and with `gc` two empty references. The data starts at
+/// `base`; a module with `gc` has none and no memory.
+fn Binary.write(mut b: Binary, globals: Vec<(str, u64)>, base: u64, texts: u64) -> Vec<u8> {
     let imports: Vec<u8> = []
-    put_u(mut imports, b.imports.len())
+    put_u(mut imports, b.imports.len() + texts)
+    for i in 0..texts { put_name(mut imports, "text"); put_name(mut imports, "$i"); put_all(mut imports, [3, 0x6F, 0]) }
     for i in 0..b.imports.len() {
         let (name, params, has, result) = b.imports[i].clone()
-        put_name(mut imports, "bs")
+        put_name(mut imports, if name is "length" | "charCodeAt" | "concat" | "substring" | "equals" | "compare" { "wasm:js-string" } else { "bs" })
         put_name(mut imports, name)
         imports.push(0)
         put_u(mut imports, b.type_of(params, has, result))
@@ -93,18 +109,23 @@ fn Binary.write(mut b: Binary, globals: Vec<(str, u64)>, base: u64) -> Vec<u8> {
     put_u(mut memory, pages)
     put_u(mut memory, 65535)
     let global: Vec<u8> = []
-    put_u(mut global, globals.len() + 1)
+    put_u(mut global, globals.len() + (if b.gc { 3 } else { 1 }))
     for (_, value) in globals {
         global.push(0x7F); global.push(1); global.push(0x41)
         put_s(mut global, value)
         global.push(0x0B)
     }
     put_all(mut global, [0x7E, 1, 0x42, 0, 0x0B])
+    if b.gc { put_all(mut global, [0x6D, 1, 0xD0, 0x6D, 0x0B, 0x6F, 1, 0xD0, 0x6F, 0x0B]) }
     let exports: Vec<u8> = []
-    put_u(mut exports, b.exports.len() + globals.len() + 2)
-    put_name(mut exports, "memory"); exports.push(2); exports.push(0)
-    for i in 0..globals.len() { put_name(mut exports, globals[i].0); exports.push(3); put_u(mut exports, i) }
-    put_name(mut exports, "failed"); exports.push(3); put_u(mut exports, globals.len())
+    put_u(mut exports, b.exports.len() + globals.len() + (if b.gc { 3 } else { 2 }))
+    if !b.gc { put_name(mut exports, "memory"); exports.push(2); exports.push(0) }
+    for i in 0..globals.len() { put_name(mut exports, globals[i].0); exports.push(3); put_u(mut exports, texts + i) }
+    put_name(mut exports, "failed"); exports.push(3); put_u(mut exports, texts + globals.len())
+    if b.gc {
+        put_name(mut exports, "failed_ref"); exports.push(3); put_u(mut exports, texts + globals.len() + 1)
+        put_name(mut exports, "failed_text"); exports.push(3); put_u(mut exports, texts + globals.len() + 2)
+    }
     for (name, at) in b.exports { put_name(mut exports, name); exports.push(0); put_u(mut exports, at) }
     let elems: Vec<u8> = [1, 0, 0x41, 0, 0x0B]
     put_u(mut elems, b.table.len())
@@ -114,8 +135,14 @@ fn Binary.write(mut b: Binary, globals: Vec<(str, u64)>, base: u64) -> Vec<u8> {
     for f in b.funcs {
         let body: Vec<u8> = []
         put_u(mut body, f.locals.len())
-        for l in f.locals { body.push(1); body.push(val_byte(l)) }
-        put_all(mut body, f.code)
+        for l in f.locals { body.push(1); put_val(mut body, b.gc, l) }
+        // The module's own globals come after the imported ones, whose count was not known.
+        let code = f.code.clone()
+        for at in f.patches {
+            let n = texts + code[at].to_u64() % 128
+            code[at] = (n % 128 + 128).to_u8(); code[at + 1] = (n / 128 % 128 + 128).to_u8(); code[at + 2] = (n / 16384).to_u8()
+        }
+        put_all(mut body, code)
         body.push(0x0B)
         put_u(mut codes, body.len())
         put_all(mut codes, body)
@@ -136,12 +163,12 @@ fn Binary.write(mut b: Binary, globals: Vec<(str, u64)>, base: u64) -> Vec<u8> {
     binary_section(mut out, 2, imports)
     binary_section(mut out, 3, kinds)
     binary_section(mut out, 4, table)
-    binary_section(mut out, 5, memory)
+    if !b.gc { binary_section(mut out, 5, memory) }
     binary_section(mut out, 6, global)
     binary_section(mut out, 7, exports)
     if !b.table.is_empty() { binary_section(mut out, 9, elems) }
     binary_section(mut out, 10, codes)
-    binary_section(mut out, 11, data)
+    if !b.gc { binary_section(mut out, 11, data) }
     binary_section(mut out, 0, custom)
     out
 }

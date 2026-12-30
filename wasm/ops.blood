@@ -11,7 +11,7 @@ fn trap_number(code: str) -> u64 {
 /// Stop. The position is on the stack already when `site` is None, or in a global with `global_site`.
 fn trap_here(w: Gen, mut f: Fn, code: str, site: u64) {
     f.i32(trap_number(code))
-    f.i32(0)
+    f.zero(.Text)
     f.get(site)
     f.call(w.imported("trap"))
     f.op(0x00)
@@ -27,10 +27,14 @@ priv fn trap_if(w: Gen, mut f: Fn, code: str, site: u64) {
 fn helper(mut w: Gen, name: str) -> u64 {
     let key = "helper $name"
     if w.made.lookup(key) is .Some(at) { return at }
+    if w.out.gc && name is "concat" | "text_eq" | "text_cmp" { return w.imported(match name { "text_eq" => "equals", "text_cmp" => "compare", _ => "concat" }) }
     let words = name.split(" ")
     let made = match words[0] {
         "conv" => helper_convert(w, words[1], words[2]),
         "arith" => helper_arith(w, words[1], words[2]),
+        "from_text" => object_from_text(mut w),
+        "to_text" => object_to_text(mut w),
+        "push" if w.out.gc => object_push(mut w, helper_val(words[1])),
         "alloc" => helper_alloc(w),
         "reset" => helper_reset(w),
         "concat" => helper_concat(mut w),
@@ -46,6 +50,7 @@ fn helper(mut w: Gen, name: str) -> u64 {
     at
 }
 
+priv fn helper_val(name: str) -> Val { match name { "i32" => .I32, "i64" => .I64, "f64" => .F64, "text" => .Text, _ => .Ref } }
 priv fn helper_ty(name: str) -> types.Ty { match name { "i32" => .I32, "u32" => .U32, "i64" => .I64, "u64" => .U64, _ => .F64 } }
 
 priv fn helper_arith(w: Gen, op: str, on: str) -> (Fn, types.Ty) {
@@ -53,7 +58,7 @@ priv fn helper_arith(w: Gen, op: str, on: str) -> (Fn, types.Ty) {
     let v = val_of(ty)
     let wide = v == .I64
     let signed = ty is .I32 | .I64
-    let f = Fn.new("", [v, v, .I32], ty)
+    let f = Fn.new(w.out.gc, "", [v, v, .I32], ty)
     let eqz: u8 = if wide { 0x50 } else { 0x45 }
     let min: u64 = if wide { 0x8000000000000000 } else { 0x80000000 }
     match op {
@@ -112,7 +117,7 @@ priv fn helper_arith(w: Gen, op: str, on: str) -> (Fn, types.Ty) {
 priv fn helper_convert(w: Gen, from: str, to: str) -> (Fn, types.Ty) {
     let a = helper_ty(from)
     let b = helper_ty(to)
-    let f = Fn.new("", [val_of(a), .I32], b)
+    let f = Fn.new(w.out.gc, "", [val_of(a), .I32], b)
     if a == .F64 {
         let wide = val_of(b) == .I64
         let signed = b is .I32 | .I64
@@ -144,7 +149,7 @@ priv fn helper_convert(w: Gen, from: str, to: str) -> (Fn, types.Ty) {
 
 /// alloc(size): memory for a value, aligned to 8 bytes. Nothing is freed until the next call from JavaScript.
 priv fn helper_alloc(w: Gen) -> (Fn, types.Ty) {
-    let f = Fn.new("", [.I32], .I32)
+    let f = Fn.new(false, "", [.I32], .I32)
     let end = f.temp(.I32)
     let more = f.temp(.I32)
     let site = f.temp(.I32)
@@ -171,7 +176,7 @@ priv fn helper_alloc(w: Gen) -> (Fn, types.Ty) {
 /// Forget everything made by the last call. The heap starts where the data ends, which is not known yet.
 priv fn helper_reset(w: Gen) -> (Fn, types.Ty) {
     let _ = w
-    let f = Fn.new("", [.I32], .Unit)
+    let f = Fn.new(false, "", [.I32], .Unit)
     f.get(0); f.set_global(global_heap())
     f.i32(0); f.set_global(global_failing())
     f.i32(0)
@@ -185,7 +190,7 @@ fn copy_bytes(mut f: Fn) { f.ops([0xFC, 10, 0, 0]) }
 /// piece by piece does not copy it again each time. A buffer starts with the end of what is used and its own end.
 priv fn helper_concat(mut w: Gen) -> (Fn, types.Ty) {
     let alloc = helper(mut w, "alloc")
-    let f = Fn.new("", [.I32, .I32], .Str)
+    let f = Fn.new(false, "", [.I32, .I32], .Str)
     let size_a = f.temp(.I32)
     let size_b = f.temp(.I32)
     let end = f.temp(.I32)
@@ -221,7 +226,7 @@ priv fn helper_concat(mut w: Gen) -> (Fn, types.Ty) {
 priv fn unit_address(mut f: Fn, text: u64, at: u64) { f.get(text); f.load(.I32, 4); f.get(at); f.i32(1); f.op(0x74); f.op(0x6A) }
 
 priv fn helper_text_eq() -> (Fn, types.Ty) {
-    let f = Fn.new("", [.I32, .I32], .Bool)
+    let f = Fn.new(false, "", [.I32, .I32], .Bool)
     let n = f.temp(.I32)
     f.get(0); f.get(1); f.op(0x46)
     let _ = f.open(0x04); f.i32(1); f.op(0x0F); f.close()
@@ -242,7 +247,7 @@ priv fn helper_text_eq() -> (Fn, types.Ty) {
 
 /// -1, 0, or 1, by code units.
 priv fn helper_text_cmp() -> (Fn, types.Ty) {
-    let f = Fn.new("", [.I32, .I32], .I32)
+    let f = Fn.new(false, "", [.I32, .I32], .I32)
     let i = f.temp(.I32)
     let a = f.temp(.I32)
     let b = f.temp(.I32)
@@ -265,26 +270,35 @@ priv fn helper_text_cmp() -> (Fn, types.Ty) {
 
 /// zeroed(count, bits, site): the buffers Bytes and F64Array. A count, then 1 << bits bytes for each.
 priv fn helper_zeroed(mut w: Gen) -> (Fn, types.Ty) {
-    let alloc = helper(mut w, "alloc")
-    let f = Fn.new("", [.I32, .I32, .I32], .I32)
-    let at = f.temp(.I32)
+    let f = Fn.new(w.out.gc, "", [.I32, .I32, .I32], types.std_ty("Bytes", []))
     f.get(0); f.i32(0); f.op(0x48)
     trap_if(w, mut f, "length", 2)
     f.get(0); f.i32(0x1FFFFFFC); f.op(0x4B)
     trap_if(w, mut f, "memory", 2)
+    if f.gc {
+        // The bits tell which of the two it is.
+        f.get(1)
+        let _ = f.open(0x04)
+        f.get(0); f.object(0x07, w.array_of_val(.F64)); f.op(0x0F)
+        f.close()
+        f.get(0); f.object(0x07, w.define([0x5E, 0x78, 1]))
+        return (f, types.std_ty("Bytes", []))
+    }
+    let alloc = helper(mut w, "alloc")
+    let at = f.temp(.I32)
     f.get(0); f.get(1); f.op(0x74); f.i32(8); f.op(0x6A); f.call(alloc); f.tee(at)
     f.get(0); f.store(.I32, 0)
     f.get(at); f.i32(8); f.op(0x6A); f.i32(0); f.get(0); f.get(1); f.op(0x74); f.ops([0xFC, 11, 0])
     f.get(at)
-    (f, .I32)
+    (f, types.std_ty("Bytes", []))
 }
 
 /// push(list, value). A list is its length, its room, and the address of the elements.
 priv fn helper_push(mut w: Gen, of: str) -> (Fn, types.Ty) {
     let alloc = helper(mut w, "alloc")
-    let v = val_of(helper_ty(of))
-    let bits: u64 = if v == .I32 { 2 } else { 3 }
-    let f = Fn.new("", [.I32, v], .Unit)
+    let v = helper_val(of)
+    let bits: u64 = if val_size(v) == 4 { 2 } else { 3 }
+    let f = Fn.new(false, "", [.I32, v], .Unit)
     let n = f.temp(.I32)
     let data = f.temp(.I32)
     let room = f.temp(.I32)
