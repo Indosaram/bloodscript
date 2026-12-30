@@ -1,0 +1,14 @@
+// Loops that call a WebAssembly function in every round: moved into the module, and left in JavaScript.
+@wasm
+fn score(x: f64, by: f64) -> f64 {
+    var s = x
+    for i in 0..20 { s = s * by + i.to_f64() }
+    s
+}
+export fn numbers_moved(xs: List<f64>) -> List<f64> { xs.map(fn(x) { score(x, 0.9) }) }
+@allow_wasm_in_loop
+export fn numbers_left(xs: List<f64>) -> List<f64> { xs.map(fn(x) { score(x, 0.9) }) }
+export fn sum_moved(xs: List<f64>) -> f64 { xs.fold(0.0, fn(a, x) { a + score(x, 0.9) }) }
+@allow_wasm_in_loop
+export fn sum_left(xs: List<f64>) -> f64 { xs.fold(0.0, fn(a, x) { a + score(x, 0.9) }) }
+export fn main() { }

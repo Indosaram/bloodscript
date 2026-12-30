@@ -44,6 +44,15 @@ test "t19_four_runtimes" {
     }
 }
 
+/// Every version of the benchmark programs gives the same results, the example is small enough, and a missed limit is
+/// an error. Speed itself is measured by hand, on a machine that does nothing else.
+test "t20_final_benchmark" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("final", "node $$root/bench/final.mjs --bs $$bs --samples 1 --min-mean 0 --min-kernel 0 --max-app-bytes 1 2>&1 >/dev/null | cut -d: -f1 | cut -d' ' -f1-6; echo $${PIPESTATUS[0]}")?
+        assert got == std.sys.Fs.read_text("fixtures/cli/final.out")?
+    }
+}
+
 /// What runs again after an edit, and what a failure says.
 test "t16_affected_tests" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {

@@ -1,0 +1,118 @@
+// Work of the kind that people move to WebAssembly. bench/final.mjs builds this file three times: "@kernel" becomes nothing,
+// "@wasm", or "@wasm(mode = \"linear\")". Arguments and results cross the border in every call, as they would in a program.
+export struct Order { id: i32, customer: i32, price: f64, amount: i32 }
+export struct Total { customer: i32, spent: f64, orders: i32 }
+
+/// Records: total by customer, largest first.
+@kernel
+export fn records(orders: List<Order>) -> List<Total> {
+    let by: Map<i32, Total> = Map.new()
+    for round in 0..8 {
+        for o in orders {
+            if o.amount % 8 == round { continue }
+            let t = by.get(o.customer) ?? Total { customer: o.customer, spent: 0.0, orders: 0 }
+            by.set(o.customer, Total { spent: t.spent + o.price * o.amount.to_f64(), orders: t.orders + 1, ..t })
+        }
+    }
+    let all: List<Total> = []
+    for (_, t) in by { all.push(t) }
+    all.sort_by(fn(a, b) { if a.spent > b.spent { -1 } else if a.spent < b.spent { 1 } else { a.customer - b.customer } })
+}
+
+/// Bytes: how many primes are below n.
+@kernel
+export fn sieve(n: i32) -> i32 {
+    let out = Bytes.new(n)
+    var count = 0
+    for i in 2..n {
+        if out[i] == 0 { count += 1
+            var j = i + i
+            while j < n { out[j] = 1
+                j += i }
+        }
+    }
+    count
+}
+
+/// Text: how often each word occurs, most frequent first.
+@kernel
+export fn words(source: str) -> List<(str, i32)> {
+    let counts: Map<str, i32> = Map.new()
+    for w in source.split(" ") { counts.set(w, (counts.get(w) ?? 0) + 1) }
+    counts.entries().sort_by(fn(a, b) { if a.1 == b.1 { if a.0 < b.0 { -1 } else { 1 } } else { b.1 - a.1 } })
+}
+
+/// Real numbers: bodies that attract each other, as x y vx vy mass, after some steps.
+@kernel
+export fn bodies(all: F64Array, steps: i32) -> f64 {
+    let n = all.len() / 5
+    for _ in 0..steps {
+        for i in 0..n {
+            var ax = 0.0
+            var ay = 0.0
+            for j in 0..n {
+                let dx = all[j * 5] - all[i * 5]
+                let dy = all[j * 5 + 1] - all[i * 5 + 1]
+                let near = dx * dx + dy * dy + 0.01
+                let pull = all[j * 5 + 4] / (near * near)
+                ax += dx * pull
+                ay += dy * pull
+            }
+            all[i * 5 + 2] = all[i * 5 + 2] + ax * 0.001
+            all[i * 5 + 3] = all[i * 5 + 3] + ay * 0.001
+        }
+        for i in 0..n {
+            all[i * 5] = all[i * 5] + all[i * 5 + 2] * 0.001
+            all[i * 5 + 1] = all[i * 5 + 1] + all[i * 5 + 3] * 0.001
+        }
+    }
+    all[0] + all[1]
+}
+
+/// Text by position: the edit distance.
+@kernel
+export fn distance(a: str, b: str) -> i32 {
+    let row: List<i32> = []
+    for j in 0..=b.len() { row.push(j) }
+    for i in 0..a.len() {
+        var corner = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let change = if a.code_unit(i) == b.code_unit(j) { corner } else { corner + 1 }
+            corner = row[j + 1]
+            let step = (if row[j] < corner { row[j] } else { corner }) + 1
+            row[j + 1] = if step < change { step } else { change }
+        }
+    }
+    row[b.len()]
+}
+
+/// Integers: sort, then find a value for every one.
+@kernel
+export fn search(xs: List<i32>) -> i64 {
+    let sorted = xs.sort_by(fn(a, b) { if a < b { -1 } else if a > b { 1 } else { 0 } })
+    var sum = 0i64
+    for x in xs {
+        var low = 0
+        var high = sorted.len()
+        while low < high {
+            let mid = (low + high) / 2
+            if sorted[mid] < x { low = mid + 1 } else { high = mid }
+        }
+        sum += low.to_i64()
+    }
+    sum
+}
+
+/// What the border itself costs.
+@kernel
+export fn none(n: i32) -> i32 { n }
+@kernel
+export fn pass_numbers(xs: List<f64>) -> List<f64> { xs }
+@kernel
+export fn pass_array(xs: F64Array) -> i32 { xs.len() }
+@kernel
+export fn pass_orders(xs: List<Order>) -> List<Order> { xs }
+@kernel
+export fn pass_text(s: str) -> str { s }
+export fn main() { }

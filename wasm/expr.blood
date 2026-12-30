@@ -250,7 +250,8 @@ fn element_at(mut w: Gen, mut f: Fn, ty: types.Ty, xs: u64, i: u64) {
         f.get(i)
         return
     }
-    if builtin_name(ty) == "List" { f.load(.I32, 8) } else { f.i32(8); f.op(0x6A) }
+    // What a buffer holds follows its length: `element_offset` is part of the load or store.
+    if builtin_name(ty) == "List" { f.load(.I32, 8) }
     f.get(i)
     let bits = element_bits(ty)
     if bits > 0 { f.i32(bits); f.op(0x74) }
@@ -267,14 +268,15 @@ fn element_address(mut w: Gen, mut f: Fn, ty: types.Ty, site: u64) {
     element_at(mut w, mut f, ty, xs, i)
 }
 fn trap_at(w: Gen, mut f: Fn, code: str, site: u64) { f.i32(trap_number(code)); f.zero(.Text); f.i32(site); f.call(w.imported("trap")); f.op(0x00) }
+priv fn element_offset(ty: types.Ty) -> u64 { if builtin_name(ty) == "List" { 0 } else { 8 } }
 fn element_load(mut w: Gen, mut f: Fn, ty: types.Ty) {
     let small = builtin_name(ty) == "Bytes"
     if f.gc { f.object(if small { 0x0D } else { 0x0B }, w.array_of(ty)) }
-    else if small { f.ops([0x2D, 0, 0]) } else { f.load(val_of(element_ty(ty)), 0) }
+    else if small { f.ops([0x2D, 0, 8]) } else { f.load(val_of(element_ty(ty)), element_offset(ty)) }
 }
 fn element_store(mut w: Gen, mut f: Fn, ty: types.Ty) {
     if f.gc { f.object(0x0E, w.array_of(ty)) }
-    else if builtin_name(ty) == "Bytes" { f.ops([0x3A, 0, 0]) } else { f.store(val_of(element_ty(ty)), 0) }
+    else if builtin_name(ty) == "Bytes" { f.ops([0x3A, 0, 8]) } else { f.store(val_of(element_ty(ty)), element_offset(ty)) }
 }
 
 fn list_push(mut w: Gen, of: types.Ty) -> u64 { helper(mut w, "push ${kind_name(val_of(of))}") }

@@ -1,0 +1,6 @@
+ok   node 24.4.1
+ok   node 24.4.1
+ok   bun 1.4.0
+ok   bun 1.4.0
+FAIL examples/web-app, app.js after gzip
+1

@@ -107,7 +107,8 @@ priv fn build_optimize(stage: str, mut data: Vec<u8>) -> str needs { std.sys.Fs,
     if !found.starts_with("wasm-opt version $WASM_OPT") { return missing }
     build_write(stage, driver.OutFile { path: "in.wasm", text: "", data: data.clone() })?
     let cmd = std.sys.command("wasm-opt")
-    for a in ["$stage/in.wasm", "-O3", "--enable-bulk-memory", "--enable-mutable-globals", "--enable-reference-types", "--enable-gc", "-o", "$stage/out.wasm"] { std.sys.arg(mut cmd, a) }
+    // Checked arithmetic is made of small functions, which engines call unless they are put in place here.
+    for a in ["$stage/in.wasm", "-O3", "--always-inline-max-function-size=40", "--flexible-inline-max-function-size=60", "--enable-bulk-memory", "--enable-mutable-globals", "--enable-reference-types", "--enable-gc", "-o", "$stage/out.wasm"] { std.sys.arg(mut cmd, a) }
     let r = std.sys.Process.run_status(cmd)?
     if !(r.status is std.sys.Exit.Code { code: 0 }) { return "wasm-opt failed: ${r.stderr.trim()}" }
     data = std.sys.Fs.read("$stage/out.wasm")?
