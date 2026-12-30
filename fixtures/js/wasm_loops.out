@@ -1,0 +1,43 @@
+push 0 same 0 0
+push 1 same 1 1
+push 63 same 119 119
+push 64 same 120 120
+push 10000 same 18888 18888
+vars 0 same 0 0
+vars 1 same 2 2
+vars 63 same 126 126
+vars 64 same 1 128
+vars 10000 same 1 20000
+each 0 same 0 0
+each 1 same 3 3
+each 63 same 189 189
+each 64 same 3 192
+each 10000 same 3 30000
+named 0 same 0 0
+named 1 same 1 1
+named 63 same 63 63
+named 64 same 1 64
+named 10000 same 1 10000
+plain 0 same 0 0
+plain 1 same 1 1
+plain 63 same 63 63
+plain 64 same 1 64
+plain 10000 same 1 10000
+linear 0 same 0 0
+linear 1 same 1 1
+linear 63 same 63 63
+linear 64 same 1 64
+linear 10000 same 1 10000
+caught 0 same 0 0
+caught 1 same 1 1
+caught 63 same 63 63
+caught 64 same 1 64
+caught 10000 same 1 10000
+trap 1 same index after 1 7
+trap 63 same index after 32 30,10
+trap 64 same index after 33 10,20
+trap 10000 same index after 5001 10,20
+shared index after 199 97,98
+round 0
+round 1
+inner {"result":"2000000","entered":"2"}

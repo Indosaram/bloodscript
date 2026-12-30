@@ -44,7 +44,7 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
             let .Some(.Fn { info }) = env.get(mut cx, d.id) else { return }
             if d.exported { check_private_sig(mut cx, m, info.sig, decl.name.span) }
             for a in item.attrs {
-                if a.name.text == "wasm" { check_wasm_mode(mut cx, a) } else { cx.error("E_ATTRIBUTE", a.span, "unknown attribute `${a.name.text}`") }
+                if a.name.text == "wasm" { check_wasm_mode(mut cx, a) } else if a.name.text != "allow_wasm_in_loop" || !a.args.is_empty() { cx.error("E_ATTRIBUTE", a.span, "unknown attribute `${a.name.text}`") }
                 if a.name.text == "wasm" && info.sig.needs != Needs.none() {
                     cx.error("E_WASM_SERVICE", decl.name.span, "WebAssembly code cannot use services")
                 }

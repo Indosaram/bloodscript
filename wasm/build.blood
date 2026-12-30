@@ -5,6 +5,8 @@ namespace wasm
 /// a map or set and back. `changed` are the types whose values the module may change.
 pub struct Built {
     pub bytes: Vec<u8>, pub exports: Map<str, str>, pub changed: Set<str>, pub sites: Vec<str>, pub texts: Vec<str>,
+    /// Loops that run in the module, by `lift_key`. A GC module has none.
+    pub lifts: Map<str, Lift>,
     pub diags: Vec<hir.ModuleDiag>,
 }
 
@@ -14,13 +16,13 @@ priv fn is_endless(map: Map<str, types.Ty>) -> bool {
     false
 }
 
-/// None when nothing is marked. A GC module leaves out what asks for `mode = "linear"`; the other module has that last, so
-/// that both use the same names for the rest. Call only when the program has no mistakes.
+/// None when nothing is marked. A GC module leaves out what asks for `mode = "linear"`. Call only when the program has no mistakes.
 pub fn build_module(g: hir.Graph, gc: bool) -> Option<Built> {
     let marked: Vec<(str, hir.Def)> = []
-    for m in g.modules { for d in m.defs { if is_marked(m, d) && !is_linear(m, d) { marked.push((m.path.clone(), d.clone())) } } }
-    if !gc { for m in g.modules { for d in m.defs { if is_linear(m, d) { marked.push((m.path.clone(), d.clone())) } } } }
-    if marked.is_empty() { return .None }
+    for m in g.modules { for d in m.defs { if is_marked(m, d) && !(gc && is_linear(m, d)) { marked.push((m.path.clone(), d.clone())) } } }
+    let names: Set<str> = Set.new()
+    for m in g.modules { for d in m.defs { if is_marked(m, d) { let _ = names.insert(types.def_key(d.id)) } } }
+    if names.is_empty() { return .None }
     let modules = g.modules.clone()
     modules.push(std_module())
     let env = types.Env.build(hir.Graph { modules: modules.clone(), externs: g.externs.clone(), diags: [] })
@@ -43,41 +45,64 @@ pub fn build_module(g: hir.Graph, gc: bool) -> Option<Built> {
         if info.sig.fails is .Some(e) { crossing.push(e.clone()) }
         for t in crossing {
             let seen: Map<str, types.Ty> = Map.new()
-            let bad = check_crossing(p, t, mut seen)
-            if !bad.is_empty() { w.fail(f, "E_WASM_TYPE", span, "`$bad` cannot be passed between JavaScript and WebAssembly"); continue }
-            for (key, ty) in seen.entries() {
-                if gc { export_access(p, mut w, ty) }
-                let kind = builtin_name(ty)
-                if !(kind is "Map" | "Set") || exports.contains("in $key") { continue }
-                for (way, made) in [("in", "${kind}_from"), ("out", if kind == "Map" { "Map_entries" } else { "Set_values" })] {
-                    let name = "f${exports.len()}"
-                    w.out.exports.push((name.clone(), std_fn(p, mut w, made, type_args(ty))))
-                    exports.insert("$way $key", name)
-                }
-            }
+            let bad = cross(p, mut w, t, mut exports, mut seen)
+            if !bad.is_empty() { w.fail(f, "E_WASM_TYPE", span, "`$bad` cannot be passed between JavaScript and WebAssembly") }
         }
-        let name = "f${exports.len()}"
-        w.out.exports.push((name.clone(), fn_instance(p, mut w, d.id, [])))
-        exports.insert(key, name)
+        w.out.exports.push((key.clone(), fn_instance(p, mut w, d.id, [])))
+        exports.insert(key.clone(), key.clone())
     }
     if !gc { for name in ["alloc", "reset"] { w.out.exports.push((name.clone(), helper(mut w, name))) } }
+    run_jobs(p, mut w)
+    // What is wrong so far is wrong without any loop.
+    let diags: Vec<hir.ModuleDiag> = []
+    for (_, d) in w.diags { if !diags.contains(d) { diags.push(d.clone()) } }
+    let lifts: Map<str, Lift> = Map.new()
+    if diags.is_empty() && !gc {
+        lifts = lift_all(p, mut w, names, mut exports)
+        for (_, d) in w.diags { if d.diag.code == "E_WASM_LOOP" { diags.push(d.clone()) } }
+    }
+    let end = (base_address() + w.out.data.len() + 7) / 8 * 8
+    let bytes = w.out.write([("heap", end), ("failing", 0), ("site", 0)], base_address(), w.texts.len())
+    .Some(Built { bytes, exports, lifts, changed: w.changed, sites: w.sites, texts: w.texts, diags })
+}
+
+/// Export what JavaScript needs to exchange values of the type. Returns the first type it cannot, or "". `seen` collects
+/// every type in it.
+fn cross(p: Program, mut w: Gen, t: types.Ty, mut exports: Map<str, str>, mut seen: Map<str, types.Ty>) -> str {
+    let bad = check_crossing(p, t, mut seen)
+    if !bad.is_empty() { return bad }
+    for (key, ty) in seen.entries() {
+        if w.out.gc { export_access(p, mut w, ty) }
+        let kind = builtin_name(ty)
+        if !(kind is "Map" | "Set") || exports.contains("in $key") { continue }
+        let short = hir.hash_parts(["$key"])[0..12].clone()
+        for (way, made) in [("in", "${kind}_from"), ("out", if kind == "Map" { "Map_entries" } else { "Set_values" })] {
+            // Both modules must use the same name.
+            let name = "$way $short"
+            w.out.exports.push((name.clone(), std_fn(p, mut w, made, type_args(ty))))
+            exports.insert("$way $key", name)
+        }
+    }
+    ""
+}
+
+/// Write the functions that were asked for, and what they ask for.
+fn run_jobs(p: Program, mut w: Gen) {
     while !w.jobs.is_empty() {
         let job = w.jobs.pop() ?? Job.Auto { at: 0, kind: "", ty: .Unit }
         if job is .Body { id, types: map, .. } {
             if is_endless(map) {
                 let start = if p.at.lookup(types.def_key(id)) is .Some((i, k)) { p.modules[i].defs[k].start } else { 0u64 }
-                w.fail(Fn.new(gc, id.module, [], .Unit), "E_WASM_GENERIC", syntax.Span { start, end: start + 2 }, "`${id.name}` calls itself with a larger type each time, so WebAssembly would need endless copies of it")
-                break
+                w.fail(Fn.new(w.out.gc, id.module, [], .Unit), "E_WASM_GENERIC", syntax.Span { start, end: start + 2 }, "`${id.name}` calls itself with a larger type each time, so WebAssembly would need endless copies of it")
+                w.jobs = []
+                return
             }
         }
         match job {
-            .Auto { at, kind, ty } => write_auto(p, mut w, at, kind, ty),
-            .Body { at, id, method, types: map } => write_body(p, mut w, at, id, method, map),
+            .Auto { at, kind, ty } => { w.writing = at; write_auto(p, mut w, at, kind, ty) }
+            .Body { at, id, method, types: map } => { w.writing = at; write_body(p, mut w, at, id, method, map) }
         }
     }
-    let end = (base_address() + w.out.data.len() + 7) / 8 * 8
-    let bytes = w.out.write([("heap", end), ("failing", 0), ("site", 0)], base_address(), w.texts.len())
-    .Some(Built { bytes, exports, changed: w.changed, sites: w.sites, texts: w.texts, diags: w.diags })
 }
 
 pub fn is_marked(m: hir.Module, d: hir.Def) -> bool {
@@ -128,7 +153,7 @@ priv fn write_body(p: Program, mut w: Gen, at: u64, id: hir.DefId, method: str, 
 }
 
 /// The first type that JavaScript and WebAssembly cannot exchange, or "". `seen` collects every type on the way.
-priv fn check_crossing(p: Program, ty: types.Ty, mut seen: Map<str, types.Ty>) -> str {
+fn check_crossing(p: Program, ty: types.Ty, mut seen: Map<str, types.Ty>) -> str {
     match ty {
         .Bool | .I32 | .U32 | .I64 | .U64 | .F64 | .Str | .Unit | .Never => return "",
         .Tuple { .. } | .Named { .. } => {}

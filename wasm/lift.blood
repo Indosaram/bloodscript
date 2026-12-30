@@ -1,0 +1,250 @@
+/// Loops of JavaScript that call WebAssembly in every round run inside the module instead, so that values cross once.
+///
+/// The loop becomes a function of what it reads. It returns what its rounds pushed to lists from outside and the last
+/// values of the variables they set. JavaScript applies these when the function has returned, and keeps the loop as it was
+/// written for short inputs and for when the function trapped: then nothing was changed yet, and the trap happens again
+/// in the right round.
+/// They always use linear memory, where JavaScript writes and reads lists without a call for each item.
+namespace wasm
+
+pub struct Lift {
+    pub name: str,
+    /// What JavaScript evaluates once before the loop: a list, or the ends of a range. `made` are new locals for them.
+    pub made: Vec<types.Local>, pub first: u64, pub values: Vec<types.TExpr>,
+    /// The locals of the function around it that are passed, that are pushed to, and that are set.
+    pub inputs: Vec<u64>, pub lists: Vec<u64>, pub vars: Vec<u64>,
+    /// Locals that must not be the same list.
+    pub apart: Vec<(u64, u64)>,
+    /// The loop with the new locals in it.
+    pub stmt: Option<types.TStmt>, pub call: Option<types.TExpr>,
+    /// The result is a tuple: the value of `call`, or unit, then `lists`, then `vars`.
+    pub params: Vec<types.Ty>, pub ret: types.Ty,
+}
+
+pub fn lift_key(module: str, span: syntax.Span) -> str { "$module@${span.start}-${span.end}" }
+
+fn Lift.keep(mut l: Lift, value: types.TExpr) -> types.TExpr {
+    l.values.push(value.clone())
+    l.made.push(types.Local { name: "each", ty: value.ty.clone(), kind: .Let, span: value.span })
+    types.TExpr { kind: .Local { id: l.first + l.made.len() - 1 }, ty: value.ty.clone(), span: value.span }
+}
+
+/// `first` is the number of the first new local.
+priv fn lift_plan(path: str, b: types.TBody, x: types.Loop, first: u64) -> Lift {
+    let l = Lift {
+        name: "loop ${lift_key(path, x.span)}", made: [], first, values: [], inputs: [], lists: [], vars: [], apart: [],
+        stmt: .None, call: .None, params: [], ret: .Unit,
+    }
+    let ret: Vec<types.Ty> = [.Unit]
+    if x.stmt is .Some(s) {
+        if s.kind is .For { pattern, iter, body } {
+            let over = if iter.kind is .Binary { op, left, right } && builtin_name(iter.ty) == "Range" {
+                let from = l.keep(left.view())
+                let to = l.keep(right.view())
+                types.TExpr { kind: .Binary { op, left: Box.new(from), right: Box.new(to) }, ty: iter.ty.clone(), span: iter.span }
+            } else { l.keep(iter) }
+            l.stmt = .Some(types.TStmt { kind: .For { pattern: pattern.clone(), iter: over, body: body.clone() }, span: s.span })
+        }
+    }
+    if x.call is .Some(e) {
+        if e.kind is .Call { callee, args, sig } {
+            let all: Vec<types.TExpr> = []
+            for a in args { all.push(if types.is_callback(a) { a.clone() } else { l.keep(a) }) }
+            l.call = .Some(types.TExpr { kind: .Call { callee: callee.clone(), args: all, sig: sig.clone() }, ty: e.ty.clone(), span: e.span })
+            ret = [e.ty.clone()]
+        }
+    }
+    let used = types.loop_uses(x)
+    for id in used.uses {
+        // Those declared in the loop are its own.
+        if types.span_has(x.span, b.locals[id].span.start) || l.inputs.contains(id) || l.lists.contains(id) { continue }
+        if lift_count(used.pushed, id) == lift_count(used.uses, id) { l.lists.push(id) } else { l.inputs.push(id) }
+        if used.assigned.contains(id) { l.vars.push(id) }
+    }
+    for m in l.made { l.params.push(m.ty.clone()) }
+    for id in l.inputs { l.params.push(b.locals[id].ty.clone()) }
+    for id in l.lists { ret.push(b.locals[id].ty.clone()) }
+    for id in l.vars { ret.push(b.locals[id].ty.clone()) }
+    l.ret = .Tuple { items: ret }
+    for i in 0..l.lists.len() {
+        let ty = b.locals[l.lists[i]].ty.clone()
+        for k in 0..l.made.len() { if l.made[k].ty == ty { l.apart.push((l.lists[i], first + k)) } }
+        for id in l.inputs { if b.locals[id].ty == ty { l.apart.push((l.lists[i], id)) } }
+        for k in 0..i { if b.locals[l.lists[k]].ty == ty { l.apart.push((l.lists[i], l.lists[k])) } }
+    }
+    l
+}
+priv fn lift_count(ids: Vec<u64>, id: u64) -> u64 {
+    let n: u64 = 0
+    for x in ids { if x == id { n += 1 } }
+    n
+}
+
+priv fn lift_write(p: Program, mut w: Gen, at: u64, path: str, b: types.TBody, l: Lift) {
+    w.writing = at
+    let f = Fn.new(w.out.gc, path, [], l.ret)
+    f.vars = b.locals.clone()
+    while f.vars.len() < l.first { f.vars.push(l.made[0].clone()) }
+    for m in l.made { f.vars.push(m.clone()) }
+    for x in types.locals_used(b.body, true) { if b.locals[x].kind == .Var { f.boxed.push(x) } }
+    for t in l.params { f.params.push(val_of(t)) }
+    for i in 0..l.params.len() {
+        let id = if i < l.made.len() { l.first + i } else { l.inputs[i - l.made.len()] }
+        if f.boxed.contains(id) { f.get(i); bind_local(mut w, mut f, id) } else { f.places.insert(id, Place { at: i, boxed: false }) }
+    }
+    for id in l.lists {
+        list_new(mut w, mut f, [], element_ty(b.locals[id].ty))
+        bind_local(mut w, mut f, id)
+        f.own.push(id)
+    }
+    if l.stmt is .Some(s) { stmt(p, mut w, mut f, s); f.i32(0) }
+    if l.call is .Some(e) { expr(p, mut w, mut f, e) }
+    let shape = record_shape(p.env, l.ret)
+    let temps: Vec<u64> = [f.keep(shape.slots[0].val)]
+    for id in l.lists { read_local(mut w, mut f, id); temps.push(f.keep(.Ref)) }
+    for id in l.vars { read_local(mut w, mut f, id); temps.push(f.keep(val_of(b.locals[id].ty))) }
+    build_kept(mut w, mut f, shape, temps, .None)
+    w.finish(at, f)
+}
+
+/// Why the function that was made cannot stand for the loop, or "". `outside` are the types in what it is given.
+priv fn lift_problem(w: Gen, at: u64, outside: Map<str, types.Ty>) -> str {
+    let seen: Set<u64> = Set.new()
+    let left: Vec<u64> = [at]
+    let print = w.imported("print")
+    while !left.is_empty() {
+        let n = left.pop() ?? at
+        if !seen.insert(n) { continue }
+        if n == print { return "it prints" }
+        for (owner, d) in w.diags { if owner == n { return d.diag.message.clone() } }
+        for ty in w.changes.lookup(n) ?? [] { if outside.contains(ty) { return "it may change a collection that it did not make, other than by `push`" } }
+        for x in w.calls.lookup(n) ?? [] { left.push(x) }
+    }
+    ""
+}
+
+/// The loops of a program that move into the module, by `lift_key`, and a mistake for every other that calls a function
+/// in `marked`, unless the function around it allows that.
+fn lift_all(p: Program, mut w: Gen, marked: Set<str>, mut exports: Map<str, str>) -> Map<str, Lift> {
+    let out: Map<str, Lift> = Map.new()
+    for m in p.modules {
+        let calls_any = false
+        for i in m.imports { if marked.contains(types.def_key(i.target)) { calls_any = true } }
+        for d in m.defs { if marked.contains(types.def_key(d.id)) { calls_any = true } }
+        if !calls_any { continue }
+        for d in m.defs {
+            if d.kind == .Test || is_marked(m, d) || lift_allowed(m, d) { continue }
+            for b in w.def(p, d.id).bodies { lift_body(p, mut w, marked, m.path, b, mut exports, mut out) }
+        }
+    }
+    out
+}
+priv fn lift_allowed(m: hir.Module, d: hir.Def) -> bool {
+    if d.kind != .Fn { return false }
+    for a in m.file.items[d.item].attrs { if a.name.text == "allow_wasm_in_loop" { return true } }
+    false
+}
+
+priv fn lift_body(p: Program, mut w: Gen, marked: Set<str>, path: str, b: types.TBody, mut exports: Map<str, str>, mut out: Map<str, Lift>) {
+    let (loops, found) = types.loops_in(b)
+    // Loops that call the module, also through a loop in them.
+    let calling: Set<u64> = Set.new()
+    let calls: Vec<types.LoopCall> = []
+    for c in found {
+        if !marked.contains(types.def_key(c.id)) || !lift_saves(p, c.id) { continue }
+        calls.push(c.clone())
+        let at: Option<u64> = .Some(c.round)
+        while at is .Some(i) { let _ = calling.insert(i); at = loops[i].outer }
+    }
+    let first = b.locals.len()
+    // Loops that move, or that would gain nothing by it.
+    let good: Set<u64> = Set.new()
+    let why: Vec<str> = []
+    for i in 0..loops.len() {
+        why.push(loops[i].stays.clone())
+        if !calling.contains(i) || !why[i].is_empty() { continue }
+        let l = lift_plan(path, b, loops[i], first)
+        first += l.made.len()
+        let at = w.reserve(l.name, l.ret)
+        why[i] = lift_try(p, mut w, at, path, b, l, mut exports)
+        if !why[i].is_empty() { continue }
+        let _ = good.insert(i)
+        let worth = lift_cheap(p, l.params) && lift_cheap(p, [l.ret.clone()])
+        for c in calls {
+            let inside: Option<u64> = .Some(c.round)
+            while inside is .Some(k) {
+                if k == i { for id in c.passed { if l.inputs.contains(id) && lift_collections(p, [b.locals[id].ty.clone()]).len() > 0 { worth = true } } }
+                inside = loops[k].outer
+            }
+        }
+        if worth {
+            w.out.exports.push((l.name.clone(), at))
+            out.insert(lift_key(path, loops[i].span), l)
+        }
+    }
+    let told: Vec<u64> = []
+    for c in calls {
+        let fine = false
+        let at: Option<u64> = .Some(c.round)
+        while at is .Some(i) { if good.contains(i) { fine = true }; at = loops[i].outer }
+        if fine || told.contains(c.round) { continue }
+        told.push(c.round)
+        w.writing = no_function()
+        w.fail(Fn.new(false, path, [], .Unit), "E_WASM_LOOP", c.span, "every round of this loop calls WebAssembly, and the loop cannot run there: ${why[c.round]}. Collect the inputs in one loop, pass them to one `@wasm` function as a list, and use its results in a second loop; or write `@allow_wasm_in_loop` before the function")
+    }
+}
+
+/// The lists, maps, and sets in the types.
+priv fn lift_collections(p: Program, tys: Vec<types.Ty>) -> Vec<types.Ty> {
+    let seen: Map<str, types.Ty> = Map.new()
+    for t in tys { let _ = check_crossing(p, t, mut seen) }
+    let out: Vec<types.Ty> = []
+    for (_, t) in seen.entries() { if builtin_name(t) is "List" | "Map" | "Set" | "Bytes" | "F64Array" { out.push(t.clone()) } }
+    out
+}
+priv fn lift_is_number(t: types.Ty) -> bool { t is .Bool | .I32 | .U32 | .I64 | .U64 | .F64 }
+
+/// Whether many values cross faster together than one by one. Text and records take as long either way, so a loop with
+/// these moves only when each round would copy a whole collection.
+priv fn lift_cheap(p: Program, tys: Vec<types.Ty>) -> bool {
+    for t in lift_collections(p, tys) {
+        let name = builtin_name(t)
+        if name is "Map" | "Set" || (name == "List" && !lift_is_number(type_args(t)[0])) { return false }
+    }
+    true
+}
+
+/// Whether calling the function once with lists can be faster than calling it in every round.
+priv fn lift_saves(p: Program, id: hir.DefId) -> bool {
+    let .Some(m) = p.env.meanings.get_view(types.def_key(id)) else { return false }
+    let .Fn { info } = m.to_owned() else { return false }
+    let all = info.sig.params.clone()
+    all.push(info.sig.ret.clone())
+    if lift_collections(p, all).len() > 0 { return true }
+    for t in all { if !lift_is_number(t) && t != .Unit { return false } }
+    true
+}
+
+priv fn lift_try(p: Program, mut w: Gen, at: u64, path: str, b: types.TBody, l: Lift, mut exports: Map<str, str>) -> str {
+    for id in l.lists { if b.locals[id].kind == .Signal { return "it changes signals" } }
+    for id in l.vars { if b.locals[id].kind == .Signal { return "it changes signals" } }
+    let outside: Map<str, types.Ty> = Map.new()
+    for t in l.params {
+        let bad = cross(p, mut w, t, mut exports, mut outside)
+        if !bad.is_empty() { return "`$bad` cannot be passed to WebAssembly" }
+    }
+    for id in l.lists {
+        let ty = b.locals[id].ty.clone()
+        // The same type by itself is compared while the program runs.
+        for t in l.params {
+            let inside: Map<str, types.Ty> = Map.new()
+            if t != ty && check_crossing(p, t, mut inside).is_empty() && inside.contains("$ty") { return "the list `${b.locals[id].name}` that it pushes to could be part of what it reads" }
+        }
+    }
+    let after: Map<str, types.Ty> = Map.new()
+    let bad = cross(p, mut w, l.ret, mut exports, mut after)
+    if !bad.is_empty() { return "`$bad` cannot be passed to WebAssembly" }
+    lift_write(p, mut w, at, path, b, l)
+    run_jobs(p, mut w)
+    lift_problem(w, at, outside)
+}

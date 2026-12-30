@@ -17,19 +17,25 @@ export class Io {
     this.sent = new Map();
   }
   start(exports) { this.x = exports; this.base = exports.heap.value; }
-  // Growing the memory replaces its buffer.
-  get data() { const b = this.x.memory.buffer; return this.view?.buffer === b ? this.view : (this.view = new DataView(b)); }
+  // The whole memory as 32-bit integers. Growing it replaces its buffer, which leaves the old arrays without any length.
+  get ints() {
+    if (!this.all?.length) {
+      const b = this.x.memory.buffer;
+      this.all = new Int32Array(b); this.units = new Uint16Array(b); this.floats = new Float64Array(b); this.bigs = new BigInt64Array(b);
+    }
+    return this.all;
+  }
   array(kind, at, length) { return new VIEWS[kind](this.x.memory.buffer, at, length); }
-  int(at) { return this.data.getInt32(at, true); }
-  setInt(at, x) { this.data.setInt32(at, x, true); }
+  int(at) { return this.ints[at >>> 2]; }
+  setInt(at, x) { this.ints[at >>> 2] = x; }
   alloc(size) { return this.x.alloc(size) >>> 0; }
   read(codec, at) {
-    const d = this.data;
-    return codec.take(this, codec.wasm === "i32" ? d.getInt32(at, true) : codec.wasm === "i64" ? d.getBigInt64(at, true) : d.getFloat64(at, true));
+    const ints = this.ints;
+    return codec.take(this, codec.wasm === "i32" ? ints[at >>> 2] : codec.wasm === "i64" ? this.bigs[at >>> 3] : this.floats[at >>> 3]);
   }
   write(codec, at, x) {
-    const raw = codec.put(this, x), d = this.data;
-    if (codec.wasm === "i32") d.setInt32(at, raw, true); else if (codec.wasm === "i64") d.setBigInt64(at, raw, true); else d.setFloat64(at, raw, true);
+    const raw = codec.put(this, x), ints = this.ints;
+    if (codec.wasm === "i32") ints[at >>> 2] = raw; else if (codec.wasm === "i64") this.bigs[at >>> 3] = raw; else this.floats[at >>> 3] = raw;
   }
   // The key by which a value of the module is known here.
   id(at) { return at >>> 0; }
@@ -62,11 +68,11 @@ export const unit = plain("i32", () => 0, () => undefined);
 export const str = {
   wasm: "i32",
   put(io, s) {
-    const n = s.length, at = io.alloc(16 + 2 * n), units = new Uint16Array(io.x.memory.buffer, at + 16, n);
-    for (let i = 0; i < n; i++) units[i] = s.charCodeAt(i);
-    io.setInt(at, n);
-    io.setInt(at + 4, at + 16);
-    io.setInt(at + 8, 0);
+    const n = s.length, at = io.alloc(16 + 2 * n), ints = io.ints, units = io.units, to = (at + 16) >>> 1;
+    for (let i = 0; i < n; i++) units[to + i] = s.charCodeAt(i);
+    ints[at >>> 2] = n;
+    ints[(at >>> 2) + 1] = at + 16;
+    ints[(at >>> 2) + 2] = 0;
     return at;
   },
   take(io, at) {
@@ -190,6 +196,10 @@ const keyed = (Type, entryKey) => (entries, key, into, from, changes) => shared(
 });
 export const map = keyed(BsMap, (e) => e[0]);
 export const set = keyed(BsSet, (e) => e);
+
+// Whether `run` came to its end. After anything thrown, the caller does the same work in JavaScript from the start, which
+// throws again at the right place: `run` changes nothing before it has all results.
+export function tried(run) { try { run(); return true; } catch { return false; } }
 
 export function wrap(io, name, params, ret, fail) {
   const f = io.x[name];

@@ -7,11 +7,16 @@ fn block(p: Program, mut w: Gen, mut f: Fn, b: types.TBlock, ty: types.Ty) {
     if b.tail is .Some(e) { expr_as(p, mut w, mut f, e.view(), ty) } else if is_unit(ty) { f.i32(0) } else { f.op(0x00) }
 }
 
-priv fn stmt(p: Program, mut w: Gen, mut f: Fn, s: types.TStmt) {
+fn stmt(p: Program, mut w: Gen, mut f: Fn, s: types.TStmt) {
     match s.kind {
         .Let { pattern, value, otherwise } => {
             expr(p, mut w, mut f, value)
-            if pattern.kind is .Bind { local } { bind_local(mut w, mut f, local); return }
+            if pattern.kind is .Bind { local } {
+                let made = match value.kind { .List { .. } => true, .Call { callee, .. } => callee is .Builtin { name, .. } && name == "new", _ => false }
+                if made && f.vars[local].kind == .Let { f.own.push(local) }
+                bind_local(mut w, mut f, local)
+                return
+            }
             let t = f.keep(val_of(f.ty(value.ty)))
             if !matches(p, mut w, mut f, pattern, t) { return }
             let .Some(b) = otherwise else { f.op(0x1A); return }
@@ -62,7 +67,7 @@ priv fn stmt_assign(p: Program, mut w: Gen, mut f: Fn, target: types.TExpr, op: 
     let v = val_of(ty)
     if target.kind is .Index { target: list, index } {
         let of = f.ty(list.view().ty)
-        w.note_change(f, of)
+        w.note_change(mut f, list.view())
         let site = w.site(p, f, span)
         expr(p, mut w, mut f, list.view())
         let xs = f.keep(.Ref)

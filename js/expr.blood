@@ -69,7 +69,14 @@ fn expr(env: types.Env, mut g: Gen, e: types.TExpr) -> Val {
             let parts = operands(env, mut g, [target.view().to_owned(), index.view().to_owned()])
             gen_val("${gen_mark(e.span)}$$.index(${expr_codes(parts)})")
         }
-        .Call { callee, args, .. } => expr_call(env, mut g, callee, args, e.span),
+        .Call { callee, args, .. } => {
+            let t = "$$t${g.temps + 1}"
+            if lift_start(env, mut g, e.span, t) is .Some(l) {
+                if l.call is .Some(inner) { let v = expr(env, mut g, inner); g.line("$t = ${v.code};\n}") }
+                return gen_stable(t)
+            }
+            expr_call(env, mut g, callee, args, e.span)
+        }
         .Propagate { inner, leave } => {
             let v = expr(env, mut g, inner.view())
             if leave == .Fails { return v }

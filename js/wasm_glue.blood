@@ -2,7 +2,7 @@
 namespace js
 
 /// `built` keeps values in memory and has every function. `gc` is the same with the engine's objects, without the functions
-/// that ask for `mode = "linear"`. `path` is the output path of the file that loads them.
+/// that ask for `mode = "linear"` and without loops. `path` is the output path of the file that loads them.
 pub struct WasmCode { pub built: wasm.Built, pub gc: Option<wasm.Built>, pub linear: Set<str>, pub path: str }
 
 /// The WebAssembly of a program, as files beside its other output, and None when it has none.
@@ -28,7 +28,7 @@ pub fn wasm_loader(code: WasmCode, runtime: str, stem: str) -> str {
     let from_gc = json_quote(runtime.replace("index.js", "wasm_gc.js"))
     let gc = "{ ...gcKit, io: await gcKit.load(new URL(${json_quote("./$stem.gc.wasm")}, import.meta.url), ${glue_texts(b.sites)}, ${glue_texts(b.texts)}) }"
     let head = "import * as linearKit from $from;\nimport * as gcKit from $from_gc;\nconst makeLinear = async () => ($linear);\n"
-    let last = if code.linear.is_empty() { "" } else { "export const linear = auto.supported ? await makeLinear() : auto;\n" }
+    let last = if code.linear.is_empty() && code.built.lifts.is_empty() { "" } else { "export const linear = auto.supported ? await makeLinear() : auto;\n" }
     "${head}export const auto = gcKit.supported() ? $gc : await makeLinear();\n$last"
 }
 priv fn glue_texts(texts: Vec<str>) -> str {
@@ -99,4 +99,54 @@ priv fn glue_fields(env: types.Env, mut g: Gen, code: WasmCode, on: str, shape: 
     let out: Vec<str> = []
     for s in shape.slots { out.push("[${gen_quote(if tuple { s.name.clone() } else { gen_prop(s.name) })}, ${s.at}, ${glue_codec(env, mut g, code, on, s.ty)}]") }
     "[${std.text.join(out, ", ")}]"
+}
+
+/// Below this many rounds, copying values costs more than calling the module in each.
+fn lift_least() -> u64 { 64 }
+
+fn lift_inclusive(l: wasm.Lift) -> bool {
+    let .Some(s) = l.stmt else { return false }
+    s.kind is .For { iter, .. } && iter.kind is .Binary { op, .. } && op == .RangeInclusive
+}
+
+/// Write a loop that can run in the module up to where the same loop in JavaScript follows, which the caller writes from
+/// the result and closes with `}`. With `value`, the loop is a call and that is the next temporary, which gets its value.
+/// None when the loop at `span` stays as it is.
+fn lift_start(env: types.Env, mut g: Gen, span: syntax.Span, value: str) -> Option<wasm.Lift> {
+    let .Some(code) = g.wasm.clone() else { return .None }
+    let key = wasm.lift_key(g.module, span)
+    let .Some(l) = code.built.lifts.get_view(key) else { return .None }
+    if !g.lifted.insert(key) { return .None }
+    let l = l.to_owned()
+    if !value.is_empty() { let t = g.temp(); g.line("let $t;") }
+    while g.locals.len() < l.first + l.made.len() { g.locals.push(l.made[0].clone()) }
+    for i in 0..l.made.len() { g.locals[l.first + i] = l.made[i].clone() }
+    let vals = operands(env, mut g, l.values)
+    let args: Vec<str> = []
+    for i in 0..l.made.len() {
+        args.push(g.local(l.first + i))
+        g.line("const ${args[i]} = ${vals[i].code};")
+    }
+    let first = args[0].clone()
+    let rounds = if l.made.len() == 2 && l.stmt.is_some() { "Number(${args[1]} - $first)${if lift_inclusive(l) { " + 1" } else { "" }}" } else {
+        match wasm.builtin_name(l.made[0].ty) { "Range" => "Number($first.end - $first.start)", "Map" | "Set" => "$first.entries.size", _ => "$first.length" }
+    }
+    let when = "$rounds >= ${lift_least()}"
+    for (a, b) in l.apart { when.push(" && ${g.local(a)} !== ${g.local(b)}") }
+    for id in l.inputs { args.push(expr(env, mut g, types.TExpr { kind: .Local { id }, ty: g.locals[id].ty.clone(), span }).code.clone()) }
+
+    g.uses_wasm = true
+    let on = "linear"
+    let codecs: Vec<str> = []
+    for t in l.params { codecs.push(glue_codec(env, mut g, code, on, t)) }
+    let ret = glue_codec(env, mut g, code, on, l.ret)
+    let inner = dict_reserve(mut g, "wasm ${l.name}")
+    g.maker_code.push("const $inner = /*#__PURE__*/ $$w.$on.wrap($$w.$on.io, ${json_quote(l.name)}, [${std.text.join(codecs, ", ")}], $ret);\n")
+    let r = g.temp()
+    let apply = "const $r = $inner(${std.text.join(args, ", ")});"
+    if !value.is_empty() { apply.push(" $value = $r[0];") }
+    for i in 0..l.lists.len() { apply.push(" for (const x of $r[${i + 1}]) ${g.local(l.lists[i])}.push(x);") }
+    for i in 0..l.vars.len() { apply.push(" ${g.local(l.vars[i])} = $r[${i + 1 + l.lists.len()}];") }
+    g.line("if (!($when && $$w.$on.tried(() => { $apply }))) {")
+    .Some(l)
 }

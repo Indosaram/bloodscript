@@ -112,6 +112,18 @@ test "t14_engines_without_gc_use_linear_memory" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } { assert run_wasm("test-wasm-old", "@wasm", "auto", "WebAssembly.validate = () => false;\n")? == "" }
 }
 
+/// Loops that run inside the module end as the same loops in JavaScript do.
+test "t15_loops_in_the_module_are_the_same" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = "out/test-wasm-loops"
+        std.sys.Fs.make_dir_all(out)?
+        let maps: Map<str, ModuleMap> = Map.new()
+        assert run_compile("fixtures/js", "wasm_loops.bs", out, "../../runtime/index.js", false, mut maps)? == ""
+        std.sys.Fs.write("$out/run.mjs", std.sys.Fs.read("fixtures/js/wasm_loops.mjs")?)?
+        for tool in ["node", "bun"] { assert run_program(tool, ["$out/run.mjs"])? == std.sys.Fs.read_text("fixtures/js/wasm_loops.out")? }
+    }
+}
+
 /// What the programs above print is what this one prints without its marks.
 test "t13_values_are_those_of_javascript" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {

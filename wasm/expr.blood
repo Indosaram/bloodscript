@@ -158,6 +158,8 @@ fn expr(p: Program, mut w: Gen, mut f: Fn, e: types.TExpr) {
             expr(p, mut w, mut f, inner.view())
             let v = f.keep(val_of(ty))
             let table = dyn_table(p, mut w, f, ty, owner, e.span)
+            // All its methods, which are next to each other.
+            if p.env.meanings.get_view(types.def_key(owner)) is .Some(m) { if m.to_owned() is .Trait { info } { for i in 0..info.methods.len() + (if owner == types.std_id("Show") { 1 } else { 0 }) { f.calls.push(w.out.table[table + i]) } } }
             build_kept(mut w, mut f, held_shape([val_of(ty)]), [v], .Some(table))
         }
         .Provide { .. } => { w.fail(f, "E_WASM_SERVICE", e.span, "WebAssembly code cannot provide services"); f.op(0x00) }

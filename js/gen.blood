@@ -36,13 +36,15 @@ struct Gen {
     /// Makers read nothing until they are used, so they go first; shared dictionaries only read what is above them.
     maker_code: str, shared_code: str,
     diags: Vec<syntax.Diag>,
+    /// The program's WebAssembly, whether this module needs it, and the loops already written that can run there.
+    wasm: Option<WasmCode>, uses_wasm: bool, lifted: Set<str>,
 }
 
 fn Gen.new(module: str) -> Gen {
     Gen {
         module: module.clone(), imports: [], externs: [], bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", dicts: [], reads: Map.new(), deps: [], server: false, tests: .None,
         templates: "", template_count: 0,
-        autos: Map.new(), maker_code: "", shared_code: "", diags: [],
+        autos: Map.new(), maker_code: "", shared_code: "", diags: [], wasm: .None, uses_wasm: false, lifted: Set.new(),
     }
 }
 

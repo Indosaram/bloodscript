@@ -141,7 +141,12 @@ fn stmt(env: types.Env, mut g: Gen, s: types.TStmt) {
         }
         .Break => g.line("break;"),
         .Continue => g.line("continue;"),
-        .For { pattern, iter, body } => stmt_for(env, mut g, pattern, iter, body),
+        .For { pattern, iter, body } => {
+            if lift_start(env, mut g, s.span, "") is .Some(l) {
+                if l.stmt is .Some(inner) { stmt(env, mut g, inner) }
+                g.line("}")
+            } else { stmt_for(env, mut g, pattern, iter, body) }
+        }
         .While { cond, body } => {
             g.open()
             let c = expr(env, mut g, cond)

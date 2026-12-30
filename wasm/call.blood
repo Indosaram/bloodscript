@@ -34,7 +34,17 @@ priv fn impl_instance(mut w: Gen, imp: types.ImplInfo, name: str, tys: Vec<types
     0
 }
 
-fn Gen.note_change(mut w: Gen, f: Fn, ty: types.Ty) { if f.module != std_path() { let _ = w.changed.insert("$ty") } }
+/// The collection `e` is changed.
+fn Gen.note_change(mut w: Gen, mut f: Fn, e: types.TExpr) {
+    if f.module == std_path() { return }
+    let ty = "${f.ty(e.ty)}"
+    let _ = w.changed.insert(ty.clone())
+    if e.kind is .Local { id } { if f.own.contains(id) { return } }
+    f.changes.push(ty)
+}
+priv fn changes_it(ty: str, name: str) -> bool {
+    match ty { "List" => name is "push" | "clear" | "pop" | "insert" | "remove", "Map" | "Set" => name is "set" | "add" | "delete" | "clear", _ => false }
+}
 
 /// After a call that can fail: go on only if it did not.
 priv fn check_failing(mut f: Fn) {
@@ -61,6 +71,7 @@ fn call(p: Program, mut w: Gen, mut f: Fn, callee: types.Callee, args: Vec<types
         }
         .Builtin { ty, name, type_args } => {
             expr_all(p, mut w, mut f, args)
+            if changes_it(ty, name) { w.note_change(mut f, args[0]) }
             let on = if args.is_empty() { types.Ty.Unit } else { f.ty(args[0].ty) }
             call_builtin(p, mut w, mut f, ty, name, call_types(f, type_args), on, e.span)
         }
@@ -240,8 +251,8 @@ priv fn call_builtin(p: Program, mut w: Gen, mut f: Fn, ty: str, name: str, tys:
         ("Option", "is_none") | ("Result", "is_ok") => { get_tag(mut w, mut f); f.op(0x45) }
         ("List", "new") => list_new(mut w, mut f, [], tys[0])
         ("List", "is_empty") => { get_length(mut w, mut f, on); f.op(0x45) }
-        ("List", "push") => { w.note_change(f, on); f.call(list_push(mut w, tys[0])) }
-        ("List", "clear") => { w.note_change(f, on)
+        ("List", "push") => f.call(list_push(mut w, tys[0]))
+        ("List", "clear") => {
             let xs = f.keep(.Ref)
             f.i32(0)
             let n = f.keep(.I32)
@@ -255,7 +266,6 @@ priv fn call_builtin(p: Program, mut w: Gen, mut f: Fn, ty: str, name: str, tys:
         }
         ("Bytes", "from_text") => f.call(if f.gc { helper(mut w, "from_text") } else { w.imported("from_text") }),
         _ => {
-            if (ty == "List" && name is "pop" | "insert" | "remove") || (ty is "Map" | "Set" && name is "set" | "add" | "delete" | "clear") { w.note_change(f, on) }
             if name is "slice" | "insert" | "remove" { f.i32(w.site(p, f, span)); f.set_global(global_site()) }
             f.call(std_fn(p, mut w, "${ty}_$name", tys))
         }
@@ -349,6 +359,7 @@ fn closure(p: Program, mut w: Gen, mut f: Fn, params: Vec<u64>, sig: types.FnTy,
     g.types = f.types.clone()
     g.vars = f.vars.clone()
     g.boxed = f.boxed.clone()
+    g.own = f.own.clone()
     for i in 0..params.len() { g.places.insert(params[i], Place { at: i + 1, boxed: false }) }
     let used: Vec<u64> = []
     let vals: Vec<Val> = []
@@ -370,6 +381,7 @@ fn closure(p: Program, mut w: Gen, mut f: Fn, params: Vec<u64>, sig: types.FnTy,
     block(p, mut w, mut g, body, ret)
     let func = w.reserve("closure", ret)
     w.finish(func, g)
+    f.calls.push(func)
     let table = w.table_of(func)
     if temps.is_empty() { build_tag(mut w, mut f, table) } else { build_kept(mut w, mut f, shape, temps, .Some(table)) }
 }
@@ -394,6 +406,7 @@ fn closure_of_fn(p: Program, mut w: Gen, mut f: Fn, callee: types.Callee, e: typ
     call(p, mut w, mut g, callee, args, s, types.TExpr { kind: .Unit, ty: s.ret.clone(), span: e.span })
     let func = w.reserve("closure", s.ret)
     w.finish(func, g)
+    f.calls.push(func)
     let table = w.table_of(func)
     build_tag(mut w, mut f, table)
 }

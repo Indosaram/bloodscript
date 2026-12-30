@@ -3,18 +3,108 @@ namespace types
 
 /// `scopes` are the parts of the text outside which the names declared in them are unknown.
 /// `used` are the locals that expressions name; with `closures`, only those named inside one.
-struct Walk { at: u64, ending: bool, best: Option<TExpr>, scopes: Vec<syntax.Span>, closures: bool, inside: u64, used: Vec<u64> }
+struct Walk {
+    at: u64, ending: bool, best: Option<TExpr>, scopes: Vec<syntax.Span>, closures: bool, inside: u64, used: Vec<u64>,
+    /// Whether loops are looked for.
+    finding: bool, loops: LoopWalk,
+}
+priv fn walk_new(at: u64, ending: bool, closures: bool) -> Walk {
+    Walk { at, ending, best: .None, scopes: [], closures, inside: 0, used: [], finding: false, loops: loops_new() }
+}
+
+/// A `for` or `while`, or a call of a list's method that calls a function for each item. `outer` is the loop around it.
+/// `stays` says why the number of rounds is not known when it starts, or "".
+pub struct Loop { pub outer: Option<u64>, pub span: syntax.Span, pub stmt: Option<TStmt>, pub call: Option<TExpr>, pub stays: str }
+/// A function called by name in the loop number `round`. `passed` are the arguments that are locals.
+pub struct LoopCall { pub id: hir.DefId, pub span: syntax.Span, pub round: u64, pub passed: Vec<u64> }
+/// `exits` are the loops that a `return` here would end, each with the number of `try` around it.
+struct LoopWalk {
+    found: Vec<Loop>, calls: Vec<LoopCall>, open: Option<u64>, exits: Vec<(u64, u64)>, tries: u64,
+    /// Every use of a local, and which of them are `xs.push(..)` and `x = ..`.
+    uses: Vec<u64>, pushed: Vec<u64>, assigned: Vec<u64>,
+}
+priv fn loops_new() -> LoopWalk { LoopWalk { found: [], calls: [], open: .None, exits: [], tries: 0, uses: [], pushed: [], assigned: [] } }
+
+/// The loops of a body, outer ones first, and the calls in them. What a closure does later is not in the loop.
+pub fn loops_in(b: TBody) -> (Vec<Loop>, Vec<LoopCall>) {
+    let w = walk_new(0, false, false)
+    w.finding = true
+    walk_block(mut w, b.body)
+    (w.loops.found.clone(), w.loops.calls.clone())
+}
+
+/// How the rounds of a loop use locals. Those of its own are included.
+pub struct LoopUses { pub uses: Vec<u64>, pub pushed: Vec<u64>, pub assigned: Vec<u64> }
+pub fn loop_uses(l: Loop) -> LoopUses {
+    let w = walk_new(0, false, false)
+    w.finding = true
+    if l.stmt is .Some(s) { if s.kind is .For { body, .. } { walk_block(mut w, body) } }
+    if l.call is .Some(e) { if e.kind is .Call { args, .. } { for a in args { if is_callback(a) { walk_expr(mut w, a) } } } }
+    LoopUses { uses: w.loops.uses.clone(), pushed: w.loops.pushed.clone(), assigned: w.loops.assigned.clone() }
+}
+/// A function written where it is passed.
+pub fn is_callback(e: TExpr) -> bool { e.kind is .Closure { .. } | .FnRef { .. } }
+
+priv fn loop_start(mut w: Walk, span: syntax.Span, stmt: Option<TStmt>, call: Option<TExpr>, stays: str) -> Option<u64> {
+    let outer = w.loops.open
+    if w.finding {
+        w.loops.found.push(Loop { outer, span, stmt: stmt.clone(), call: call.clone(), stays: stays.clone() })
+        w.loops.open = .Some(w.loops.found.len() - 1)
+    }
+    outer
+}
+priv fn loop_end(mut w: Walk, outer: Option<u64>) { w.loops.open = outer }
+/// Something leaves the function, or with `caught`, goes to the nearest `try`.
+priv fn loop_leave(mut w: Walk, caught: bool) {
+    for (i, tries) in w.loops.exits { if !caught || tries == w.loops.tries { w.loops.found[i].stays = "it can end early" } }
+}
+priv fn loop_called(mut w: Walk, c: Callee, args: Vec<TExpr>, span: syntax.Span) {
+    let .Some(round) = w.loops.open else { return }
+    let .Fn { id, .. } = c else { return }
+    let passed: Vec<u64> = []
+    for a in args { if a.kind is .Local { id } { passed.push(id) } }
+    w.loops.calls.push(LoopCall { id: id.clone(), span, round, passed })
+}
+
+/// The body of a closure, which nothing in it can leave. With `now`, it runs in the loop it is written in.
+priv fn walk_closure(mut w: Walk, body: TBlock, now: bool) {
+    let open = w.loops.open
+    let exits = std.mem.take(mut w.loops.exits)
+    if !now { w.loops.open = .None }
+    w.inside += 1
+    walk_block(mut w, body)
+    w.inside -= 1
+    w.loops.open = open
+    w.loops.exits = exits
+}
+
+/// A method of a list that calls a function for each item. Returns false for anything else.
+priv fn walk_each(mut w: Walk, callee: Callee, args: Vec<TExpr>, e: TExpr) -> bool {
+    if !w.finding { return false }
+    let .Builtin { ty, name, .. } = callee else { return false }
+    if ty != "List" || args.is_empty() { return false }
+    if name == "push" { if args[0].kind is .Local { id } { w.loops.pushed.push(id) } }
+    if !(name is "map" | "filter" | "fold" | "sort_by" | "find" | "any" | "all") || !is_callback(args[args.len() - 1]) { return false }
+    for a in args { if !is_callback(a) { walk_expr(mut w, a) } }
+    let outer = loop_start(mut w, e.span, .None, .Some(e.clone()), if name is "find" | "any" | "all" { "it can end early" } else { "" })
+    for a in args {
+        if a.kind is .FnRef { callee: c } { loop_called(mut w, c, [], a.span) }
+        if a.kind is .Closure { body, .. } { walk_closure(mut w, body, true) }
+    }
+    loop_end(mut w, outer)
+    true
+}
 
 /// The smallest expression that contains `at`, or with `ending`, that ends there.
 pub fn expr_at(b: TBody, at: u64, ending: bool) -> Option<TExpr> {
-    let w = Walk { at, ending, best: .None, scopes: [], closures: false, inside: 0, used: [] }
+    let w = walk_new(at, ending, false)
     walk_block(mut w, b.body)
     w.best
 }
 
 /// The locals that can be used at `at`, in the order they are declared.
 pub fn locals_at(b: TBody, at: u64) -> Vec<Local> {
-    let w = Walk { at, ending: false, best: .None, scopes: [], closures: false, inside: 0, used: [] }
+    let w = walk_new(at, false, false)
     walk_block(mut w, b.body)
     let out: Vec<Local> = []
     for l in b.locals {
@@ -28,7 +118,7 @@ pub fn locals_at(b: TBody, at: u64) -> Vec<Local> {
 
 /// The locals named in a block, or only those named in the closures in it.
 pub fn locals_used(b: TBlock, closures: bool) -> Vec<u64> {
-    let w = Walk { at: 0, ending: false, best: .None, scopes: [], closures, inside: 0, used: [] }
+    let w = walk_new(0, false, closures)
     walk_block(mut w, b)
     w.used
 }
@@ -47,18 +137,36 @@ priv fn walk_stmt(mut w: Walk, s: TStmt) {
             walk_expr(mut w, value)
             if otherwise is .Some(b) { walk_block(mut w, b) }
         }
-        .Reactive { value, .. } | .Fail { value } | .Expr { value } => walk_expr(mut w, value),
+        .Reactive { value, .. } | .Expr { value } => walk_expr(mut w, value),
+        .Fail { value } => { walk_expr(mut w, value); loop_leave(mut w, true) }
         .Effect { body } => walk_block(mut w, body),
-        .Assign { target, value, .. } => { walk_expr(mut w, target); walk_expr(mut w, value) }
-        .Return { value } => { if value is .Some(e) { walk_expr(mut w, e) } }
+        .Assign { target, value, .. } => {
+            if target.kind is .Local { id } { w.loops.assigned.push(id) }
+            walk_expr(mut w, target); walk_expr(mut w, value) }
+        .Return { value } => { if value is .Some(e) { walk_expr(mut w, e) }; loop_leave(mut w, false) }
         .For { iter, body, .. } => {
             w.scopes.push(s.span)
             walk_expr(mut w, iter)
-            walk_block(mut w, body)
+            let outer = loop_start(mut w, s.span, .Some(s.clone()), .None, "")
+            loop_body(mut w, body)
+            loop_end(mut w, outer)
         }
-        .While { cond, body } => { walk_expr(mut w, cond); walk_block(mut w, body) }
-        .Break | .Continue | .Error => {}
+        .While { cond, body } => {
+            let outer = loop_start(mut w, s.span, .Some(s.clone()), .None, "the number of rounds is not known when it starts")
+            walk_expr(mut w, cond)
+            loop_body(mut w, body)
+            loop_end(mut w, outer)
+        }
+        .Break => { let n = w.loops.exits.len(); if n > 0 { w.loops.found[w.loops.exits[n - 1].0].stays = "it can end early" } }
+        .Continue | .Error => {}
     }
+}
+
+priv fn loop_body(mut w: Walk, body: TBlock) {
+    let n = w.loops.exits.len()
+    if w.loops.open is .Some(i) { if w.finding { w.loops.exits.push((i, w.loops.tries)) } }
+    walk_block(mut w, body)
+    w.loops.exits.truncate(n)
 }
 
 priv fn walk_all(mut w: Walk, items: Vec<TExpr>) { for e in items { walk_expr(mut w, e) } }
@@ -78,7 +186,10 @@ priv fn walk_expr(mut w: Walk, e: TExpr) {
         if smaller { w.best = .Some(e.clone()) }
     }
     match e.kind {
-        .Local { id } => { if (w.inside > 0 || !w.closures) && !w.used.contains(id) { w.used.push(id) } }
+        .Local { id } => {
+            if w.finding { w.loops.uses.push(id) }
+            if (w.inside > 0 || !w.closures) && !w.used.contains(id) { w.used.push(id) }
+        }
         .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } | .Unit | .Const { .. } | .Error => {}
         .FnRef { callee } => walk_callee(mut w, callee),
         .Interp { parts } => { for p in parts { if p is .Show { value } { walk_expr(mut w, value) } } }
@@ -90,8 +201,14 @@ priv fn walk_expr(mut w: Walk, e: TExpr) {
         .Variant { fields, .. } => walk_fields(mut w, fields),
         .Field { target, .. } => walk_expr(mut w, target.view()),
         .Index { target, index } => { walk_expr(mut w, target.view()); walk_expr(mut w, index.view()) }
-        .Call { callee, args, .. } => { walk_callee(mut w, callee); walk_all(mut w, args) }
-        .Propagate { inner, .. } | .Not { inner } | .Neg { inner } | .Await { inner } | .ToDyn { inner, .. } => walk_expr(mut w, inner.view()),
+        .Call { callee, args, .. } => {
+            if walk_each(mut w, callee, args, e) { return }
+            loop_called(mut w, callee, args, e.span)
+            walk_callee(mut w, callee)
+            walk_all(mut w, args)
+        }
+        .Propagate { inner, leave } => { walk_expr(mut w, inner.view()); loop_leave(mut w, leave == .Fails) }
+        .Not { inner } | .Neg { inner } | .Await { inner } | .ToDyn { inner, .. } => walk_expr(mut w, inner.view()),
         .Coalesce { left, right, .. } | .Binary { left, right, .. } => { walk_expr(mut w, left.view()); walk_expr(mut w, right.view()) }
         .If { cond, then, otherwise } => {
             w.scopes.push(e.span)
@@ -102,12 +219,10 @@ priv fn walk_expr(mut w: Walk, e: TExpr) {
         .Match { subject, arms } => { walk_expr(mut w, subject.view()); walk_arms(mut w, arms) }
         .Closure { body, .. } => {
             w.scopes.push(e.span)
-            w.inside += 1
-            walk_block(mut w, body)
-            w.inside -= 1
+            walk_closure(mut w, body, false)
         }
         .Provide { body, .. } => walk_block(mut w, body),
-        .Try { body, arms, .. } => { walk_block(mut w, body); walk_arms(mut w, arms) }
+        .Try { body, arms, .. } => { w.loops.tries += 1; walk_block(mut w, body); w.loops.tries -= 1; walk_arms(mut w, arms) }
         .Block { block } => walk_block(mut w, block),
         .Markup { node } => walk_markup(mut w, node.view()),
     }

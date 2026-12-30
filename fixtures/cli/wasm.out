@@ -63,3 +63,32 @@ marks.bs:2:1: E_ATTRIBUTE write `@wasm` or `@wasm(mode = "linear")`
   ^^^^^^^^^^^^^^^^^^^^^
 2 mistakes
 exit 1
+loops.bs:7:42: E_WASM_LOOP every round of this loop calls WebAssembly, and the loop cannot run there: it prints. Collect the inputs in one loop, pass them to one `@wasm` function as a list, and use its results in a second loop; or write `@allow_wasm_in_loop` before the function
+  fn prints(n: i32) { for i in 0..n { show(f(i)) } }
+                                           ^^^^
+loops.bs:10:43: E_WASM_LOOP every round of this loop calls WebAssembly, and the loop cannot run there: WebAssembly code cannot use services. Collect the inputs in one loop, pass them to one `@wasm` function as a list, and use its results in a second loop; or write `@allow_wasm_in_loop` before the function
+      for i in 0..n { t += Clock.now_ms() * f(i).to_f64() }
+                                            ^^^^
+loops.bs:15:26: E_WASM_LOOP every round of this loop calls WebAssembly, and the loop cannot run there: WebAssembly code cannot call imported JavaScript. Collect the inputs in one loop, pass them to one `@wasm` function as a list, and use its results in a second loop; or write `@allow_wasm_in_loop` before the function
+      for i in 0..n { t += f(outside()) }
+                           ^^^^^^^^^^^^
+loops.bs:19:22: E_WASM_LOOP every round of this loop calls WebAssembly, and the loop cannot run there: it can end early. Collect the inputs in one loop, pass them to one `@wasm` function as a list, and use its results in a second loop; or write `@allow_wasm_in_loop` before the function
+      for x in xs { if f(x) > 3 { return x } }
+                       ^^^^
+loops.bs:24:25: E_WASM_LOOP every round of this loop calls WebAssembly, and the loop cannot run there: the number of rounds is not known when it starts. Collect the inputs in one loop, pass them to one `@wasm` function as a list, and use its results in a second loop; or write `@allow_wasm_in_loop` before the function
+      while i < 100 { i = f(i) }
+                          ^^^^
+loops.bs:29:27: E_WASM_LOOP every round of this loop calls WebAssembly, and the loop cannot run there: it may change a collection that it did not make, other than by `push`. Collect the inputs in one loop, pass them to one `@wasm` function as a list, and use its results in a second loop; or write `@allow_wasm_in_loop` before the function
+      for i in 0..10 { t += f(i)
+                            ^^^^
+loops.bs:33:55: E_WASM_LOOP every round of this loop calls WebAssembly, and the loop cannot run there: it may change a collection that it did not make, other than by `push`. Collect the inputs in one loop, pass them to one `@wasm` function as a list, and use its results in a second loop; or write `@allow_wasm_in_loop` before the function
+  fn hidden(row: Row) { for i in 0..10 { row.cells.push(f(i) + row.cells.len()) } }
+                                                        ^^^^
+loops.bs:34:66: E_WASM_LOOP every round of this loop calls WebAssembly, and the loop cannot run there: the list `out` that it pushes to could be part of what it reads. Collect the inputs in one loop, pass them to one `@wasm` function as a list, and use its results in a second loop; or write `@allow_wasm_in_loop` before the function
+  fn aliased(row: Row, out: List<i32>) { for i in 0..10 { out.push(f(i) + row.cells.len()) } }
+                                                                   ^^^^
+loops.bs:35:64: E_WASM_LOOP every round of this loop calls WebAssembly, and the loop cannot run there: `T` cannot be passed to WebAssembly. Collect the inputs in one loop, pass them to one `@wasm` function as a list, and use its results in a second loop; or write `@allow_wasm_in_loop` before the function
+  fn generic<T: Show>(xs: List<T>) -> List<i32> { xs.map(fn(x) { f("${x}".len()) }) }
+                                                                 ^^^^^^^^^^^^^^^
+9 mistakes
+exit 1

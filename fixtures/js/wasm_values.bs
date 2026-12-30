@@ -116,6 +116,7 @@ fn keys(n: i32) -> str {
 @wasm
 fn wide(a: i64, b: i64) -> List<i64> { [a / b, a % b, a.wrapping_mul(b), a >> 3, a & b] }
 
+@allow_wasm_in_loop
 export fn main() {
     print("${numbers(true, -5, 4294967294, -9223372036854775807, 18446744073709551614, 0.0)}")
     print("${echo_u32(4000000000)} ${echo_u64(18446744073709551615)}")

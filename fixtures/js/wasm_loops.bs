@@ -1,0 +1,106 @@
+// The same work twice: `fast_*` can run inside the module, `slow_*` calls it in every round.
+export struct Item { id: i32, price: f64 }
+export struct Scored { id: i32, score: f64, name: str }
+@wasm
+export fn score(x: f64, by: f64) -> f64 { x * by - 1.0 }
+@wasm
+export fn label(n: i32) -> str { "#${n}" }
+@wasm
+export fn at(xs: List<i32>, i: i32) -> i32 { xs[i] }
+@wasm
+export fn root(x: f64) -> f64 { x.sqrt() }
+@wasm(mode = "linear")
+export fn twice(n: i32) -> i32 { n * 2 }
+@wasm
+export fn risky(n: i32) -> i32 fails str {
+    if n % 3 == 0 { fail "three" }
+    n
+}
+
+@wasm
+export fn pick(names: List<str>, i: i32) -> str { names[i] }
+
+// Records and text are copied one by one either way, so this stays a loop in JavaScript.
+export fn fast_push(xs: List<Item>, by: f64) -> List<Scored> {
+    let out: List<Scored> = []
+    for x in xs {
+        let s = score(x.price, by)
+        if s.is_nan() { continue }
+        out.push(Scored { id: x.id, score: s, name: label(x.id) })
+    }
+    out
+}
+@allow_wasm_in_loop
+export fn slow_push(xs: List<Item>, by: f64) -> List<Scored> {
+    let out: List<Scored> = []
+    for x in xs {
+        let s = score(x.price, by)
+        if s.is_nan() { continue }
+        out.push(Scored { id: x.id, score: s, name: label(x.id) })
+    }
+    out
+}
+export fn fast_vars(n: i32) -> (f64, str, i32) {
+    var sum = 0.5
+    var last = "none"
+    var count = 0
+    for i in 0..n { sum += score(i.to_f64(), 0.1)
+        last = label(i)
+        for k in 0..2 { count += k } }
+    (sum, last, count)
+}
+@allow_wasm_in_loop
+export fn slow_vars(n: i32) -> (f64, str, i32) {
+    var sum = 0.5
+    var last = "none"
+    var count = 0
+    for i in 0..n { sum += score(i.to_f64(), 0.1)
+        last = label(i)
+        for k in 0..2 { count += k } }
+    (sum, last, count)
+}
+export fn fast_each(xs: List<f64>, by: f64) -> (List<f64>, List<f64>, f64) {
+    (xs.map(fn(x) { score(x, by) }), xs.filter(fn(x) { score(x, by) > 3.0 }), xs.fold(1.0, fn(a, x) { a + score(x, by) }))
+}
+@allow_wasm_in_loop
+export fn slow_each(xs: List<f64>, by: f64) -> (List<f64>, List<f64>, f64) {
+    (xs.map(fn(x) { score(x, by) }), xs.filter(fn(x) { score(x, by) > 3.0 }), xs.fold(1.0, fn(a, x) { a + score(x, by) }))
+}
+// Each round would copy all names.
+export fn fast_named(ns: List<i32>) -> List<str> {
+    let names = ["a", "é🙂", ""]
+    ns.map(fn(n) { pick(names, n % 3) })
+}
+@allow_wasm_in_loop
+export fn slow_named(ns: List<i32>) -> List<str> {
+    let names = ["a", "é🙂", ""]
+    ns.map(fn(n) { pick(names, n % 3) })
+}
+export fn fast_plain(ns: List<i32>) -> List<f64> { ns.map(fn(n) { n.to_f64() }).map(root) }
+@allow_wasm_in_loop
+export fn slow_plain(ns: List<i32>) -> List<f64> { ns.map(fn(n) { n.to_f64() }).map(root) }
+export fn fast_linear(ns: List<i32>) -> List<i32> { ns.map(fn(n) { twice(n) }) }
+@allow_wasm_in_loop
+export fn slow_linear(ns: List<i32>) -> List<i32> { ns.map(fn(n) { twice(n) }) }
+export fn fast_caught(n: i64) -> i32 {
+    var bad = 0
+    for i in 1..=n { try { let _ = risky(i.to_i32())? } catch { _ => { bad += 1 } } }
+    bad
+}
+@allow_wasm_in_loop
+export fn slow_caught(n: i64) -> i32 {
+    var bad = 0
+    for i in 1..=n { try { let _ = risky(i.to_i32())? } catch { _ => { bad += 1 } } }
+    bad
+}
+// The first index out of range traps; what was pushed before stays in `out`.
+export fn fast_trap(xs: List<i32>, by: List<i32>, out: List<i32>) { for i in by { out.push(at(xs, i)) } }
+@allow_wasm_in_loop
+export fn slow_trap(xs: List<i32>, by: List<i32>, out: List<i32>) { for i in by { out.push(at(xs, i)) } }
+// The outer loop prints, so only the inner one can move.
+export fn inner(n: i32) -> i32 {
+    var all = 0
+    for i in 0..2 { print("round ${i}")
+        for k in 0..n { all += twice(k + i) } }
+    all
+}

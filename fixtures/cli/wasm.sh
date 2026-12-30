@@ -63,5 +63,48 @@ echo 'fn forever<T>(x: T, n: i32) -> i32 { if n == 0 { 0 } else { forever([x], n
 @wasm fn g() -> i32 { forever(1, 3) }' > endless.bs
 echo '@fast fn a() {}
 @wasm(mode = "quick") fn b() {}' > marks.bs
+cat > loops.bs <<'E'
+import { Clock } from "std/shared"
+extern module "./x.js" { fn outside() -> i32 }
+struct Row { cells: List<i32> }
+@wasm fn f(n: i32) -> i32 { n + 1 }
+fn show(n: i32) { print("${n}") }
+fn clear_it(xs: List<i32>) { xs.clear() }
+fn prints(n: i32) { for i in 0..n { show(f(i)) } }
+fn service(n: i32) -> f64 needs { Clock } {
+    var t = 0.0
+    for i in 0..n { t += Clock.now_ms() * f(i).to_f64() }
+    t
+}
+fn imported(n: i32) -> i32 {
+    var t = 0
+    for i in 0..n { t += f(outside()) }
+    t
+}
+fn early(xs: List<i32>) -> i32 {
+    for x in xs { if f(x) > 3 { return x } }
+    0
+}
+fn open_ended(n: i32) -> i32 {
+    var i = n
+    while i < 100 { i = f(i) }
+    i
+}
+fn changes(xs: List<i32>) -> i32 {
+    var t = 0
+    for i in 0..10 { t += f(i)
+        clear_it(xs) }
+    t
+}
+fn hidden(row: Row) { for i in 0..10 { row.cells.push(f(i) + row.cells.len()) } }
+fn aliased(row: Row, out: List<i32>) { for i in 0..10 { out.push(f(i) + row.cells.len()) } }
+fn generic<T: Show>(xs: List<T>) -> List<i32> { xs.map(fn(x) { f("${x}".len()) }) }
+fn later(xs: List<i32>) -> List<Fn() -> i32> {
+    let out: List<Fn() -> i32> = []
+    for x in xs { out.push(fn() { f(x) }) }
+    out
+}
+@allow_wasm_in_loop fn allowed(n: i32) { for i in 0..n { show(f(i)) } }
+E
 echo 'export const outside = () => 1;' > x.js
-for f in bad worse endless marks; do "$bs" check $f.bs 2>&1; echo "exit $?"; done
+for f in bad worse endless marks loops; do "$bs" check $f.bs 2>&1; echo "exit $?"; done
