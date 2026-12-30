@@ -69,10 +69,19 @@ priv fn store_create_fresh(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-priv fn store_get_inner(path: str, key: Key) -> Option<Entry> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let kh = store_key_hash(key)
+priv fn store_get_all(path: str, keys: Vec<Key>) -> Vec<Option<Entry>> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(path)?
     defer bsqlite.Database.close(move db)
+    let out: Vec<Option<Entry>> = []
+    // One transaction, so that the file is locked and looked at once.
+    let _ = db.exec("BEGIN")?
+    for k in keys { out.push(store_read(mut db, k)?) }
+    let _ = db.exec("COMMIT")?
+    out
+}
+
+priv fn store_read(mut db: bsqlite.Database, key: Key) -> Option<Entry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let kh = store_key_hash(key)
     let kh_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kh)]
     let val_rows = db.query_params("SELECT value FROM entries WHERE key_hash = ?", kh_params.view_of())?
     if val_rows.is_empty() {
@@ -98,11 +107,16 @@ priv fn store_get_inner(path: str, key: Key) -> Option<Entry> needs { std.sys.Fs
     .Some(Entry { reads, value })
 }
 
-priv fn store_put_inner(path: str, key: Key, entry: Entry) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let kh = store_key_hash(key)
+priv fn store_put_all(path: str, items: Vec<(Key, Entry)>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN IMMEDIATE")?
+    for (key, entry) in items { store_write(mut db, key, entry)? }
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn store_write(mut db: bsqlite.Database, key: Key, entry: Entry) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let kh = store_key_hash(key)
     let del_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kh)]
     let _ = db.exec_params("DELETE FROM entry_reads WHERE key_hash = ?", del_params.view_of())?
     let ins_params: Vec<bsqlite.OwnedVal> = [
@@ -124,7 +138,6 @@ priv fn store_put_inner(path: str, key: Key, entry: Entry) needs { std.sys.Fs } 
             r_params.view_of(),
         )?
     }
-    let _ = db.exec("COMMIT")?
 }
 
 /// Open or create the database. A damaged or old-schema file is replaced and described in `warning`.
@@ -159,23 +172,31 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { std.sys.IoErr
 }
 
 /// The stored entry for `key`. Any database problem is a miss.
-pub fn Store.get(mut s: Store, key: Key) -> Option<Entry> needs { std.sys.Fs } {
+pub fn Store.get(mut s: Store, key: Key) -> Option<Entry> needs { std.sys.Fs } { s.get_all([key.clone()])[0].clone() }
+
+/// The stored entry for each key, in order. Opening the file once is much faster than calling `get` for each.
+pub fn Store.get_all(mut s: Store, keys: Vec<Key>) -> Vec<Option<Entry>> needs { std.sys.Fs } {
     try {
-        store_get_inner(s.path, key)?
+        store_get_all(s.path, keys)?
     } catch {
         e => {
             s.warning = .Some("cache read failed: ${bsqlite.error_text(e)}")
-            .None
+            let none: Vec<Option<Entry>> = []
+            for _ in keys { none.push(.None) }
+            none
         }
     }
 }
 
 /// Store `entry`, replacing an older one. Returns false and sets `warning` when it could not be saved.
-pub fn Store.put(mut s: Store, key: Key, entry: Entry) -> bool needs { std.sys.Fs } {
+pub fn Store.put(mut s: Store, key: Key, entry: Entry) -> bool needs { std.sys.Fs } { s.put_all([(key.clone(), entry.clone())]) }
+
+/// Store all entries or, when that fails, none. One write to disk is much faster than one for each.
+pub fn Store.put_all(mut s: Store, items: Vec<(Key, Entry)>) -> bool needs { std.sys.Fs } {
     try {
         let lock = std.sys.Fs.lock_path("${s.path}.lock")?
         defer std.sys.Fs.Lock.release(move lock)
-        let problem = store_try_put(s.path, key, entry)
+        let problem = store_try_put(s.path, items)
         let saved = problem.is_none()
         if !saved { s.warning = move problem }
         saved
@@ -187,9 +208,9 @@ pub fn Store.put(mut s: Store, key: Key, entry: Entry) -> bool needs { std.sys.F
     }
 }
 
-priv fn store_try_put(path: str, key: Key, entry: Entry) -> Option<str> needs { std.sys.Fs } {
+priv fn store_try_put(path: str, items: Vec<(Key, Entry)>) -> Option<str> needs { std.sys.Fs } {
     try {
-        store_put_inner(path, key, entry)?
+        store_put_all(path, items)?
         .None
     } catch {
         e => .Some("cache write failed: ${bsqlite.error_text(e)}")

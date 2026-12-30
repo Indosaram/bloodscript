@@ -146,7 +146,7 @@ function measureCheck() {
       "fn label" + i + "(x: Option<i32>) -> str { match x { Some(v) => \"${v}\", None => \"none\" } }\n";
   };
   for (let i = 0; i < 499; i++) writeFileSync(join(dir, "m" + i + ".bs"), body(i, 0));
-  writeFileSync(join(dir, "main.bs"), 'import { total0 } from "./m0.bs"\nexport fn main() { print(total0(1)) }\n');
+  writeFileSync(join(dir, "main.bs"), 'import { total0 } from "./m0.bs"\nexport fn main() { print("' + "$" + '{total0(1)}") }\n');
   const check = () => {
     const a = performance.now();
     const r = JSON.parse(run(bs, ["check", "--format", "json"], dir));
