@@ -1,14 +1,20 @@
-// Take over a page the server rendered.
+// Take over what the server or the build rendered: a whole page, or the islands of a static one.
 import { withPart } from "./async.js";
+import { onTaskError } from "./core.js";
 import { stateIn } from "./html.js";
-import { hydrateIn, renderTo } from "./ui.js";
+import { batch, dispose, hydrateIn, nextNode, place, renderTo, scope, withCursor } from "./ui.js";
+
+// Services whose clock shows the time of rendering while `still.first` is set.
+function standStill(ctx, now) {
+  const real = ctx.std$Clock, still = { first: true };
+  still.ctx = Object.freeze({ ...ctx, std$Clock: { ...real, now_ms: () => (still.first ? now : real.now_ms()) } });
+  return still;
+}
 
 export function hydrate(view, ctx, { id = "app" } = {}) {
   const el = document.getElementById(id);
   const { now, props, stream } = stateIn(document.getElementById(id + "-state").textContent);
-  const real = ctx.std$Clock;
-  let first = true;
-  const same = Object.freeze({ ...ctx, std$Clock: { ...real, now_ms: () => (first ? now : real.now_ms()) } });
+  const still = standStill(ctx, now);
   const waits = new Map();
   const arrive = (key) => {
     const f = waits.get(key);
@@ -23,23 +29,76 @@ export function hydrate(view, ctx, { id = "app" } = {}) {
       return sent && key[0] === "r" ? stateIn(sent.textContent) : sent;
     },
     sameTime(f) {
-      first = true;
-      try { f(); } finally { first = false; }
+      still.first = true;
+      try { f(); } finally { still.first = false; }
     },
   };
   // What the server did not send by the end of the page is loaded here.
   const end = () => { for (const key of [...waits.keys()]) arrive(key); };
   el.$arrive = arrive;
   try {
-    const stop = withPart(page, "0", () => hydrateIn(el, view, same, props, () => { first = false; }));
+    const stop = withPart(page, "0", () => hydrateIn(el, view, still.ctx, props, () => { still.first = false; }));
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", end, { once: true }); else end();
     return () => { waits.clear(); stop(); };
   } catch (e) {
     // The page is not what this view makes: the server ran another version, or something changed the page.
     console.error("could not take over the page, so it is shown again:", e);
-    first = false;
+    still.first = false;
     waits.clear();
     el.textContent = "";
     return renderTo(el, view, ctx, props);
+  }
+}
+
+// `views` loads the view of each island by name. A view is not loaded before its island asks for it.
+export function takeIslands(views, ctx) {
+  const { now, islands } = stateIn(document.getElementById("bs-islands").textContent);
+  const starts = new Map(), walk = document.createTreeWalker(document.documentElement, 128);
+  while (walk.nextNode()) if (walk.currentNode.data.startsWith("island:")) starts.set(walk.currentNode.data.slice(7), walk.currentNode);
+  for (const island of islands) {
+    const start = starts.get(island.id);
+    whenReady(island.on, start, () => { views[island.name]().then((view) => takeIsland(start, view, ctx, now, island)).catch((e) => onTaskError(e)); });
+  }
+}
+function whenReady(on, start, f) {
+  if (on === "idle") {
+    // Safari has no requestIdleCallback.
+    if (globalThis.requestIdleCallback) requestIdleCallback(f); else setTimeout(f, 200);
+    return;
+  }
+  const seen = [];
+  if (on === "visible") {
+    const { before } = placeOf(start);
+    for (let n = start.nextSibling; n !== before; n = n.nextSibling) if (n.nodeType === 1) seen.push(n);
+  }
+  // Without an element there is nothing to watch.
+  if (!seen.length) return f();
+  const watch = new IntersectionObserver((entries) => {
+    if (!entries.some((e) => e.isIntersecting)) return;
+    watch.disconnect();
+    f();
+  });
+  for (const el of seen) watch.observe(el);
+}
+// What lies between the island's comment and its end, whose nodes may contain such parts too.
+const placeOf = (start) => withCursor(start, () => place(null, start));
+function takeIsland(start, view, ctx, now, { id, props, data }) {
+  const at = placeOf(start), still = standStill(ctx, now);
+  const page = { waits: new Map(), read: (key) => data[key], sameTime: (f) => f() };
+  let made;
+  const show = (ctx) => scope((s) => { made = s; view(ctx, props)(at.parent, at.before); });
+  try {
+    batch(() => {
+      withCursor(start.nextSibling, () => withPart(page, id, () => {
+        show(still.ctx);
+        if (nextNode() !== at.before) throw new Error("extra nodes");
+      }));
+      still.first = false;
+    });
+  } catch (e) {
+    console.error("could not take over an island, so it is shown again:", e);
+    if (made) dispose(made);
+    at.empty();
+    batch(() => show(ctx));
   }
 }

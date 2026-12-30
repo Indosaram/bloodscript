@@ -69,7 +69,18 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - `<Suspense fallback={..} error={..}>` shows its content when every resource read in it has arrived, or `error` if one failed. A `resource` may call a function that `fails`, without `?`. Without `error`, a failed resource stays `None`. A resource read outside any `<Suspense>` starts as `None`.
 - When streaming, the server stops making a boundary's content at the first missing resource. Resources of one view load together, but those of the views after it start only later. Declare them in a common parent to load them together.
 - `<Portal target="#id">` adds its content to the end of that element, in the browser only. A missing target is a `portal_target` trap.
+- `<Island on="load">` holds one view and matters on static pages, see below. On any other page it is that view and nothing more.
 - `javascript:`, `data:`, and `vbscript:` URLs are refused, at compile time when written out (`E_URL`). Markup that a parser would rearrange is `E_HTML_NESTING`.
+
+## Static pages
+- Every `.bsx` file below `pages/` exports a view `App` and becomes an HTML file when `bs build` runs: `pages/about.bsx` is `/about/`, `index.bsx` is its directory, and `404.bsx` is `404.html`. The files of `public/` are copied beside them. Views that are not pages belong outside `pages/`.
+- `pages/posts/[slug].bsx` is made once for every text that its `export fn paths() -> List<str>` returns, with `view App(slug: str)`. `paths` can be async, fail, and use services. A text may contain `/`.
+- The build runs the page, so rendering may use what a server build provides, such as `Fs`. A page waits for everything it reads, also outside `<Suspense>`, and never shows a fallback. A `resource` that fails stops the build, even when there is an `error` to show.
+- A page has no JavaScript except for its islands. An event handler, binding, `effect`, or `<Portal>` in a view shown outside one would never run and is a mistake (`E_STATIC`).
+- An island is rendered by the build and taken over in the browser. Its code is loaded when the page is there (`on="load"`, the default), when the browser has nothing else to do (`"idle"`), or when it is first seen (`"visible"`). Each view is a file of its own, shared by all pages.
+- The props of an island are written into the page, so they must be data (`E_ISLAND_PROP`): no functions, no children. Its view may only use services of the browser (`E_ISLAND_SERVICE`). A `resource` in it is loaded by the build and its result sent along. Islands share nothing; one inside another is part of it.
+- `Clock` stands at the time of the build until an island is taken over. Read it in an `effect` for the time of the visit.
+- Keep islands in files without code meant for the build only: a source map contains the whole file of each view in it.
 
 ## Tests
 - `test "title" { .. }` passes unless it traps, fails, or something it spawned does. `property "title"(n: i32) { .. }` is tried with 100 sets of random values; a failure is reduced to simpler values and printed with its seed.

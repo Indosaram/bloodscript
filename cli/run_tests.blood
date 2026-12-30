@@ -37,6 +37,14 @@ test "t18_web_app" {
     }
 }
 
+/// The example site and pages made to be difficult, in a browser, and what a site may not contain.
+test "t21_static_site" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("site", std.sys.Fs.read_text("fixtures/cli/site.sh")?)?
+        assert got == std.sys.Fs.read_text("fixtures/cli/site.out")?
+    }
+}
+
 test "t19_four_runtimes" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
         let got = cli_run("four-runtimes", std.sys.Fs.read_text("fixtures/cli/four_runtimes.sh")?)?

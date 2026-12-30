@@ -29,6 +29,9 @@ struct Gen {
     deps: Vec<str>,
     /// Views become text instead of nodes.
     server: bool, tests: Option<Vec<str>>,
+    /// What the view being written shows.
+    uses: ViewUse,
+    views: Vec<ViewUse>,
     /// HTML templates of this module.
     templates: str, template_count: u64,
     /// Automatic dictionaries this module needs, by type and trait, and their definitions.
@@ -43,6 +46,7 @@ struct Gen {
 fn Gen.new(module: str) -> Gen {
     Gen {
         module: module.clone(), imports: [], externs: [], bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", dicts: [], reads: Map.new(), deps: [], server: false, tests: .None,
+        uses: view_use(module, ""), views: [],
         templates: "", template_count: 0,
         autos: Map.new(), maker_code: "", shared_code: "", diags: [], wasm: .None, uses_wasm: false, lifted: Set.new(),
     }

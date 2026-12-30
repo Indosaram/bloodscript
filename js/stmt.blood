@@ -182,7 +182,7 @@ fn stmt(env: types.Env, mut g: Gen, s: types.TStmt) {
             }
         }
         .Effect { body } => {
-            if g.server { return }
+            if g.server { view_browser_only(mut g, s.span); return }
             g.open()
             block(env, mut g, body, .Discard)
             let text = g.close()
