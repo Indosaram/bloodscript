@@ -1,13 +1,447 @@
 namespace syntax
 
-pub fn parse_type(mut p: Parser) -> Type { Type { kind: .Error, span: p.tok.span } }
-pub fn parse_path(mut p: Parser) -> Vec<Name> { [] }
+priv fn parse_type_eat_gt(mut p: Parser) -> bool {
+    if p.at_punct(">") {
+        p.bump()
+        return true
+    }
+    if p.at_punct(">>") {
+        let split_at = p.tok.span.start + 1
+        p.prev_end = split_at
+        p.seek(split_at)
+        return true
+    }
+    false
+}
+
+priv fn parse_type_is_fn_start(p: Parser) -> bool {
+    if p.at_word("async") {
+        return true
+    }
+    if p.tok.kind is .Upper && p.tok.text == "Fn" {
+        let next = p.peek()
+        return next.kind is .Punct && next.text == "("
+    }
+    false
+}
+
+priv fn parse_type_fn(mut p: Parser, start: u64) -> Type {
+    let is_async = p.eat_word("async")
+    if p.tok.kind is .Upper && p.tok.text == "Fn" {
+        p.bump()
+    } else {
+        let span = p.tok.span
+        p.error("E_EXPECTED", span, "expected `Fn`")
+    }
+    let open_span = p.tok.span
+    let params: Vec<Type> = []
+    if p.expect_punct("(") {
+        if !p.eat_punct(")") {
+            while !p.at_eof() {
+                let before = p.tok.span.start
+                params.push(parse_type(mut p))
+                if p.eat_punct(",") {
+                    if p.eat_punct(")") { break }
+                    continue
+                }
+                if p.eat_punct(")") { break }
+                p.error("E_UNCLOSED", open_span, "expected `)` in function type")
+                if p.tok.span.start == before && !p.at_eof() { p.bump() }
+                break
+            }
+        }
+    }
+    let _ = p.expect_punct("->")
+    let ret = parse_type(mut p)
+    let effects = parse_effects(mut p)
+    let span = p.span_from(start)
+    Type {
+        kind: .Fn { is_async, params: move params, ret: Box.new(move ret), effects: Box.new(move effects) },
+        span,
+    }
+}
+
+priv fn parse_type_inner(mut p: Parser) -> Type {
+    let start = p.tok.span.start
+    let ty = if parse_type_is_fn_start(p) {
+        parse_type_fn(mut p, start)
+    } else if p.eat_punct("(") {
+        let open_span = Span { start, end: p.prev_end }
+        if p.eat_punct(")") {
+            Type { kind: .Tuple { items: [] }, span: p.span_from(start) }
+        } else {
+            let first = parse_type(mut p)
+            if p.eat_punct(",") {
+                let items: Vec<Type> = [move first]
+                if !p.eat_punct(")") {
+                    while !p.at_eof() {
+                        let before = p.tok.span.start
+                        items.push(parse_type(mut p))
+                        if p.eat_punct(",") {
+                            if p.eat_punct(")") { break }
+                            continue
+                        }
+                        if p.eat_punct(")") { break }
+                        p.error("E_UNCLOSED", open_span, "expected `)` in tuple type")
+                        if p.tok.span.start == before && !p.at_eof() { p.bump() }
+                        break
+                    }
+                }
+                Type { kind: .Tuple { items: move items }, span: p.span_from(start) }
+            } else {
+                if !p.eat_punct(")") {
+                    p.error("E_UNCLOSED", open_span, "expected `)`")
+                }
+                Type { kind: move first.kind, span: p.span_from(start) }
+            }
+        }
+    } else if p.tok.kind is .Upper | .Ident {
+        let path = parse_path(mut p)
+        let args: Vec<Type> = []
+        if p.eat_punct("<") {
+            let open_span = Span { start: p.prev_end, end: p.prev_end }
+            if !parse_type_eat_gt(mut p) {
+                if p.at_eof() { p.error("E_UNCLOSED", open_span, "expected `>` in type arguments") }
+                while !p.at_eof() {
+                    let before = p.tok.span.start
+                    args.push(parse_type(mut p))
+                    if p.eat_punct(",") {
+                        if parse_type_eat_gt(mut p) { break }
+                        if p.at_eof() { p.error("E_UNCLOSED", open_span, "expected `>`") }
+                        continue
+                    }
+                    if parse_type_eat_gt(mut p) { break }
+                    p.error("E_UNCLOSED", open_span, "expected `>` in type arguments")
+                    if p.tok.span.start == before && !p.at_eof() { p.bump() }
+                    break
+                }
+            }
+        }
+        Type { kind: .Named { path: move path, args: move args }, span: p.span_from(start) }
+    } else {
+        let span = p.tok.span
+        p.error("E_EXPECTED", span, "expected a type")
+        Type { kind: .Error, span }
+    }
+    while p.eat_punct("?") {
+        let span = p.span_from(start)
+        ty = Type { kind: .Optional { inner: Box.new(move ty) }, span }
+    }
+    ty
+}
+
+pub fn parse_type(mut p: Parser) -> Type {
+    if !p.enter() {
+        return Type { kind: .Error, span: p.tok.span }
+    }
+    let res = parse_type_inner(mut p)
+    p.leave()
+    res
+}
+
+pub fn parse_path(mut p: Parser) -> Vec<Name> {
+    let first = p.expect_name()
+    let segs: Vec<Name> = [move first]
+    while p.eat_punct(".") {
+        segs.push(p.expect_name())
+    }
+    segs
+}
+
+pub fn parse_effect_set(mut p: Parser) -> EffectSet {
+    if p.eat_punct("{") {
+        let open_span = Span { start: p.prev_end, end: p.prev_end }
+        let names: Vec<Vec<Name>> = []
+        if !p.eat_punct("}") {
+            while !p.at_eof() {
+                let before = p.tok.span.start
+                names.push(parse_path(mut p))
+                if p.eat_punct(",") {
+                    if p.eat_punct("}") { break }
+                    continue
+                }
+                if p.eat_punct("}") { break }
+                p.error("E_UNCLOSED", open_span, "expected `}` in effect set")
+                if p.tok.span.start == before && !p.at_eof() { p.bump() }
+                break
+            }
+        }
+        if names.is_empty() {
+            return .Empty
+        }
+        return .Names { names: move names }
+    }
+    if p.tok.kind is .Ident | .Upper {
+        let name = p.expect_name()
+        return .Param { name: move name }
+    }
+    let span = p.tok.span
+    p.error("E_EXPECTED", span, "expected an effect set")
+    .Empty
+}
+
 /// Optional `needs` and `fails` clauses.
-pub fn parse_effects(mut p: Parser) -> Effects { Effects { needs: .Empty, fails: .None } }
-/// The set after `needs`.
-pub fn parse_effect_set(mut p: Parser) -> EffectSet { .Empty }
+pub fn parse_effects(mut p: Parser) -> Effects {
+    let needs: EffectSet = if p.eat_word("needs") {
+        parse_effect_set(mut p)
+    } else {
+        .Empty
+    }
+    let fails: Option<Type> = if p.eat_word("fails") {
+        .Some(parse_type(mut p))
+    } else {
+        .None
+    }
+    Effects { needs: move needs, fails: move fails }
+}
+
 /// Optional `<...>`; empty when absent.
-pub fn parse_generics(mut p: Parser) -> Vec<GenericParam> { [] }
+pub fn parse_generics(mut p: Parser) -> Vec<GenericParam> {
+    let params: Vec<GenericParam> = []
+    if !p.eat_punct("<") {
+        return params
+    }
+    let open_span = Span { start: p.prev_end, end: p.prev_end }
+    if parse_type_eat_gt(mut p) {
+        return params
+    }
+    while !p.at_eof() {
+        let before = p.tok.span.start
+        if p.eat_word("effect") {
+            let name = p.expect_name()
+            params.push(.Effect { name: move name })
+        } else {
+            let name = p.expect_name()
+            let bounds: Vec<Type> = []
+            if p.eat_punct(":") {
+                bounds.push(parse_type(mut p))
+                while p.eat_punct("+") {
+                    bounds.push(parse_type(mut p))
+                }
+            }
+            params.push(.Type { name: move name, bounds: move bounds })
+        }
+        if p.eat_punct(",") {
+            if parse_type_eat_gt(mut p) { break }
+            if p.at_eof() { p.error("E_UNCLOSED", open_span, "expected `>`") }
+            continue
+        }
+        if parse_type_eat_gt(mut p) { break }
+        p.error("E_UNCLOSED", open_span, "expected `>` in generic parameters")
+        if p.tok.span.start == before && !p.at_eof() { p.bump() }
+        break
+    }
+    params
+}
+
 /// Parenthesized parameters including both parentheses.
-pub fn parse_params(mut p: Parser) -> Vec<Param> { [] }
-pub fn parse_pattern(mut p: Parser) -> Pattern { Pattern { kind: .Error, span: p.tok.span } }
+pub fn parse_params(mut p: Parser) -> Vec<Param> {
+    let params: Vec<Param> = []
+    let open_span = p.tok.span
+    if !p.expect_punct("(") {
+        return params
+    }
+    if p.eat_punct(")") {
+        return params
+    }
+    while !p.at_eof() {
+        let before = p.tok.span.start
+        let name = p.expect_name()
+        let _ = p.expect_punct(":")
+        let ty = parse_type(mut p)
+        let default: Option<Expr> = if p.eat_punct("=") {
+            .Some(parse_expr(mut p))
+        } else {
+            .None
+        }
+        params.push(Param { name: move name, ty: move ty, default: move default })
+        if p.eat_punct(",") {
+            if p.eat_punct(")") { break }
+            continue
+        }
+        if p.eat_punct(")") { break }
+        p.error("E_UNCLOSED", open_span, "expected `)` in parameter list")
+        if p.tok.span.start == before && !p.at_eof() { p.bump() }
+        break
+    }
+    params
+}
+
+priv fn parse_type_pat_path_tail(mut p: Parser, start: u64, move path: Vec<Name>) -> Pattern {
+    if p.eat_punct("(") {
+        let open_span = Span { start: p.prev_end, end: p.prev_end }
+        let args: Vec<Pattern> = []
+        if !p.eat_punct(")") {
+            while !p.at_eof() {
+                let before = p.tok.span.start
+                args.push(parse_pattern(mut p))
+                if p.eat_punct(",") {
+                    if p.eat_punct(")") { break }
+                    continue
+                }
+                if p.eat_punct(")") { break }
+                p.error("E_UNCLOSED", open_span, "expected `)` in variant pattern")
+                if p.tok.span.start == before && !p.at_eof() { p.bump() }
+                break
+            }
+        }
+        return Pattern { kind: .Variant { path: move path, args: move args }, span: p.span_from(start) }
+    }
+    if p.eat_punct("{") {
+        let open_span = Span { start: p.prev_end, end: p.prev_end }
+        let fields: Vec<FieldPattern> = []
+        let rest = false
+        if !p.eat_punct("}") {
+            while !p.at_eof() {
+                let before = p.tok.span.start
+                if p.eat_punct("..") {
+                    rest = true
+                    let _ = p.eat_punct(",")
+                    if !p.eat_punct("}") {
+                        p.error("E_UNCLOSED", open_span, "expected `}` after `..` in record pattern")
+                    }
+                    break
+                }
+                let fname = p.expect_name()
+                let fpat: Option<Pattern> = if p.eat_punct(":") {
+                    .Some(parse_pattern(mut p))
+                } else {
+                    .None
+                }
+                fields.push(FieldPattern { name: move fname, pattern: move fpat })
+                if p.eat_punct(",") {
+                    if p.eat_punct("}") { break }
+                    continue
+                }
+                if p.eat_punct("}") { break }
+                p.error("E_UNCLOSED", open_span, "expected `}` in record pattern")
+                if p.tok.span.start == before && !p.at_eof() { p.bump() }
+                break
+            }
+        }
+        return Pattern { kind: .Record { path: move path, fields: move fields, rest }, span: p.span_from(start) }
+    }
+    Pattern { kind: .Variant { path: move path, args: [] }, span: p.span_from(start) }
+}
+
+priv fn parse_type_pat_atom(mut p: Parser) -> Pattern {
+    let start = p.tok.span.start
+    if p.tok.kind is .Ident && p.tok.text == "_" {
+        let span = p.tok.span
+        p.bump()
+        return Pattern { kind: .Wild, span }
+    }
+    if p.tok.kind is .Int { suffix } {
+        let span = p.tok.span
+        let text = p.tok.text.clone()
+        p.bump()
+        let expr = Expr { kind: .Int { text: move text, suffix }, span }
+        return Pattern { kind: .Literal { value: Box.new(move expr) }, span }
+    }
+    if p.tok.kind is .Float { suffix } {
+        let span = p.tok.span
+        let text = p.tok.text.clone()
+        p.bump()
+        let expr = Expr { kind: .Float { text: move text, suffix }, span }
+        return Pattern { kind: .Literal { value: Box.new(move expr) }, span }
+    }
+    if p.at_punct("-") {
+        p.bump()
+        if p.tok.kind is .Int { suffix } {
+            let num_span = p.tok.span
+            let text = p.tok.text.clone()
+            p.bump()
+            let inner = Expr { kind: .Int { text: move text, suffix }, span: num_span }
+            let span = p.span_from(start)
+            let expr = Expr { kind: .Unary { op: .Neg, inner: Box.new(move inner) }, span }
+            return Pattern { kind: .Literal { value: Box.new(move expr) }, span }
+        }
+        if p.tok.kind is .Float { suffix } {
+            let num_span = p.tok.span
+            let text = p.tok.text.clone()
+            p.bump()
+            let inner = Expr { kind: .Float { text: move text, suffix }, span: num_span }
+            let span = p.span_from(start)
+            let expr = Expr { kind: .Unary { op: .Neg, inner: Box.new(move inner) }, span }
+            return Pattern { kind: .Literal { value: Box.new(move expr) }, span }
+        }
+        let span = p.tok.span
+        p.error("E_EXPECTED", span, "expected number literal after `-` in pattern")
+        return Pattern { kind: .Error, span: p.span_from(start) }
+    }
+    if p.at_word("true") {
+        let span = p.tok.span
+        p.bump()
+        let expr = Expr { kind: .Bool { value: true }, span }
+        return Pattern { kind: .Literal { value: Box.new(move expr) }, span }
+    }
+    if p.at_word("false") {
+        let span = p.tok.span
+        p.bump()
+        let expr = Expr { kind: .Bool { value: false }, span }
+        return Pattern { kind: .Literal { value: Box.new(move expr) }, span }
+    }
+    if p.tok.kind is .StrStart {
+        let expr = parse_string(mut p)
+        let span = expr.span
+        return Pattern { kind: .Literal { value: Box.new(move expr) }, span }
+    }
+    if p.eat_punct("(") {
+        let open_span = Span { start, end: p.prev_end }
+        let items: Vec<Pattern> = []
+        if !p.eat_punct(")") {
+            while !p.at_eof() {
+                let before = p.tok.span.start
+                items.push(parse_pattern(mut p))
+                if p.eat_punct(",") {
+                    if p.eat_punct(")") { break }
+                    continue
+                }
+                if p.eat_punct(")") { break }
+                p.error("E_UNCLOSED", open_span, "expected `)` in tuple pattern")
+                if p.tok.span.start == before && !p.at_eof() { p.bump() }
+                break
+            }
+        }
+        return Pattern { kind: .Tuple { items: move items }, span: p.span_from(start) }
+    }
+    if p.tok.kind is .Upper {
+        let path = parse_path(mut p)
+        return parse_type_pat_path_tail(mut p, start, move path)
+    }
+    if p.tok.kind is .Ident {
+        let next = p.peek()
+        if next.kind is .Punct && next.text == "." {
+            let path = parse_path(mut p)
+            return parse_type_pat_path_tail(mut p, start, move path)
+        }
+        let name = p.expect_name()
+        let span = name.span
+        return Pattern { kind: .Bind { name: move name }, span }
+    }
+    let span = p.tok.span
+    p.error("E_EXPECTED", span, "expected a pattern")
+    Pattern { kind: .Error, span }
+}
+
+priv fn parse_type_pat_inner(mut p: Parser) -> Pattern {
+    let start = p.tok.span.start
+    let first = parse_type_pat_atom(mut p)
+    if !p.at_punct("|") {
+        return first
+    }
+    let options: Vec<Pattern> = [move first]
+    while p.eat_punct("|") {
+        options.push(parse_type_pat_atom(mut p))
+    }
+    Pattern { kind: .Or { options: move options }, span: p.span_from(start) }
+}
+
+pub fn parse_pattern(mut p: Parser) -> Pattern {
+    if !p.enter() {
+        return Pattern { kind: .Error, span: p.tok.span }
+    }
+    let res = parse_type_pat_inner(mut p)
+    p.leave()
+    res
+}

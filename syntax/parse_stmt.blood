@@ -1,4 +1,275 @@
 namespace syntax
 
 /// A braced block including both braces.
-pub fn parse_block(mut p: Parser) -> Block { Block { stmts: [], tail: .None, span: p.tok.span } }
+pub fn parse_block(mut p: Parser) -> Block {
+    let start = p.tok.span.start
+    let open_span = p.tok.span
+    if !p.enter() {
+        return Block { stmts: [], tail: .None, span: open_span }
+    }
+    if !p.expect_punct("{") {
+        p.leave()
+        return Block { stmts: [], tail: .None, span: open_span }
+    }
+
+    let stmts: Vec<Stmt> = []
+    while !p.at_eof() && !p.at_punct("}") {
+        let before = p.tok.span.start
+        let diags_before = p.diags.len()
+        let stmt = parse_stmt_one(mut p)
+        stmts.push(move stmt)
+
+        if p.tok.span.start == before {
+            if p.diags.len() == diags_before {
+                let span = p.tok.span
+                p.error("E_EXPECTED", span, "expected a statement")
+            }
+            parse_stmt_recover(mut p)
+            if p.tok.span.start == before && !p.at_eof() && !p.at_punct("}") {
+                p.bump()
+            }
+        } else if p.diags.len() > diags_before && !p.at_eof() && !p.at_punct("}") && !p.tok.newline_before {
+            parse_stmt_recover(mut p)
+        }
+    }
+
+    if !p.eat_punct("}") {
+        p.error("E_UNCLOSED", open_span, "unclosed `{`")
+    }
+
+    let tail: Option<Box<Expr>> = if !stmts.is_empty() {
+        let last_opt: Option<Stmt> = try { .Some(stmts.pop()?) } catch { NotFound => .None }
+        if last_opt is .Some(last) {
+            match move last.kind {
+                .Expr { value } => .Some(Box.new(move value)),
+                other => {
+                    stmts.push(Stmt { kind: move other, span: last.span })
+                    .None
+                }
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    p.leave()
+    Block { stmts: move stmts, tail: move tail, span: p.span_from(start) }
+}
+
+priv fn parse_stmt_one(mut p: Parser) -> Stmt {
+    let start = p.tok.span.start
+    if p.at_word("let") {
+        return parse_stmt_let(mut p, false)
+    }
+    if p.at_word("var") {
+        return parse_stmt_let(mut p, true)
+    }
+    if p.at_word("signal") && parse_stmt_is_reactive_start(p) {
+        return parse_stmt_reactive(mut p, .Signal)
+    }
+    if p.at_word("derived") && parse_stmt_is_reactive_start(p) {
+        return parse_stmt_reactive(mut p, .Derived)
+    }
+    if p.at_word("resource") && parse_stmt_is_reactive_start(p) {
+        return parse_stmt_reactive(mut p, .Resource)
+    }
+    if p.at_word("effect") && parse_stmt_is_effect_start(p) {
+        return parse_stmt_effect(mut p)
+    }
+    if p.at_word("return") {
+        return parse_stmt_return(mut p)
+    }
+    if p.at_word("fail") {
+        return parse_stmt_fail(mut p)
+    }
+    if p.at_word("break") {
+        p.bump()
+        return Stmt { kind: .Break, span: p.span_from(start) }
+    }
+    if p.at_word("continue") {
+        p.bump()
+        return Stmt { kind: .Continue, span: p.span_from(start) }
+    }
+    if p.at_word("for") {
+        return parse_stmt_for(mut p)
+    }
+    if p.at_word("while") {
+        return parse_stmt_while(mut p)
+    }
+    parse_stmt_expr_or_assign(mut p)
+}
+
+priv fn parse_stmt_is_reactive_start(p: Parser) -> bool {
+    let next = p.peek()
+    next.kind is .Ident && !next.newline_before
+}
+
+priv fn parse_stmt_is_effect_start(p: Parser) -> bool {
+    let next = p.peek()
+    next.kind is .Punct && next.text == "{" && !next.newline_before
+}
+
+priv fn parse_stmt_let(mut p: Parser, mutable: bool) -> Stmt {
+    let start = p.tok.span.start
+    p.bump()
+    let pattern = parse_pattern(mut p)
+    let ty: Option<Type> = if p.eat_punct(":") {
+        .Some(parse_type(mut p))
+    } else {
+        .None
+    }
+    p.expect_punct("=")
+    let value = parse_expr(mut p)
+    let otherwise: Option<Block> = if p.eat_word("else") {
+        .Some(parse_block(mut p))
+    } else {
+        .None
+    }
+    Stmt {
+        kind: .Let { mutable, pattern: move pattern, ty: move ty, value: move value, otherwise: move otherwise },
+        span: p.span_from(start),
+    }
+}
+
+priv fn parse_stmt_reactive(mut p: Parser, kind: ReactiveKind) -> Stmt {
+    let start = p.tok.span.start
+    p.bump()
+    let name = p.expect_name()
+    let ty: Option<Type> = if p.eat_punct(":") {
+        .Some(parse_type(mut p))
+    } else {
+        .None
+    }
+    p.expect_punct("=")
+    let value = parse_expr(mut p)
+    Stmt {
+        kind: .Reactive { kind, name: move name, ty: move ty, value: move value },
+        span: p.span_from(start),
+    }
+}
+
+priv fn parse_stmt_effect(mut p: Parser) -> Stmt {
+    let start = p.tok.span.start
+    p.bump()
+    let body = parse_block(mut p)
+    Stmt { kind: .Effect { body: move body }, span: p.span_from(start) }
+}
+
+priv fn parse_stmt_return(mut p: Parser) -> Stmt {
+    let start = p.tok.span.start
+    p.bump()
+    let value: Option<Expr> = if p.at_eof() || p.at_punct("}") || p.tok.newline_before {
+        .None
+    } else {
+        .Some(parse_expr(mut p))
+    }
+    Stmt { kind: .Return { value: move value }, span: p.span_from(start) }
+}
+
+priv fn parse_stmt_fail(mut p: Parser) -> Stmt {
+    let start = p.tok.span.start
+    p.bump()
+    let value = parse_expr(mut p)
+    Stmt { kind: .Fail { value: move value }, span: p.span_from(start) }
+}
+
+priv fn parse_stmt_for(mut p: Parser) -> Stmt {
+    let start = p.tok.span.start
+    p.bump()
+    let pattern = parse_pattern(mut p)
+    if !p.eat_word("in") {
+        let span = p.tok.span
+        p.error("E_EXPECTED", span, "expected `in`")
+    }
+    let prev_no_struct = p.no_struct
+    p.no_struct = true
+    let iter = parse_expr(mut p)
+    p.no_struct = prev_no_struct
+    let body = parse_block(mut p)
+    Stmt {
+        kind: .For { pattern: move pattern, iter: move iter, body: move body },
+        span: p.span_from(start),
+    }
+}
+
+priv fn parse_stmt_while(mut p: Parser) -> Stmt {
+    let start = p.tok.span.start
+    p.bump()
+    let prev_no_struct = p.no_struct
+    p.no_struct = true
+    let cond = parse_expr(mut p)
+    p.no_struct = prev_no_struct
+    let body = parse_block(mut p)
+    Stmt {
+        kind: .While { cond: move cond, body: move body },
+        span: p.span_from(start),
+    }
+}
+
+priv fn parse_stmt_expr_or_assign(mut p: Parser) -> Stmt {
+    let start = p.tok.span.start
+    let expr = parse_expr(mut p)
+    if !p.tok.newline_before {
+        let op_opt = parse_stmt_assign_op(p)
+        if op_opt is .Some(op) {
+            if !parse_stmt_is_place(expr) {
+                p.error("E_EXPECTED", expr.span, "invalid assignment target")
+            }
+            p.bump()
+            let value = parse_expr(mut p)
+            return Stmt {
+                kind: .Assign { target: move expr, op, value: move value },
+                span: p.span_from(start),
+            }
+        }
+    }
+    Stmt { kind: .Expr { value: move expr }, span: p.span_from(start) }
+}
+
+priv fn parse_stmt_assign_op(p: Parser) -> Option<AssignOp> {
+    if !(p.tok.kind is .Punct) {
+        return .None
+    }
+    match p.tok.text {
+        "=" => .Some(.Set),
+        "+=" => .Some(.Add),
+        "-=" => .Some(.Sub),
+        "*=" => .Some(.Mul),
+        "/=" => .Some(.Div),
+        "%=" => .Some(.Rem),
+        _ => .None,
+    }
+}
+
+priv fn parse_stmt_is_place(expr: Expr) -> bool {
+    match expr.kind {
+        .Path { .. } => true,
+        .Field { .. } => true,
+        .Index { .. } => true,
+        .Error => true,
+        _ => false,
+    }
+}
+
+priv fn parse_stmt_recover(mut p: Parser) {
+    while !p.at_eof() && !p.at_punct("}") {
+        if p.tok.newline_before || parse_stmt_is_sync_word(p) {
+            return
+        }
+        p.bump()
+    }
+}
+
+priv fn parse_stmt_is_sync_word(p: Parser) -> bool {
+    if !(p.tok.kind is .Keyword | .Ident) {
+        return false
+    }
+    match p.tok.text {
+        "let" | "var" | "return" | "fail" | "break" | "continue" | "for" | "while"
+        | "fn" | "struct" | "enum" | "trait" | "impl" | "type" | "import"
+        | "export" | "extern" | "provide" | "view" | "test" | "property" => true,
+        _ => false,
+    }
+}

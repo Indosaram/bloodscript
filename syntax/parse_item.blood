@@ -2,5 +2,502 @@ namespace syntax
 
 pub fn parse(src: str, is_bsx: bool) -> ParseResult {
     let p = Parser.new(src, is_bsx)
-    ParseResult { file: File { imports: [], items: [], comments: move p.comments }, diags: move p.diags }
+    let imports: Vec<Import> = []
+    let items: Vec<Item> = []
+
+    while !p.at_eof() && p.at_word("import") {
+        let before = p.tok.span.start
+        imports.push(parse_item_import(mut p))
+        if p.tok.span.start == before && !p.at_eof() {
+            p.bump()
+        }
+    }
+
+    while !p.at_eof() {
+        let before = p.tok.span.start
+        let docs = parse_item_take_docs(p)
+        items.push(parse_item_one(mut p, move docs))
+        if p.tok.span.start == before && !p.at_eof() {
+            parse_item_recover(mut p)
+        }
+    }
+
+    ParseResult {
+        file: File { imports: move imports, items: move items, comments: move p.comments },
+        diags: move p.diags,
+    }
+}
+
+priv fn parse_item_take_docs(p: Parser) -> Vec<str> {
+    let docs: Vec<str> = []
+    let total = p.comments.len()
+    let i: u64 = 0
+    while i < total {
+        if p.comments.get_view(i) is .Some(tok) {
+            if tok.kind is .DocComment && tok.span.start >= p.prev_end {
+                docs.push(tok.text.clone())
+            }
+        }
+        i += 1
+    }
+    docs
+}
+
+priv fn parse_item_is_start(p: Parser) -> bool {
+    if p.at_punct("@") { return true }
+    p.at_word("export")
+        || p.at_word("async")
+        || p.at_word("fn")
+        || p.at_word("struct")
+        || p.at_word("enum")
+        || p.at_word("trait")
+        || p.at_word("impl")
+        || p.at_word("type")
+        || p.at_word("let")
+        || p.at_word("extern")
+        || p.at_word("provide")
+        || p.at_word("view")
+        || p.at_word("test")
+        || p.at_word("property")
+}
+
+priv fn parse_item_recover(mut p: Parser) {
+    if !p.at_eof() {
+        p.bump()
+    }
+    while !p.at_eof() && !parse_item_is_start(p) {
+        p.bump()
+    }
+}
+
+priv fn parse_item_string_lit(mut p: Parser) -> str {
+    if !(p.tok.kind is .StrStart) {
+        let span = p.tok.span
+        p.error("E_EXPECTED", span, "expected a string literal")
+        return ""
+    }
+    let expr = parse_string(mut p)
+    match expr.kind {
+        .Str { parts } => {
+            let out = ""
+            for part in parts {
+                match part {
+                    .Text { value } => out.push(value)
+                    .Interp { .. } => {
+                        p.error("E_EXPECTED", expr.span, "interpolation is not allowed here")
+                    }
+                }
+            }
+            out
+        }
+        _ => ""
+    }
+}
+
+priv fn parse_item_import(mut p: Parser) -> Import {
+    let start = p.tok.span.start
+    p.bump()
+    let _ = p.expect_punct("{")
+    let names: Vec<Name> = []
+    while !p.at_eof() && !p.at_punct("}") {
+        if p.tok.kind is .Ident | .Upper {
+            names.push(p.expect_name())
+            if !p.eat_punct(",") {
+                break
+            }
+        } else {
+            let span = p.tok.span
+            p.error("E_EXPECTED", span, "expected imported name")
+            break
+        }
+    }
+    let _ = p.expect_punct("}")
+    if !p.eat_word("from") {
+        let span = p.tok.span
+        p.error("E_EXPECTED", span, "expected `from`")
+    }
+    let source = parse_item_string_lit(mut p)
+    Import { names: move names, source: move source, span: p.span_from(start) }
+}
+
+priv fn parse_item_attrs(mut p: Parser) -> Vec<Attribute> {
+    let attrs: Vec<Attribute> = []
+    while p.at_punct("@") {
+        let start = p.tok.span.start
+        p.bump()
+        let name = p.expect_name()
+        let args: Vec<AttrArg> = []
+        if p.eat_punct("(") {
+            while !p.at_eof() && !p.at_punct(")") {
+                let before = p.tok.span.start
+                let is_named = if p.tok.kind is .Ident | .Upper {
+                    let next = p.peek()
+                    next.kind is .Punct && next.text == "="
+                } else {
+                    false
+                }
+                if is_named {
+                    let arg_name = p.expect_name()
+                    p.bump()
+                    let value = parse_expr(mut p)
+                    args.push(AttrArg { name: .Some(move arg_name), value: move value })
+                } else {
+                    let value = parse_expr(mut p)
+                    args.push(AttrArg { name: .None, value: move value })
+                }
+                if !p.eat_punct(",") {
+                    break
+                }
+                if p.tok.span.start == before && !p.at_eof() {
+                    p.bump()
+                }
+            }
+            let _ = p.expect_punct(")")
+        }
+        attrs.push(Attribute { name: move name, args: move args, span: p.span_from(start) })
+    }
+    attrs
+}
+
+priv fn parse_item_one(mut p: Parser, move docs: Vec<str>) -> Item {
+    let start = p.tok.span.start
+    if !p.enter() {
+        parse_item_recover(mut p)
+        return Item { attrs: [], exported: false, docs: move docs, kind: .Error, span: p.span_from(start) }
+    }
+    let attrs = parse_item_attrs(mut p)
+    let exported = p.eat_word("export")
+    let kind = if p.at_word("async") || p.at_word("fn") {
+        ItemKind.Fn { decl: parse_item_fn(mut p, [], true) }
+    } else if p.at_word("struct") {
+        parse_item_struct(mut p)
+    } else if p.at_word("enum") {
+        parse_item_enum(mut p)
+    } else if p.at_word("trait") {
+        parse_item_trait(mut p)
+    } else if p.at_word("impl") {
+        parse_item_impl(mut p)
+    } else if p.at_word("type") {
+        parse_item_alias(mut p)
+    } else if p.at_word("let") {
+        parse_item_const(mut p)
+    } else if p.at_word("extern") {
+        parse_item_extern(mut p)
+    } else if p.at_word("provide") {
+        parse_item_layer(mut p)
+    } else if p.at_word("view") {
+        parse_item_view(mut p)
+    } else if p.at_word("test") {
+        parse_item_test(mut p, false)
+    } else if p.at_word("property") {
+        parse_item_test(mut p, true)
+    } else {
+        let span = p.tok.span
+        p.error("E_EXPECTED", span, "expected an item")
+        parse_item_recover(mut p)
+        ItemKind.Error
+    }
+    p.leave()
+    Item { attrs: move attrs, exported, docs: move docs, kind: move kind, span: p.span_from(start) }
+}
+
+priv fn parse_item_fn(mut p: Parser, move attrs: Vec<Attribute>, require_body: bool) -> FnDecl {
+    let start = p.tok.span.start
+    let is_async = p.eat_word("async")
+    if !p.eat_word("fn") {
+        let span = p.tok.span
+        p.error("E_EXPECTED", span, "expected `fn`")
+    }
+    let name = p.expect_name()
+    let generics = parse_generics(mut p)
+    let params = parse_params(mut p)
+    let ret: Option<Type> = if p.eat_punct("->") {
+        .Some(parse_type(mut p))
+    } else {
+        .None
+    }
+    let effects = parse_effects(mut p)
+    let body: Option<Block> = if require_body {
+        .Some(parse_block(mut p))
+    } else {
+        .None
+    }
+    FnDecl {
+        attrs: move attrs,
+        is_async,
+        name: move name,
+        generics: move generics,
+        params: move params,
+        ret: move ret,
+        effects: move effects,
+        body: move body,
+        span: p.span_from(start),
+    }
+}
+
+priv fn parse_item_fields(mut p: Parser) -> Vec<FieldDef> {
+    let _ = p.expect_punct("{")
+    let fields: Vec<FieldDef> = []
+    while !p.at_eof() && !p.at_punct("}") {
+        let before = p.tok.span.start
+        if p.tok.kind is .Ident | .Upper {
+            let fname = p.expect_name()
+            let _ = p.expect_punct(":")
+            let fty = parse_type(mut p)
+            let fdef: Option<Expr> = if p.eat_punct("=") {
+                .Some(parse_expr(mut p))
+            } else {
+                .None
+            }
+            fields.push(FieldDef { name: move fname, ty: move fty, default: move fdef })
+            let _ = p.eat_punct(",")
+        } else {
+            let span = p.tok.span
+            p.error("E_EXPECTED", span, "expected field name")
+            if p.tok.span.start == before {
+                p.bump()
+            }
+        }
+    }
+    let _ = p.expect_punct("}")
+    fields
+}
+
+priv fn parse_item_struct(mut p: Parser) -> ItemKind {
+    p.bump()
+    let name = p.expect_name()
+    let generics = parse_generics(mut p)
+    let fields = parse_item_fields(mut p)
+    ItemKind.Struct { name: move name, generics: move generics, fields: move fields }
+}
+
+priv fn parse_item_enum(mut p: Parser) -> ItemKind {
+    p.bump()
+    let name = p.expect_name()
+    let generics = parse_generics(mut p)
+    let _ = p.expect_punct("{")
+    let variants: Vec<VariantDef> = []
+    while !p.at_eof() && !p.at_punct("}") {
+        let before = p.tok.span.start
+        if p.tok.kind is .Ident | .Upper {
+            let vname = p.expect_name()
+            let vbody = if p.eat_punct("(") {
+                let items: Vec<Type> = []
+                while !p.at_eof() && !p.at_punct(")") {
+                    let t_before = p.tok.span.start
+                    items.push(parse_type(mut p))
+                    if !p.eat_punct(",") {
+                        break
+                    }
+                    if p.tok.span.start == t_before && !p.at_eof() {
+                        p.bump()
+                    }
+                }
+                let _ = p.expect_punct(")")
+                VariantBody.Tuple { items: move items }
+            } else if p.at_punct("{") {
+                VariantBody.Record { fields: parse_item_fields(mut p) }
+            } else {
+                VariantBody.Unit
+            }
+            variants.push(VariantDef { name: move vname, body: move vbody })
+            let _ = p.eat_punct(",")
+        } else {
+            let span = p.tok.span
+            p.error("E_EXPECTED", span, "expected variant name")
+            if p.tok.span.start == before {
+                p.bump()
+            }
+        }
+    }
+    let _ = p.expect_punct("}")
+    ItemKind.Enum { name: move name, generics: move generics, variants: move variants }
+}
+
+priv fn parse_item_trait(mut p: Parser) -> ItemKind {
+    p.bump()
+    let name = p.expect_name()
+    let generics = parse_generics(mut p)
+    let _ = p.expect_punct("{")
+    let methods: Vec<FnDecl> = []
+    while !p.at_eof() && !p.at_punct("}") {
+        let before = p.tok.span.start
+        let mattrs = parse_item_attrs(mut p)
+        if p.at_word("async") || p.at_word("fn") {
+            methods.push(parse_item_fn(mut p, move mattrs, false))
+        } else {
+            let span = p.tok.span
+            p.error("E_EXPECTED", span, "expected method signature in trait")
+            if p.tok.span.start == before {
+                p.bump()
+            }
+        }
+    }
+    let _ = p.expect_punct("}")
+    ItemKind.Trait { name: move name, generics: move generics, methods: move methods }
+}
+
+priv fn parse_item_impl(mut p: Parser) -> ItemKind {
+    p.bump()
+    let generics = parse_generics(mut p)
+    let first_ty = parse_type(mut p)
+    let trait_ty: Option<Type> = .None
+    let self_ty = first_ty
+    if p.eat_word("for") {
+        trait_ty = .Some(move self_ty)
+        self_ty = parse_type(mut p)
+    }
+    let _ = p.expect_punct("{")
+    let methods: Vec<FnDecl> = []
+    while !p.at_eof() && !p.at_punct("}") {
+        let before = p.tok.span.start
+        let mattrs = parse_item_attrs(mut p)
+        if p.at_word("async") || p.at_word("fn") {
+            methods.push(parse_item_fn(mut p, move mattrs, true))
+        } else {
+            let span = p.tok.span
+            p.error("E_EXPECTED", span, "expected method in impl")
+            if p.tok.span.start == before {
+                p.bump()
+            }
+        }
+    }
+    let _ = p.expect_punct("}")
+    ItemKind.Impl {
+        generics: move generics,
+        trait_ty: move trait_ty,
+        self_ty: move self_ty,
+        methods: move methods,
+    }
+}
+
+priv fn parse_item_alias(mut p: Parser) -> ItemKind {
+    p.bump()
+    let name = p.expect_name()
+    let generics = parse_generics(mut p)
+    let _ = p.expect_punct("=")
+    let ty = parse_type(mut p)
+    ItemKind.Alias { name: move name, generics: move generics, ty: move ty }
+}
+
+priv fn parse_item_const(mut p: Parser) -> ItemKind {
+    p.bump()
+    let name = p.expect_name()
+    let _ = p.expect_punct(":")
+    let ty = parse_type(mut p)
+    let _ = p.expect_punct("=")
+    let value = parse_expr(mut p)
+    ItemKind.Const { name: move name, ty: move ty, value: move value }
+}
+
+priv fn parse_item_extern(mut p: Parser) -> ItemKind {
+    p.bump()
+    if !p.eat_word("module") {
+        let span = p.tok.span
+        p.error("E_EXPECTED", span, "expected `module` after `extern`")
+    }
+    let source = parse_item_string_lit(mut p)
+    let _ = p.expect_punct("{")
+    let members: Vec<ExternMember> = []
+    while !p.at_eof() && !p.at_punct("}") {
+        let before = p.tok.span.start
+        let mattrs = parse_item_attrs(mut p)
+        if p.at_word("async") || p.at_word("fn") {
+            members.push(.Fn { decl: parse_item_fn(mut p, move mattrs, false) })
+        } else if p.eat_word("type") {
+            let tname = p.expect_name()
+            members.push(.Type { name: move tname })
+        } else {
+            let span = p.tok.span
+            p.error("E_EXPECTED", span, "expected `fn` or `type` in extern module")
+            if p.tok.span.start == before {
+                p.bump()
+            }
+        }
+    }
+    let _ = p.expect_punct("}")
+    ItemKind.Extern { source: move source, members: move members }
+}
+
+priv fn parse_item_layer(mut p: Parser) -> ItemKind {
+    p.bump()
+    let name = p.expect_name()
+    if !p.eat_word("for") {
+        let span = p.tok.span
+        p.error("E_EXPECTED", span, "expected `for` in layer")
+    }
+    let service = parse_path(mut p)
+    let _ = p.expect_punct("{")
+    let methods: Vec<FnDecl> = []
+    while !p.at_eof() && !p.at_punct("}") {
+        let before = p.tok.span.start
+        let mattrs = parse_item_attrs(mut p)
+        if p.at_word("async") || p.at_word("fn") {
+            methods.push(parse_item_fn(mut p, move mattrs, true))
+        } else {
+            let span = p.tok.span
+            p.error("E_EXPECTED", span, "expected method in layer")
+            if p.tok.span.start == before {
+                p.bump()
+            }
+        }
+    }
+    let _ = p.expect_punct("}")
+    ItemKind.Layer { name: move name, service: move service, methods: move methods }
+}
+
+priv fn parse_item_view(mut p: Parser) -> ItemKind {
+    let view_span = p.tok.span
+    if !p.is_bsx {
+        p.error("E_VIEW_FILE", view_span, "view items are only allowed in .bsx files")
+    }
+    p.bump()
+    let name = p.expect_name()
+    let generics = parse_generics(mut p)
+    let params = parse_params(mut p)
+    let render: EffectSet = if p.eat_word("needs") {
+        parse_effect_set(mut p)
+    } else {
+        .Empty
+    }
+    let client: EffectSet = if p.eat_word("client") {
+        if !p.eat_word("needs") {
+            let span = p.tok.span
+            p.error("E_EXPECTED", span, "expected `needs` after `client`")
+        }
+        parse_effect_set(mut p)
+    } else {
+        .Empty
+    }
+    let was_bsx = p.is_bsx
+    p.is_bsx = true // one E_VIEW_FILE for the item is enough
+    let body = parse_block(mut p)
+    p.is_bsx = was_bsx
+    ItemKind.View {
+        name: move name,
+        generics: move generics,
+        params: move params,
+        render: move render,
+        client: move client,
+        body: move body,
+    }
+}
+
+priv fn parse_item_test(mut p: Parser, is_property: bool) -> ItemKind {
+    p.bump()
+    let title = parse_item_string_lit(mut p)
+    let params: Vec<Param> = if is_property {
+        parse_params(mut p)
+    } else {
+        []
+    }
+    let effects = parse_effects(mut p)
+    let body = parse_block(mut p)
+    ItemKind.Test {
+        title: move title,
+        params: move params,
+        is_property,
+        effects: move effects,
+        body: move body,
+    }
 }

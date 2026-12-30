@@ -1,5 +1,773 @@
 namespace syntax
 
-pub fn parse_expr(mut p: Parser) -> Expr { Expr { kind: .Error, span: p.tok.span } }
-/// A string literal; the current token is StrStart.
-pub fn parse_string(mut p: Parser) -> Expr { Expr { kind: .Error, span: p.tok.span } }
+pub fn parse_expr(mut p: Parser) -> Expr {
+    if !p.enter() {
+        return Expr { kind: .Error, span: p.tok.span }
+    }
+    let expr = parse_expr_pipe(mut p)
+    p.leave()
+    expr
+}
+
+pub fn parse_string(mut p: Parser) -> Expr {
+    let start = p.tok.span.start
+    let parts: Vec<StrPart> = []
+    if !(p.tok.kind is .StrStart) {
+        return Expr { kind: .Error, span: p.tok.span }
+    }
+    let pos = p.tok.span.end
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        let part_diags: Vec<Diag> = []
+        let part_tok = lex_str_part(p.src, pos, mut part_diags)
+        for d in move part_diags {
+            p.diags.push(move d)
+        }
+        let next_pos = if part_tok.span.end > pos { part_tok.span.end } else { pos + 1 }
+        match part_tok.kind {
+            .StrText { value } => {
+                parts.push(StrPart.Text { value: value.clone() })
+                if next_pos <= pos || next_pos > p.src.len() {
+                    p.error("E_UNCLOSED", Span { start, end: p.src.len() }, "unterminated string literal")
+                    break
+                }
+                pos = next_pos
+            }
+            .InterpStart => {
+                p.seek(part_tok.span.end)
+                let interp_expr = parse_expr(mut p)
+                parts.push(StrPart.Interp { expr: interp_expr })
+                if p.at_punct("}") {
+                    pos = p.tok.span.end
+                } else {
+                    p.error("E_UNCLOSED", p.tok.span, "expected `}` to close string interpolation")
+                    pos = if p.tok.span.end > pos { p.tok.span.end } else { pos + 1 }
+                }
+            }
+            .StrEnd => {
+                p.prev_end = part_tok.span.end
+                p.seek(part_tok.span.end)
+                return Expr { span: Span { start, end: p.prev_end }, kind: .Str { parts: move parts } }
+            }
+            .Error => {
+                p.prev_end = next_pos
+                p.seek(next_pos)
+                return Expr { span: Span { start, end: p.prev_end }, kind: .Str { parts: move parts } }
+            }
+            .Eof => {
+                p.error("E_UNCLOSED", Span { start, end: p.src.len() }, "unterminated string literal")
+                p.prev_end = p.src.len()
+                p.seek(p.src.len())
+                return Expr { span: Span { start, end: p.prev_end }, kind: .Str { parts: move parts } }
+            }
+            _ => {
+                if next_pos > p.src.len() {
+                    break
+                }
+                pos = next_pos
+            }
+        }
+    }
+    Expr { kind: .Str { parts: move parts }, span: p.span_from(start) }
+}
+
+priv fn parse_expr_pipe(mut p: Parser) -> Expr {
+    let left = parse_expr_coalesce(mut p)
+    parse_expr_pipe_tail(mut p, left)
+}
+
+priv fn parse_expr_pipe_tail(mut p: Parser, move left: Expr) -> Expr {
+    let acc = left
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if !parse_expr_can_continue_bin(p, "|>") { break }
+        let start = acc.span.start
+        let prev_start = p.tok.span.start
+        p.bump()
+        let right = parse_expr_coalesce(mut p)
+        let span = Span { start, end: right.span.end }
+        acc = Expr { kind: .Binary { op: .Pipe, left: Box.new(acc), right: Box.new(right) }, span }
+        if p.tok.span.start == prev_start && !p.at_eof() {
+            p.bump()
+        }
+    }
+    acc
+}
+
+priv fn parse_expr_coalesce(mut p: Parser) -> Expr {
+    let left = parse_expr_or(mut p)
+    if parse_expr_can_continue_bin(p, "??") {
+        let start = left.span.start
+        p.bump()
+        let right = parse_expr_coalesce(mut p)
+        let span = Span { start, end: right.span.end }
+        return Expr { kind: .Binary { op: .Coalesce, left: Box.new(left), right: Box.new(right) }, span }
+    }
+    left
+}
+
+priv fn parse_expr_or(mut p: Parser) -> Expr {
+    let acc = parse_expr_and(mut p)
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if !parse_expr_can_continue_bin(p, "||") { break }
+        let start = acc.span.start
+        let prev_start = p.tok.span.start
+        p.bump()
+        let right = parse_expr_and(mut p)
+        let span = Span { start, end: right.span.end }
+        acc = Expr { kind: .Binary { op: .Or, left: Box.new(acc), right: Box.new(right) }, span }
+        if p.tok.span.start == prev_start && !p.at_eof() {
+            p.bump()
+        }
+    }
+    acc
+}
+
+priv fn parse_expr_and(mut p: Parser) -> Expr {
+    let acc = parse_expr_cmp(mut p)
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if !parse_expr_can_continue_bin(p, "&&") { break }
+        let start = acc.span.start
+        let prev_start = p.tok.span.start
+        p.bump()
+        let right = parse_expr_cmp(mut p)
+        let span = Span { start, end: right.span.end }
+        acc = Expr { kind: .Binary { op: .And, left: Box.new(acc), right: Box.new(right) }, span }
+        if p.tok.span.start == prev_start && !p.at_eof() {
+            p.bump()
+        }
+    }
+    acc
+}
+
+priv fn parse_expr_cmp_op(p: Parser) -> Option<BinOp> {
+    if p.tok.newline_before { return .None }
+    if p.at_punct("==") { return .Some(.Eq) }
+    if p.at_punct("!=") { return .Some(.Ne) }
+    if p.at_punct("<") { return .Some(.Lt) }
+    if p.at_punct("<=") { return .Some(.Le) }
+    if p.at_punct(">") { return .Some(.Gt) }
+    if p.at_punct(">=") { return .Some(.Ge) }
+    .None
+}
+
+priv fn parse_expr_cmp(mut p: Parser) -> Expr {
+    let left = parse_expr_range(mut p)
+    let .Some(op) = parse_expr_cmp_op(p) else { return left }
+    let start = left.span.start
+    let op_span = p.tok.span
+    p.bump()
+    let right = parse_expr_range(mut p)
+    let acc = Expr {
+        span: Span { start, end: right.span.end },
+        kind: .Binary { op, left: Box.new(left), right: Box.new(right) },
+    }
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        let .Some(next_op) = parse_expr_cmp_op(p) else { break }
+        let chain_span = p.tok.span
+        p.error("E_CHAINED_OP", chain_span, "comparison operators cannot be chained")
+        let prev_start = p.tok.span.start
+        p.bump()
+        let next_right = parse_expr_range(mut p)
+        acc = Expr {
+            span: Span { start, end: next_right.span.end },
+            kind: .Binary { op: next_op, left: Box.new(acc), right: Box.new(next_right) },
+        }
+        if p.tok.span.start == prev_start && !p.at_eof() {
+            p.bump()
+        }
+    }
+    let _ = op_span
+    acc
+}
+
+priv fn parse_expr_range_op(p: Parser) -> Option<BinOp> {
+    if p.tok.newline_before { return .None }
+    if p.at_punct("..") { return .Some(.Range) }
+    if p.at_punct("..=") { return .Some(.RangeInclusive) }
+    .None
+}
+
+priv fn parse_expr_range(mut p: Parser) -> Expr {
+    let left = parse_expr_bitor(mut p)
+    let .Some(op) = parse_expr_range_op(p) else { return left }
+    let start = left.span.start
+    p.bump()
+    let right = parse_expr_bitor(mut p)
+    let acc = Expr {
+        span: Span { start, end: right.span.end },
+        kind: .Binary { op, left: Box.new(left), right: Box.new(right) },
+    }
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        let .Some(next_op) = parse_expr_range_op(p) else { break }
+        p.error("E_CHAINED_OP", p.tok.span, "range operators cannot be chained")
+        let prev_start = p.tok.span.start
+        p.bump()
+        let next_right = parse_expr_bitor(mut p)
+        acc = Expr {
+            span: Span { start, end: next_right.span.end },
+            kind: .Binary { op: next_op, left: Box.new(acc), right: Box.new(next_right) },
+        }
+        if p.tok.span.start == prev_start && !p.at_eof() {
+            p.bump()
+        }
+    }
+    acc
+}
+
+priv fn parse_expr_bitor(mut p: Parser) -> Expr {
+    let acc = parse_expr_bitxor(mut p)
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if !parse_expr_can_continue_bin(p, "|") { break }
+        let start = acc.span.start
+        let prev_start = p.tok.span.start
+        p.bump()
+        let right = parse_expr_bitxor(mut p)
+        acc = Expr { span: Span { start, end: right.span.end }, kind: .Binary { op: .BitOr, left: Box.new(acc), right: Box.new(right) } }
+        if p.tok.span.start == prev_start && !p.at_eof() { p.bump() }
+    }
+    acc
+}
+
+priv fn parse_expr_bitxor(mut p: Parser) -> Expr {
+    let acc = parse_expr_bitand(mut p)
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if !parse_expr_can_continue_bin(p, "^") { break }
+        let start = acc.span.start
+        let prev_start = p.tok.span.start
+        p.bump()
+        let right = parse_expr_bitand(mut p)
+        acc = Expr { span: Span { start, end: right.span.end }, kind: .Binary { op: .BitXor, left: Box.new(acc), right: Box.new(right) } }
+        if p.tok.span.start == prev_start && !p.at_eof() { p.bump() }
+    }
+    acc
+}
+
+priv fn parse_expr_bitand(mut p: Parser) -> Expr {
+    let acc = parse_expr_shift(mut p)
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if !parse_expr_can_continue_bin(p, "&") { break }
+        let start = acc.span.start
+        let prev_start = p.tok.span.start
+        p.bump()
+        let right = parse_expr_shift(mut p)
+        acc = Expr { span: Span { start, end: right.span.end }, kind: .Binary { op: .BitAnd, left: Box.new(acc), right: Box.new(right) } }
+        if p.tok.span.start == prev_start && !p.at_eof() { p.bump() }
+    }
+    acc
+}
+
+priv fn parse_expr_shift(mut p: Parser) -> Expr {
+    let acc = parse_expr_add(mut p)
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if p.tok.newline_before { break }
+        let op = if p.at_punct("<<") { BinOp.Shl } else if p.at_punct(">>") { BinOp.Shr } else { break }
+        let start = acc.span.start
+        let prev_start = p.tok.span.start
+        p.bump()
+        let right = parse_expr_add(mut p)
+        acc = Expr { span: Span { start, end: right.span.end }, kind: .Binary { op, left: Box.new(acc), right: Box.new(right) } }
+        if p.tok.span.start == prev_start && !p.at_eof() { p.bump() }
+    }
+    acc
+}
+
+priv fn parse_expr_add(mut p: Parser) -> Expr {
+    let acc = parse_expr_mul(mut p)
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if p.tok.newline_before { break }
+        let op = if p.at_punct("+") { BinOp.Add } else if p.at_punct("-") { BinOp.Sub } else { break }
+        let start = acc.span.start
+        let prev_start = p.tok.span.start
+        p.bump()
+        let right = parse_expr_mul(mut p)
+        acc = Expr { span: Span { start, end: right.span.end }, kind: .Binary { op, left: Box.new(acc), right: Box.new(right) } }
+        if p.tok.span.start == prev_start && !p.at_eof() { p.bump() }
+    }
+    acc
+}
+
+priv fn parse_expr_mul(mut p: Parser) -> Expr {
+    let acc = parse_expr_unary(mut p)
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if p.tok.newline_before { break }
+        let op = if p.at_punct("*") { BinOp.Mul } else if p.at_punct("/") { BinOp.Div } else if p.at_punct("%") { BinOp.Rem } else { break }
+        let start = acc.span.start
+        let prev_start = p.tok.span.start
+        p.bump()
+        let right = parse_expr_unary(mut p)
+        acc = Expr { span: Span { start, end: right.span.end }, kind: .Binary { op, left: Box.new(acc), right: Box.new(right) } }
+        if p.tok.span.start == prev_start && !p.at_eof() { p.bump() }
+    }
+    acc
+}
+
+priv fn parse_expr_unary(mut p: Parser) -> Expr {
+    if !p.enter() {
+        return Expr { kind: .Error, span: p.tok.span }
+    }
+    let start = p.tok.span.start
+    let res = if p.at_punct("!") {
+        p.bump()
+        let inner = parse_expr_unary(mut p)
+        Expr { span: Span { start, end: inner.span.end }, kind: .Unary { op: .Not, inner: Box.new(inner) } }
+    } else if p.at_punct("-") {
+        p.bump()
+        let inner = parse_expr_unary(mut p)
+        Expr { span: Span { start, end: inner.span.end }, kind: .Unary { op: .Neg, inner: Box.new(inner) } }
+    } else if p.at_word("await") {
+        p.bump()
+        let inner = parse_expr_unary(mut p)
+        Expr { span: Span { start, end: inner.span.end }, kind: .Unary { op: .Await, inner: Box.new(inner) } }
+    } else {
+        parse_expr_postfix(mut p)
+    }
+    p.leave()
+    res
+}
+
+priv fn parse_expr_postfix(mut p: Parser) -> Expr {
+    let expr = parse_expr_primary(mut p)
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if p.tok.newline_before {
+            if p.at_punct(".") {
+                // Allowed continuation on newline per grammar
+            } else {
+                break
+            }
+        }
+        let prev_start = p.tok.span.start
+        if p.eat_punct(".") {
+            let name = p.expect_name()
+            let span = Span { start: expr.span.start, end: name.span.end }
+            expr = Expr { kind: .Field { target: Box.new(expr), name }, span }
+        } else if p.at_punct("[") && !p.tok.newline_before {
+            p.bump()
+            let saved_no_struct = p.no_struct
+            p.no_struct = false
+            let idx = parse_expr(mut p)
+            p.no_struct = saved_no_struct
+            let end_span = p.tok.span
+            let _ = p.expect_punct("]")
+            let end = if p.prev_end > end_span.start { p.prev_end } else { end_span.end }
+            expr = Expr { span: Span { start: expr.span.start, end }, kind: .Index { target: Box.new(expr), index: Box.new(idx) } }
+        } else if p.at_punct("(") && !p.tok.newline_before {
+            let args = parse_expr_arg_list(mut p)
+            let end = p.prev_end
+            expr = Expr { span: Span { start: expr.span.start, end }, kind: .Call { callee: Box.new(expr), type_args: [], args } }
+        } else if p.at_punct("<") && !p.tok.newline_before && parse_expr_is_call_type_args_lookahead(p) {
+            let type_args = parse_expr_call_type_args(mut p)
+            let args = if p.at_punct("(") { parse_expr_arg_list(mut p) } else { [] }
+            let end = p.prev_end
+            expr = Expr { span: Span { start: expr.span.start, end }, kind: .Call { callee: Box.new(expr), type_args, args } }
+        } else if p.at_punct("?") && !p.tok.newline_before {
+            let q_end = p.tok.span.end
+            p.bump()
+            expr = Expr { span: Span { start: expr.span.start, end: q_end }, kind: .Propagate { inner: Box.new(expr) } }
+        } else {
+            break
+        }
+        if p.tok.span.start == prev_start && !p.at_eof() {
+            p.bump()
+        }
+    }
+    expr
+}
+
+priv fn parse_expr_primary(mut p: Parser) -> Expr {
+    let start = p.tok.span.start
+    if p.at_word("if") {
+        return parse_expr_if(mut p)
+    }
+    if p.at_word("match") {
+        return parse_expr_match(mut p)
+    }
+    if p.at_word("provide") {
+        return parse_expr_provide(mut p)
+    }
+    if p.at_word("try") {
+        return parse_expr_try(mut p)
+    }
+    if p.at_word("async") {
+        let next = p.peek()
+        if next.kind is .Keyword | .Ident && next.text == "fn" {
+            return parse_expr_closure(mut p, true)
+        }
+    }
+    if p.at_word("fn") {
+        return parse_expr_closure(mut p, false)
+    }
+    if p.at_word("true") {
+        let end = p.tok.span.end
+        p.bump()
+        return Expr { span: Span { start, end }, kind: .Bool { value: true } }
+    }
+    if p.at_word("false") {
+        let end = p.tok.span.end
+        p.bump()
+        return Expr { span: Span { start, end }, kind: .Bool { value: false } }
+    }
+    match p.tok.kind {
+        .Int { suffix } => {
+            let text = p.tok.text.clone()
+            let end = p.tok.span.end
+            p.bump()
+            return Expr { span: Span { start, end }, kind: .Int { text, suffix } }
+        }
+        .Float { suffix } => {
+            let text = p.tok.text.clone()
+            let end = p.tok.span.end
+            p.bump()
+            return Expr { span: Span { start, end }, kind: .Float { text, suffix } }
+        }
+        .StrStart => {
+            return parse_string(mut p)
+        }
+        _ => {}
+    }
+    if p.at_punct("(") {
+        p.bump()
+        if p.eat_punct(")") {
+            return Expr { kind: .Unit, span: p.span_from(start) }
+        }
+        let saved_no_struct = p.no_struct
+        p.no_struct = false
+        let first = parse_expr(mut p)
+        if p.eat_punct(",") {
+            let items: Vec<Expr> = [first]
+            let guard: u64 = 0
+            while guard < 100000 {
+                guard += 1
+                if p.at_punct(")") || p.at_eof() { break }
+                let prev_start = p.tok.span.start
+                items.push(parse_expr(mut p))
+                if !p.eat_punct(",") { break }
+                if p.tok.span.start == prev_start && !p.at_eof() { p.bump() }
+            }
+            let _ = p.expect_punct(")")
+            p.no_struct = saved_no_struct
+            return Expr { kind: .Tuple { items: move items }, span: p.span_from(start) }
+        }
+        let _ = p.expect_punct(")")
+        p.no_struct = saved_no_struct
+        return Expr { kind: first.kind, span: p.span_from(start) }
+    }
+    if p.at_punct("[") {
+        p.bump()
+        let saved_no_struct = p.no_struct
+        p.no_struct = false
+        let items: Vec<Expr> = []
+        let guard: u64 = 0
+        while guard < 100000 {
+            guard += 1
+            if p.at_punct("]") || p.at_eof() { break }
+            let prev_start = p.tok.span.start
+            items.push(parse_expr(mut p))
+            if !p.eat_punct(",") { break }
+            if p.tok.span.start == prev_start && !p.at_eof() { p.bump() }
+        }
+        let _ = p.expect_punct("]")
+        p.no_struct = saved_no_struct
+        return Expr { kind: .List { items: move items }, span: p.span_from(start) }
+    }
+    if p.at_punct("{") {
+        let saved_no_struct = p.no_struct
+        p.no_struct = false
+        let block = parse_block(mut p)
+        p.no_struct = saved_no_struct
+        return Expr { kind: .Block { block }, span: p.span_from(start) }
+    }
+    if p.at_punct("<") && parse_expr_is_markup_start(p) {
+        if !p.is_bsx {
+            p.error("E_VIEW_FILE", p.tok.span, "markup is only allowed in .bsx files")
+        }
+        let elem = parse_element(mut p)
+        let end = if p.prev_end > start { p.prev_end } else { elem.span.end }
+        return Expr { span: Span { start, end }, kind: .Markup { element: Box.new(elem) } }
+    }
+    if p.tok.kind is .Ident | .Upper {
+        let segments: Vec<Name> = [p.expect_name()]
+        let guard: u64 = 0
+        while guard < 100000 {
+            guard += 1
+            if !p.eat_punct(".") { break }
+            segments.push(p.expect_name())
+        }
+        if p.at_punct("{") && !p.no_struct && !p.tok.newline_before {
+            return parse_expr_struct_literal(mut p, start, move segments)
+        }
+        let end = segments[segments.len() - 1].span.end
+        return Expr { span: Span { start, end }, kind: .Path { segments } }
+    }
+    let span = p.tok.span
+    p.error("E_EXPECTED", span, "expected expression")
+    if !p.at_eof() {
+        p.bump()
+    }
+    Expr { kind: .Error, span }
+}
+
+priv fn parse_expr_struct_literal(mut p: Parser, start: u64, move path: Vec<Name>) -> Expr {
+    let _ = p.expect_punct("{")
+    let saved_no_struct = p.no_struct
+    p.no_struct = false
+    let fields: Vec<FieldInit> = []
+    let base: Option<Box<Expr>> = .None
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if p.at_punct("}") || p.at_eof() { break }
+        let prev_start = p.tok.span.start
+        if p.eat_punct("..") {
+            let base_expr = parse_expr(mut p)
+            base = .Some(Box.new(base_expr))
+            let _ = p.eat_punct(",")
+            break
+        }
+        let name = p.expect_name()
+        let value: Option<Expr> = if p.eat_punct(":") {
+            .Some(parse_expr(mut p))
+        } else {
+            .None
+        }
+        fields.push(FieldInit { name, value })
+        if !p.eat_punct(",") { break }
+        if p.tok.span.start == prev_start && !p.at_eof() { p.bump() }
+    }
+    let _ = p.expect_punct("}")
+    p.no_struct = saved_no_struct
+    Expr { kind: .Struct { path, fields, base }, span: p.span_from(start) }
+}
+
+priv fn parse_expr_arg_list(mut p: Parser) -> Vec<Expr> {
+    let _ = p.expect_punct("(")
+    let saved_no_struct = p.no_struct
+    p.no_struct = false
+    let args: Vec<Expr> = []
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if p.at_punct(")") || p.at_eof() { break }
+        let prev_start = p.tok.span.start
+        args.push(parse_expr(mut p))
+        if !p.eat_punct(",") { break }
+        if p.tok.span.start == prev_start && !p.at_eof() { p.bump() }
+    }
+    let _ = p.expect_punct(")")
+    p.no_struct = saved_no_struct
+    args
+}
+
+priv fn parse_expr_is_call_type_args_lookahead(p: Parser) -> bool {
+    let comments: Vec<Token> = []
+    let diags: Vec<Diag> = []
+    let at = p.tok.span.end
+    let depth: u64 = 1
+    for _ in 0..256 {
+        let t = lex_code(p.src, at, mut comments, mut diags)
+        at = t.span.end
+        if t.kind is .Punct {
+            let closes: u64 = match t.text { ">" => 1, ">>" => 2, _ => 0 }
+            if closes > depth { return false }
+            if t.text == "<" { depth += 1 }
+            depth -= closes
+            if depth == 0 {
+                let next = lex_code(p.src, at, mut comments, mut diags)
+                return next.kind is .Punct && next.text == "(" && !next.newline_before
+            }
+            let allowed = match t.text { "<" | ">" | ">>" | "(" | ")" | "," | "." | "?" | "->" | "{" | "}" => true, _ => false }
+            if !allowed { return false }
+        } else if !(t.kind is .Ident | .Upper | .Keyword) {
+            return false
+        }
+    }
+    false
+}
+
+priv fn parse_expr_call_type_args(mut p: Parser) -> Vec<Type> {
+    let _ = p.expect_punct("<")
+    let args: Vec<Type> = []
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if p.at_punct(">") || p.at_eof() { break }
+        let prev_start = p.tok.span.start
+        args.push(parse_type(mut p))
+        if !p.eat_punct(",") { break }
+        if p.tok.span.start == prev_start && !p.at_eof() { p.bump() }
+    }
+    let _ = p.expect_punct(">")
+    args
+}
+
+priv fn parse_expr_if(mut p: Parser) -> Expr {
+    let start = p.tok.span.start
+    let _ = p.eat_word("if")
+    let saved_no_struct = p.no_struct
+    p.no_struct = true
+    let cond = if p.eat_word("let") {
+        let pat = parse_pattern(mut p)
+        let _ = p.expect_punct("=")
+        let val = parse_expr(mut p)
+        Cond.Let { pattern: pat, value: val }
+    } else {
+        let val = parse_expr(mut p)
+        Cond.Expr { value: val }
+    }
+    p.no_struct = saved_no_struct
+    let then_block = parse_block(mut p)
+    let otherwise: Option<Box<Expr>> = .None
+    if p.eat_word("else") {
+        if p.at_word("if") {
+            let elif = parse_expr_if(mut p)
+            otherwise = .Some(Box.new(elif))
+        } else {
+            let else_start = p.tok.span.start
+            let else_block = parse_block(mut p)
+            let else_expr = Expr { kind: .Block { block: else_block }, span: p.span_from(else_start) }
+            otherwise = .Some(Box.new(else_expr))
+        }
+    }
+    let end = match otherwise {
+        .Some(e) => e.view().span.end,
+        .None => then_block.span.end,
+    }
+    Expr { span: Span { start, end }, kind: .If { cond: Box.new(cond), then: then_block, otherwise } }
+}
+
+priv fn parse_expr_match(mut p: Parser) -> Expr {
+    let start = p.tok.span.start
+    let _ = p.eat_word("match")
+    let saved_no_struct = p.no_struct
+    p.no_struct = true
+    let subject = parse_expr(mut p)
+    p.no_struct = saved_no_struct
+    let _ = p.expect_punct("{")
+    let arms: Vec<MatchArm> = []
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if p.at_punct("}") || p.at_eof() { break }
+        let prev_start = p.tok.span.start
+        let arm_start = p.tok.span.start
+        let pat = parse_pattern(mut p)
+        let arm_guard: Option<Expr> = if p.eat_word("if") { .Some(parse_expr(mut p)) } else { .None }
+        let _ = p.expect_punct("=>")
+        let body = parse_expr(mut p)
+        let arm_span = Span { start: arm_start, end: body.span.end }
+        arms.push(MatchArm { pattern: pat, guard: arm_guard, body, span: arm_span })
+        let _ = p.eat_punct(",")
+        if p.tok.span.start == prev_start && !p.at_eof() { p.bump() }
+    }
+    let _ = p.expect_punct("}")
+    Expr { kind: .Match { subject: Box.new(subject), arms }, span: p.span_from(start) }
+}
+
+priv fn parse_expr_closure(mut p: Parser, is_async: bool) -> Expr {
+    let start = p.tok.span.start
+    if is_async {
+        let _ = p.eat_word("async")
+    }
+    let _ = p.eat_word("fn")
+    let _ = p.expect_punct("(")
+    let params: Vec<ClosureParam> = []
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if p.at_punct(")") || p.at_eof() { break }
+        let prev_start = p.tok.span.start
+        let name = p.expect_name()
+        let ty: Option<Type> = if p.eat_punct(":") { .Some(parse_type(mut p)) } else { .None }
+        params.push(ClosureParam { name, ty })
+        if !p.eat_punct(",") { break }
+        if p.tok.span.start == prev_start && !p.at_eof() { p.bump() }
+    }
+    let _ = p.expect_punct(")")
+    let ret: Option<Type> = if p.eat_punct("->") { .Some(parse_type(mut p)) } else { .None }
+    let effects = parse_effects(mut p)
+    let body = parse_block(mut p)
+    Expr {
+        kind: .Closure { is_async, params, ret, effects: Box.new(effects), body },
+        span: p.span_from(start),
+    }
+}
+
+priv fn parse_expr_provide(mut p: Parser) -> Expr {
+    let start = p.tok.span.start
+    let _ = p.eat_word("provide")
+    let layers: Vec<Vec<Name>> = [parse_path(mut p)]
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        if !p.eat_punct(",") { break }
+        layers.push(parse_path(mut p))
+    }
+    let body = parse_block(mut p)
+    Expr { kind: .Provide { layers, body }, span: p.span_from(start) }
+}
+
+priv fn parse_expr_try(mut p: Parser) -> Expr {
+    let start = p.tok.span.start
+    let _ = p.eat_word("try")
+    let body = parse_block(mut p)
+    let arms: Vec<MatchArm> = []
+    if p.eat_word("catch") {
+        let _ = p.expect_punct("{")
+        let guard: u64 = 0
+        while guard < 100000 {
+            guard += 1
+            if p.at_punct("}") || p.at_eof() { break }
+            let prev_start = p.tok.span.start
+            let arm_start = p.tok.span.start
+            let pat = parse_pattern(mut p)
+            let _ = p.expect_punct("=>")
+            let arm_body = parse_expr(mut p)
+            let arm_span = Span { start: arm_start, end: arm_body.span.end }
+            arms.push(MatchArm { pattern: pat, guard: .None, body: arm_body, span: arm_span })
+            let _ = p.eat_punct(",")
+            if p.tok.span.start == prev_start && !p.at_eof() { p.bump() }
+        }
+        let _ = p.expect_punct("}")
+    }
+    Expr { kind: .Try { body, arms }, span: p.span_from(start) }
+}
+
+priv fn parse_expr_can_continue_bin(p: Parser, op: str) -> bool {
+    if !p.at_punct(op) { return false }
+    if p.tok.newline_before {
+        return op == "??" || op == "&&" || op == "||" || op == "|>"
+    }
+    true
+}
+
+priv fn parse_expr_is_markup_start(p: Parser) -> bool {
+    if !p.at_punct("<") { return false }
+    let next_idx = p.tok.span.end
+    if next_idx >= p.src.len() { return false }
+    let b = p.src.byte(next_idx)
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}

@@ -1,4 +1,1171 @@
 namespace syntax
 
 /// Canonical source text. Parsing the result gives the same tree apart from spans.
-pub fn print_file(file: File) -> str { "" }
+pub fn print_file(file: File) -> str {
+    let out = std.bytes.Bytes.new()
+    let ci: u64 = 0
+    let first = true
+
+    for imp in file.imports {
+        ci = print_comments_before(mut out, file.comments, ci, imp.span.start, 0, first)
+        first = false
+        print_import(mut out, imp)
+        out.push_byte(10u8)
+    }
+
+    if !file.imports.is_empty() && !file.items.is_empty() {
+        out.push_byte(10u8)
+    }
+
+    let item_idx: u64 = 0
+    for item in file.items {
+        if item_idx > 0 {
+            out.push_byte(10u8)
+        }
+        ci = print_comments_before(mut out, file.comments, ci, item.span.start, 0, first && item_idx == 0)
+        first = false
+        print_item(mut out, item)
+        out.push_byte(10u8)
+        item_idx += 1
+    }
+
+    let _ = print_comments_before(mut out, file.comments, ci, std.u64.MAX, 0, first)
+    out.to_str() ?? ""
+}
+
+priv fn print_comments_before(mut out: std.bytes.Bytes, comments: Vec<Token>, start_idx: u64, limit: u64, indent: u64, is_first: bool) -> u64 {
+    let i = start_idx
+    let _ = is_first
+    while i < comments.len() {
+        if comments.get_view(i) is .Some(c) {
+            if c.span.start >= limit {
+                break
+            }
+            if c.kind is .Comment {
+                print_indent(mut out, indent)
+                out.push_str(c.text)
+                out.push_byte(10u8)
+            }
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn print_indent(mut out: std.bytes.Bytes, indent: u64) {
+    let i: u64 = 0
+    while i < indent {
+        out.push_str("    ")
+        i += 1
+    }
+}
+
+priv fn print_hex_digit(n: u64) -> u8 {
+    if n < 10 {
+        (48 + n).to_u8()
+    } else {
+        (87 + n).to_u8()
+    }
+}
+
+priv fn print_escaped_str_body(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 36u8 {
+            out.push_str("\\$$")
+        } else if b < 32u8 {
+            let v = b.to_u64()
+            out.push_str("\\u{")
+            out.push_byte(print_hex_digit(v / 16))
+            out.push_byte(print_hex_digit(v % 16))
+            out.push_byte(125u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+}
+
+priv fn print_quoted_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    print_escaped_str_body(mut out, s)
+    out.push_byte(34u8)
+}
+
+priv fn print_path(mut out: std.bytes.Bytes, path: Vec<Name>) {
+    let i: u64 = 0
+    for seg in path {
+        if i > 0 {
+            out.push_byte(46u8)
+        }
+        out.push_str(seg.text)
+        i += 1
+    }
+}
+
+priv fn print_import(mut out: std.bytes.Bytes, imp: Import) {
+    out.push_str("import { ")
+    let i: u64 = 0
+    for name in imp.names {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        out.push_str(name.text)
+        i += 1
+    }
+    out.push_str(" } from ")
+    print_quoted_str(mut out, imp.source)
+}
+
+priv fn print_attrs(mut out: std.bytes.Bytes, attrs: Vec<Attribute>, indent: u64) {
+    for attr in attrs {
+        print_indent(mut out, indent)
+        out.push_byte(64u8)
+        out.push_str(attr.name.text)
+        if !attr.args.is_empty() {
+            out.push_byte(40u8)
+            let i: u64 = 0
+            for arg in attr.args {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                if arg.name is .Some(n) {
+                    out.push_str(n.text)
+                    out.push_str(" = ")
+                }
+                print_expr_kind(mut out, arg.value.kind, 0, indent, false)
+                i += 1
+            }
+            out.push_byte(41u8)
+        }
+        out.push_byte(10u8)
+    }
+}
+
+priv fn print_item(mut out: std.bytes.Bytes, item: Item) {
+    for d in item.docs {
+        if d.starts_with("///") {
+            out.push_str(d)
+        } else {
+            out.push_str("///")
+            out.push_str(d)
+        }
+        out.push_byte(10u8)
+    }
+    print_attrs(mut out, item.attrs, 0)
+    if item.exported {
+        out.push_str("export ")
+    }
+    match item.kind {
+        .Fn { decl } => {
+            print_fn_decl(mut out, decl, 0, false)
+        }
+        .Struct { name, generics, fields } => {
+            out.push_str("struct ")
+            out.push_str(name.text)
+            print_generics(mut out, generics)
+            if fields.is_empty() {
+                out.push_str(" {}")
+            } else {
+                out.push_str(" {\n")
+                for f in fields {
+                    print_indent(mut out, 1)
+                    print_field_def(mut out, f, 1)
+                    out.push_byte(10u8)
+                }
+                out.push_byte(125u8)
+            }
+        }
+        .Enum { name, generics, variants } => {
+            out.push_str("enum ")
+            out.push_str(name.text)
+            print_generics(mut out, generics)
+            if variants.is_empty() {
+                out.push_str(" {}")
+            } else {
+                out.push_str(" {\n")
+                for v in variants {
+                    print_indent(mut out, 1)
+                    out.push_str(v.name.text)
+                    match v.body {
+                        .Unit => {}
+                        .Tuple { items } => {
+                            out.push_byte(40u8)
+                            let i: u64 = 0
+                            for ty in items {
+                                if i > 0 {
+                                    out.push_str(", ")
+                                }
+                                print_type_kind(mut out, ty.kind)
+                                i += 1
+                            }
+                            out.push_byte(41u8)
+                        }
+                        .Record { fields } => {
+                            out.push_str(" { ")
+                            let i: u64 = 0
+                            for f in fields {
+                                if i > 0 {
+                                    out.push_str(", ")
+                                }
+                                print_field_def(mut out, f, 1)
+                                i += 1
+                            }
+                            out.push_str(" }")
+                        }
+                    }
+                    out.push_byte(10u8)
+                }
+                out.push_byte(125u8)
+            }
+        }
+        .Trait { name, generics, methods } => {
+            out.push_str("trait ")
+            out.push_str(name.text)
+            print_generics(mut out, generics)
+            if methods.is_empty() {
+                out.push_str(" {}")
+            } else {
+                out.push_str(" {\n")
+                for m in methods {
+                    print_fn_decl(mut out, m, 1, true)
+                    out.push_byte(10u8)
+                }
+                out.push_byte(125u8)
+            }
+        }
+        .Impl { generics, trait_ty, self_ty, methods } => {
+            out.push_str("impl")
+            print_generics(mut out, generics)
+            out.push_byte(32u8)
+            if trait_ty is .Some(t) {
+                print_type_kind(mut out, t.kind)
+                out.push_str(" for ")
+            }
+            print_type_kind(mut out, self_ty.kind)
+            if methods.is_empty() {
+                out.push_str(" {}")
+            } else {
+                out.push_str(" {\n")
+                for m in methods {
+                    print_fn_decl(mut out, m, 1, true)
+                    out.push_byte(10u8)
+                }
+                out.push_byte(125u8)
+            }
+        }
+        .Alias { name, generics, ty } => {
+            out.push_str("type ")
+            out.push_str(name.text)
+            print_generics(mut out, generics)
+            out.push_str(" = ")
+            print_type_kind(mut out, ty.kind)
+        }
+        .Const { name, ty, value } => {
+            out.push_str("let ")
+            out.push_str(name.text)
+            out.push_str(": ")
+            print_type_kind(mut out, ty.kind)
+            out.push_str(" = ")
+            print_expr_kind(mut out, value.kind, 0, 0, false)
+        }
+        .Extern { source, members } => {
+            out.push_str("extern module ")
+            print_quoted_str(mut out, source)
+            if members.is_empty() {
+                out.push_str(" {}")
+            } else {
+                out.push_str(" {\n")
+                for mem in members {
+                    match mem {
+                        .Fn { decl } => {
+                            print_fn_decl(mut out, decl, 1, true)
+                            out.push_byte(10u8)
+                        }
+                        .Type { name } => {
+                            print_indent(mut out, 1)
+                            out.push_str("type ")
+                            out.push_str(name.text)
+                            out.push_byte(10u8)
+                        }
+                    }
+                }
+                out.push_byte(125u8)
+            }
+        }
+        .Layer { name, service, methods } => {
+            out.push_str("provide ")
+            out.push_str(name.text)
+            out.push_str(" for ")
+            print_path(mut out, service)
+            if methods.is_empty() {
+                out.push_str(" {}")
+            } else {
+                out.push_str(" {\n")
+                for m in methods {
+                    print_fn_decl(mut out, m, 1, true)
+                    out.push_byte(10u8)
+                }
+                out.push_byte(125u8)
+            }
+        }
+        .View { name, generics, params, render, client, body } => {
+            out.push_str("view ")
+            out.push_str(name.text)
+            print_generics(mut out, generics)
+            print_params(mut out, params, 0)
+            if !(render is .Empty) {
+                out.push_str(" needs ")
+                print_effect_set(mut out, render)
+            }
+            if !(client is .Empty) {
+                out.push_str(" client needs ")
+                print_effect_set(mut out, client)
+            }
+            out.push_byte(32u8)
+            print_block(mut out, body, 0)
+        }
+        .Test { title, params, is_property, effects, body } => {
+            if is_property {
+                out.push_str("property ")
+                print_quoted_str(mut out, title)
+                print_params(mut out, params, 0)
+            } else {
+                out.push_str("test ")
+                print_quoted_str(mut out, title)
+            }
+            print_effects_parts(mut out, effects.needs, effects.fails)
+            out.push_byte(32u8)
+            print_block(mut out, body, 0)
+        }
+        .Error => {
+            out.push_str("// <error>")
+        }
+    }
+}
+
+priv fn print_fn_decl(mut out: std.bytes.Bytes, decl: FnDecl, indent: u64, emit_indent: bool) {
+    print_attrs(mut out, decl.attrs, indent)
+    if emit_indent {
+        print_indent(mut out, indent)
+    }
+    if decl.is_async {
+        out.push_str("async ")
+    }
+    out.push_str("fn ")
+    out.push_str(decl.name.text)
+    print_generics(mut out, decl.generics)
+    print_params(mut out, decl.params, indent)
+    if decl.ret is .Some(r) {
+        out.push_str(" -> ")
+        print_type_kind(mut out, r.kind)
+    }
+    print_effects_parts(mut out, decl.effects.needs, decl.effects.fails)
+    if decl.body is .Some(b) {
+        out.push_byte(32u8)
+        print_block(mut out, b, indent)
+    }
+}
+
+priv fn print_generics(mut out: std.bytes.Bytes, generics: Vec<GenericParam>) {
+    if generics.is_empty() {
+        return
+    }
+    out.push_byte(60u8)
+    let i: u64 = 0
+    for g in generics {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        match g {
+            .Type { name, bounds } => {
+                out.push_str(name.text)
+                if !bounds.is_empty() {
+                    out.push_str(": ")
+                    let j: u64 = 0
+                    for b in bounds {
+                        if j > 0 {
+                            out.push_str(" + ")
+                        }
+                        print_type_kind(mut out, b.kind)
+                        j += 1
+                    }
+                }
+            }
+            .Effect { name } => {
+                out.push_str("effect ")
+                out.push_str(name.text)
+            }
+        }
+        i += 1
+    }
+    out.push_byte(62u8)
+}
+
+priv fn print_params(mut out: std.bytes.Bytes, params: Vec<Param>, indent: u64) {
+    out.push_byte(40u8)
+    let i: u64 = 0
+    for p in params {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        out.push_str(p.name.text)
+        out.push_str(": ")
+        print_type_kind(mut out, p.ty.kind)
+        if p.default is .Some(d) {
+            out.push_str(" = ")
+            print_expr_kind(mut out, d.kind, 0, indent, false)
+        }
+        i += 1
+    }
+    out.push_byte(41u8)
+}
+
+priv fn print_field_def(mut out: std.bytes.Bytes, f: FieldDef, indent: u64) {
+    out.push_str(f.name.text)
+    out.push_str(": ")
+    print_type_kind(mut out, f.ty.kind)
+    if f.default is .Some(d) {
+        out.push_str(" = ")
+        print_expr_kind(mut out, d.kind, 0, indent, false)
+    }
+}
+
+priv fn print_effect_set(mut out: std.bytes.Bytes, eset: EffectSet) {
+    match eset {
+        .Empty => {
+            out.push_str("{}")
+        }
+        .Names { names } => {
+            if names.is_empty() {
+                out.push_str("{}")
+            } else {
+                out.push_str("{ ")
+                let i: u64 = 0
+                for n in names {
+                    if i > 0 {
+                        out.push_str(", ")
+                    }
+                    print_path(mut out, n)
+                    i += 1
+                }
+                out.push_str(" }")
+            }
+        }
+        .Param { name } => {
+            out.push_str(name.text)
+        }
+    }
+}
+
+priv fn print_effects_parts(mut out: std.bytes.Bytes, needs: EffectSet, fails: Option<Type>) {
+    if !(needs is .Empty) {
+        out.push_str(" needs ")
+        print_effect_set(mut out, needs)
+    }
+    if fails is .Some(f) {
+        out.push_str(" fails ")
+        print_type_kind(mut out, f.kind)
+    }
+}
+
+priv fn print_type_kind(mut out: std.bytes.Bytes, kind: TypeKind) {
+    match kind {
+        .Named { path, args } => {
+            print_path(mut out, path)
+            if !args.is_empty() {
+                out.push_byte(60u8)
+                let i: u64 = 0
+                for a in args {
+                    if i > 0 {
+                        out.push_str(", ")
+                    }
+                    print_type_kind(mut out, a.kind)
+                    i += 1
+                }
+                out.push_byte(62u8)
+            }
+        }
+        .Tuple { items } => {
+            out.push_byte(40u8)
+            let i: u64 = 0
+            for t in items {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                print_type_kind(mut out, t.kind)
+                i += 1
+            }
+            out.push_byte(41u8)
+        }
+        .Optional { inner } => {
+            if inner.view().kind is .Fn { .. } {
+                out.push_byte(40u8)
+                print_type_kind(mut out, inner.view().kind)
+                out.push_str(")?")
+            } else {
+                print_type_kind(mut out, inner.view().kind)
+                out.push_byte(63u8)
+            }
+        }
+        .Fn { is_async, params, ret, effects } => {
+            if is_async {
+                out.push_str("async ")
+            }
+            out.push_str("Fn(")
+            let i: u64 = 0
+            for p in params {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                print_type_kind(mut out, p.kind)
+                i += 1
+            }
+            out.push_str(") -> ")
+            print_type_kind(mut out, ret.view().kind)
+            print_effects_parts(mut out, effects.view().needs, effects.view().fails)
+        }
+        .Error => {
+            out.push_byte(95u8)
+        }
+    }
+}
+
+priv fn print_block(mut out: std.bytes.Bytes, block: Block, indent: u64) {
+    if block.stmts.is_empty() && block.tail is .None {
+        out.push_str("{}")
+        return
+    }
+    out.push_str("{\n")
+    for s in block.stmts {
+        print_indent(mut out, indent + 1)
+        print_stmt(mut out, s, indent + 1)
+        out.push_byte(10u8)
+    }
+    if block.tail is .Some(e) {
+        print_indent(mut out, indent + 1)
+        print_expr_kind(mut out, e.view().kind, 0, indent + 1, false)
+        out.push_byte(10u8)
+    }
+    print_indent(mut out, indent)
+    out.push_byte(125u8)
+}
+
+priv fn print_stmt(mut out: std.bytes.Bytes, stmt: Stmt, indent: u64) {
+    match stmt.kind {
+        .Let { mutable, pattern, ty, value, otherwise } => {
+            if mutable {
+                out.push_str("var ")
+            } else {
+                out.push_str("let ")
+            }
+            print_pattern(mut out, pattern, indent)
+            if ty is .Some(t) {
+                out.push_str(": ")
+                print_type_kind(mut out, t.kind)
+            }
+            out.push_str(" = ")
+            print_expr_kind(mut out, value.kind, 0, indent, false)
+            if otherwise is .Some(b) {
+                out.push_str(" else ")
+                print_block(mut out, b, indent)
+            }
+        }
+        .Reactive { kind, name, ty, value } => {
+            match kind {
+                .Signal => { out.push_str("signal ") }
+                .Derived => { out.push_str("derived ") }
+                .Resource => { out.push_str("resource ") }
+            }
+            out.push_str(name.text)
+            if ty is .Some(t) {
+                out.push_str(": ")
+                print_type_kind(mut out, t.kind)
+            }
+            out.push_str(" = ")
+            print_expr_kind(mut out, value.kind, 0, indent, false)
+        }
+        .Effect { body } => {
+            out.push_str("effect ")
+            print_block(mut out, body, indent)
+        }
+        .Assign { target, op, value } => {
+            print_expr_kind(mut out, target.kind, 0, indent, false)
+            match op {
+                .Set => { out.push_str(" = ") }
+                .Add => { out.push_str(" += ") }
+                .Sub => { out.push_str(" -= ") }
+                .Mul => { out.push_str(" *= ") }
+                .Div => { out.push_str(" /= ") }
+                .Rem => { out.push_str(" %= ") }
+            }
+            print_expr_kind(mut out, value.kind, 0, indent, false)
+        }
+        .Return { value } => {
+            out.push_str("return")
+            if value is .Some(e) {
+                out.push_byte(32u8)
+                print_expr_kind(mut out, e.kind, 0, indent, false)
+            }
+        }
+        .Fail { value } => {
+            out.push_str("fail ")
+            print_expr_kind(mut out, value.kind, 0, indent, false)
+        }
+        .Break => {
+            out.push_str("break")
+        }
+        .Continue => {
+            out.push_str("continue")
+        }
+        .For { pattern, iter, body } => {
+            out.push_str("for ")
+            print_pattern(mut out, pattern, indent)
+            out.push_str(" in ")
+            print_expr_kind(mut out, iter.kind, 0, indent, true)
+            out.push_byte(32u8)
+            print_block(mut out, body, indent)
+        }
+        .While { cond, body } => {
+            out.push_str("while ")
+            print_expr_kind(mut out, cond.kind, 0, indent, true)
+            out.push_byte(32u8)
+            print_block(mut out, body, indent)
+        }
+        .Expr { value } => {
+            print_expr_kind(mut out, value.kind, 0, indent, false)
+        }
+        .Error => {
+            out.push_str("// <error>")
+        }
+    }
+}
+
+priv fn print_pattern(mut out: std.bytes.Bytes, pat: Pattern, indent: u64) {
+    match pat.kind {
+        .Wild => {
+            out.push_byte(95u8)
+        }
+        .Bind { name } => {
+            out.push_str(name.text)
+        }
+        .Literal { value } => {
+            print_expr_kind(mut out, value.view().kind, 0, indent, false)
+        }
+        .Tuple { items } => {
+            out.push_byte(40u8)
+            let i: u64 = 0
+            for p in items {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                print_pattern(mut out, p, indent)
+                i += 1
+            }
+            out.push_byte(41u8)
+        }
+        .Variant { path, args } => {
+            print_path(mut out, path)
+            if !args.is_empty() {
+                out.push_byte(40u8)
+                let i: u64 = 0
+                for p in args {
+                    if i > 0 {
+                        out.push_str(", ")
+                    }
+                    print_pattern(mut out, p, indent)
+                    i += 1
+                }
+                out.push_byte(41u8)
+            }
+        }
+        .Record { path, fields, rest } => {
+            print_path(mut out, path)
+            out.push_str(" { ")
+            let i: u64 = 0
+            for f in fields {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                out.push_str(f.name.text)
+                if f.pattern is .Some(p) {
+                    out.push_str(": ")
+                    print_pattern(mut out, p, indent)
+                }
+                i += 1
+            }
+            if rest {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                out.push_str("..")
+            }
+            out.push_str(" }")
+        }
+        .Or { options } => {
+            let i: u64 = 0
+            for p in options {
+                if i > 0 {
+                    out.push_str(" | ")
+                }
+                print_pattern(mut out, p, indent)
+                i += 1
+            }
+        }
+        .Error => {
+            out.push_byte(95u8)
+        }
+    }
+}
+
+priv fn print_bin_prec(op: BinOp) -> u64 {
+    match op {
+        .Pipe => 1
+        .Coalesce => 2
+        .Or => 3
+        .And => 4
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => 5
+        .Range | .RangeInclusive => 6
+        .BitOr => 7
+        .BitXor => 8
+        .BitAnd => 9
+        .Shl | .Shr => 10
+        .Add | .Sub => 11
+        .Mul | .Div | .Rem => 12
+    }
+}
+
+priv fn print_bin_text(op: BinOp) -> str {
+    match op {
+        .Pipe => "|>"
+        .Coalesce => "??"
+        .Or => "||"
+        .And => "&&"
+        .Eq => "=="
+        .Ne => "!="
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+        .Range => ".."
+        .RangeInclusive => "..="
+        .BitOr => "|"
+        .BitXor => "^"
+        .BitAnd => "&"
+        .Shl => "<<"
+        .Shr => ">>"
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+        .Div => "/"
+        .Rem => "%"
+    }
+}
+
+priv fn print_is_non_chainable(op: BinOp) -> bool {
+    op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .Range | .RangeInclusive
+}
+
+priv fn print_num_suffix(mut out: std.bytes.Bytes, suffix: NumSuffix) {
+    match suffix {
+        .None => {}
+        .I32 => { out.push_str("i32") }
+        .U32 => { out.push_str("u32") }
+        .I64 => { out.push_str("i64") }
+        .U64 => { out.push_str("u64") }
+        .F64 => { out.push_str("f64") }
+    }
+}
+
+priv fn print_cond(mut out: std.bytes.Bytes, cond: Cond, indent: u64) {
+    match cond {
+        .Expr { value } => {
+            print_expr_kind(mut out, value.kind, 0, indent, true)
+        }
+        .Let { pattern, value } => {
+            out.push_str("let ")
+            print_pattern(mut out, pattern, indent)
+            out.push_str(" = ")
+            print_expr_kind(mut out, value.kind, 0, indent, true)
+        }
+    }
+}
+
+priv fn print_expr_kind(mut out: std.bytes.Bytes, kind: ExprKind, min_prec: u64, indent: u64, no_struct: bool) {
+    match kind {
+        .Int { text, suffix } => {
+            out.push_str(text)
+            if !text.ends_with("i32") && !text.ends_with("u32") && !text.ends_with("i64") && !text.ends_with("u64") && !text.ends_with("f64") {
+                print_num_suffix(mut out, suffix)
+            }
+        }
+        .Float { text, suffix } => {
+            out.push_str(text)
+            if !text.ends_with("f64") {
+                print_num_suffix(mut out, suffix)
+            }
+        }
+        .Bool { value } => {
+            if value {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+        }
+        .Str { parts } => {
+            out.push_byte(34u8)
+            for part in parts {
+                match part {
+                    .Text { value } => {
+                        print_escaped_str_body(mut out, value)
+                    }
+                    .Interp { expr } => {
+                        out.push_str("$${")
+                        print_expr_kind(mut out, expr.kind, 0, indent, false)
+                        out.push_byte(125u8)
+                    }
+                }
+            }
+            out.push_byte(34u8)
+        }
+        .Unit => {
+            out.push_str("()")
+        }
+        .Path { segments } => {
+            print_path(mut out, segments)
+        }
+        .Tuple { items } => {
+            out.push_byte(40u8)
+            let i: u64 = 0
+            for it in items {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                print_expr_kind(mut out, it.kind, 0, indent, false)
+                i += 1
+            }
+            out.push_byte(41u8)
+        }
+        .List { items } => {
+            out.push_byte(91u8)
+            let i: u64 = 0
+            for it in items {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                print_expr_kind(mut out, it.kind, 0, indent, false)
+                i += 1
+            }
+            out.push_byte(93u8)
+        }
+        .Struct { path, fields, base } => {
+            if no_struct {
+                out.push_byte(40u8)
+            }
+            print_path(mut out, path)
+            out.push_str(" { ")
+            let i: u64 = 0
+            for f in fields {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                out.push_str(f.name.text)
+                if f.value is .Some(v) {
+                    out.push_str(": ")
+                    print_expr_kind(mut out, v.kind, 0, indent, false)
+                }
+                i += 1
+            }
+            if base is .Some(b) {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                out.push_str("..")
+                print_expr_kind(mut out, b.view().kind, 0, indent, false)
+            }
+            out.push_str(" }")
+            if no_struct {
+                out.push_byte(41u8)
+            }
+        }
+        .Field { target, name } => {
+            print_expr_kind(mut out, target.view().kind, 14, indent, no_struct)
+            out.push_byte(46u8)
+            out.push_str(name.text)
+        }
+        .Index { target, index } => {
+            print_expr_kind(mut out, target.view().kind, 14, indent, no_struct)
+            out.push_byte(91u8)
+            print_expr_kind(mut out, index.view().kind, 0, indent, false)
+            out.push_byte(93u8)
+        }
+        .Call { callee, type_args, args } => {
+            print_expr_kind(mut out, callee.view().kind, 14, indent, no_struct)
+            if !type_args.is_empty() {
+                out.push_byte(60u8)
+                let i: u64 = 0
+                for t in type_args {
+                    if i > 0 {
+                        out.push_str(", ")
+                    }
+                    print_type_kind(mut out, t.kind)
+                    i += 1
+                }
+                out.push_byte(62u8)
+            }
+            out.push_byte(40u8)
+            let i: u64 = 0
+            for a in args {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                print_expr_kind(mut out, a.kind, 0, indent, false)
+                i += 1
+            }
+            out.push_byte(41u8)
+        }
+        .Propagate { inner } => {
+            print_expr_kind(mut out, inner.view().kind, 14, indent, no_struct)
+            out.push_byte(63u8)
+        }
+        .Unary { op, inner } => {
+            let wrap = 13 < min_prec
+            if wrap {
+                out.push_byte(40u8)
+            }
+            match op {
+                .Not => { out.push_byte(33u8) }
+                .Neg => { out.push_byte(45u8) }
+                .Await => { out.push_str("await ") }
+            }
+            print_expr_kind(mut out, inner.view().kind, 13, indent, if wrap { false } else { no_struct })
+            if wrap {
+                out.push_byte(41u8)
+            }
+        }
+        .Binary { op, left, right } => {
+            let prec = print_bin_prec(op)
+            let wrap = prec < min_prec
+            let child_no_struct = if wrap { false } else { no_struct }
+            if wrap {
+                out.push_byte(40u8)
+            }
+            let left_min = if op is .Coalesce || print_is_non_chainable(op) { prec + 1 } else { prec }
+            let right_min = if op is .Coalesce { prec } else { prec + 1 }
+            print_expr_kind(mut out, left.view().kind, left_min, indent, child_no_struct)
+            out.push_byte(32u8)
+            out.push_str(print_bin_text(op))
+            out.push_byte(32u8)
+            print_expr_kind(mut out, right.view().kind, right_min, indent, child_no_struct)
+            if wrap {
+                out.push_byte(41u8)
+            }
+        }
+        .If { cond, then, otherwise } => {
+            let wrap = min_prec > 0
+            if wrap {
+                out.push_byte(40u8)
+            }
+            out.push_str("if ")
+            print_cond(mut out, cond.view(), indent)
+            out.push_byte(32u8)
+            print_block(mut out, then, indent)
+            if otherwise is .Some(alt) {
+                out.push_str(" else ")
+                match alt.view().kind {
+                    .If { .. } | .Block { .. } => {
+                        print_expr_kind(mut out, alt.view().kind, 0, indent, false)
+                    }
+                    _ => {
+                        print_expr_kind(mut out, alt.view().kind, 0, indent, false)
+                    }
+                }
+            }
+            if wrap {
+                out.push_byte(41u8)
+            }
+        }
+        .Match { subject, arms } => {
+            let wrap = min_prec > 0
+            if wrap {
+                out.push_byte(40u8)
+            }
+            out.push_str("match ")
+            print_expr_kind(mut out, subject.view().kind, 0, indent, true)
+            if arms.is_empty() {
+                out.push_str(" {}")
+            } else {
+                out.push_str(" {\n")
+                for arm in arms {
+                    print_indent(mut out, indent + 1)
+                    print_pattern(mut out, arm.pattern, indent + 1)
+                    if arm.guard is .Some(g) {
+                        out.push_str(" if ")
+                        print_expr_kind(mut out, g.kind, 0, indent + 1, false)
+                    }
+                    out.push_str(" => ")
+                    print_expr_kind(mut out, arm.body.kind, 0, indent + 1, false)
+                    out.push_byte(10u8)
+                }
+                print_indent(mut out, indent)
+                out.push_byte(125u8)
+            }
+            if wrap {
+                out.push_byte(41u8)
+            }
+        }
+        .Closure { is_async, params, ret, effects, body } => {
+            let wrap = min_prec > 0
+            if wrap {
+                out.push_byte(40u8)
+            }
+            if is_async {
+                out.push_str("async ")
+            }
+            out.push_str("fn(")
+            let i: u64 = 0
+            for p in params {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                out.push_str(p.name.text)
+                if p.ty is .Some(t) {
+                    out.push_str(": ")
+                    print_type_kind(mut out, t.kind)
+                }
+                i += 1
+            }
+            out.push_byte(41u8)
+            if ret is .Some(r) {
+                out.push_str(" -> ")
+                print_type_kind(mut out, r.kind)
+            }
+            print_effects_parts(mut out, effects.view().needs, effects.view().fails)
+            out.push_byte(32u8)
+            print_block(mut out, body, indent)
+            if wrap {
+                out.push_byte(41u8)
+            }
+        }
+        .Provide { layers, body } => {
+            let wrap = min_prec > 0
+            if wrap {
+                out.push_byte(40u8)
+            }
+            out.push_str("provide ")
+            let i: u64 = 0
+            for layer in layers {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                print_path(mut out, layer)
+                i += 1
+            }
+            out.push_byte(32u8)
+            print_block(mut out, body, indent)
+            if wrap {
+                out.push_byte(41u8)
+            }
+        }
+        .Try { body, arms } => {
+            let wrap = min_prec > 0
+            if wrap {
+                out.push_byte(40u8)
+            }
+            out.push_str("try ")
+            print_block(mut out, body, indent)
+            out.push_str(" catch ")
+            if arms.is_empty() {
+                out.push_str("{}")
+            } else {
+                out.push_str("{\n")
+                for arm in arms {
+                    print_indent(mut out, indent + 1)
+                    print_pattern(mut out, arm.pattern, indent + 1)
+                    out.push_str(" => ")
+                    print_expr_kind(mut out, arm.body.kind, 0, indent + 1, false)
+                    out.push_byte(10u8)
+                }
+                print_indent(mut out, indent)
+                out.push_byte(125u8)
+            }
+            if wrap {
+                out.push_byte(41u8)
+            }
+        }
+        .Block { block } => {
+            print_block(mut out, block, indent)
+        }
+        .Markup { element } => {
+            let el = element.view()
+            print_element_parts(mut out, el.tag, el.attrs, el.children, el.self_closing, indent)
+        }
+        .Error => {
+            out.push_str("()")
+        }
+    }
+}
+
+priv fn print_element_parts(mut out: std.bytes.Bytes, tag: Name, attrs: Vec<MarkupAttr>, children: Vec<Child>, self_closing: bool, indent: u64) {
+    out.push_byte(60u8)
+    out.push_str(tag.text)
+    for attr in attrs {
+        out.push_byte(32u8)
+        match attr.space {
+            .Plain => {}
+            .On => { out.push_str("on:") }
+            .Bind => { out.push_str("bind:") }
+            .Class => { out.push_str("class:") }
+        }
+        out.push_str(attr.name.text)
+        match attr.value {
+            .Flag => {}
+            .Text { value } => {
+                out.push_byte(61u8)
+                print_quoted_str(mut out, value)
+            }
+            .Expr { value } => {
+                out.push_str("={")
+                print_expr_kind(mut out, value.kind, 0, indent, false)
+                out.push_byte(125u8)
+            }
+        }
+    }
+    if self_closing {
+        out.push_str("/>")
+        return
+    }
+    out.push_byte(62u8)
+    for ch in children {
+        match ch {
+            .Text { value, span } => {
+                let _ = span
+                out.push_str(value)
+            }
+            .Expr { value } => {
+                out.push_byte(123u8)
+                print_expr_kind(mut out, value.kind, 0, indent, false)
+                out.push_byte(125u8)
+            }
+            .Element { element } => {
+                print_element_parts(mut out, element.tag, element.attrs, element.children, element.self_closing, indent)
+            }
+        }
+    }
+    out.push_str("</")
+    out.push_str(tag.text)
+    out.push_byte(62u8)
+}

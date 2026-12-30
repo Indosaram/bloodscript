@@ -1,0 +1,120 @@
+namespace syntax
+
+test "t2_parse_stmt_empty_block" {
+    let p = Parser.new("{}", false)
+    let blk = parse_block(mut p)
+    assert p.diags.is_empty()
+    assert blk.stmts.is_empty()
+    assert blk.tail.is_none()
+}
+
+test "t2_parse_stmt_let_var_else_and_tail" {
+    let src = "{\n  let x: i64 = 1\n  var y = 2\n  let Some(z) = opt else { return }\n  z\n}"
+    let p = Parser.new(src, false)
+    let blk = parse_block(mut p)
+    assert p.diags.is_empty()
+    assert blk.stmts.len() == 3
+    assert blk.tail.is_some()
+    assert blk.stmts[0].kind is .Let { mutable: false, .. }
+    assert blk.stmts[1].kind is .Let { mutable: true, .. }
+    assert blk.stmts[2].kind is .Let { mutable: false, otherwise: .Some(_), .. }
+}
+
+test "t2_parse_stmt_reactive_and_effect" {
+    let src = "{\n  signal count: i64 = 0\n  derived doubled = count\n  resource data = load()\n  effect { log(count) }\n}"
+    let p = Parser.new(src, false)
+    let blk = parse_block(mut p)
+    assert p.diags.is_empty()
+    assert blk.stmts.len() == 4
+    assert blk.tail.is_none()
+    assert blk.stmts[0].kind is .Reactive { kind: .Signal, .. }
+    assert blk.stmts[1].kind is .Reactive { kind: .Derived, .. }
+    assert blk.stmts[2].kind is .Reactive { kind: .Resource, .. }
+    assert blk.stmts[3].kind is .Effect { .. }
+}
+
+test "t2_parse_stmt_contextual_keywords_as_calls" {
+    let src = "{\n  signal(x)\n  derived(y)\n  resource(z)\n  effect(w)\n}"
+    let p = Parser.new(src, false)
+    let blk = parse_block(mut p)
+    assert p.diags.is_empty()
+    assert blk.stmts.len() == 3
+    assert blk.tail.is_some()
+    assert blk.stmts[0].kind is .Expr { .. }
+    assert blk.stmts[1].kind is .Expr { .. }
+    assert blk.stmts[2].kind is .Expr { .. }
+}
+
+test "t2_parse_stmt_assign_operators" {
+    let src = "{\n  a = 1\n  a += 2\n  a -= 3\n  a *= 4\n  a /= 5\n  a %= 6\n}"
+    let p = Parser.new(src, false)
+    let blk = parse_block(mut p)
+    assert p.diags.is_empty()
+    assert blk.stmts.len() == 6
+    assert blk.tail.is_none()
+    assert blk.stmts[0].kind is .Assign { op: .Set, .. }
+    assert blk.stmts[1].kind is .Assign { op: .Add, .. }
+    assert blk.stmts[2].kind is .Assign { op: .Sub, .. }
+    assert blk.stmts[3].kind is .Assign { op: .Mul, .. }
+    assert blk.stmts[4].kind is .Assign { op: .Div, .. }
+    assert blk.stmts[5].kind is .Assign { op: .Rem, .. }
+}
+
+test "t2_parse_stmt_invalid_assign_target" {
+    let p = Parser.new("{ 1 = 2 }", false)
+    let blk = parse_block(mut p)
+    assert blk.stmts.len() == 1
+    assert !p.diags.is_empty()
+    assert p.diags[0].code == "E_EXPECTED"
+}
+
+test "t2_parse_stmt_control_flow" {
+    let src = "{\n  for x in xs { continue }\n  while cond { break }\n  fail err\n  return 42\n}"
+    let p = Parser.new(src, false)
+    let blk = parse_block(mut p)
+    assert p.diags.is_empty()
+    assert blk.stmts.len() == 4
+    assert blk.tail.is_none()
+    assert blk.stmts[0].kind is .For { .. }
+    assert blk.stmts[1].kind is .While { .. }
+    assert blk.stmts[2].kind is .Fail { .. }
+    assert blk.stmts[3].kind is .Return { value: .Some(_) }
+}
+
+test "t2_parse_stmt_bare_return_before_tail" {
+    let src = "{\n  return\n  1\n}"
+    let p = Parser.new(src, false)
+    let blk = parse_block(mut p)
+    assert p.diags.is_empty()
+    assert blk.stmts.len() == 1
+    assert blk.stmts[0].kind is .Return { value: .None }
+    assert blk.tail.is_some()
+}
+
+test "t2_parse_stmt_unclosed_block_reports_open_brace" {
+    let p = Parser.new("{ let x = 1", false)
+    let _ = parse_block(mut p)
+    assert !p.diags.is_empty()
+    let found = p.diags.len() > 0 && p.diags[p.diags.len() - 1].code == "E_UNCLOSED"
+    assert found
+    assert p.diags[p.diags.len() - 1].span == Span { start: 0, end: 1 }
+}
+
+test "t2_parse_stmt_depth_limit" {
+    let s = ""
+    for _ in 0..270 {
+        s.push("{ ")
+    }
+    for _ in 0..270 {
+        s.push("} ")
+    }
+    let p = Parser.new(s, false)
+    let _ = parse_block(mut p)
+    let has_too_deep = false
+    for d in p.diags {
+        if d.code == "E_TOO_DEEP" {
+            has_too_deep = true
+        }
+    }
+    assert has_too_deep
+}

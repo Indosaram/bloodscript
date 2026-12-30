@@ -1,0 +1,97 @@
+namespace syntax
+
+/// One program that touches every item kind, statement and markup form.
+priv fn robust_program() -> str {
+    """
+import { Db, Dom } from "std/web"
+
+/// A todo.
+@derive("Eq")
+export struct Todo { id: u64, title: str = "x", tags: List<List<str>> }
+export enum Status { Open, Done(u64), Late { days: i64 } }
+type Handler = Fn(u64) -> () needs { Db } fails Oops
+let LIMIT: u64 = 0xff
+trait Show { fn show(self_: Todo) -> str }
+impl Show for Todo { fn show(self_: Todo) -> str { self_.title } }
+extern module "fmt" {
+    @trusted_extern
+    fn pad(s: str, n: f64) -> str needs { UnsafeJs }
+    type Handle
+}
+provide MockDb for Db { fn get(id: u64) -> u64 { id } }
+fn map<T, U: Show + Eq, effect e>(xs: List<T>, f: Fn(T) -> U needs e) -> List<U> needs e {
+    var out: List<U> = []
+    for x in xs { out.push(f(x)) }
+    while out.len() > 3 && !done { break }
+    out
+}
+async fn load(id: u64) -> Todo? needs { Db } fails NotFound {
+    let (a, b) = (1, -2.5)
+    let Some(row) = await Db.get(id)? else { return None }
+    total += a * (b + 3) << 1
+    let y = match row { Some(n) if n > 1 => n, 1 | 2 => 0, Point { x, y: 0, .. } => x, _ => 9 }
+    let z = if let Some(q) = row { q } else if a == 1 { 2 } else { 3 }
+    let t = try { risky()? } catch { NotFound => 1, _ => 2 }
+    provide MockDb, Fast { work<u64>(y) }
+    let c = async fn(x: u64, y) -> u64 needs { Db } { x |> f ?? 0 }
+    Todo { id, title: "n$${id + 1} \\n", ..base }
+}
+view App(items: List<Todo>) needs { Db } client needs { Dom, Http } {
+    signal n: i64 = 0
+    derived twice = n * 2
+    resource data = load(1)
+    effect { log(n) }
+    <div class="a" class:on={n > 0} data-id={n} hidden>
+        Hello {twice}, <b>world</b>
+        <input bind:value={n} />
+        <button on:click={fn() { n += 1 }}>Add</button>
+        <For each={items} key={fn(i) { i.id }}>{fn(i) { <li>{i.title}</li> }}</For>
+    </div>
+}
+test "adds" needs { Db } { assert(1 + 1 == 2) }
+property "commutes"(a: i64, b: i64) { assert(a + b == b + a) }
+"""
+}
+
+test "t2_corpus_parses_and_prints_stably" {
+    let first = parse(robust_program(), true)
+    for d in first.diags { assert "$d" == "" }
+    assert first.file.items.len() == 13
+    let text = print_file(first.file)
+    let second = parse(text, true)
+    for d in second.diags { assert "$d" == text }
+    assert print_file(second.file) == text
+}
+
+test "t2_every_prefix_is_handled" {
+    let src = robust_program()
+    let with_errors: u64 = 0
+    for end in 0..src.len() {
+        if src.is_char_boundary(end) {
+            let r = parse(src[0..end].clone(), true)
+            if !r.diags.is_empty() { with_errors += 1 }
+            for d in r.diags {
+                assert d.span.start <= d.span.end
+                assert d.span.end <= end
+            }
+        }
+    }
+    assert with_errors > 100
+}
+
+test "t2_scrambled_input_is_handled" {
+    let src = robust_program()
+    let with_errors: u64 = 0
+    let seed: u64 = 12345
+    for round in 0..300 {
+        let out = ""
+        for _ in 0..60 {
+            seed = (seed * 48271) % 2147483647
+            let at = seed % src.len()
+            let end = std.num.min(at + 1 + seed % 7, src.len())
+            if src.is_char_boundary(at) && src.is_char_boundary(end) { out.push(src[at..end]) }
+        }
+        if !parse(out, round % 2 == 0).diags.is_empty() { with_errors += 1 }
+    }
+    assert with_errors > 250
+}

@@ -1,4 +1,365 @@
 namespace syntax
 
 /// The current token is `<` followed directly by a letter. Leaves the parser on the next code token.
-pub fn parse_element(mut p: Parser) -> Element { Element { tag: Name { text: "", span: p.tok.span }, attrs: [], children: [], self_closing: true, span: p.tok.span } }
+pub fn parse_element(mut p: Parser) -> Element {
+    let start = p.tok.span.start
+    if !p.enter() {
+        if !p.at_eof() { p.bump() }
+        return Element {
+            tag: Name { text: "", span: Span { start, end: start } },
+            attrs: [],
+            children: [],
+            self_closing: true,
+            span: p.span_from(start),
+        }
+    }
+    let elem = parse_markup_element_inner(mut p, start)
+    p.leave()
+    elem
+}
+
+priv fn parse_markup_element_inner(mut p: Parser, start: u64) -> Element {
+    if !p.is_bsx {
+        p.error("E_VIEW_FILE", Span { start, end: p.tok.span.end }, "markup is only allowed in .bsx files")
+    }
+    let _ = p.expect_punct("<")
+    let tag = parse_markup_tag_name(mut p)
+    let attrs: Vec<MarkupAttr> = []
+
+    while !p.at_eof() && !p.at_punct(">") && !p.at_punct("/>") && !p.at_punct("/") {
+        let before = p.tok.span.start
+        if p.at_punct("<") {
+            break
+        }
+        if p.tok.kind is .Ident | .Keyword | .Upper {
+            let attr = parse_markup_attr(mut p)
+            attrs.push(move attr)
+        } else {
+            p.error("E_EXPECTED", p.tok.span, "expected attribute name or `>`")
+            p.bump()
+        }
+        if p.tok.span.start == before && !p.at_eof() {
+            p.bump()
+        }
+    }
+
+    if p.at_punct("/>") {
+        p.bump()
+        return Element {
+            tag: move tag,
+            attrs: move attrs,
+            children: [],
+            self_closing: true,
+            span: p.span_from(start),
+        }
+    }
+
+    if p.eat_punct("/") {
+        let _ = p.expect_punct(">")
+        return Element {
+            tag: move tag,
+            attrs: move attrs,
+            children: [],
+            self_closing: true,
+            span: p.span_from(start),
+        }
+    }
+
+    if !p.at_punct(">") {
+        p.error("E_UNCLOSED", p.tok.span, "unclosed opening tag `<${tag.text}`")
+        return Element {
+            tag: move tag,
+            attrs: move attrs,
+            children: [],
+            self_closing: true,
+            span: p.span_from(start),
+        }
+    }
+
+    let gt_end = p.tok.span.end
+    p.prev_end = gt_end
+
+    if parse_markup_is_void(tag.text) {
+        p.error("E_EXPECTED", Span { start, end: gt_end }, "void HTML element `<${tag.text}>` must be self-closing with `/>`")
+        p.seek(gt_end)
+        return Element {
+            tag: move tag,
+            attrs: move attrs,
+            children: [],
+            self_closing: true,
+            span: Span { start, end: gt_end },
+        }
+    }
+
+    let children: Vec<Child> = []
+    let pos: u64 = gt_end
+
+    while true {
+        let text_tok = lex_markup_text(p.src, pos)
+        if text_tok.kind is .MarkupText { value } {
+            if !value.is_empty() {
+                children.push(.Text { value: move value, span: text_tok.span })
+            }
+        }
+        pos = text_tok.span.end
+        p.seek(pos)
+
+        if p.at_eof() {
+            p.error("E_UNCLOSED", Span { start, end: pos }, "unclosed element `<${tag.text}>`")
+            p.prev_end = pos
+            break
+        }
+
+        if parse_markup_at_close_tag(p) {
+            let close_start = p.tok.span.start
+            if p.at_punct("</") {
+                p.bump()
+            } else {
+                p.bump()
+                p.bump()
+            }
+            let close_tag = parse_markup_tag_name(mut p)
+            if p.at_punct(">") {
+                let close_end = p.tok.span.end
+                p.prev_end = close_end
+                p.seek(close_end)
+            } else {
+                p.error("E_UNCLOSED", p.tok.span, "expected `>` to close `</${close_tag.text}`")
+            }
+            if !close_tag.text.is_empty() && close_tag.text != tag.text {
+                p.error("E_TAG_MISMATCH", Span { start: close_start, end: p.prev_end }, "closing tag `</${close_tag.text}>` does not match opening tag `<${tag.text}>`")
+            }
+            break
+        }
+
+        if p.at_punct("<") {
+            if parse_markup_is_ascii_letter_at(p.src, p.tok.span.end) {
+                let child_elem = parse_element(mut p)
+                let next_pos = child_elem.span.end
+                children.push(.Element { element: move child_elem })
+                if next_pos > pos {
+                    pos = next_pos
+                } else if pos < p.src.len() {
+                    pos += 1
+                } else {
+                    break
+                }
+            } else {
+                p.error("E_EXPECTED", p.tok.span, "unexpected `<` in markup")
+                let next_pos = p.tok.span.end
+                p.bump()
+                if next_pos > pos {
+                    pos = next_pos
+                } else if pos < p.src.len() {
+                    pos += 1
+                } else {
+                    break
+                }
+            }
+        } else if p.at_punct("{") {
+            let expr_start = p.tok.span.start
+            p.bump()
+            let expr = parse_expr(mut p)
+            let next_pos = if p.at_punct("}") {
+                let end = p.tok.span.end
+                p.prev_end = end
+                end
+            } else {
+                p.error("E_UNCLOSED", p.tok.span, "expected `}` to close markup expression")
+                if p.prev_end > expr_start { p.prev_end } else { p.tok.span.end }
+            }
+            children.push(.Expr { value: move expr })
+            if next_pos > pos {
+                pos = next_pos
+            } else if pos < p.src.len() {
+                pos += 1
+            } else {
+                break
+            }
+        } else {
+            p.error("E_EXPECTED", p.tok.span, "unexpected `${p.tok.text}` in markup")
+            let next_pos = p.tok.span.end
+            if next_pos > pos {
+                pos = next_pos
+                p.prev_end = next_pos
+            } else if pos < p.src.len() {
+                pos += 1
+                p.prev_end = pos
+            } else {
+                break
+            }
+        }
+    }
+
+    Element {
+        tag: move tag,
+        attrs: move attrs,
+        children: move children,
+        self_closing: false,
+        span: p.span_from(start),
+    }
+}
+
+priv fn parse_markup_tag_name(mut p: Parser) -> Name {
+    let start = p.tok.span.start
+    if p.tok.kind is .Upper {
+        let text = p.tok.text.clone()
+        let span = p.tok.span
+        p.bump()
+        return Name { text: move text, span }
+    }
+    if p.tok.kind is .Ident | .Keyword {
+        let text = p.tok.text.clone()
+        let end = p.tok.span.end
+        p.bump()
+        while p.at_punct("-") && p.tok.span.start == end {
+            text.push("-")
+            end = p.tok.span.end
+            p.bump()
+            if (p.tok.kind is .Ident | .Keyword) && p.tok.span.start == end {
+                text.push(p.tok.text)
+                end = p.tok.span.end
+                p.bump()
+            } else {
+                p.error("E_EXPECTED", p.tok.span, "expected identifier after `-` in tag name")
+                break
+            }
+        }
+        return Name { text: move text, span: Span { start, end } }
+    }
+    p.error("E_EXPECTED", p.tok.span, "expected tag name")
+    Name { text: "", span: Span { start, end: start } }
+}
+
+priv fn parse_markup_attr_ident(mut p: Parser) -> Name {
+    let start = p.tok.span.start
+    if !(p.tok.kind is .Ident | .Keyword | .Upper) {
+        p.error("E_EXPECTED", p.tok.span, "expected attribute name")
+        return Name { text: "", span: Span { start, end: start } }
+    }
+    let text = p.tok.text.clone()
+    let end = p.tok.span.end
+    p.bump()
+    while p.at_punct("-") && p.tok.span.start == end {
+        text.push("-")
+        end = p.tok.span.end
+        p.bump()
+        if (p.tok.kind is .Ident | .Keyword | .Upper) && p.tok.span.start == end {
+            text.push(p.tok.text)
+            end = p.tok.span.end
+            p.bump()
+        } else {
+            p.error("E_EXPECTED", p.tok.span, "expected identifier after `-` in attribute name")
+            break
+        }
+    }
+    Name { text: move text, span: Span { start, end } }
+}
+
+priv fn parse_markup_attr(mut p: Parser) -> MarkupAttr {
+    let attr_start = p.tok.span.start
+    let first_text = p.tok.text.clone()
+    let first_end = p.tok.span.end
+    p.bump()
+
+    let space: AttrSpace = .Plain
+    let name = if (first_text == "on" || first_text == "bind" || first_text == "class") && p.at_punct(":") {
+        space = if first_text == "on" {
+            .On
+        } else if first_text == "bind" {
+            .Bind
+        } else {
+            .Class
+        }
+        p.bump()
+        parse_markup_attr_ident(mut p)
+    } else {
+        let text = move first_text
+        let end = first_end
+        while p.at_punct("-") && p.tok.span.start == end {
+            text.push("-")
+            end = p.tok.span.end
+            p.bump()
+            if (p.tok.kind is .Ident | .Keyword | .Upper) && p.tok.span.start == end {
+                text.push(p.tok.text)
+                end = p.tok.span.end
+                p.bump()
+            } else {
+                p.error("E_EXPECTED", p.tok.span, "expected identifier after `-` in attribute name")
+                break
+            }
+        }
+        Name { text: move text, span: Span { start: attr_start, end } }
+    }
+
+    let value: AttrValue = if p.eat_punct("=") {
+        if p.tok.kind is .StrStart {
+            let expr = parse_string(mut p)
+            parse_markup_str_to_attr_value(move expr)
+        } else if p.eat_punct("{") {
+            let expr = parse_expr(mut p)
+            if !p.eat_punct("}") {
+                p.error("E_UNCLOSED", p.tok.span, "expected `}` to close attribute expression")
+            }
+            .Expr { value: move expr }
+        } else {
+            p.error("E_EXPECTED", p.tok.span, "expected string or `{expr}` for attribute value")
+            .Flag
+        }
+    } else {
+        .Flag
+    }
+
+    MarkupAttr { space, name: move name, value: move value, span: p.span_from(attr_start) }
+}
+
+priv fn parse_markup_str_to_attr_value(move expr: Expr) -> AttrValue {
+    let is_plain_text = if expr.kind is .Str { parts } {
+        for part in parts {
+            if !(part is .Text { .. }) { break false }
+        } else {
+            true
+        }
+    } else {
+        false
+    }
+    if is_plain_text {
+        let out = ""
+        if expr.kind is .Str { parts } {
+            for part in parts {
+                if part is .Text { value } {
+                    out.push(value)
+                }
+            }
+        }
+        return .Text { value: move out }
+    }
+    .Expr { value: move expr }
+}
+
+priv fn parse_markup_at_close_tag(p: Parser) -> bool {
+    if p.at_punct("</") {
+        return true
+    }
+    if p.at_punct("<") {
+        let next = p.peek()
+        return next.kind is .Punct && next.text == "/"
+    }
+    false
+}
+
+priv fn parse_markup_is_ascii_letter_at(src: str, at: u64) -> bool {
+    if at >= src.len() {
+        return false
+    }
+    let b = src.byte(at)
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn parse_markup_is_void(tag: str) -> bool {
+    match tag {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input"
+        | "link" | "meta" | "param" | "source" | "track" | "wbr" => true,
+        _ => false,
+    }
+}

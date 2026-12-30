@@ -1,0 +1,82 @@
+namespace syntax
+
+/// Token texts of `src` joined with spaces.
+priv fn lex_texts(src: str) -> str {
+    let comments: Vec<Token> = []
+    let diags: Vec<Diag> = []
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for _ in 0..=src.len() {
+        let t = lex_code(src, at, mut comments, mut diags)
+        if t.kind is .Eof { break }
+        at = t.span.end
+        out.push(t.text.clone())
+    }
+    std.text.join(out, " ")
+}
+
+priv fn lex_first(src: str) -> Token {
+    let comments: Vec<Token> = []
+    let diags: Vec<Diag> = []
+    lex_code(src, 0, mut comments, mut diags)
+}
+
+test "t2_lex_punctuation_is_longest_first" {
+    assert lex_texts("a|>b??c||d..=e..f->g=>h<<i>=j") == "a |> b ?? c || d ..= e .. f -> g => h << i >= j"
+}
+
+test "t2_lex_range_is_not_a_float" {
+    assert lex_texts("1..2") == "1 .. 2"
+    assert lex_first("1..2").kind == .Int { suffix: .None }
+}
+
+test "t2_lex_numbers" {
+    assert lex_first("0xFF_u32").text == "0xFF_u32" || lex_first("0xFFu32").kind == .Int { suffix: .U32 }
+    assert lex_first("1_000i64").kind == .Int { suffix: .I64 }
+    assert lex_first("1.5e3").kind == .Float { suffix: .None }
+    assert lex_first("2.0f64").kind == .Float { suffix: .F64 }
+}
+
+test "t2_lex_words" {
+    assert lex_first("fn").kind == .Keyword
+    assert lex_first("name").kind == .Ident
+    assert lex_first("Name").kind == .Upper
+}
+
+test "t2_lex_newline_before_and_comments" {
+    let comments: Vec<Token> = []
+    let diags: Vec<Diag> = []
+    let t = lex_code("// note\nx", 0, mut comments, mut diags)
+    assert t.text == "x"
+    assert t.newline_before
+    assert comments.len() == 1
+}
+
+test "t2_lex_string_parts" {
+    let src = "\"a\\n$${x}\""
+    let diags: Vec<Diag> = []
+    assert lex_first(src).kind == .StrStart
+    let text = lex_str_part(src, 1, mut diags)
+    assert text.kind == .StrText { value: "a\n" }
+    let hole = lex_str_part(src, text.span.end, mut diags)
+    assert hole.kind == .InterpStart
+    assert diags.is_empty()
+}
+
+test "t2_lex_unterminated_string" {
+    let src = "\"abc"
+    let diags: Vec<Diag> = []
+    let text = lex_str_part(src, 1, mut diags)
+    let _ = lex_str_part(src, text.span.end, mut diags)
+    assert !diags.is_empty()
+    assert diags[0].code == "E_LEX_STRING"
+}
+
+test "t2_lex_unknown_and_non_ascii_never_trap" {
+    let comments: Vec<Token> = []
+    let diags: Vec<Diag> = []
+    let t = lex_code("가 #", 0, mut comments, mut diags)
+    assert t.kind == .Error
+    assert t.span.end > 0
+    assert diags[0].code == "E_LEX_CHAR"
+}

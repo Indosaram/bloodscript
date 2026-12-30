@@ -1,0 +1,222 @@
+namespace syntax
+
+test "t2_parse_item_imports_and_docs" {
+    let src = """
+import { List, Map } from "std/collections"
+import { Http } from "std/net"
+
+/// Greets a user by name.
+@inline
+@tag(level = 2)
+export async fn greet(name: str) -> str needs { Http } {
+    name
+}
+"""
+    let res = parse(src, false)
+    assert res.diags.len() == 0
+    assert res.file.imports.len() == 2
+    assert res.file.imports[0].source == "std/collections"
+    assert res.file.imports[0].names.len() == 2
+    assert res.file.items.len() == 1
+    assert res.file.items[0].exported
+    assert res.file.items[0].docs.len() == 1
+    assert res.file.items[0].attrs.len() == 2
+    assert res.file.items[0].kind is .Fn { decl } && decl.is_async && decl.name.text == "greet"
+}
+
+test "t2_parse_item_struct_and_enum" {
+    let src = """
+struct User<T> {
+    name: str
+    age: u64 = 0
+}
+
+enum Event {
+    Quit
+    Click(i32, i32)
+    Resize { width: u32, height: u32 }
+}
+"""
+    let res = parse(src, false)
+    assert res.diags.len() == 0
+    assert res.file.items.len() == 2
+    assert res.file.items[0].kind is .Struct { name, fields, .. } && name.text == "User" && fields.len() == 2
+    assert res.file.items[1].kind is .Enum { name, variants, .. } && name.text == "Event" && variants.len() == 3
+}
+
+test "t2_parse_item_trait_and_impl" {
+    let src = """
+trait Show<T> {
+    fn show(x: T) -> str
+}
+
+impl User {
+    fn id(u: User) -> u64 {
+        0
+    }
+}
+
+impl Show<User> for User {
+    fn show(x: User) -> str {
+        x.name
+    }
+}
+"""
+    let res = parse(src, false)
+    assert res.diags.len() == 0
+    assert res.file.items.len() == 3
+    assert res.file.items[0].kind is .Trait { name, methods, .. } && name.text == "Show" && methods.len() == 1
+    assert res.file.items[1].kind is .Impl { trait_ty, methods, .. } && trait_ty.is_none() && methods.len() == 1
+    assert res.file.items[2].kind is .Impl { trait_ty, methods, .. } && trait_ty.is_some() && methods.len() == 1
+}
+
+test "t2_parse_item_alias_and_const" {
+    let src = """
+type Pair<A, B> = (A, B)
+let MAX_ITEMS: u64 = 100
+"""
+    let res = parse(src, false)
+    assert res.diags.len() == 0
+    assert res.file.items.len() == 2
+    assert res.file.items[0].kind is .Alias { name, .. } && name.text == "Pair"
+    assert res.file.items[1].kind is .Const { name, .. } && name.text == "MAX_ITEMS"
+}
+
+test "t2_parse_item_extern_and_layer" {
+    let src = """
+extern module "dom" {
+    @js("document.title")
+    fn set_title(t: str) -> ()
+    type Element
+}
+
+provide LiveClock for Clock {
+    fn now() -> u64 {
+        0
+    }
+}
+"""
+    let res = parse(src, false)
+    assert res.diags.len() == 0
+    assert res.file.items.len() == 2
+    assert res.file.items[0].kind is .Extern { source, members } && source == "dom" && members.len() == 2
+    assert res.file.items[1].kind is .Layer { name, methods, .. } && name.text == "LiveClock" && methods.len() == 1
+}
+
+test "t2_parse_item_view_bsx_and_bs_error" {
+    let src = """
+view Counter(start: i64) needs { Db } client needs { Dom } {
+    <div>{start}</div>
+}
+"""
+    let ok = parse(src, true)
+    assert ok.diags.len() == 0
+    assert ok.file.items.len() == 1
+    assert ok.file.items[0].kind is .View { name, .. } && name.text == "Counter"
+
+    let bad = parse(src, false)
+    assert bad.diags.len() == 1
+    assert bad.diags[0].code == "E_VIEW_FILE"
+}
+
+test "t2_parse_item_test_and_property" {
+    let src = """
+test "adds numbers" needs { Clock } {
+    1 + 1
+}
+
+property "reversible" (x: i64, y: i64) {
+    x + y == y + x
+}
+"""
+    let res = parse(src, false)
+    assert res.diags.len() == 0
+    assert res.file.items.len() == 2
+    assert res.file.items[0].kind is .Test { title, is_property, .. } && title == "adds numbers" && !is_property
+    assert res.file.items[1].kind is .Test { title, params, is_property, .. } && title == "reversible" && is_property && params.len() == 2
+}
+
+test "t2_parse_item_recovery" {
+    let src = """
+123 ??? broken tokens here
+
+fn recovered() -> i64 {
+    42
+}
+"""
+    let res = parse(src, false)
+    assert res.diags.len() > 0
+    assert res.file.items.len() == 2
+    assert res.file.items[0].kind is .Error
+    assert res.file.items[1].kind is .Fn { decl } && decl.name.text == "recovered"
+}
+
+test "t2_parse_item_full_bsx_program" {
+    let src = """
+import { Db, Dom } from "std/web"
+
+/// Application configuration.
+export type AppId = u64
+
+export let DEFAULT_LIMIT: u64 = 50
+
+@derive("Eq")
+export struct Todo {
+    id: AppId
+    title: str
+    done: bool = false
+}
+
+export enum Status {
+    Loading
+    Ready(List<Todo>)
+    Failed { message: str }
+}
+
+trait Renderable {
+    fn label(x: Todo) -> str
+}
+
+impl Renderable for Todo {
+    fn label(x: Todo) -> str {
+        x.title
+    }
+}
+
+extern module "browser" {
+    @ffi
+    fn alert(msg: str) -> ()
+    type Window
+}
+
+provide MockDb for Db {
+    fn count() -> u64 {
+        0
+    }
+}
+
+export async fn fetch_todos(limit: u64) -> Status needs { Db } {
+    Status.Loading
+}
+
+/// Main counter view.
+export view TodoApp(title: str) needs { Db } client needs { Dom } {
+    <section class="app">
+        <h1>{title}</h1>
+    </section>
+}
+
+test "todo default" {
+    let t = Todo { id: 1, title: "write parser" }
+    t.done == false
+}
+
+property "limit positive" (n: u64) {
+    n >= 0
+}
+"""
+    let res = parse(src, true)
+    assert res.diags.len() == 0
+    assert res.file.imports.len() == 1
+    assert res.file.items.len() == 12
+}

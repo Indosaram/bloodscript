@@ -1,0 +1,83 @@
+namespace syntax
+
+priv fn print_assert_roundtrip(src: str, is_bsx: bool) -> str {
+    let r1 = parse(src, is_bsx)
+    assert r1.diags.is_empty()
+    let p1 = print_file(r1.file)
+    let r2 = parse(p1, is_bsx)
+    assert r2.diags.is_empty()
+    let p2 = print_file(r2.file)
+    assert p1 == p2
+    p1
+}
+
+test "t2_print_fn_and_imports" {
+    let src = "import { foo, bar } from \"std/io\"\n\nexport async fn greet<T: Show, effect e>(name: str, count: u64 = 1) -> str needs e fails IoError {\n    let msg = \"hello\"\n    return msg\n}\n"
+    let out = print_assert_roundtrip(src, false)
+    assert out.contains("import { foo, bar } from \"std/io\"")
+    assert out.contains("export async fn greet<T: Show, effect e>(name: str, count: u64 = 1) -> str needs e fails IoError")
+}
+
+test "t2_print_precedence" {
+    let src = "fn calc(a: i64, b: i64, c: i64) -> i64 {\n    let x = (a + b) * c\n    let y = a + b * c\n    let z = a ?? (b ?? c)\n    let w = (a ?? b) ?? c\n    let p = a |> f |> g\n    let cmp = (a == b) == false\n    x + y + z + w\n}\n"
+    let out = print_assert_roundtrip(src, false)
+    assert out.contains("(a + b) * c")
+    assert out.contains("a + b * c")
+    assert out.contains("a ?? b ?? c")
+    assert out.contains("(a ?? b) ?? c")
+}
+
+test "t2_print_strings" {
+    let src = "fn fmt(name: str, n: i64) -> str {\n    \"line1\\n\\t\\\"$$name\\\" = $${n + 1} \\\\ \\$$\"\n}\n"
+    let out = print_assert_roundtrip(src, false)
+    assert out.contains("\\n")
+    assert out.contains("\\t")
+    assert out.contains("\\\"")
+    assert out.contains("$${n + 1}")
+}
+
+test "t2_print_types_and_structs" {
+    let src = "struct Point<T> {\n    x: T\n    y: T = 0\n}\n\nenum Shape {\n    Empty\n    Circle(f64)\n    Rect { w: f64, h: f64 }\n}\n\ntrait Draw {\n    fn draw(self: Self) -> ()\n}\n\nimpl Draw for Shape {\n    fn draw(self: Shape) -> () {}\n}\n\ntype Handler = (Fn(i64) -> bool)?\n\nlet MAX: i64 = 100\n"
+    let out = print_assert_roundtrip(src, false)
+    assert out.contains("struct Point<T>")
+    assert out.contains("enum Shape")
+    assert out.contains("trait Draw")
+    assert out.contains("impl Draw for Shape")
+    assert out.contains("type Handler = (Fn(i64) -> bool)?")
+}
+
+test "t2_print_control_flow" {
+    let src = "fn flow(xs: List<i64>, opt: i64?) -> i64 {\n    var acc = 0\n    for x in xs {\n        acc += x\n    }\n    while acc > 10 {\n        acc -= 1\n    }\n    if let Some(v) = opt {\n        match v {\n            0 | 1 => 10\n            n if n > 5 => n\n            _ => 0\n        }\n    } else {\n        try {\n            acc\n        } catch {\n            _ => 0\n        }\n    }\n}\n"
+    let out = print_assert_roundtrip(src, false)
+    assert out.contains("for x in xs")
+    assert out.contains("while acc > 10")
+    assert out.contains("if let Some(v) = opt")
+    assert out.contains("try {")
+}
+
+test "t2_print_reactive_and_view" {
+    let src = "view Counter(start: i64) needs { Clock } client needs { Dom } {\n    signal count = start\n    derived doubled = count * 2\n    effect {\n        count += 0\n    }\n    <div class=\"box\" on:click={fn() { count += 1 }} disabled>\n        <span>Hello {doubled}</span>\n        <br/>\n    </div>\n}\n"
+    let out = print_assert_roundtrip(src, true)
+    assert out.contains("view Counter(start: i64) needs { Clock } client needs { Dom }")
+    assert out.contains("signal count = start")
+    assert out.contains("<div class=\"box\"")
+    assert out.contains("<br/>")
+}
+
+test "t2_print_comments" {
+    let src = "// file header\nimport { a } from \"mod\"\n\n// before fn\nfn main() -> () {\n    ()\n}\n// trailing\n"
+    let out = print_assert_roundtrip(src, false)
+    assert out.contains("// file header")
+    assert out.contains("// before fn")
+    assert out.contains("// trailing")
+}
+
+test "t2_print_extern_layer_test" {
+    let src = "@tag(name = \"io\")\nextern module \"env\" {\n    type Handle\n    fn now() -> i64\n}\n\nprovide LiveClock for Clock {\n    fn now() -> i64 {\n        0\n    }\n}\n\ntest \"basic\" {\n    let x = 1\n}\n\nproperty \"comm\"(a: i64, b: i64) {\n    let s = a + b\n}\n"
+    let out = print_assert_roundtrip(src, false)
+    assert out.contains("@tag(name = \"io\")")
+    assert out.contains("extern module \"env\"")
+    assert out.contains("provide LiveClock for Clock")
+    assert out.contains("test \"basic\"")
+    assert out.contains("property \"comm\"(a: i64, b: i64)")
+}

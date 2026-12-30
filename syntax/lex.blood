@@ -1,9 +1,492 @@
 namespace syntax
 
+priv fn lex_clamp_boundary(src: str, at: u64) -> u64 {
+    let n = src.len()
+    if at >= n { return n }
+    src.floor_char_boundary(at)
+}
+
+priv fn lex_next_char_end(src: str, at: u64) -> u64 {
+    let n = src.len()
+    if at >= n { return n }
+    let i: u64 = at + 1
+    while i < n && !src.is_char_boundary(i) {
+        i += 1
+    }
+    i
+}
+
+priv fn lex_slice(src: str, start: u64, end: u64) -> str {
+    let n = src.len()
+    let s = if start > n { n } else { src.floor_char_boundary(start) }
+    let e = if end > n { n } else { src.floor_char_boundary(end) }
+    if e <= s { return "" }
+    src[s..e].clone()
+}
+
+priv fn lex_is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn lex_is_upper(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+priv fn lex_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn lex_is_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn lex_hex_val(b: u8) -> u32 {
+    if b >= 48 && b <= 57 { return (b - 48).to_u32() }
+    if b >= 65 && b <= 70 { return (b - 55).to_u32() }
+    if b >= 97 && b <= 102 { return (b - 87).to_u32() }
+    0
+}
+
+priv fn lex_is_ident_start(b: u8) -> bool {
+    lex_is_alpha(b) || b == 95
+}
+
+priv fn lex_is_ident_cont(b: u8) -> bool {
+    lex_is_alpha(b) || lex_is_digit(b) || b == 95
+}
+
+priv fn lex_is_keyword(text: str) -> bool {
+    match text {
+        "fn" | "async" | "await" | "let" | "var" | "return"
+        | "if" | "else" | "match" | "for" | "in" | "while"
+        | "break" | "continue" | "struct" | "enum" | "trait"
+        | "impl" | "type" | "import" | "export" | "extern"
+        | "needs" | "provide" | "view" | "test" | "fail"
+        | "fails" | "try" | "catch" | "true" | "false" => true,
+        _ => false,
+    }
+}
+
+priv fn lex_parse_suffix(text: str) -> Option<NumSuffix> {
+    match text {
+        "" => .Some(.None),
+        "i32" => .Some(.I32),
+        "u32" => .Some(.U32),
+        "i64" => .Some(.I64),
+        "u64" => .Some(.U64),
+        "f64" => .Some(.F64),
+        _ => .None,
+    }
+}
+
+priv fn lex_push_utf8(mut buf: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7F {
+        buf.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        buf.push_byte((0xC0 | (cp >> 6)).to_u8())
+        buf.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        buf.push_byte((0xE0 | (cp >> 12)).to_u8())
+        buf.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        buf.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0x10FFFF {
+        buf.push_byte((0xF0 | (cp >> 18)).to_u8())
+        buf.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        buf.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        buf.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn lex_punct_len(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos >= n { return 0 }
+    let b0 = src.byte(pos)
+    let b1: u8 = if pos + 1 < n { src.byte(pos + 1) } else { 0 }
+    let b2: u8 = if pos + 2 < n { src.byte(pos + 2) } else { 0 }
+
+    // 3-char: ..=
+    if b0 == 46 && b1 == 46 && b2 == 61 { return 3 }
+
+    // 2-char
+    if b0 == 46 && b1 == 46 { return 2 } // ..
+    if b0 == 61 && b1 == 62 { return 2 } // =>
+    if b0 == 45 && b1 == 62 { return 2 } // ->
+    if b0 == 124 && b1 == 62 { return 2 } // |>
+    if b0 == 63 && b1 == 63 { return 2 } // ??
+    if b0 == 124 && b1 == 124 { return 2 } // ||
+    if b0 == 38 && b1 == 38 { return 2 } // &&
+    if b0 == 61 && b1 == 61 { return 2 } // ==
+    if b0 == 33 && b1 == 61 { return 2 } // !=
+    if b0 == 60 && b1 == 61 { return 2 } // <=
+    if b0 == 62 && b1 == 61 { return 2 } // >=
+    if b0 == 60 && b1 == 60 { return 2 } // <<
+    if b0 == 62 && b1 == 62 { return 2 } // >>
+    if b0 == 43 && b1 == 61 { return 2 } // +=
+    if b0 == 45 && b1 == 61 { return 2 } // -=
+    if b0 == 42 && b1 == 61 { return 2 } // *=
+    if b0 == 47 && b1 == 61 { return 2 } // /=
+    if b0 == 37 && b1 == 61 { return 2 } // %=
+    if b0 == 47 && b1 == 62 { return 2 } // />
+    if b0 == 60 && b1 == 47 { return 2 } // </
+
+    // 1-char: ( ) { } [ ] , . : ? @ = < > + - * / % ! | ^ &
+    if b0 == 40 || b0 == 41 || b0 == 123 || b0 == 125 || b0 == 91 || b0 == 93
+        || b0 == 44 || b0 == 46 || b0 == 58 || b0 == 63 || b0 == 64 || b0 == 61
+        || b0 == 60 || b0 == 62 || b0 == 43 || b0 == 45 || b0 == 42 || b0 == 47
+        || b0 == 37 || b0 == 33 || b0 == 124 || b0 == 94 || b0 == 38 {
+        return 1
+    }
+    0
+}
+
+priv fn lex_number(src: str, start: u64, newline_before: bool, mut diags: Vec<Diag>) -> Token {
+    let n = src.len()
+    let pos: u64 = start
+    let is_float = false
+    let bad = false
+
+    let b0 = src.byte(pos)
+    if b0 == 48 && pos + 1 < n && (src.byte(pos + 1) == 120 || src.byte(pos + 1) == 88) {
+        // 0x hex
+        pos += 2
+        let digits: u64 = 0
+        while pos < n {
+            let b = src.byte(pos)
+            if lex_is_hex(b) {
+                digits += 1
+                pos += 1
+            } else if b == 95 {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if digits == 0 {
+            bad = true
+        }
+    } else if b0 == 48 && pos + 1 < n && (src.byte(pos + 1) == 98 || src.byte(pos + 1) == 66) {
+        // 0b binary
+        pos += 2
+        let digits: u64 = 0
+        while pos < n {
+            let b = src.byte(pos)
+            if b == 48 || b == 49 {
+                digits += 1
+                pos += 1
+            } else if b == 95 {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if digits == 0 {
+            bad = true
+        }
+    } else {
+        // decimal
+        while pos < n {
+            let b = src.byte(pos)
+            if lex_is_digit(b) || b == 95 {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        // fractional part: '.' followed by a digit (so `1..2` stays Int Punct Int)
+        if pos + 1 < n && src.byte(pos) == 46 && lex_is_digit(src.byte(pos + 1)) {
+            is_float = true
+            pos += 1
+            while pos < n {
+                let b = src.byte(pos)
+                if lex_is_digit(b) || b == 95 {
+                    pos += 1
+                } else {
+                    break
+                }
+            }
+        }
+        // optional exponent
+        if pos < n && (src.byte(pos) == 101 || src.byte(pos) == 69) {
+            is_float = true
+            pos += 1
+            if pos < n && (src.byte(pos) == 43 || src.byte(pos) == 45) {
+                pos += 1
+            }
+            let exp_digits: u64 = 0
+            while pos < n {
+                let b = src.byte(pos)
+                if lex_is_digit(b) {
+                    exp_digits += 1
+                    pos += 1
+                } else if b == 95 {
+                    pos += 1
+                } else {
+                    break
+                }
+            }
+            if exp_digits == 0 {
+                bad = true
+            }
+        }
+    }
+
+    // optional suffix
+    let suf_start = pos
+    if pos < n && lex_is_ident_start(src.byte(pos)) {
+        while pos < n && lex_is_ident_cont(src.byte(pos)) {
+            pos += 1
+        }
+    }
+    let suf_text = lex_slice(src, suf_start, pos)
+    let span = Span { start, end: pos }
+    let text = lex_slice(src, start, pos)
+
+    let suffix: NumSuffix = match lex_parse_suffix(suf_text) {
+        .Some(s) => s,
+        .None => {
+            bad = true
+            .None
+        },
+    }
+    if is_float && !(suffix is .None | .F64) {
+        bad = true
+    }
+
+    if bad {
+        diags.push(Diag { code: "E_LEX_NUMBER", span, message: "invalid number literal" })
+        return Token { kind: .Error, text: move text, span, newline_before }
+    }
+
+    let kind: TokenKind = if is_float { .Float { suffix } } else { .Int { suffix } }
+    Token { kind, text: move text, span, newline_before }
+}
+
 /// Next code token at or after `at`. Skips whitespace, stores comments in `comments`, returns Eof at the end.
 /// A `"` returns StrStart covering only the quote. Unknown bytes return Error with a diagnostic.
-pub fn lex_code(src: str, at: u64, mut comments: Vec<Token>, mut diags: Vec<Diag>) -> Token { Token { kind: .Eof, text: "", span: Span { start: src.len(), end: src.len() }, newline_before: false } }
+pub fn lex_code(src: str, at: u64, mut comments: Vec<Token>, mut diags: Vec<Diag>) -> Token {
+    let n = src.len()
+    let pos = lex_clamp_boundary(src, at)
+    let newline_before = false
+
+    // Skip whitespace and comments
+    while pos < n {
+        let b = src.byte(pos)
+        if b == 32 || b == 9 || b == 13 {
+            pos += 1
+        } else if b == 10 {
+            newline_before = true
+            pos += 1
+        } else if b == 47 && pos + 1 < n && src.byte(pos + 1) == 47 {
+            let cstart = pos
+            let is_doc = pos + 2 < n && src.byte(pos + 2) == 47
+            pos += 2
+            while pos < n && src.byte(pos) != 10 && src.byte(pos) != 13 {
+                pos += 1
+            }
+            let cspan = Span { start: cstart, end: pos }
+            let ctext = lex_slice(src, cstart, pos)
+            let ckind: TokenKind = if is_doc { .DocComment } else { .Comment }
+            comments.push(Token { kind: ckind, text: move ctext, span: cspan, newline_before })
+            newline_before = false
+        } else {
+            break
+        }
+    }
+
+    if pos >= n {
+        return Token { kind: .Eof, text: "", span: Span { start: n, end: n }, newline_before }
+    }
+
+    let b = src.byte(pos)
+
+    // String start
+    if b == 34 {
+        let span = Span { start: pos, end: pos + 1 }
+        return Token { kind: .StrStart, text: lex_slice(src, pos, pos + 1), span, newline_before }
+    }
+
+    // Identifier, Upper, or Keyword
+    if lex_is_ident_start(b) {
+        let start = pos
+        pos += 1
+        while pos < n && lex_is_ident_cont(src.byte(pos)) {
+            pos += 1
+        }
+        let text = lex_slice(src, start, pos)
+        let span = Span { start, end: pos }
+        let kind: TokenKind = if lex_is_upper(b) {
+            .Upper
+        } else if lex_is_keyword(text) {
+            .Keyword
+        } else {
+            .Ident
+        }
+        return Token { kind, text: move text, span, newline_before }
+    }
+
+    // Number
+    if lex_is_digit(b) {
+        return lex_number(src, pos, newline_before, mut diags)
+    }
+
+    // Punctuation (longest-first)
+    let plen = lex_punct_len(src, pos)
+    if plen > 0 {
+        let end = pos + plen
+        let span = Span { start: pos, end }
+        return Token { kind: .Punct, text: lex_slice(src, pos, end), span, newline_before }
+    }
+
+    // Unknown byte/character
+    let end = lex_next_char_end(src, pos)
+    let span = Span { start: pos, end }
+    diags.push(Diag { code: "E_LEX_CHAR", span, message: "unexpected character" })
+    Token { kind: .Error, text: lex_slice(src, pos, end), span, newline_before }
+}
+
 /// Inside a string literal at `at`: StrText (decoded), InterpStart (`${`), StrEnd (`"`), or Error when unterminated.
-pub fn lex_str_part(src: str, at: u64, mut diags: Vec<Diag>) -> Token { Token { kind: .StrEnd, text: "", span: Span { start: at, end: at }, newline_before: false } }
+pub fn lex_str_part(src: str, at: u64, mut diags: Vec<Diag>) -> Token {
+    let n = src.len()
+    let start = lex_clamp_boundary(src, at)
+
+    if start >= n {
+        let span = Span { start: n, end: n }
+        diags.push(Diag { code: "E_LEX_STRING", span, message: "unterminated string literal" })
+        return Token { kind: .Error, text: "", span, newline_before: false }
+    }
+
+    let b0 = src.byte(start)
+    if b0 == 34 {
+        let span = Span { start, end: start + 1 }
+        return Token { kind: .StrEnd, text: lex_slice(src, start, start + 1), span, newline_before: false }
+    }
+    if b0 == 36 && start + 1 < n && src.byte(start + 1) == 123 {
+        let span = Span { start, end: start + 2 }
+        return Token { kind: .InterpStart, text: lex_slice(src, start, start + 2), span, newline_before: false }
+    }
+
+    let buf = std.bytes.Bytes.new()
+    let pos: u64 = start
+    while pos < n {
+        let b = src.byte(pos)
+        if b == 34 {
+            break
+        }
+        if b == 36 && pos + 1 < n && src.byte(pos + 1) == 123 {
+            break
+        }
+        if b == 92 {
+            // Escape sequence
+            let esc_start = pos
+            pos += 1
+            if pos >= n {
+                diags.push(Diag { code: "E_LEX_STRING", span: Span { start: esc_start, end: n }, message: "unterminated escape sequence" })
+                break
+            }
+            let e = src.byte(pos)
+            pos += 1
+            if e == 110 {
+                buf.push_byte(10)
+            } else if e == 114 {
+                buf.push_byte(13)
+            } else if e == 116 {
+                buf.push_byte(9)
+            } else if e == 92 {
+                buf.push_byte(92)
+            } else if e == 34 {
+                buf.push_byte(34)
+            } else if e == 36 {
+                buf.push_byte(36)
+            } else if e == 117 {
+                // \u{...}
+                if pos < n && src.byte(pos) == 123 {
+                    pos += 1
+                    let cp: u32 = 0
+                    let digits: u64 = 0
+                    let overflow = false
+                    while pos < n && src.byte(pos) != 125 {
+                        let hb = src.byte(pos)
+                        if lex_is_hex(hb) {
+                            digits += 1
+                            if digits <= 6 {
+                                cp = (cp << 4) | lex_hex_val(hb)
+                            } else {
+                                overflow = true
+                            }
+                            pos += 1
+                        } else {
+                            overflow = true
+                            pos = lex_next_char_end(src, pos)
+                        }
+                    }
+                    let closed = pos < n && src.byte(pos) == 125
+                    if closed { pos += 1 }
+                    if !closed || digits == 0 || overflow || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+                        diags.push(Diag { code: "E_LEX_STRING", span: Span { start: esc_start, end: pos }, message: "invalid unicode escape" })
+                    } else {
+                        lex_push_utf8(mut buf, cp)
+                    }
+                } else {
+                    diags.push(Diag { code: "E_LEX_STRING", span: Span { start: esc_start, end: pos }, message: "expected `{` after `\\u`" })
+                }
+            } else {
+                // Ensure we don't split a UTF-8 char if `e` was non-ASCII
+                if !src.is_char_boundary(pos) {
+                    pos = lex_next_char_end(src, pos - 1)
+                }
+                diags.push(Diag { code: "E_LEX_STRING", span: Span { start: esc_start, end: pos }, message: "unknown escape sequence" })
+            }
+        } else {
+            buf.push_byte(b)
+            pos += 1
+        }
+    }
+
+    let value = buf.to_str() ?? ""
+    let span = Span { start, end: pos }
+    Token { kind: .StrText { value: move value }, text: lex_slice(src, start, pos), span, newline_before: false }
+}
+
 /// Markup child text from `at` up to `<`, `{`, `}` or the end, whitespace-normalized in `value`. May be empty.
-pub fn lex_markup_text(src: str, at: u64) -> Token { Token { kind: .MarkupText { value: "" }, text: "", span: Span { start: at, end: at }, newline_before: false } }
+pub fn lex_markup_text(src: str, at: u64) -> Token {
+    let n = src.len()
+    let start = lex_clamp_boundary(src, at)
+    let pos: u64 = start
+    let buf = std.bytes.Bytes.new()
+
+    while pos < n {
+        let b = src.byte(pos)
+        if b == 60 || b == 123 || b == 125 {
+            break
+        }
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            let ws_start = pos
+            let has_newline = false
+            while pos < n {
+                let wb = src.byte(pos)
+                if wb == 10 || wb == 13 {
+                    has_newline = true
+                    pos += 1
+                } else if wb == 32 || wb == 9 {
+                    pos += 1
+                } else {
+                    break
+                }
+            }
+            if !has_newline {
+                let i: u64 = ws_start
+                while i < pos {
+                    buf.push_byte(src.byte(i))
+                    i += 1
+                }
+            }
+        } else {
+            buf.push_byte(b)
+            pos += 1
+        }
+    }
+
+    let value = buf.to_str() ?? ""
+    let span = Span { start, end: pos }
+    Token { kind: .MarkupText { value: move value }, text: lex_slice(src, start, pos), span, newline_before: false }
+}

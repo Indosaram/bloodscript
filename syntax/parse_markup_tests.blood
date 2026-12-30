@@ -1,0 +1,117 @@
+namespace syntax
+
+test "t2_parse_markup_self_closing" {
+    let p = Parser.new("<br/>", true)
+    let elem = parse_element(mut p)
+    assert p.diags.is_empty()
+    assert elem.tag.text == "br"
+    assert elem.self_closing
+    assert elem.attrs.is_empty()
+    assert elem.children.is_empty()
+    assert p.at_eof()
+}
+
+test "t2_parse_markup_all_attr_spaces" {
+    let p = Parser.new("<button class=\"btn\" on:click={go} bind:value={v} class:active={on} data-test-id=\"x\" disabled/>", true)
+    let elem = parse_element(mut p)
+    assert p.diags.is_empty()
+    assert elem.tag.text == "button"
+    assert elem.self_closing
+    assert elem.attrs.len() == 6
+    assert elem.attrs[0].space == .Plain
+    assert elem.attrs[0].name.text == "class"
+    assert elem.attrs[1].space == .On
+    assert elem.attrs[1].name.text == "click"
+    assert elem.attrs[2].space == .Bind
+    assert elem.attrs[2].name.text == "value"
+    assert elem.attrs[3].space == .Class
+    assert elem.attrs[3].name.text == "active"
+    assert elem.attrs[4].space == .Plain
+    assert elem.attrs[4].name.text == "data-test-id"
+    assert elem.attrs[5].space == .Plain
+    assert elem.attrs[5].name.text == "disabled"
+    assert elem.attrs[5].value is .Flag
+}
+
+test "t2_parse_markup_hyphenated_tag" {
+    let p = Parser.new("<my-card>hello</my-card>", true)
+    let elem = parse_element(mut p)
+    assert p.diags.is_empty()
+    assert elem.tag.text == "my-card"
+    assert !elem.self_closing
+    assert elem.children.len() == 1
+}
+
+test "t2_parse_markup_uppercase_component" {
+    let p = Parser.new("<Show when={ok}><p>yes</p></Show>", true)
+    let elem = parse_element(mut p)
+    assert p.diags.is_empty()
+    assert elem.tag.text == "Show"
+    assert elem.attrs.len() == 1
+    assert elem.children.len() == 1
+    assert elem.children[0] is .Element { .. }
+}
+
+test "t2_parse_markup_nested_and_expr" {
+    let p = Parser.new("<div><span>hi</span>{name}<span>!</span></div>", true)
+    let elem = parse_element(mut p)
+    assert p.diags.is_empty()
+    assert elem.tag.text == "div"
+    assert elem.children.len() == 3
+    assert elem.children[0] is .Element { .. }
+    assert elem.children[1] is .Expr { .. }
+    assert elem.children[2] is .Element { .. }
+}
+
+test "t2_parse_markup_void_element_requires_self_close" {
+    let p = Parser.new("<br>", true)
+    let elem = parse_element(mut p)
+    assert elem.tag.text == "br"
+    assert elem.self_closing
+    assert !p.diags.is_empty()
+    assert p.diags[0].code == "E_EXPECTED"
+}
+
+test "t2_parse_markup_tag_mismatch" {
+    let p = Parser.new("<div>hello</span>", true)
+    let elem = parse_element(mut p)
+    assert elem.tag.text == "div"
+    assert !p.diags.is_empty()
+    let has_mismatch = false
+    for d in p.diags {
+        if d.code == "E_TAG_MISMATCH" {
+            has_mismatch = true
+        }
+    }
+    assert has_mismatch
+}
+
+test "t2_parse_markup_unclosed" {
+    let p = Parser.new("<div>hello", true)
+    let elem = parse_element(mut p)
+    assert elem.tag.text == "div"
+    assert !p.diags.is_empty()
+    let has_unclosed = false
+    for d in p.diags {
+        if d.code == "E_UNCLOSED" {
+            has_unclosed = true
+        }
+    }
+    assert has_unclosed
+}
+
+test "t2_parse_markup_mode_switch_after_outermost" {
+    let p = Parser.new("<div>ok</div> + 1", true)
+    let elem = parse_element(mut p)
+    assert p.diags.is_empty()
+    assert elem.tag.text == "div"
+    assert p.at_punct("+")
+}
+
+test "t2_parse_markup_bs_file_error" {
+    let p = Parser.new("<div/>", false)
+    let elem = parse_element(mut p)
+    assert elem.tag.text == "div"
+    assert !p.diags.is_empty()
+    assert p.diags[0].code == "E_VIEW_FILE"
+}

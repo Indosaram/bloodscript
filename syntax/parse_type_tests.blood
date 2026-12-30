@@ -1,0 +1,109 @@
+namespace syntax
+
+test "t2_parse_type_named_and_optional" {
+    let p = Parser.new("std.List<Int>?", false)
+    let ty = parse_type(mut p)
+    assert p.diags.is_empty()
+    assert ty.kind is .Optional { .. }
+}
+
+test "t2_parse_type_nested_generics_split_gt" {
+    let p = Parser.new("List<Option<Int>>", false)
+    let ty = parse_type(mut p)
+    assert p.diags.is_empty()
+    assert p.at_eof()
+    assert ty.kind is .Named { path, args } && path.len() == 1 && args.len() == 1
+}
+
+test "t2_parse_type_tuple_and_unit" {
+    let p1 = Parser.new("()", false)
+    let t1 = parse_type(mut p1)
+    assert p1.diags.is_empty()
+    assert t1.kind is .Tuple { items } && items.is_empty()
+
+    let p2 = Parser.new("(Int, Str)?", false)
+    let t2 = parse_type(mut p2)
+    assert p2.diags.is_empty()
+    assert t2.kind is .Optional { .. }
+}
+
+test "t2_parse_type_fn_and_async_fn" {
+    let p = Parser.new("async Fn(Int, Str) -> Bool needs { Net } fails IoErr", false)
+    let ty = parse_type(mut p)
+    assert p.diags.is_empty()
+    assert p.at_eof()
+    assert ty.kind is .Fn { is_async, params, .. } && is_async && params.len() == 2
+}
+
+test "t2_parse_type_effects_and_sets" {
+    let p1 = Parser.new("needs { Net, std.Fs } fails Err", false)
+    let e1 = parse_effects(mut p1)
+    assert p1.diags.is_empty()
+    assert e1.needs is .Names { names } && names.len() == 2
+    assert e1.fails.is_some()
+
+    let p2 = Parser.new("needs e", false)
+    let e2 = parse_effects(mut p2)
+    assert p2.diags.is_empty()
+    assert e2.needs is .Param { name } && name.text == "e"
+    assert e2.fails.is_none()
+}
+
+test "t2_parse_type_generics" {
+    let p = Parser.new("<T: Show + Eq, effect e>", false)
+    let gs = parse_generics(mut p)
+    assert p.diags.is_empty()
+    assert p.at_eof()
+    assert gs.len() == 2
+    assert gs[0] is .Type { name, bounds } && name.text == "T" && bounds.len() == 2
+    assert gs[1] is .Effect { name } && name.text == "e"
+}
+
+test "t2_parse_type_params_with_default" {
+    let p = Parser.new("(x: Int, y: Str = \"hi\")", false)
+    let ps = parse_params(mut p)
+    assert p.diags.is_empty()
+    assert p.at_eof()
+    assert ps.len() == 2
+    assert ps[0].name.text == "x" && ps[0].default.is_none()
+    assert ps[1].name.text == "y" && ps[1].default.is_some()
+}
+
+test "t2_parse_type_patterns_literals_and_or" {
+    let p = Parser.new("None | Some(42) | Some(-1) | _", false)
+    let pat = parse_pattern(mut p)
+    assert p.diags.is_empty()
+    assert p.at_eof()
+    assert pat.kind is .Or { options } && options.len() == 4
+}
+
+test "t2_parse_type_patterns_tuple_and_record" {
+    let p = Parser.new("(a, Point { x, y: 0, .. })", false)
+    let pat = parse_pattern(mut p)
+    assert p.diags.is_empty()
+    assert p.at_eof()
+    match pat.kind {
+        .Tuple { items } => {
+            assert items.len() == 2
+            assert items[1].kind is .Record { path, fields, rest } && path.len() == 1 && fields.len() == 2 && rest
+        }
+        _ => assert false
+    }
+}
+
+test "t2_parse_type_errors_and_depth" {
+    let p = Parser.new("List<", false)
+    let _ = parse_type(mut p)
+    assert !p.diags.is_empty()
+
+    let s = ""
+    for _ in 0..270 { s.push("(") }
+    for _ in 0..270 { s.push(")") }
+    let p2 = Parser.new(s, false)
+    let _ = parse_type(mut p2)
+    let saw_too_deep = false
+    for d in p2.diags {
+        if d.code == "E_TOO_DEEP" { saw_too_deep = true }
+    }
+    assert saw_too_deep
+}
