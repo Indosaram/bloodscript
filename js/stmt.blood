@@ -1,0 +1,259 @@
+/// Statements, and expressions whose value goes to a destination.
+namespace js
+
+fn block(env: types.Env, mut g: Gen, b: types.TBlock, dest: Dest) {
+    for s in b.stmts { stmt(env, mut g, s) }
+    if b.tail is .Some(e) { into(env, mut g, e.view(), dest) }
+}
+
+/// Evaluate `e` and send its value to `dest`.
+fn into(env: types.Env, mut g: Gen, e: types.TExpr, dest: Dest) {
+    match e.kind {
+        .If { cond, then, otherwise } => {
+            let outer: Option<types.TExpr> = if otherwise is .Some(o) { Option.Some(o.view().to_owned()) } else { Option<types.TExpr>.None }
+            stmt_if(env, mut g, cond.view(), then, outer, dest)
+        }
+        .Match { subject, arms } => {
+            let v = expr(env, mut g, subject.view())
+            let path = g.keep(v)
+            stmt_arms(env, mut g, arms, path, dest)
+        }
+        .Block { block: b } => {
+            g.line("{")
+            block(env, mut g, b, dest)
+            g.line("}")
+        }
+        .Provide { layers, body } => {
+            let outer = g.ctx.clone()
+            g.temps += 1
+            let inner = "$$ctx${g.temps}"
+            g.line("{")
+            let parts: Vec<str> = []
+            for l in layers { parts.push("${gen_service(l.service)}: ${g.item(l.layer.module, l.layer.name)}") }
+            g.line("const $inner = Object.freeze({ ...$outer, ${std.text.join(parts, ", ")} });")
+            g.ctx = move inner
+            block(env, mut g, body, dest)
+            g.ctx = move outer
+            g.line("}")
+        }
+        .Try { body, arms, .. } => {
+            g.temps += 1
+            let caught = "$$e${g.temps}"
+            g.line("try {")
+            block(env, mut g, body, dest)
+            g.line("} catch ($caught) {")
+            let path = g.temp()
+            g.line("const $path = $$.failValue($caught);")
+            stmt_arms(env, mut g, arms, path, dest)
+            g.line("}")
+        }
+        _ => {
+            let v = expr(env, mut g, e)
+            // The value of something that never finishes is only its effect.
+            if e.ty == .Never { if !v.stable { g.line("${v.code};") }; return }
+            match dest {
+                .Discard => { if !v.stable { g.line("${v.code};") } }
+                .Set { name } => g.line("$name = ${v.code};"),
+                .Return => g.line("return ${v.code};"),
+            }
+        }
+    }
+}
+
+priv fn stmt_if(env: types.Env, mut g: Gen, cond: types.TCond, then: types.TBlock, otherwise: Option<types.TExpr>, dest: Dest) {
+    match cond {
+        .Expr { value } => {
+            let c = expr(env, mut g, value)
+            g.line("if (${c.code}) {")
+            block(env, mut g, then, dest)
+        }
+        .Let { pattern, value } => {
+            let v = expr(env, mut g, value)
+            let path = g.keep(v)
+            pattern_prepare(mut g, pattern)
+            let when = pattern_test(env, mut g, pattern, path)
+            g.line("if (${if when.is_empty() { "true" } else { when }}) {")
+            pattern_bind(mut g, pattern, path)
+            block(env, mut g, then, dest)
+        }
+    }
+    if otherwise is .Some(e) {
+        g.line("} else {")
+        into(env, mut g, e, dest)
+    }
+    g.line("}")
+}
+
+/// Run the first arm that matches the value at `path`. The checker has made sure there is one.
+priv fn stmt_arms(env: types.Env, mut g: Gen, arms: Vec<types.TArm>, path: str, dest: Dest) {
+    let guarded = false
+    for a in arms {
+        if a.guard.is_some() { guarded = true }
+        pattern_prepare(mut g, a.pattern)
+    }
+    if !guarded {
+        for i in 0..arms.len() {
+            let when = pattern_test(env, mut g, arms[i].pattern, path)
+            let last = i + 1 == arms.len() && !pattern_binds_in_test(arms[i].pattern)
+            let open = if i == 0 { "" } else { "} else " }
+            if last || when.is_empty() { g.line("$open{") } else { g.line("${open}if ($when) {") }
+            pattern_bind(mut g, arms[i].pattern, path)
+            into(env, mut g, arms[i].body, dest)
+            if when.is_empty() { break }
+        }
+        if !arms.is_empty() { g.line("}") }
+        return
+    }
+    g.temps += 1
+    let label = "$$l${g.temps}"
+    g.line("$label: {")
+    for a in arms {
+        let when = pattern_test(env, mut g, a.pattern, path)
+        if when.is_empty() { g.line("{") } else { g.line("if ($when) {") }
+        pattern_bind(mut g, a.pattern, path)
+        if a.guard is .Some(c) {
+            let v = expr(env, mut g, c)
+            g.line("if (${v.code}) {")
+        }
+        into(env, mut g, a.body, dest)
+        g.line("break $label;")
+        if a.guard.is_some() { g.line("}") }
+        g.line("}")
+    }
+    g.line("}")
+}
+
+fn stmt(env: types.Env, mut g: Gen, s: types.TStmt) {
+    g.put(gen_mark(s.span))
+    match s.kind {
+        .Let { pattern, value, otherwise } => stmt_let(env, mut g, pattern, value, otherwise),
+        .Assign { target, op, value } => stmt_assign(env, mut g, target, op, value),
+        .Return { value } => {
+            if value is .Some(v) {
+                into(env, mut g, v, .Return)
+            } else {
+                g.line("return;")
+            }
+        }
+        .Fail { value } => {
+            let v = expr(env, mut g, value)
+            g.line("throw new $$.Fail(${v.code});")
+        }
+        .Break => g.line("break;"),
+        .Continue => g.line("continue;"),
+        .For { pattern, iter, body } => stmt_for(env, mut g, pattern, iter, body),
+        .While { cond, body } => {
+            g.open()
+            let c = expr(env, mut g, cond)
+            let before = g.close()
+            if before.is_empty() {
+                g.line("while (${c.code}) {")
+            } else {
+                g.line("while (true) {")
+                g.put(before)
+                g.line("if (!(${c.code})) break;")
+            }
+            block(env, mut g, body, .Discard)
+            g.line("}")
+        }
+        .Expr { value } => into(env, mut g, value, .Discard),
+        .Reactive { .. } | .Effect { .. } => { let _ = g.unsupported(s.span, "a view") }
+        .Error => {}
+    }
+}
+
+priv fn stmt_let(env: types.Env, mut g: Gen, pattern: types.TPattern, value: types.TExpr, otherwise: Option<types.TBlock>) {
+    if pattern.kind is .Bind { local } {
+        let name = g.local(local)
+        if expr_is_block(value) {
+            g.line("let $name;")
+            into(env, mut g, value, .Set { name })
+        } else {
+            let v = expr(env, mut g, value)
+            let word = if g.locals[local].kind == .Var { "let" } else { "const" }
+            g.line("$word $name = ${v.code};")
+        }
+        return
+    }
+    let v = expr(env, mut g, value)
+    if pattern.kind is .Wild {
+        if !v.stable { g.line("${v.code};") }
+        return
+    }
+    let path = g.keep(v)
+    pattern_prepare(mut g, pattern)
+    let when = pattern_test(env, mut g, pattern, path)
+    if !when.is_empty() {
+        if otherwise is .Some(b) {
+            g.line("if (!($when)) {")
+            block(env, mut g, b, .Discard)
+            g.line("}")
+        } else if pattern_binds_in_test(pattern) {
+            g.line("$when;")
+        }
+    }
+    pattern_bind(mut g, pattern, path)
+}
+
+priv fn stmt_assign(env: types.Env, mut g: Gen, target: types.TExpr, op: syntax.AssignOp, value: types.TExpr) {
+    let bin: Option<syntax.BinOp> = match op {
+        .Set => .None, .Add => .Some(.Add), .Sub => .Some(.Sub), .Mul => .Some(.Mul), .Div => .Some(.Div), .Rem => .Some(.Rem),
+    }
+    if target.kind is .Index { target: list, index } {
+        if bin is .Some(b) {
+            let parts = operands(env, mut g, [list.view().to_owned(), index.view().to_owned()])
+            let xs = g.keep(parts[0])
+            let i = g.keep(parts[1])
+            g.open()
+            let v = expr(env, mut g, value)
+            let before = g.close()
+            let old = "$.index($xs, $i)"
+            if !before.is_empty() {
+                // The old element is read before the new value is computed.
+                old = g.keep(gen_val(old))
+                g.put(before)
+            }
+            g.line("$.setIndex($xs, $i, ${expr_arith(b, target.ty, old, v.code)});")
+        } else {
+            let parts = operands(env, mut g, [list.view().to_owned(), index.view().to_owned(), value.clone()])
+            g.line("$.setIndex(${parts[0].code}, ${parts[1].code}, ${parts[2].code});")
+        }
+        return
+    }
+    let name = if target.kind is .Local { id } { g.local(id) } else { "" }
+    if bin is .Some(b) {
+        let parts = operands(env, mut g, [target.clone(), value.clone()])
+        g.line("$name = ${expr_arith(b, target.ty, parts[0].code, parts[1].code)};")
+    } else {
+        into(env, mut g, value, .Set { name })
+    }
+}
+
+priv fn stmt_for(env: types.Env, mut g: Gen, pattern: types.TPattern, iter: types.TExpr, body: types.TBlock) {
+    let bound: Option<u64> = if pattern.kind is .Bind { local } { Option.Some(local) } else { Option<u64>.None }
+    let item = if bound is .Some(id) { g.local(id) } else { g.temp() }
+    let is_range = iter.ty is .Named { id, .. } && id.module == "std" && id.name == "Range"
+    if iter.kind is .Binary { op, left, right } && is_range {
+        let parts = operands(env, mut g, [left.view().to_owned(), right.view().to_owned()])
+        let from = g.keep(parts[0])
+        let to = g.keep(parts[1])
+        let less = if op == .RangeInclusive { "<=" } else { "<" }
+        g.line("for (let $item = $from; $item $less $to; $item++) {")
+    } else {
+        let v = expr(env, mut g, iter)
+        if is_range {
+            let r = g.keep(v)
+            g.line("for (let $item = $r.start; $r.inclusive ? $item <= $r.end : $item < $r.end; $item++) {")
+        } else {
+            g.line("for (const $item of ${v.code}) {")
+        }
+    }
+    if bound.is_none() && !(pattern.kind is .Wild) {
+        pattern_prepare(mut g, pattern)
+        let when = pattern_test(env, mut g, pattern, item)
+        if pattern_binds_in_test(pattern) { g.line("$when;") }
+        pattern_bind(mut g, pattern, item)
+    }
+    block(env, mut g, body, .Discard)
+    g.line("}")
+}

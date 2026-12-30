@@ -2,6 +2,7 @@
 # Runs one job inside CI: check | test FILTER | build
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+export PATH="$HOME/tools/node/bin:$HOME/tools/bun/bin:$PATH"
 mode="$1"; filter="${2:-}"
 case "$mode" in
   check) blood check; blood lint ;;

@@ -1,0 +1,190 @@
+/// Source Map v3: reading, writing, and composing with a bundler's map.
+namespace js
+
+/// One original file.
+pub struct MapSource { pub path: str, pub text: str }
+/// A generated position and the source position it came from. All counts start at 0; columns are UTF-16 units.
+@derive(Copy, Eq, Show) pub struct Mapping { pub line: u64, pub column: u64, pub source: u64, pub source_line: u64, pub source_column: u64 }
+pub struct Rendered { pub code: str, pub mappings: Vec<Mapping> }
+
+/// UTF-16 units started by a UTF-8 byte: none for continuation bytes, two for four-byte characters.
+priv fn sourcemap_units(b: u8) -> u64 { if b >= 128 && b < 192 { 0 } else if b >= 240 { 2 } else { 1 } }
+
+/// Take the U+0001 offset U+0002 marks out of emitted code and turn them into mappings to source 0.
+pub fn render_marked(marked: str, source: str) -> Rendered {
+    let starts: Vec<u64> = [0]
+    for i in 0..source.len() { if source.byte(i) == 10 { starts.push(i + 1) } }
+    let out = std.bytes.Bytes.with_capacity(marked.len())
+    let mappings: Vec<Mapping> = []
+    let line: u64 = 0
+    let column: u64 = 0
+    let i: u64 = 0
+    while i < marked.len() {
+        let b = marked.byte(i)
+        i += 1
+        if b == 1 {
+            let at: u64 = 0
+            while i < marked.len() && marked.byte(i) != 2 { at = at * 10 + (marked.byte(i) - 48).to_u64(); i += 1 }
+            i += 1
+            let (source_line, source_column) = sourcemap_place(source, starts, at)
+            let m = Mapping { line, column, source: 0, source_line, source_column }
+            // Marks in a row describe the same token; the innermost is the most exact.
+            if !mappings.is_empty() && mappings[mappings.len() - 1].line == line && mappings[mappings.len() - 1].column == column {
+                mappings[mappings.len() - 1] = m
+            } else {
+                mappings.push(m)
+            }
+            continue
+        }
+        out.push_byte(b)
+        if b == 10 { line += 1; column = 0 } else { column += sourcemap_units(b) }
+    }
+    Rendered { code: std.text.from_utf8_lossy(out.view_of()), mappings }
+}
+
+/// Line and column of a byte offset.
+priv fn sourcemap_place(source: str, starts: Vec<u64>, offset: u64) -> (u64, u64) {
+    let at = std.num.min(offset, source.len())
+    let low: u64 = 0
+    let high = starts.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if starts[mid] <= at { low = mid } else { high = mid }
+    }
+    let column: u64 = 0
+    for i in starts[low]..at { column += sourcemap_units(source.byte(i)) }
+    (low, column)
+}
+
+priv fn sourcemap_vlq(mut out: std.bytes.Bytes, from: u64, to: u64) {
+    let v = if to >= from { (to - from) * 2 } else { (from - to) * 2 + 1 }
+    let digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let more = true
+    while more {
+        let d = v % 32
+        v = v / 32
+        more = v > 0
+        out.push_byte(digits.byte(if more { d + 32 } else { d }))
+    }
+}
+
+/// The map as JSON, with the sources' text inside. `mappings` are in generated order.
+pub fn write_map(file: str, sources: Vec<MapSource>, mappings: Vec<Mapping>) -> str {
+    let paths: Vec<str> = []
+    let texts: Vec<str> = []
+    for s in sources { paths.push(sourcemap_json(s.path)); texts.push(sourcemap_json(s.text)) }
+    let out = std.bytes.Bytes.new()
+    let last = Mapping { line: 0, column: 0, source: 0, source_line: 0, source_column: 0 }
+    let first = true
+    for m in mappings {
+        if m.line > last.line {
+            for _ in last.line..m.line { out.push_byte(59) }
+            last.column = 0
+        } else if !first {
+            out.push_byte(44)
+        }
+        first = false
+        sourcemap_vlq(mut out, last.column, m.column)
+        sourcemap_vlq(mut out, last.source, m.source)
+        sourcemap_vlq(mut out, last.source_line, m.source_line)
+        sourcemap_vlq(mut out, last.source_column, m.source_column)
+        last = m
+    }
+    let text = std.text.from_utf8_lossy(out.view_of())
+    "{\"version\":3,\"file\":${sourcemap_json(file)},\"sources\":[${std.text.join(paths, ",")}],\"sourcesContent\":[${std.text.join(texts, ",")}],\"names\":[],\"mappings\":\"$text\"}"
+}
+
+/// `gen_quote` writes \x escapes, which JSON does not have.
+priv fn sourcemap_json(text: str) -> str { gen_quote(text).replace("\\x", "\\u00") }
+
+/// Decode the `mappings` text of a map. None when it is malformed.
+pub fn read_mappings(text: str) -> Option<Vec<Mapping>> {
+    let out: Vec<Mapping> = []
+    // Generated column, source, source line, source column.
+    let state: Vec<i64> = [0, 0, 0, 0]
+    let line: u64 = 0
+    let field: u64 = 0
+    let value: i64 = 0
+    let scale: i64 = 1
+    for i in 0..text.len() + 1 {
+        let b = if i < text.len() { text.byte(i) } else { 59 }
+        if b == 44 || b == 59 {
+            if scale != 1 { return .None }
+            if field >= 4 {
+                for s in state { if s < 0 { return .None } }
+                out.push(Mapping { line, column: state[0].to_u64(), source: state[1].to_u64(), source_line: state[2].to_u64(), source_column: state[3].to_u64() })
+            }
+            field = 0
+            if b == 59 { line += 1; state[0] = 0 }
+            continue
+        }
+        let d = sourcemap_digit(b)
+        if d >= 64 || scale > 1_000_000_000_000 { return .None }
+        value += d % 32 * scale
+        if d >= 32 { scale = scale * 32; continue }
+        if field < 4 { state[field] = state[field] + if value % 2 == 1 { -(value / 2) } else { value / 2 } }
+        field += 1
+        value = 0
+        scale = 1
+    }
+    .Some(out)
+}
+
+priv fn sourcemap_digit(b: u8) -> i64 {
+    let n = b.to_i64()
+    if n >= 65 && n <= 90 { n - 65 } else if n >= 97 && n <= 122 { n - 71 } else if n >= 48 && n <= 57 { n + 4 } else if n == 43 { 62 } else if n == 47 { 63 } else { 64 }
+}
+
+/// Where one generated module came from.
+pub struct ModuleMap { pub source: MapSource, pub mappings: Vec<Mapping> }
+
+@derive(std.Json) priv struct BundleMap { sources: Vec<str>, sourcesContent: Vec<str>, mappings: str }
+
+/// Bundlers map to the generated modules. Rewrite such a map to the `.bs` files behind them. `modules` is keyed by the
+/// module's path as the bundle's map spells it; other sources, like the runtime, stay. None when the map is malformed.
+pub fn compose_bundle(file: str, map: str, modules: Map<str, ModuleMap>) -> Option<str> {
+    let bundle = try { std.json.decode<BundleMap>(map)? } catch { std.json.Bad { .. } => return .None }
+    if bundle.sources.len() != bundle.sourcesContent.len() { return .None }
+    let .Some(outer) = read_mappings(bundle.mappings) else { return .None }
+    let sources: Vec<MapSource> = []
+    let inner: Vec<Option<Vec<Mapping>>> = []
+    for i in 0..bundle.sources.len() {
+        if modules.get_view(bundle.sources[i]) is .Some(m) {
+            sources.push(m.source.clone())
+            inner.push(Option.Some(m.mappings.clone()))
+        } else {
+            sources.push(MapSource { path: bundle.sources[i].clone(), text: bundle.sourcesContent[i].clone() })
+            inner.push(Option<Vec<Mapping>>.None)
+        }
+    }
+    .Some(write_map(file, sources, compose(outer, inner)))
+}
+
+/// `modules[i]` lists the mappings of outer source i, or None when that source is already an original.
+priv fn compose(outer: Vec<Mapping>, modules: Vec<Option<Vec<Mapping>>>) -> Vec<Mapping> {
+    let out: Vec<Mapping> = []
+    for o in outer {
+        if o.source >= modules.len() { continue }
+        if modules[o.source] is .Some(inner) {
+            if sourcemap_find(inner, o.source_line, o.source_column) is .Some(m) {
+                out.push(Mapping { source_line: m.source_line, source_column: m.source_column, ..o })
+            }
+        } else {
+            out.push(o)
+        }
+    }
+    out
+}
+
+/// The last mapping on `line` that starts at or before `column`.
+priv fn sourcemap_find(all: Vec<Mapping>, line: u64, column: u64) -> Option<Mapping> {
+    let low: u64 = 0
+    let high = all.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let is_before = all[mid].line < line || (all[mid].line == line && all[mid].column <= column)
+        if is_before { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 || all[low - 1].line != line { return .None }
+    .Some(all[low - 1])
+}

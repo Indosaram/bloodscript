@@ -1,0 +1,18 @@
+fn main() {
+    let raw = "  Hello, Blood_World!  "
+    let s = raw.trim()
+    print("${s.len()} ${s.code_unit(0)} ${s.slice(0, 5)}")
+    print("${s.contains("Blood")} ${s.starts_with("Hello")} ${s.ends_with("!")}")
+    let idx = s.index_of("World")
+    let miss = s.index_of("None")
+    print("${idx} ${miss}")
+    let parts = "a,b,c".split(",")
+    print("${parts} ${",".join(parts)}")
+    print("${s.to_lower()} ${s.to_upper()}")
+    print("${s.replace("Blood_World", "Script")}")
+    let n_ok = "42".parse_i32()
+    let n_bad = "abc".parse_i32()
+    let f_ok = "3.5".parse_f64()
+    let f_bad = "nan?".parse_f64()
+    print("${n_ok} ${n_bad} ${f_ok} ${f_bad}")
+}

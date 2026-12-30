@@ -1,0 +1,10 @@
+Package {
+    name: "js"
+    version: "0.1.0"
+    caps: [.Env, .Fs, .Process]
+    deps: [
+        Dep { name: "hir", caps: [.Fs] },
+        Dep { name: "syntax" },
+        Dep { name: "types", caps: [.Fs] },
+    ]
+}

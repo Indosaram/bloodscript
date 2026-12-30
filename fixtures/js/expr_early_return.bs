@@ -1,0 +1,36 @@
+enum Tag { A, B(i32) }
+
+fn add3(x: i32, y: i32, z: i32) -> i32 {
+    x + y + z
+}
+
+fn compute(flag: bool, t: Tag) -> i32 {
+    let out = add3(
+        1,
+        if flag {
+            let v = {
+                match t {
+                    A => 10,
+                    B(n) => {
+                        if n < 0 {
+                            return -999
+                        }
+                        n + 2
+                    },
+                }
+            }
+            v
+        } else {
+            return -1
+        },
+        3,
+    )
+    out
+}
+
+fn main() {
+    print("${compute(true, Tag.B(5))}")
+    print("${compute(true, Tag.A)}")
+    print("${compute(true, Tag.B(-2))}")
+    print("${compute(false, Tag.A)}")
+}

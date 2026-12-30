@@ -1,0 +1,34 @@
+struct At { x: i32, y: i32 }
+enum K { Text(str), Num(i64), Unit }
+
+fn main() {
+    let m: Map<At, str> = Map.new()
+    m.set(At { x: 1, y: 2 }, "a")
+    m.set(At { x: 1, y: 2 }, "b")
+    m.set(At { x: 2, y: 1 }, "c")
+    print("${m.len()} ${m.get(At { x: 1, y: 2 })} ${m}")
+    let s: Set<(K, str)> = Set.new()
+    print("${s.add((K.Text("1"), "a,b"))} ${s.add((K.Num(1), "a,b"))} ${s.add((K.Text("1"), "a,b"))} ${s.add((K.Unit, ""))} ${s.len()}")
+    let xs = [(2, "a"), (1, "b"), (2, "c"), (1, "d")]
+    print("${xs.sort_by(fn(p: (i32, str), q: (i32, str)) -> i32 { p.0 - q.0 })}")
+    let ys = [1, 2, 3]
+    let same = ys
+    same.push(4)
+    ys[0] = 10
+    ys[1] += 5
+    ys.insert(4, 9)
+    print("${ys} ${ys.remove(0)} ${ys.pop()} ${same.len()} ${ys.slice(1, 3)} ${ys.reverse()} ${ys == [7, 3, 4]}")
+    print("${ys.filter(fn(x: i32) -> bool { x > 3 }).map(fn(x: i32) -> str { "<${x}>" })} ${ys.any(fn(x: i32) -> bool { x == 3 })} ${ys.find(fn(x: i32) -> bool { x > 90 })}")
+    let b = Bytes.from_text("hé")
+    b[0] = 72
+    print("${b.len()} ${b.to_text()} ${b[1]}")
+    let f = F64Array.from_list([1.5, 2.0])
+    f[1] *= 2.0
+    print("${f} ${f.to_list()}")
+    for i in 2147483646..=2147483647 { print("${i}") }
+    for i in 18446744073709551614u64..=18446744073709551615u64 { print("${i}") }
+    let fs: List<Fn() -> i32> = []
+    for i in 0..3 { fs.push(fn() -> i32 { i }) }
+    for g in fs { print("${g()}") }
+    print("${ys[3]}")
+}

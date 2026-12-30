@@ -1,0 +1,162 @@
+/// State and small helpers shared by the emitter files. docs/js-abi.md describes the output.
+namespace js
+
+/// A dictionary the current function received for `param: trait_id`.
+struct DictParam { param: str, trait_id: hir.DefId, name: str }
+
+/// JavaScript for a value. A `stable` one gives the same result, without effects, wherever it is moved to.
+struct Val { code: str, stable: bool }
+
+/// Where the value of an `if`, `match`, or block goes.
+enum Dest { Discard, Set { name: str }, Return }
+
+struct Gen {
+    module: str,
+    /// Paths of the modules read by this one; the alias of number N is `mN`.
+    imports: Vec<str>,
+    /// Statement text being built, innermost last.
+    bufs: Vec<str>,
+    locals: Vec<types.Local>,
+    temps: u64,
+    /// The expression for the services available here.
+    ctx: str,
+    dicts: Vec<DictParam>,
+    /// Automatic dictionaries this module needs, by type and trait, and their definitions.
+    autos: Map<str, str>,
+    /// Makers read nothing until they are used, so they go first; shared dictionaries only read what is above them.
+    maker_code: str, shared_code: str,
+    diags: Vec<syntax.Diag>,
+}
+
+fn Gen.new(module: str) -> Gen {
+    Gen {
+        module: module.clone(), imports: [], bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", dicts: [],
+        autos: Map.new(), maker_code: "", shared_code: "", diags: [],
+    }
+}
+
+fn Gen.open(mut g: Gen) { g.bufs.push("") }
+fn Gen.close(mut g: Gen) -> str { g.bufs.pop() ?? "" }
+fn Gen.put(mut g: Gen, text: str) {
+    let last = g.bufs.len() - 1
+    g.bufs[last].push(text)
+}
+fn Gen.line(mut g: Gen, text: str) { g.put("$text\n") }
+
+fn Gen.unsupported(mut g: Gen, span: syntax.Span, what: str) -> Val {
+    g.diags.push(syntax.Diag { code: "E_JS_UNSUPPORTED", span, message: "$what cannot be turned into JavaScript yet" })
+    Val { code: "undefined", stable: true }
+}
+
+fn Gen.temp(mut g: Gen) -> str {
+    g.temps += 1
+    "$$t${g.temps}"
+}
+
+/// Keep a value in a constant unless moving it is harmless.
+fn Gen.keep(mut g: Gen, v: Val) -> str {
+    if v.stable { return v.code.clone() }
+    let t = g.temp()
+    g.line("const $t = ${v.code};")
+    t
+}
+
+fn Gen.local(g: Gen, id: u64) -> str { "${g.locals[id].name}$$$id" }
+
+fn gen_mark(span: syntax.Span) -> str { "\u{1}${span.start}\u{2}" }
+fn gen_stable(code: str) -> Val { Val { code: code.clone(), stable: true } }
+fn gen_val(code: str) -> Val { Val { code: code.clone(), stable: false } }
+
+/// A module's item as seen from this module.
+fn Gen.item(mut g: Gen, module: str, name: str) -> str {
+    let safe = gen_ident(name)
+    if module == "std" { return "$$.$safe" }
+    if module == g.module { return safe }
+    for i in 0..g.imports.len() { if g.imports[i] == module { return "$$m$i.$safe" } }
+    g.imports.push(module.clone())
+    "$$m${g.imports.len() - 1}.$safe"
+}
+
+fn gen_ident(name: str) -> str {
+    let reserved: Vec<str> = [
+        "arguments", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
+        "else", "enum", "eval", "export", "extends", "false", "finally", "for", "function", "if", "implements", "import", "in",
+        "instanceof", "interface", "let", "new", "null", "package", "private", "protected", "public", "return", "static",
+        "super", "switch", "this", "throw", "true", "try", "typeof", "undefined", "var", "void", "while", "with", "yield",
+        "NaN", "Infinity", "Object",
+    ]
+    if reserved.contains(name) { "$name$$" } else { name.clone() }
+}
+
+/// A field as a property name. `tag` belongs to enums, and `__proto__` would set the prototype.
+fn gen_prop(name: str) -> str {
+    let b = name.byte(0)
+    if b >= 48 && b <= 57 { return "_$name" }
+    if name == "tag" || name == "__proto__" { return "$name$$" }
+    name.clone()
+}
+
+/// The context property of a service.
+fn gen_service(id: hir.DefId) -> str {
+    if id.module == "std" { return "std$$${id.name}" }
+    let out = ""
+    for i in 0..id.module.len() {
+        let b = id.module.byte(i)
+        let is_word = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if is_word { out.push(id.module[i..i + 1]) } else { out.push("_") }
+    }
+    if out.byte(0) <= 57 { out = "_$out" }
+    "$out$$${id.name}"
+}
+
+/// `Type$method` or `Type$Trait$method`; without `method`, the dictionary's name.
+fn gen_impl_name(imp: types.ImplInfo) -> str {
+    let own = gen_type_name(imp.self_ty)
+    if imp.trait_ty is .Some(t) { "$own$$${gen_type_name(t)}" } else { own }
+}
+
+fn gen_type_name(ty: types.Ty) -> str {
+    match ty {
+        .Named { id, .. } => id.name.clone(),
+        .Tuple { items } => "tuple${items.len()}",
+        .Unit => "unit",
+        .Fn { .. } => "Fn",
+        _ => types.show_ty(ty),
+    }
+}
+
+/// A JavaScript string literal.
+fn gen_quote(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    out.push_byte(34)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 34 { out.push_str("\\\"") }
+        else if b == 92 { out.push_str("\\\\") }
+        else if b == 10 { out.push_str("\\n") }
+        else if b == 13 { out.push_str("\\r") }
+        else if b < 32 || b == 127 { out.push_str(gen_hex(b.to_u64())) }
+        else { out.push_byte(b) }
+    }
+    out.push_byte(34)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn gen_hex(b: u64) -> str {
+    let digits = "0123456789abcdef"
+    let hi = b / 16
+    let lo = b % 16
+    "\\x${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+}
+
+/// `I32` and so on, or "" when the type is not an integer.
+fn gen_int_suffix(ty: types.Ty) -> str {
+    match ty { .I32 => "I32", .U32 => "U32", .I64 => "I64", .U64 => "U64", _ => "" }
+}
+
+fn gen_is_prim(ty: types.Ty) -> bool { ty is .Bool | .I32 | .U32 | .I64 | .U64 | .F64 | .Str }
+
+test "t6_quote_escapes" {
+    assert gen_quote("a\"\\\n\u{1}é") == "\"a\\\"\\\\\\n\\x01é\""
+    assert gen_ident("new") == "new$$" && gen_prop("0") == "_0" && gen_prop("tag") == "tag$$"
+}

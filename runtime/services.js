@@ -1,0 +1,44 @@
+// Services that work wherever fetch and timers do, and the browser's own.
+import { Fail, trap } from "./core.js";
+
+export const message = (e) => String(e?.message ?? e);
+
+export function sharedServices({ httpTimeoutMs = 30000 } = {}) {
+  const request = async (url, init) => {
+    const signal = AbortSignal.timeout(httpTimeoutMs);
+    try {
+      const r = await fetch(url, { ...init, signal });
+      return { status: r.status, body: (await r.text()).toWellFormed() };
+    } catch (e) {
+      throw new Fail(signal.aborted ? { tag: 1 } : { tag: 0, _0: message(e) });
+    }
+  };
+  return {
+    std$Clock: {
+      now_ms: () => Date.now(),
+      sleep_ms: (ms) => new Promise((done) => { setTimeout(done, ms); }),
+    },
+    std$Random: { next_f64: () => Math.random() },
+    std$Http: {
+      get: (url) => request(url),
+      post: (url, body) => request(url, { method: "POST", body }),
+    },
+    std$UnsafeJs: { eval: (code) => String((0, eval)(code)).toWellFormed() },
+  };
+}
+
+// Browsers ignore control characters and spaces when they read a scheme.
+export function checkUrl(url) {
+  if (/^(javascript|data|vbscript):/i.test(url.replace(/[\u0000-\u0020\u007f-\u00a0]/g, ""))) trap("panic", "refused URL " + url);
+  return url;
+}
+
+export const browserServices = (options) => Object.freeze({
+  ...sharedServices(options),
+  std$Dom: {
+    set_title: (title) => { document.title = title; },
+    focus: (id) => { document.getElementById(id)?.focus(); },
+    location: () => location.href,
+    navigate: (url) => { location.assign(checkUrl(url)); },
+  },
+});

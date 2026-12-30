@@ -1,3 +1,3 @@
 Workspace {
-    members: ["cache", "cli", "driver", "hir", "lsp", "syntax", "types"]
+    members: ["cache", "cli", "driver", "hir", "js", "lsp", "syntax", "types"]
 }

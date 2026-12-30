@@ -1,0 +1,26 @@
+fn main() {
+    let a: i32 = 10
+    let b: u32 = 20
+    let c: i64 = 100
+    let d: u64 = 200
+    let max_i32: i32 = 2147483647
+    let max_u32: u32 = 4294967295
+    let max_i64: i64 = 9223372036854775807
+    let max_u64: u64 = 18446744073709551615
+    print("${max_i32.wrapping_add(1)} ${max_u32.wrapping_add(1)} ${max_i64.wrapping_add(1)} ${max_u64.wrapping_add(1)}")
+    print("${a.wrapping_sub(25)} ${b.wrapping_sub(50)} ${c.wrapping_sub(200)} ${d.wrapping_sub(500)}")
+    print("${max_i32.wrapping_mul(2)} ${max_u32.wrapping_mul(2)} ${max_i64.wrapping_mul(2)} ${max_u64.wrapping_mul(2)}")
+    let m32: i32 = 0xff00 & 0x0ff0
+    let o32: i32 = 0xf0 | 0x0f
+    let x32: i32 = 0xff ^ 0xaa
+    print("${m32} ${o32} ${x32} ${(1 << 4)} ${(64 >> 2)}")
+    let mu32: u32 = (0x80000000u32 >> 1) | 0x1u32
+    let xu32: u32 = 0xffff0000u32 ^ 0xff00ff00u32
+    print("${mu32} ${xu32} ${(1u32 << 31)}")
+    let mi64: i64 = (1i64 << 40) & (0xffff00000000i64)
+    let xi64: i64 = 0xffi64 ^ 0x0fi64
+    let mu64: u64 = (1u64 << 63) | 1u64
+    let xu64: u64 = mu64 ^ 1u64
+    print("${mi64} ${xi64} ${mu64} ${xu64}")
+    print("${a.to_u32()} ${b.to_i64()} ${c.to_u64()} ${d.to_f64()}")
+}

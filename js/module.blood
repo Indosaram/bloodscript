@@ -1,0 +1,184 @@
+/// Whole modules.
+namespace js
+
+/// `code` still has position marks, see `render_marked`. `imports` are module paths in the project.
+pub struct JsModule { pub path: str, pub code: str, pub imports: Vec<str>, pub diags: Vec<syntax.Diag> }
+
+/// `a/b.bs` as `a/b.js`.
+pub fn output_path(module: str) -> str {
+    let dot = module.len()
+    for i in 0..module.len() { if module.byte(i) == 46 { dot = i } }
+    "${module[0..dot]}.js"
+}
+
+/// Turn a checked module into an ES module. `runtime` is where the runtime's
+/// `index.js` is, relative to the output directory.
+pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str) -> JsModule {
+    let g = Gen.new(m.path)
+    // Constants run when the module loads, so what they may read comes first.
+    for d in defs { module_types(env, mut g, d) }
+    let types_code = g.close()
+    g.open()
+    for d in defs { if d.bodies.len() == 1 && module_kind(m, d) == .Const { module_const(env, mut g, d) } }
+    let consts = g.close()
+    g.open()
+    for d in defs { module_def(env, mut g, module_kind(m, d), d) }
+    let functions = g.close()
+    let head = "import * as $$ from ${gen_quote(module_relative(m.path, runtime))};\n"
+    for i in 0..g.imports.len() {
+        head.push("import * as $$m$i from ${gen_quote(module_relative(m.path, output_path(g.imports[i])))};\n")
+    }
+    JsModule { path: output_path(m.path), code: "$head$types_code${g.maker_code}${g.shared_code}$consts$functions", imports: g.imports.clone(), diags: g.diags.clone() }
+}
+
+priv fn module_kind(m: hir.Module, d: types.TypedDef) -> hir.DefKind {
+    for x in m.defs { if x.id == d.id { return x.kind } }
+    .Test
+}
+
+/// The path of `to` as written in `from`; both are relative to the project.
+priv fn module_relative(from: str, to: str) -> str {
+    let a = from.split("/")
+    let b = to.split("/")
+    let same: u64 = 0
+    while same + 1 < a.len() && same + 1 < b.len() && a[same] == b[same] { same += 1 }
+    let out = if same + 1 == a.len() { "./" } else { "" }
+    for _ in same + 1..a.len() { out.push("../") }
+    for i in same..b.len() {
+        if i > same { out.push("/") }
+        out.push(b[i])
+    }
+    out
+}
+
+/// Variants without fields, dictionaries, and layers.
+priv fn module_types(env: types.Env, mut g: Gen, d: types.TypedDef) {
+    for imp in env.impls { if imp.id == d.id && imp.trait_ty.is_some() { module_dict(env, mut g, imp) } }
+    let .Some(meaning) = env.meanings.get_view(types.def_key(d.id)) else { return }
+    match meaning.to_owned() {
+        .Enum { info } => {
+            for i in 0..info.variants.len() {
+                if info.variants[i].fields.is_empty() {
+                    g.line("export const ${info.id.name}$$${info.variants[i].name} = Object.freeze({ tag: $i });")
+                }
+            }
+        }
+        .Trait { info } => { if !info.is_service { module_dyn(mut g, info) } }
+        .Layer { info } => {
+            let parts: Vec<str> = []
+            for f in info.methods { parts.push("${gen_prop(f.name)}: ${info.id.name}$$${f.name}") }
+            g.line("export const ${gen_ident(info.id.name)} = Object.freeze({ ${std.text.join(parts, ", ")} });")
+        }
+        _ => {}
+    }
+}
+
+/// The dictionary of an impl. One with bounds is a function of the dictionaries they need.
+priv fn module_dict(env: types.Env, mut g: Gen, imp: types.ImplInfo) {
+    let outer = g.dicts.clone()
+    let params = dict_params(mut g, imp.bounds)
+    g.dicts = outer
+    let name = gen_impl_name(imp)
+    let parts: Vec<str> = []
+    for m in imp.methods {
+        if params.is_empty() {
+            parts.push("${gen_prop(m.name)}: $name$$${m.name}")
+        } else {
+            let before: Vec<str> = []
+            if call_method_takes_ctx(env, imp, m) { before.push("c") }
+            let names = before.clone()
+            for p in params { before.push(p.clone()) }
+            names.push("...a")
+            before.push("...a")
+            parts.push("${gen_prop(m.name)}: (${std.text.join(names, ", ")}) => $name$$${m.name}(${std.text.join(before, ", ")})")
+        }
+    }
+    let object = "{ ${std.text.join(parts, ", ")} }"
+    if imp.trait_ty is .Some(t) && t == types.std_ty("Show", []) {
+        // Hand-written text is used as it is inside other values.
+        object = "$$.showWith($object)"
+    }
+    if params.is_empty() {
+        g.line("export const $name = $object;")
+    } else {
+        g.line("export const $name = (${std.text.join(params, ", ")}) => ($object);")
+    }
+}
+
+/// The dictionary of the trait used as a type: it forwards to the one inside the value.
+priv fn module_dyn(mut g: Gen, info: types.TraitInfo) {
+    let parts: Vec<str> = []
+    for m in info.methods {
+        let names: Vec<str> = []
+        if call_takes_ctx(m) { names.push("c") }
+        for b in m.bounds { for _ in b.traits { names.push("d${names.len()}") } }
+        let inner = names.clone()
+        names.push("x")
+        inner.push("x.value")
+        for i in 1..m.params.len() { names.push("a$i"); inner.push("a$i") }
+        parts.push("${gen_prop(m.name)}: (${std.text.join(names, ", ")}) => x.dict.${gen_prop(m.name)}(${std.text.join(inner, ", ")})")
+    }
+    g.line("export const ${info.id.name}$$dyn = { ${std.text.join(parts, ", ")} };")
+}
+
+priv fn module_const(env: types.Env, mut g: Gen, d: types.TypedDef) {
+    if d.bodies[0].body.tail is .Some(e) {
+        g.locals = d.bodies[0].locals.clone()
+        let v = expr(env, mut g, e.view())
+        g.line("export const ${gen_ident(d.id.name)} = ${v.code};")
+    }
+}
+
+priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.TypedDef) {
+    match kind {
+        .Fn => {
+            let .Some(m) = env.meanings.get_view(types.def_key(d.id)) else { return }
+            if m.to_owned() is .Fn { info } {
+                for b in d.bodies { module_fn(env, mut g, gen_ident(d.id.name), call_takes_ctx(info), [], info.bounds, b) }
+            }
+        }
+        .Impl => {
+            for imp in env.impls {
+                if imp.id != d.id { continue }
+                for i in 0..d.bodies.len() {
+                    for m in imp.methods {
+                        if m.name != d.bodies[i].name { continue }
+                        module_fn(env, mut g, "${gen_impl_name(imp)}$$${m.name}", call_method_takes_ctx(env, imp, m), imp.bounds, m.bounds, d.bodies[i])
+                    }
+                }
+            }
+        }
+        .Layer => {
+            let .Some(m) = env.meanings.get_view(types.def_key(d.id)) else { return }
+            if m.to_owned() is .Layer { info } {
+                for b in d.bodies {
+                    let takes = if call_trait_method(env, info.service, b.name) is .Some(f) { call_takes_ctx(f) } else { false }
+                    module_fn(env, mut g, "${d.id.name}$$${b.name}", takes, [], [], b)
+                }
+            }
+        }
+        .View => { for b in d.bodies { let _ = g.unsupported(b.body.span, "a view") } }
+        _ => {}
+    }
+}
+
+priv fn module_fn(
+    env: types.Env, mut g: Gen, name: str, takes_ctx: bool, outer: Vec<types.Bound>, own: Vec<types.Bound>, b: types.TBody,
+) {
+    g.locals = b.locals.clone()
+    g.temps = 0
+    g.dicts = []
+    g.ctx = if takes_ctx { "__bs_ctx" } else { "$$.noCtx" }
+    let params: Vec<str> = []
+    if takes_ctx { params.push("__bs_ctx") }
+    for d in dict_params(mut g, outer) { params.push(d.clone()) }
+    for d in dict_params(mut g, own) { params.push(d.clone()) }
+    for p in b.params { params.push(g.local(p)) }
+    let word = if b.sig.is_async { "export async function" } else { "export function" }
+    g.line("${gen_mark(b.body.span)}$word $name(${std.text.join(params, ", ")}) {")
+    block(env, mut g, b.body, if b.sig.ret == .Unit { Dest.Discard } else { Dest.Return })
+    g.line("}")
+    // The program starts by calling `main`, which cannot be asked for its type at run time.
+    if name == "main" && takes_ctx { g.line("main.takesServices = true;") }
+    g.dicts = []
+}

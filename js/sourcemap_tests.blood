@@ -1,0 +1,39 @@
+namespace js
+
+test "t6_sourcemap_marks_become_positions" {
+    let r = render_marked("\u{1}0\u{2}a;\n  \u{1}7\u{2}é😀\u{1}14\u{2}b", "aé😀\nbc\nd")
+    assert r.code == "a;\n  é😀b"
+    assert r.mappings.len() == 3
+    assert r.mappings[0] == Mapping { line: 0, column: 0, source: 0, source_line: 0, source_column: 0 }
+    assert r.mappings[1] == Mapping { line: 1, column: 2, source: 0, source_line: 0, source_column: 4 }
+    // Past the end counts as the end.
+    assert r.mappings[2] == Mapping { line: 1, column: 5, source: 0, source_line: 2, source_column: 1 }
+}
+
+test "t6_sourcemap_round_trip" {
+    let all: Vec<Mapping> = [
+        Mapping { line: 0, column: 5, source: 0, source_line: 9, source_column: 1000 },
+        Mapping { line: 0, column: 90000, source: 1, source_line: 2, source_column: 0 },
+        Mapping { line: 4, column: 0, source: 0, source_line: 70000, source_column: 3 },
+    ]
+    let json = write_map("a.js", [], all)
+    let text = json.split("\"mappings\":\"")[1]
+    assert read_mappings(text[0..text.len() - 2].clone()) == .Some(all)
+    assert compose_bundle("a.js", "{}", Map.new()).is_none()
+    assert read_mappings("A!AA").is_none() && read_mappings("g").is_none()
+    assert read_mappings("AAAA") == .Some([Mapping { line: 0, column: 0, source: 0, source_line: 0, source_column: 0 }])
+}
+
+test "t6_sourcemap_composes" {
+    let inner: Vec<Mapping> = [
+        Mapping { line: 3, column: 2, source: 7, source_line: 1, source_column: 1 },
+        Mapping { line: 3, column: 9, source: 7, source_line: 2, source_column: 2 },
+    ]
+    let modules: Vec<Option<Vec<Mapping>>> = [Option<Vec<Mapping>>.None, Option.Some(inner)]
+    let got = compose([sourcemap_at(1, 3, 8), sourcemap_at(1, 3, 9), sourcemap_at(1, 3, 1), sourcemap_at(1, 4, 0), sourcemap_at(0, 3, 9), sourcemap_at(5, 3, 9)], modules)
+    assert got.len() == 3 && got[0].source_line == 1 && got[1].source_line == 2 && got[1].source == 1
+    // A source without a map is kept as it is.
+    assert got[2] == sourcemap_at(0, 3, 9)
+}
+
+priv fn sourcemap_at(source: u64, line: u64, column: u64) -> Mapping { Mapping { line: 0, column: 0, source, source_line: line, source_column: column } }

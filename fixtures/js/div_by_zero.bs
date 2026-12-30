@@ -1,0 +1,16 @@
+fn div_i32(a: i32, b: i32) -> i32 {
+    a / b
+}
+
+fn rem_u64(a: u64, b: u64) -> u64 {
+    a % b
+}
+
+fn main() {
+    let q = div_i32(20, 4)
+    let r = rem_u64(15u64, 6u64)
+    print("${q} ${r}")
+    let denom: i32 = 0
+    let _bad = div_i32(1, denom)
+    print("unreachable")
+}

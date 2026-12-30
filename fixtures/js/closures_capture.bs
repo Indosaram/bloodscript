@@ -1,0 +1,20 @@
+fn main() {
+    var base = 10
+    let add_base = fn(x: i32) -> i32 { x + base }
+    print("${add_base(5)}")
+    base = 20
+    print("${add_base(5)}")
+    let fns: List<Fn() -> i32> = List.new()
+    var i = 0
+    while i < 3 {
+        let snap = i
+        fns.push(fn() -> i32 { snap * 10 + base })
+        i += 1
+    }
+    base = 100
+    var out = ""
+    for f in fns {
+        out = "${out} ${f()}"
+    }
+    print(out.trim())
+}

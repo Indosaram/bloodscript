@@ -1,0 +1,10 @@
+import { Clock } from "std/shared"
+
+export enum Color { Red, Mix(i32, i32) }
+export struct Item { name: str, color: Color }
+export struct Clocked { at: f64 }
+export trait Named { fn title(self: Self) -> str }
+impl Named for Item { fn title(self: Item) -> str { "item ${self.name}" } }
+export fn label(x: Item) -> str { "${x.title()} is ${x.color}" }
+export provide Fresh for Clock { fn now_ms() -> f64 { 3.0 }  async fn sleep_ms(ms: i32) { } }
+impl Clocked { fn of(n: i32) -> Clocked needs { Clock } { Clocked { at: Clock.now_ms() * n.to_f64() } } }

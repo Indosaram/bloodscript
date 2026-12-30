@@ -1,0 +1,39 @@
+import { Item, Color, label, Named, Fresh, Clocked } from "./parts/shapes"
+import { Clock } from "std/shared"
+
+let LIMIT: i64 = -42
+export let WORD: str = "a"
+
+struct New_ { tag: i32, t: str, delete: Option<New_> }
+struct Object { constructor: i32, undefined: bool }
+
+impl Named for Object { fn title(self: Object) -> str { "object ${self.constructor}" } }
+
+fn a0(t: i32, m0: i32) -> i32 { t * 10 + m0 }
+fn eval(d: i32) -> i32 { d }
+fn use<T: Named + Show>(x: T, f: Fn(i32, i32) -> i32) -> str { "${x.title()} ${x} ${f(1, 2)}" }
+fn shadow(t: i32) -> i32 {
+    let d = if t > 0 { let t1 = t + 1
+        t1 * 2 } else { 0 }
+    let t2 = { let e = d + 1
+        e }
+    d + t2
+}
+
+fn main() {
+    print("${LIMIT} ${WORD}")
+    let n = New_ { tag: 1, t: "x", delete: Some(New_ { tag: 2, t: "y", delete: None }) }
+    print("${n} ${n == n} ${n == New_ { tag: 3, ..n }}")
+    print("${use(Object { constructor: 7, undefined: true }, a0)}")
+    print("${use(Item { name: "pen", color: Color.Red }, a0)} ${eval(5)} ${shadow(3)}")
+    print("${label(Item { name: "cap", color: Color.Mix(1, 2) })}")
+    let k: Map<Color, i32> = Map.new()
+    k.set(Color.Red, 1)
+    k.set(Color.Mix(1, 2), 2)
+    print("${k.get(Color.Mix(1, 2))} ${k.get(Color.Mix(2, 1))} ${k}")
+    let all: List<Named> = [Item { name: "z", color: Color.Red }, Object { constructor: 1, undefined: false }]
+    print("${all.map(fn(x: Named) -> str { x.title() })}")
+    provide Fresh { print("${Clocked.of(3).at} ${Clock.now_ms()}") }
+    print("\u{0} \u{2028}'\"\\ ${"</script>".len()}".len().to_f64().sqrt().floor().to_i32().to_i64() |> show_it)
+}
+fn show_it(x: i64) -> str { "${x} ${-x}" }

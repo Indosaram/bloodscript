@@ -64,7 +64,8 @@ priv fn traits_lookup_trait_method(env: Env, mut cx: Cx, trait_id: hir.DefId, na
     .None
 }
 
-priv fn traits_zip_generics(generics: Vec<str>, args: Vec<Ty>) -> Map<str, Ty> {
+/// The type each parameter stands for.
+pub fn zip_types(generics: Vec<str>, args: Vec<Ty>) -> Map<str, Ty> {
     let out: Map<str, Ty> = Map.new()
     for i in 0..std.num.min(generics.len(), args.len()) { out.insert(generics[i].clone(), args[i].clone()) }
     out
@@ -219,7 +220,7 @@ priv fn traits_auto_struct_or_enum(
         .Some(.Struct { info }) => {
             if reject_builtin && info.builtin { return false }
             visited.push(id.clone())
-            let smap = traits_zip_generics(info.generics, args)
+            let smap = zip_types(info.generics, args)
             let ok = for f in info.fields {
                 let fty = subst(f.ty, smap, empty_eff)
                 if !traits_implements_rec(env, mut cx, fty, trait_id, depth + 1, mut visited) {
@@ -231,7 +232,7 @@ priv fn traits_auto_struct_or_enum(
         },
         .Some(.Enum { info }) => {
             visited.push(id.clone())
-            let smap = traits_zip_generics(info.generics, args)
+            let smap = zip_types(info.generics, args)
             let ok = true
             for v in info.variants {
                 for f in v.fields {
@@ -248,7 +249,7 @@ priv fn traits_auto_struct_or_enum(
         },
         .Some(.Alias { generics, ty: alias_ty }) => {
             visited.push(id.clone())
-            let smap = traits_zip_generics(generics, args)
+            let smap = zip_types(generics, args)
             let expanded = subst(alias_ty, smap, empty_eff)
             let ok = traits_implements_rec(env, mut cx, expanded, trait_id, depth + 1, mut visited)
             let _ = visited.pop() ?? id
@@ -340,7 +341,7 @@ pub fn find_method(env: Env, mut cx: Cx, ty: Ty, name: str, span: syntax.Span) -
     if rty is .Named { id, args } {
         if env.get(mut cx, id) is .Some(.Trait { info }) {
             if traits_find_fn_in_list(info.methods, name, true) is .Some(m) {
-                let types = traits_zip_generics(info.generics, args)
+                let types = zip_types(info.generics, args)
                 return .Some(MethodMatch {
                     callee: .Dyn { owner: id.clone(), name: name.clone() },
                     info: m.clone(),
@@ -363,7 +364,7 @@ pub fn find_method(env: Env, mut cx: Cx, ty: Ty, name: str, span: syntax.Span) -
                             cx.ask("impls", tr_id.name.clone())
                             if traits_lookup_trait_method(env, mut cx, tr_id.clone(), name) is .Some((m, tr_gens)) {
                                 seen_traits.push(tr_id.clone())
-                                let types = traits_zip_generics(tr_gens, tr_args)
+                                let types = zip_types(tr_gens, tr_args)
                                 matches.push(MethodMatch {
                                     callee: .Bound { owner: tr_id.clone(), name: name.clone(), self_ty: rty.clone(), type_args: tr_args.clone() },
                                     info: m.clone(),

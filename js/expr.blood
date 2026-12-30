@@ -1,0 +1,361 @@
+/// Expressions. Anything that needs statements writes them first and returns what is left.
+namespace js
+
+/// Lower several expressions that run in order. When a later one needs statements, the earlier ones are kept in
+/// constants so that they still run first.
+fn operands(env: types.Env, mut g: Gen, items: Vec<types.TExpr>) -> Vec<Val> {
+    let vals: Vec<Val> = []
+    let before: Vec<str> = []
+    let last: u64 = 0
+    for i in 0..items.len() {
+        g.open()
+        vals.push(expr(env, mut g, items[i]))
+        let text = g.close()
+        if !text.is_empty() { last = i }
+        before.push(text)
+    }
+    let out: Vec<Val> = []
+    for i in 0..vals.len() {
+        g.put(before[i])
+        if i < last { out.push(gen_stable(g.keep(vals[i]))) } else { out.push(vals[i].clone()) }
+    }
+    out
+}
+
+priv fn expr_one(env: types.Env, mut g: Gen, e: types.TExpr) -> str { expr(env, mut g, e).code }
+
+/// Expressions written as statements when they do not fit in one JavaScript expression.
+fn expr_is_block(e: types.TExpr) -> bool { e.kind is .If { .. } | .Match { .. } | .Block { .. } | .Provide { .. } | .Try { .. } }
+
+fn expr(env: types.Env, mut g: Gen, e: types.TExpr) -> Val {
+    match e.kind {
+        .Bool { value } => gen_stable("$value"),
+        .Int { text } => expr_int(text, e.ty),
+        .Float { text } => gen_stable(expr_float(text)),
+        .Str { value } => gen_stable(gen_quote(value)),
+        .Unit => gen_stable("undefined"),
+        .Interp { parts } => expr_interp(env, mut g, parts),
+        .Local { id } => {
+            let kind = g.locals[id].kind
+            if kind is .Signal | .Derived | .Resource { return g.unsupported(e.span, "a view") }
+            Val { code: g.local(id), stable: kind is .Let | .Param }
+        }
+        .Const { id } => gen_stable(g.item(id.module, id.name)),
+        .FnRef { callee } => expr_fn_ref(env, mut g, callee, e),
+        .Tuple { items } | .List { items } => gen_val("[${expr_codes(operands(env, mut g, items))}]"),
+        .Struct { id, fields, base } => expr_struct(env, mut g, id, fields, base, e.span),
+        .Variant { id, index, name, fields } => {
+            if fields.is_empty() {
+                if id == types.std_id("Option") { return gen_stable("$$.None") }
+                return gen_stable(g.item(id.module, "${id.name}$$$name"))
+            }
+            let out = "({ tag: $index"
+            for f in expr_fields(env, mut g, fields, expr_variant_fields(env, id, index)) { out.push(", $f") }
+            gen_val("$out })")
+        }
+        .Field { target, name } => {
+            let v = expr(env, mut g, target.view())
+            let at = if target.view().ty is .Tuple { .. } { "[$name]" } else { ".${gen_prop(name)}" }
+            Val { code: "${v.code}$at", stable: v.stable }
+        }
+        .Index { target, index } => {
+            let parts = operands(env, mut g, [target.view().to_owned(), index.view().to_owned()])
+            gen_val("${gen_mark(e.span)}$$.index(${expr_codes(parts)})")
+        }
+        .Call { callee, args, .. } => expr_call(env, mut g, callee, args, e.span),
+        .Propagate { inner, leave } => {
+            let v = expr(env, mut g, inner.view())
+            if leave == .Fails { return v }
+            let t = g.keep(v)
+            if leave == .Option { g.line("if ($t.tag === 0) return $$.None;") } else { g.line("if ($t.tag === 1) return $t;") }
+            gen_stable("$t._0")
+        }
+        .Coalesce { left, right, leave } => expr_coalesce(env, mut g, left.view(), right.view(), leave),
+        .Not { inner } => gen_val("!(${expr_one(env, mut g, inner.view())})"),
+        .Neg { inner } => {
+            let v = expr_one(env, mut g, inner.view())
+            let int = gen_int_suffix(e.ty)
+            if int.is_empty() { gen_val("(-$v)") } else { gen_val("${gen_mark(e.span)}$$.neg$int($v)") }
+        }
+        .Await { inner } => gen_val("(await ${expr_one(env, mut g, inner.view())})"),
+        .Binary { op, left, right } => expr_binary(env, mut g, op, left.view(), right.view(), e),
+        .Closure { params, sig, body } => expr_closure(env, mut g, params, sig.view().is_async, sig.view().ret == .Unit, body),
+        .ToDyn { inner, owner } => {
+            let v = expr_one(env, mut g, inner.view())
+            gen_val("({ value: $v, dict: ${dict_expr(env, mut g, inner.view().ty, owner)} })")
+        }
+        .If { cond, then, otherwise } => {
+            if expr_ternary(env, mut g, cond.view(), then, otherwise) is .Some(v) { return v }
+            expr_by_statements(env, mut g, e)
+        }
+        .Match { .. } | .Block { .. } | .Provide { .. } | .Try { .. } => expr_by_statements(env, mut g, e),
+        .Markup { .. } => g.unsupported(e.span, "markup"),
+        .Error => gen_stable("undefined"),
+    }
+}
+
+priv fn expr_by_statements(env: types.Env, mut g: Gen, e: types.TExpr) -> Val {
+    if e.ty is .Unit | .Never {
+        into(env, mut g, e, .Discard)
+        return gen_stable("undefined")
+    }
+    let t = g.temp()
+    g.line("let $t;")
+    into(env, mut g, e, .Set { name: t.clone() })
+    gen_stable(t)
+}
+
+/// `c ? a : b` when neither side needs statements.
+priv fn expr_ternary(env: types.Env, mut g: Gen, cond: types.TCond, then: types.TBlock, otherwise: Option<Box<types.TExpr>>) -> Option<Val> {
+    let .Expr { value } = cond else { return .None }
+    let .Some(right) = otherwise else { return .None }
+    let .Some(left) = then.tail else { return .None }
+    if !then.stmts.is_empty() || !expr_is_small(left.view()) || !expr_is_small(right.view()) { return .None }
+    let c = expr_one(env, mut g, value)
+    let a = expr_one(env, mut g, left.view())
+    let b = expr_one(env, mut g, expr_unwrap(right.view()))
+    .Some(gen_val("($c ? $a : $b)"))
+}
+
+/// `else { x }` is a block around `x`.
+priv fn expr_unwrap(e: types.TExpr) -> types.TExpr {
+    if e.kind is .Block { block: b } && b.stmts.is_empty() { if b.tail is .Some(t) { return t.view().to_owned() } }
+    e.clone()
+}
+
+/// Whether the expression certainly needs no statements.
+priv fn expr_is_small(e: types.TExpr) -> bool {
+    match expr_unwrap(e).kind {
+        .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } | .Local { .. } | .Const { .. } => e.ty != .Never,
+        .Field { target, .. } => expr_is_small(target.view()),
+        .Variant { fields, .. } => {
+            for f in fields { if !expr_is_small(f.value) { return false } }
+            true
+        }
+        .Binary { op, left, right } => !(op is .Range | .RangeInclusive) && expr_is_small(left.view()) && expr_is_small(right.view()),
+        .Neg { inner } | .Not { inner } => expr_is_small(inner.view()),
+        .Call { args, .. } => {
+            if e.ty is .Never | .Unit { return false }
+            for a in args { if !expr_is_small(a) { return false } }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn expr_codes(vals: Vec<Val>) -> str {
+    let out: Vec<str> = []
+    for v in vals { out.push(v.code.clone()) }
+    std.text.join(out, ", ")
+}
+
+priv fn expr_int(text: str, ty: types.Ty) -> Val {
+    if ty is .I64 | .U64 { gen_stable(if text.starts_with("-") { "(${text}n)" } else { "${text}n" }) }
+    else { gen_stable(if text.starts_with("-") { "($text)" } else { text.clone() }) }
+}
+
+/// JavaScript reads a leading zero as another notation.
+priv fn expr_float(text: str) -> str {
+    let start: u64 = 0
+    while start + 1 < text.len() && text.byte(start) == 48 && text.byte(start + 1) >= 48 && text.byte(start + 1) <= 57 { start += 1 }
+    text[start..text.len()].clone()
+}
+
+priv fn expr_interp(env: types.Env, mut g: Gen, parts: Vec<types.TStrPart>) -> Val {
+    let values: Vec<types.TExpr> = []
+    for p in parts { if p is .Show { value } { values.push(value.clone()) } }
+    let vals = operands(env, mut g, values)
+    // Starting with text makes every + a concatenation.
+    let out = "(\"\""
+    let next: u64 = 0
+    for i in 0..parts.len() {
+        match parts[i] {
+            .Text { value } => { if i == 0 { out = "(${gen_quote(value)}" } else { out.push(" + ${gen_quote(value)}") } }
+            .Show { value } => {
+                let code = vals[next].code.clone()
+                next += 1
+                if value.ty is .Str | .Bool | .I32 | .U32 | .I64 | .U64 {
+                    out.push(" + $code")
+                } else {
+                    out.push(" + ${dict_expr(env, mut g, value.ty, types.std_id("Show"))}.show($code)")
+                }
+            }
+        }
+    }
+    gen_val("$out)")
+}
+
+priv fn expr_variant_fields(env: types.Env, id: hir.DefId, index: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if env.meanings.get_view(types.def_key(id)) is .Some(m) {
+        if m.to_owned() is .Enum { info } { for f in info.variants[index].fields { out.push(f.name.clone()) } }
+    }
+    out
+}
+
+/// `name: value` in the declared order, evaluated in the written order.
+priv fn expr_fields(env: types.Env, mut g: Gen, fields: Vec<types.TField>, order: Vec<str>) -> Vec<str> {
+    let values: Vec<types.TExpr> = []
+    let sorted = fields.len() == order.len()
+    for i in 0..fields.len() {
+        values.push(fields[i].value.clone())
+        if sorted && fields[i].name != order[i] { sorted = false }
+    }
+    let vals = operands(env, mut g, values)
+    let out: Vec<str> = []
+    if sorted || order.len() != fields.len() {
+        for i in 0..fields.len() { out.push("${gen_prop(fields[i].name)}: ${vals[i].code}") }
+        return out
+    }
+    let names: Vec<str> = []
+    for v in vals { names.push(g.keep(v)) }
+    for n in order {
+        for i in 0..fields.len() { if fields[i].name == n { out.push("${gen_prop(n)}: ${names[i]}") } }
+    }
+    out
+}
+
+priv fn expr_struct(
+    env: types.Env, mut g: Gen, id: hir.DefId, fields: Vec<types.TField>, base: Option<Box<types.TExpr>>, span: syntax.Span,
+) -> Val {
+    let order: Vec<str> = []
+    if env.meanings.get_view(types.def_key(id)) is .Some(m) {
+        if m.to_owned() is .Struct { info } { for f in info.fields { order.push(f.name.clone()) } }
+    }
+    let .Some(from) = base else {
+        return gen_val("({ ${std.text.join(expr_fields(env, mut g, fields, order), ", ")} })")
+    }
+    let values: Vec<types.TExpr> = []
+    for f in fields { values.push(f.value.clone()) }
+    values.push(from.view().to_owned())
+    let vals = operands(env, mut g, values)
+    let names: Vec<str> = []
+    for v in vals { names.push(g.keep(v)) }
+    let out: Vec<str> = []
+    for n in order {
+        let code = "${names[fields.len()]}.${gen_prop(n)}"
+        for i in 0..fields.len() { if fields[i].name == n { code = names[i].clone() } }
+        out.push("${gen_prop(n)}: $code")
+    }
+    gen_val("({ ${std.text.join(out, ", ")} })")
+}
+
+/// Arithmetic on two values of a number type, or joining text for `+=`.
+fn expr_arith(op: syntax.BinOp, ty: types.Ty, a: str, b: str) -> str {
+    let int = gen_int_suffix(ty)
+    let (sign, name) = match op {
+        .Add => ("+", "add"), .Sub => ("-", "sub"), .Mul => ("*", "mul"), .Div => ("/", "div"), .Rem => ("%", "rem"),
+        .BitOr => ("|", "or"), .BitXor => ("^", "xor"), .BitAnd => ("&", "and"), .Shl => ("<<", "shl"), .Shr => (">>", "shr"),
+        _ => ("", ""),
+    }
+    if int.is_empty() { "($a $sign $b)" } else { "$$.$name$int($a, $b)" }
+}
+
+priv fn expr_binary(env: types.Env, mut g: Gen, op: syntax.BinOp, left: types.TExpr, right: types.TExpr, e: types.TExpr) -> Val {
+    if op is .And | .Or {
+        let a = expr(env, mut g, left)
+        g.open()
+        let b = expr(env, mut g, right)
+        let before = g.close()
+        if before.is_empty() { return gen_val("(${a.code} ${if op == .And { "&&" } else { "||" }} ${b.code})") }
+        let t = g.temp()
+        g.line("let $t = ${a.code};")
+        g.line("if (${if op == .And { t.clone() } else { "!$t" }}) {")
+        g.put(before)
+        if right.ty != .Never { g.line("$t = ${b.code};") } else if !b.stable { g.line("${b.code};") }
+        g.line("}")
+        return gen_stable(t)
+    }
+    let parts = operands(env, mut g, [left.clone(), right.clone()])
+    let a = parts[0].code.clone()
+    let b = parts[1].code.clone()
+    match op {
+        .Range | .RangeInclusive => gen_val("({ start: $a, end: $b, inclusive: ${op == .RangeInclusive} })"),
+        .Eq | .Ne => {
+            if gen_is_prim(left.ty) { return gen_val("($a ${if op == .Eq { "===" } else { "!==" }} $b)") }
+            let d = dict_expr(env, mut g, left.ty, types.std_id("Eq"))
+            gen_val("${if op == .Eq { "" } else { "!" }}$d.eq($a, $b)")
+        }
+        .Lt | .Le | .Gt | .Ge => {
+            let sign = match op { .Lt => "<", .Le => "<=", .Gt => ">", _ => ">=" }
+            if gen_is_prim(left.ty) { return gen_val("($a $sign $b)") }
+            let d = dict_expr(env, mut g, left.ty, types.std_id("Ord"))
+            gen_val("($d.cmp($a, $b) $sign 0)")
+        }
+        _ => gen_val("${gen_mark(e.span)}${expr_arith(op, e.ty, a, b)}"),
+    }
+}
+
+priv fn expr_coalesce(env: types.Env, mut g: Gen, left: types.TExpr, right: types.TExpr, leave: types.Leave) -> Val {
+    if leave == .Fails {
+        let t = g.temp()
+        g.temps += 1
+        let caught = "$$e${g.temps}"
+        g.line("let $t;")
+        g.line("try {")
+        let v = expr(env, mut g, left)
+        g.line("$t = ${v.code};")
+        g.line("} catch ($caught) {")
+        g.line("$$.failValue($caught);")
+        into(env, mut g, right, .Set { name: t.clone() })
+        g.line("}")
+        return gen_stable(t)
+    }
+    let v = expr(env, mut g, left)
+    let path = g.keep(v)
+    let has = if leave == .Option { "$path.tag === 1" } else { "$path.tag === 0" }
+    g.open()
+    let r = expr(env, mut g, right)
+    let before = g.close()
+    if before.is_empty() && right.ty != .Never { return gen_val("($has ? $path._0 : ${r.code})") }
+    let t = g.temp()
+    g.line("let $t;")
+    g.line("if ($has) {")
+    g.line("$t = $path._0;")
+    g.line("} else {")
+    g.put(before)
+    if right.ty != .Never { g.line("$t = ${r.code};") } else if !r.stable { g.line("${r.code};") }
+    g.line("}")
+    gen_stable(t)
+}
+
+priv fn expr_closure(env: types.Env, mut g: Gen, params: Vec<u64>, is_async: bool, is_unit: bool, body: types.TBlock) -> Val {
+    let outer = g.ctx.clone()
+    g.ctx = "__bs_ctx"
+    let names: Vec<str> = ["__bs_ctx"]
+    for p in params { names.push(g.local(p)) }
+    g.open()
+    block(env, mut g, body, if is_unit { Dest.Discard } else { Dest.Return })
+    let text = g.close()
+    g.ctx = move outer
+    gen_val("(${if is_async { "async " } else { "" }}(${std.text.join(names, ", ")}) => {\n$text})")
+}
+
+/// A named function as a value: it takes the services first like every function value.
+priv fn expr_fn_ref(env: types.Env, mut g: Gen, callee: types.Callee, e: types.TExpr) -> Val {
+    let .Fn { sig } = e.ty else { return gen_stable("undefined") }
+    let outer = g.ctx.clone()
+    g.ctx = "__bs_ctx"
+    let args: Vec<Val> = []
+    let names: Vec<str> = ["__bs_ctx"]
+    for i in 0..sig.view().params.len() {
+        names.push("$$a$i")
+        args.push(gen_stable("$$a$i"))
+    }
+    let code = call_code(env, mut g, callee, args, e.span)
+    g.ctx = move outer
+    gen_val("((${std.text.join(names, ", ")}) => $code)")
+}
+
+priv fn expr_call(env: types.Env, mut g: Gen, callee: types.Callee, args: Vec<types.TExpr>, span: syntax.Span) -> Val {
+    if callee is .Value { callee: f } {
+        let all: Vec<types.TExpr> = [f.view().to_owned()]
+        for a in args { all.push(a.clone()) }
+        let vals = operands(env, mut g, all)
+        let list: Vec<str> = [g.ctx.clone()]
+        for i in 1..vals.len() { list.push(vals[i].code.clone()) }
+        return gen_val("${gen_mark(span)}${vals[0].code}(${std.text.join(list, ", ")})")
+    }
+    let vals = operands(env, mut g, args)
+    gen_val("${gen_mark(span)}${call_code(env, mut g, callee, vals, span)}")
+}

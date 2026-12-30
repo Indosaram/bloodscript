@@ -1,0 +1,9 @@
+-42 a
+New_ { tag: 1, t: "x", delete: Some(New_ { tag: 2, t: "y", delete: None }) } true false
+object 7 Object { constructor: 7, undefined: true } 12
+item pen Item { name: "pen", color: Red } 12 5 17
+item cap is Mix(1, 2)
+Some(2) None {Red: 1, Mix(1, 2): 2}
+["item z", "object 1"]
+9.0 3.0
+2 -2

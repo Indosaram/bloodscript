@@ -1,0 +1,29 @@
+/// How a type implements a trait, for backends that already know it does.
+namespace types
+
+/// `User` is an index into `Env.impls` with a type for each of the impl's parameters. `Param` is a type parameter,
+/// whose caller supplies the implementation, and `Dyn` a trait used as a type.
+@derive(Eq, Show) pub enum ImplRef { Auto, Param, Dyn, User { at: u64, type_args: Vec<Ty> } }
+
+pub fn find_impl(env: Env, ty: Ty, trait_id: hir.DefId) -> ImplRef {
+    if ty is .Param { .. } { return .Param }
+    if ty is .Named { id, .. } && id == trait_id { return .Dyn }
+    for at in 0..env.impls.len() {
+        let imp = env.impls[at]
+        if !(imp.trait_ty is .Some(.Named { id, .. }) && id == trait_id) { continue }
+        let cx = Cx.new("std")
+        let types: Map<str, Ty> = Map.new()
+        let args: Vec<Ty> = []
+        for g in imp.generics {
+            let v = cx.fresh(.Any)
+            types.insert(g.clone(), v.clone())
+            args.push(v)
+        }
+        if cx.infer.unify(subst(imp.self_ty, types, Map.new()), ty) {
+            let done: Vec<Ty> = []
+            for a in args { done.push(cx.infer.resolve(a)) }
+            return .User { at, type_args: done }
+        }
+    }
+    .Auto
+}

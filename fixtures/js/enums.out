@@ -1,0 +1,16 @@
+dot
+big
+small
+circle 2.0
+square
+box 2.0
+two dots
+dot and circle 3.0
+dot and circle 4.0
+deep 6.0
+pair
+Some(5) None
+Ok(3) Err("odd 3") Err("odd 3")
+Some(6) true Err(5)
+1 x true
+11.0

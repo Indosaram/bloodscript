@@ -1,0 +1,7 @@
+fn main() {
+    let s = "a\u{1F600}b"
+    print("${s.len()}")
+    print("${s.slice(0, 1)} ${s.slice(3, 4)}")
+    let mid = s.slice(1, 2)
+    print("${mid}")
+}

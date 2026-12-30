@@ -1,0 +1,106 @@
+/// The calling convention: services, then dictionaries, then arguments.
+namespace js
+
+/// Whether a function takes the services as its first argument.
+fn call_takes_ctx(info: types.FnInfo) -> bool { info.sig.needs != types.Needs.none() || !info.effects.is_empty() }
+
+/// The declaration a method implements decides its convention, because callers may only know the trait.
+fn call_trait_method(env: types.Env, trait_id: hir.DefId, name: str) -> Option<types.FnInfo> {
+    let .Some(m) = env.meanings.get_view(types.def_key(trait_id)) else { return .None }
+    let .Trait { info } = m.to_owned() else { return .None }
+    for f in info.methods { if f.name == name { return .Some(f.clone()) } }
+    .None
+}
+
+fn call_method_takes_ctx(env: types.Env, imp: types.ImplInfo, m: types.FnInfo) -> bool {
+    if imp.trait_ty is .Some(.Named { id, .. }) {
+        if call_trait_method(env, id, m.name) is .Some(f) { return call_takes_ctx(f) }
+    }
+    call_takes_ctx(m)
+}
+
+priv fn call_drop(args: Vec<types.Ty>, n: u64) -> Vec<types.Ty> {
+    let out: Vec<types.Ty> = []
+    for i in n..args.len() { out.push(args[i].clone()) }
+    out
+}
+
+/// The call itself, for every callee but a function value.
+fn call_code(env: types.Env, mut g: Gen, callee: types.Callee, args: Vec<Val>, span: syntax.Span) -> str {
+    let list: Vec<str> = []
+    let target = match callee {
+        .Fn { id, type_args } => {
+            let .Some(m) = env.meanings.get_view(types.def_key(id)) else { return "undefined" }
+            let .Fn { info } = m.to_owned() else { return "undefined" }
+            if call_takes_ctx(info) { list.push(g.ctx.clone()) }
+            for d in dict_args(env, mut g, info.bounds, types.zip_types(info.generics, type_args)) { list.push(d.clone()) }
+            g.item(id.module, id.name)
+        }
+        .Method { owner, name, type_args } => {
+            let .Some(found) = call_find_method(env, owner, "", name) else { return "undefined" }
+            let (imp, m) = found
+            if call_method_takes_ctx(env, imp, m) { list.push(g.ctx.clone()) }
+            call_impl_dicts(env, mut g, imp, m, type_args, mut list)
+            g.item(owner.module, "${gen_impl_name(imp)}$$$name")
+        }
+        .Builtin { ty, name, type_args } => {
+            let .Some(found) = call_find_method(env, types.std_id(""), ty, name) else { return "undefined" }
+            let (imp, m) = found
+            if call_takes_ctx(m) { list.push(g.ctx.clone()) }
+            call_impl_dicts(env, mut g, imp, m, type_args, mut list)
+            "$$.${ty}_$name"
+        }
+        .Bound { owner, name, self_ty, type_args } => {
+            let .Some(m) = call_trait_method(env, owner, name) else { return "undefined" }
+            if call_takes_ctx(m) { list.push(g.ctx.clone()) }
+            let own = call_drop(type_args, type_args.len() - std.num.min(type_args.len(), m.generics.len()))
+            for d in dict_args(env, mut g, m.bounds, types.zip_types(m.generics, own)) { list.push(d.clone()) }
+            "${dict_expr(env, mut g, self_ty, owner)}.${gen_prop(name)}"
+        }
+        .Dyn { owner, name } => {
+            let .Some(m) = call_trait_method(env, owner, name) else { return "undefined" }
+            if !m.bounds.is_empty() { let _ = g.unsupported(span, "a bounded generic method on a trait value") }
+            if call_takes_ctx(m) { list.push(g.ctx.clone()) }
+            // The receiver is used twice.
+            let me = if args[0].stable { args[0].code.clone() } else { "" }
+            if me.is_empty() {
+                let names: Vec<str> = ["$$r"]
+                let rest: Vec<str> = [args[0].code.clone()]
+                for i in 1..args.len() { names.push("$$a$i"); rest.push(args[i].code.clone()); }
+                let inner = list.clone()
+                inner.push("$$r.value")
+                for i in 1..args.len() { inner.push("$$a$i") }
+                return "((${std.text.join(names, ", ")}) => $$r.dict.${gen_prop(name)}(${std.text.join(inner, ", ")}))(${std.text.join(rest, ", ")})"
+            }
+            list.push("$me.value")
+            for i in 1..args.len() { list.push(args[i].code.clone()) }
+            return "$me.dict.${gen_prop(name)}(${std.text.join(list, ", ")})"
+        }
+        .Service { service, name, .. } => {
+            if call_trait_method(env, service, name) is .Some(m) && call_takes_ctx(m) { list.push(g.ctx.clone()) }
+            "${g.ctx}.${gen_service(service)}.${gen_prop(name)}"
+        }
+        .Extern { .. } => return g.unsupported(span, "an imported JavaScript function").code,
+        .Value { .. } => return "undefined",
+    }
+    for a in args { list.push(a.code.clone()) }
+    "$target(${std.text.join(list, ", ")})"
+}
+
+priv fn call_impl_dicts(env: types.Env, mut g: Gen, imp: types.ImplInfo, m: types.FnInfo, type_args: Vec<types.Ty>, mut list: Vec<str>) {
+    let map = types.zip_types(imp.generics, type_args)
+    let own = call_drop(type_args, std.num.min(imp.generics.len(), type_args.len()))
+    for i in 0..std.num.min(m.generics.len(), own.len()) { map.insert(m.generics[i].clone(), own[i].clone()) }
+    for d in dict_args(env, mut g, imp.bounds, map) { list.push(d.clone()) }
+    for d in dict_args(env, mut g, m.bounds, map) { list.push(d.clone()) }
+}
+
+/// A method by its impl, or a built-in one by its type's name.
+priv fn call_find_method(env: types.Env, owner: hir.DefId, builtin: str, name: str) -> Option<(types.ImplInfo, types.FnInfo)> {
+    for imp in env.impls {
+        let is_it = if builtin.is_empty() { imp.id == owner } else { imp.id.module == "std" && gen_type_name(imp.self_ty) == builtin }
+        if !is_it { continue }
+        for m in imp.methods { if m.name == name { return .Some((imp.clone(), m.clone())) } }
+    }
+    .None
+}

@@ -626,21 +626,20 @@ priv fn pattern_check_or(env: Env, mut cx: Cx, p: syntax.Pattern, ty: Ty, mutabl
     if options.len() == 0 {
         return TPattern { kind: .Error, ty: .Error, span: p.span }
     }
-    let locals_before = cx.locals.len()
     let opt_trees: Vec<TPattern> = []
     let opt_bindings: Vec<Vec<PatBinding>> = []
     let i: u64 = 0
     while i < options.len() {
-        let start_idx = cx.locals.len()
         cx.push_scope()
         let tp = check_pattern(env, mut cx, options[i].clone(), ty, mutable)
         cx.pop_scope()
         let binds: Vec<PatBinding> = []
-        let k = start_idx
-        while k < cx.locals.len() {
+        // An inner or-pattern leaves unused locals behind, so ask the tree which ones it binds.
+        let bound: Vec<u64> = []
+        pattern_bound_locals(tp, mut bound)
+        for k in bound {
             let loc = cx.locals[k].clone()
             binds.push(PatBinding { name: loc.name, ty: loc.ty, local: k, span: loc.span })
-            k += 1
         }
         opt_bindings.push(binds)
         opt_trees.push(tp)
@@ -713,7 +712,6 @@ priv fn pattern_check_or(env: Env, mut cx: Cx, p: syntax.Pattern, ty: Ty, mutabl
         }
         b += 1
     }
-    let _ = locals_before
     let final_opts: Vec<TPattern> = []
     let r: u64 = 0
     while r < opt_trees.len() {
@@ -759,6 +757,27 @@ priv fn pattern_remap_locals(p: TPattern, remap: Map<u64, u64>) -> TPattern {
             }
             TPattern { kind: .Or { options: out }, ty: p.ty.clone(), span: p.span }
         },
+        .Variant { id, index, name, fields } => {
+            TPattern { kind: .Variant { id: id.clone(), index, name: name.clone(), fields: pattern_remap_fields(fields, remap) }, ty: p.ty.clone(), span: p.span }
+        }
+        .Struct { id, fields } => TPattern { kind: .Struct { id: id.clone(), fields: pattern_remap_fields(fields, remap) }, ty: p.ty.clone(), span: p.span },
         _ => p.clone(),
+    }
+}
+
+priv fn pattern_remap_fields(fields: Vec<TFieldPattern>, remap: Map<u64, u64>) -> Vec<TFieldPattern> {
+    let out: Vec<TFieldPattern> = []
+    for f in fields { out.push(TFieldPattern { pattern: pattern_remap_locals(f.pattern, remap), ..f.clone() }) }
+    out
+}
+
+/// The locals a pattern binds, each once.
+priv fn pattern_bound_locals(p: TPattern, mut out: Vec<u64>) {
+    match p.kind {
+        .Bind { local } => { if !out.contains(local) { out.push(local) } }
+        .Tuple { items } => { for i in items { pattern_bound_locals(i, mut out) } }
+        .Or { options } => { for i in options { pattern_bound_locals(i, mut out) } }
+        .Variant { fields, .. } | .Struct { fields, .. } => { for f in fields { pattern_bound_locals(f.pattern, mut out) } }
+        _ => {}
     }
 }

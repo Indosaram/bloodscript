@@ -1,0 +1,52 @@
+import { Clock } from "std/shared"
+
+provide One for Clock { fn now_ms() -> f64 { 1.0 }  async fn sleep_ms(ms: i32) { } }
+provide Two for Clock { fn now_ms() -> f64 { 2.0 }  async fn sleep_ms(ms: i32) { } }
+trait Greeter { fn greet(name: str) -> str needs { Clock } }
+provide Polite for Greeter { fn greet(name: str) -> str needs { Clock } { "dear ${name} ${Clock.now_ms()}" } }
+
+fn now() -> f64 needs { Clock } { Clock.now_ms() }
+fn stamp(xs: List<str>) -> List<str> needs { Clock } { xs.map(fn(x: str) -> str { "${x}@${now()}" }) }
+fn welcome() -> str needs { Greeter, Clock } { Greeter.greet("you") }
+fn apply<effect e>(f: Fn() -> f64 needs e) -> f64 needs e { f() }
+
+async fn work(name: str, n: i32) -> str needs { Clock } {
+    var out = name
+    for _ in 0..n {
+        await yielding()
+        out = "${out} ${now()}"
+    }
+    out
+}
+async fn yielding() { }
+
+enum E { Bad(i32) }
+async fn risky(n: i32) -> i32 fails E {
+    await yielding()
+    if n < 0 { fail E.Bad(n) }
+    n
+}
+async fn careful(n: i32) -> str {
+    try { "got ${await risky(n)?}" } catch { Bad(x) => "bad ${x}" }
+}
+
+async fn main() {
+    provide One {
+        print("${now()} ${stamp(["a", "b"])}")
+        let r = provide Two { print("${now()}")
+            apply(now) }
+        print("${r} ${now()}")
+        provide Polite { print(welcome()) }
+    }
+    let a = provide One { work("a", 3) }
+    let b = provide Two { work("b", 2) }
+    print("${await b} | ${await a}")
+    print("${await careful(1)} ${await careful(-1)} ${await risky(-2) ?? 5}")
+    let later = async fn(n: i32) -> i32 { (await risky(n) ?? 0) + 1 }
+    print("${await later(4)} ${await later(-4)}")
+    let _ = await risky(1) ?? { return }
+    spawn(async_print("spawned"))
+    await yielding()
+    print("end")
+}
+async fn async_print(text: str) { print(text) }

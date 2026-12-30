@@ -1,0 +1,6 @@
+import { ratio } from "./lib/math"
+
+fn main() {
+    let xs = [4, 0]
+    for x in xs { print("é ${ratio(8, x)}") }
+}

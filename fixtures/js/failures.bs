@@ -1,0 +1,50 @@
+enum Bad { Neg(i32), Zero }
+
+fn check(n: i32) -> i32 fails Bad {
+    if n < 0 { fail Bad.Neg(n) }
+    if n == 0 { fail Bad.Zero }
+    n * 10
+}
+
+fn twice(n: i32) -> i32 fails Bad { check(n)? + check(n - 1)? }
+
+fn describe(n: i32) -> str {
+    try {
+        let v = twice(n)?
+        "ok ${v}"
+    } catch {
+        Neg(x) => "neg ${x}",
+        Zero => "zero",
+    }
+}
+
+fn nested(n: i32) -> i32 {
+    try {
+        let inner = try { check(n)? } catch { Zero => 7, Neg(x) => check(0 - x)? }
+        inner + check(n + 1)?
+    } catch { _ => -1 }
+}
+
+fn sum(xs: List<i32>) -> i32 {
+    var total = 0
+    for x in xs {
+        let v = try { check(x)? } catch { Zero => { continue }, Neg(_) => { break } }
+        total += v
+    }
+    total
+}
+
+fn early(n: i32) -> str {
+    let v = try { check(n)? } catch { _ => { return "left" } }
+    "stayed ${v}"
+}
+
+fn main() {
+    for n in [3, 1, 0, -4] { print(describe(n)) }
+    print("${nested(2)} ${nested(0)} ${nested(-1)} ${nested(-5)}")
+    print("${sum([1, 0, 2, -1, 5])}")
+    print("${early(1)} ${early(0)}")
+    print("${check(0) ?? check(5) ?? -9} ${check(-1) ?? check(-2) ?? -9}")
+    let f = fn(n: i32) -> i32 { check(n) ?? 42 }
+    print("${f(1)} ${f(0)}")
+}

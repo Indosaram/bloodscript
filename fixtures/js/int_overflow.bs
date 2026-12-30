@@ -1,0 +1,16 @@
+fn add_i32(x: i32, y: i32) -> i32 {
+    x + y
+}
+
+fn neg_i64(x: i64) -> i64 {
+    -x
+}
+
+fn main() {
+    let max_i32: i32 = 2147483647
+    let ok = add_i32(max_i32 - 1, 1)
+    print("${ok}")
+    let min_i64: i64 = -9223372036854775808
+    let _boom = neg_i64(min_i64)
+    print("unreachable")
+}

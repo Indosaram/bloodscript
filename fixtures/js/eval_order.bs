@@ -1,0 +1,23 @@
+struct Pair { a: i32, b: i32 }
+
+fn mark(label: str, v: i32) -> i32 {
+    print("${label}:${v}")
+    v
+}
+
+fn pick_opt(label: str, v: Option<i32>) -> Option<i32> {
+    print("${label}")
+    v
+}
+
+fn main() {
+    let sum = mark("l", 1) + mark("r", 2) * mark("m", 3)
+    print("sum=${sum}")
+    let p = Pair { a: mark("pa", 10), b: mark("pb", 20) }
+    let xs = [mark("x0", 3), mark("x1", 4), mark("x2", 5)]
+    print("len=${xs.len()} p=${p.a + p.b}")
+    let and_res = mark("a1", 1) == 1 && mark("a2", 0) == 1 && mark("a3", 1) == 1
+    let or_res = mark("o1", 1) == 1 || mark("o2", 1) == 1
+    let coal = pick_opt("c1", Some(7)) ?? mark("c2", 9)
+    print("bools=${and_res} ${or_res} coal=${coal}")
+}

@@ -1,0 +1,43 @@
+trait Area { fn area(self: Self) -> f64 fn label(self: Self) -> str }
+struct Sq { side: f64 }
+struct Pair<T> { a: T, b: T }
+
+impl Area for Sq { fn area(self: Sq) -> f64 { self.side * self.side } fn label(self: Sq) -> str { "sq" } }
+impl<T: Area> Area for Pair<T> {
+    fn area(self: Pair<T>) -> f64 { self.a.area() + self.b.area() }
+    fn label(self: Pair<T>) -> str { "${self.a.label()}+${self.b.label()}" }
+}
+impl<T> Pair<T> {
+    fn swap(self: Pair<T>) -> Pair<T> { Pair { a: self.b, b: self.a } }
+    fn both<U: Show>(self: Pair<T>, f: Fn(T) -> U) -> str { "${f(self.a)}/${f(self.b)}" }
+    fn of(x: T, y: T) -> Pair<T> { Pair { a: x, b: y } }
+}
+
+fn total<T: Area>(xs: List<T>) -> f64 { xs.fold(0.0, fn(sum: f64, x: T) -> f64 { sum + x.area() }) }
+fn best<T: Ord + Show>(xs: List<T>) -> str {
+    var top = xs[0]
+    for x in xs { if x > top { top = x } }
+    "best ${top}"
+}
+
+struct Money { cents: i32 }
+impl Ord for Money { fn cmp(self: Money, other: Money) -> i32 { self.cents - other.cents } }
+impl Show for Money { fn show(self: Money) -> str { "$${self.cents}" } }
+impl Eq for Money { fn eq(self: Money, other: Money) -> bool { self.cents / 100 == other.cents / 100 } }
+
+struct Bill { who: str, owed: Option<Money>, tags: List<(i32, bool)> }
+
+fn main() {
+    let p = Pair.of(Sq { side: 1.0 }, Sq { side: 2.0 })
+    print("${p.area()} ${p.label()} ${Pair { a: p, b: p.swap() }.label()}")
+    print("${total([p, p])} ${p.swap().both(fn(s: Sq) -> f64 { s.side })}")
+    print("${best([3, 9, 4])} ${best(["b", "a"])} ${best([Money { cents: 5 }, Money { cents: 70 }])}")
+    let all: List<Area> = [Sq { side: 3.0 }, p]
+    for a in all { print("${a.label()} ${a.area()}") }
+    let shows: List<Show> = [1, "x", Money { cents: 1 }, [true]]
+    for s in shows { print("${s}") }
+    let a = Bill { who: "me", owed: Some(Money { cents: 120 }), tags: [(1, true)] }
+    let b = Bill { owed: Some(Money { cents: 199 }), ..a }
+    let c = Bill { owed: None, ..a }
+    print("${a} ${a == b} ${a == c} ${a != c}")
+}

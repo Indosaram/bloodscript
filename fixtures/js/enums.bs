@@ -1,0 +1,33 @@
+enum Shape { Dot, Circle(f64), Box { w: f64, h: f64 }, Pair(Shape, Shape) }
+
+fn name(s: Shape) -> str {
+    match s {
+        Pair(Dot, Dot) => "two dots",
+        Pair(Dot, x) | Pair(x, Dot) => "dot and ${name(x)}",
+        Pair(Circle(r) | Pair(Circle(r) | Box { w: r, .. }, _), Box { .. }) => "deep ${r}",
+        Pair(_, _) => "pair",
+        Circle(r) if r > 10.0 => "big",
+        Circle(r) if r < 1.0 => "small",
+        Circle(r) => "circle ${r}",
+        Box { w, h } if w == h => "square",
+        Box { w, .. } => "box ${w}",
+        Dot => "dot",
+    }
+}
+
+fn first(xs: List<i32>) -> Option<i32> { Some(xs.get(0)? + 1) }
+fn half(n: i32) -> Result<i32, str> { if n % 2 == 0 { Ok(n / 2) } else { Err("odd ${n}") } }
+fn quarter(n: i32) -> Result<i32, str> { half(half(n)?) }
+
+fn main() {
+    let all = [Shape.Dot, Shape.Circle(11.0), Shape.Circle(0.5), Shape.Circle(2.0), Shape.Box { w: 1.0, h: 1.0 }, Shape.Box { w: 2.0, h: 1.0 },
+        Shape.Pair(Shape.Dot, Shape.Dot), Shape.Pair(Shape.Dot, Shape.Circle(3.0)), Shape.Pair(Shape.Circle(4.0), Shape.Dot),
+        Shape.Pair(Shape.Pair(Shape.Box { w: 6.0, h: 1.0 }, Shape.Dot), Shape.Box { w: 1.0, h: 1.0 }), Shape.Pair(Shape.Circle(4.0), Shape.Circle(4.0))]
+    for s in all { print(name(s)) }
+    print("${first([4])} ${first([])}")
+    print("${quarter(12)} ${quarter(6)} ${quarter(3)}")
+    print("${Some(2).map(fn(x: i32) -> i32 { x * 3 })} ${half(4).is_ok()} ${half(3).map_err(fn(e: str) -> i32 { e.len() })}")
+    let (a, (b, c)) = (1, ("x", true))
+    print("${a} ${b} ${c}")
+    if let Shape.Circle(r) = all[1] { print("${r}") } else { print("no") }
+}

@@ -1,0 +1,53 @@
+# JavaScript output contract
+
+The emitter (`js/`), the runtime (`runtime/*.js`), and JavaScript imports all follow this file. Meaning comes from `semantics.md`.
+
+## Modules
+- `a/b.bs` becomes the ES module `a/b.js`. Every item is exported. Other modules are read through `import * as` aliases; the runtime is `import * as $ from ` the relative path of its `index.js`.
+- An item keeps its name. JavaScript reserved words get a trailing `$`. A local is `name$N`, where N is its number in the body. Names the emitter makes up start with `$`, so nothing written in BloodScript can meet them. A method is `Type$method` for `impl Type` and `Type$Trait$method` for `impl Trait for Type`.
+
+## Values
+| BloodScript | JavaScript |
+| --- | --- |
+| `bool`, `str`, `f64`, `i32`, `u32` | boolean, string, number; integers are never `-0` |
+| `i64`, `u64` | BigInt |
+| `()` | `undefined` |
+| tuple | array |
+| struct | object with fields in declaration order |
+| enum | `{ tag, ... }`: the variant's number, then its fields. Tuple fields are `_0`, `_1`. A variant without fields is one frozen object |
+| `Option` | `None` is `$.None` (`tag: 0`), `Some(x)` is `{ tag: 1, _0: x }` |
+| `Result` | `Ok(x)` is `{ tag: 0, _0: x }`, `Err(e)` is `{ tag: 1, _0: e }` |
+| `List`, `Bytes`, `F64Array` | Array, Uint8Array, Float64Array |
+| `Map`, `Set` | `$.BsMap`, `$.BsSet` |
+| `Range` | `{ start, end, inclusive }` |
+| `Promise<T>` | Promise |
+| a trait used as a type | `{ value, dict }` |
+
+## Calls
+Arguments come in this order: services, dictionaries, then the written arguments.
+1. **Services.** `__bs_ctx` is the first argument of a function that has `needs` or an `effect` parameter, and of **every** function value (closures, function references, and callbacks given to the runtime), used or not. A caller without services passes `$.noCtx`. The object is frozen: `provide` makes a new one. A service is the property `std$Clock`, or `module path with non-letters as _` + `$Name` for services written by users.
+2. **Dictionaries.** One per trait in each type parameter's bounds, in order; an impl's bounds come before a method's own.
+3. The receiver, then the other arguments.
+
+A dictionary is an object with one function per trait method, taking (services if that trait method has needs, the method's own dictionaries, receiver, arguments). `Eq` is `{ eq(a, b) }`, `Ord` is `{ cmp(a, b) }` (negative, 0, or positive), `Show` is `{ show(a) }`, `Key` is `{ key(a) }`: a primitive that is equal exactly when the values are.
+
+An async function is a JavaScript async function. `fail e` throws `new $.Fail(e)`. A trap throws `$.Trap` with a `code`; `try` and `??` never catch it.
+
+## Runtime exports
+Traps: `Trap`, `trap(code)`, `Fail`, `noCtx`, and `failValue(caught)`, which returns the value of a `Fail` and throws anything else again. Codes: `overflow`, `divide_by_zero`, `index`, `convert`, `surrogate`, `panic`, `assert`, `length`.
+
+Integers, with `I32 U32 I64 U64` as suffix: `addI32 subI32 mulI32 divI32 remI32 negI32 shlI32 shrI32` and so on for each type (`negU32` and `negU64` do not exist). `& | ^` are `andI32 orI32 xorI32`. `f64` uses plain operators.
+
+Dictionaries: `eqPrim` (`===`), `ordNum`, `ordStr`, `showInt` (i32, u32, i64, u64), `showF64`, `showStr`, `showBool`, `showUnit`, `keyPrim`, `eqUnit`, `keyUnit`. Builders: `eqList(d) showList(d) eqTuple([d...]) showTuple([d...]) keyTuple([d...]) eqMap(dv) showMap(dk, dv) eqSet() showSet(d) eqBytes showBytes eqF64Array showF64Array eqRange showRange(d)`; `eqStruct([[name, d]...]) keyStruct(...) showStruct(typeName, [[name, d]...])`; `eqEnum([[[name, d]...]...]) keyEnum(...)` with one field list per variant in order; `showEnum([[variantName, isTuple, [[name, d]...]]...])`. For recursive types a `d` may be a function returning the dictionary; builders call it at use time.
+
+`show` text: numbers in decimal; `f64` as JavaScript prints it, except integral values below 1e21 end in `.0`, and `-0.0`, `NaN`, `Infinity`; `str` is unchanged at the top but quoted like JSON inside a collection, struct, or enum; `()`; `[1, 2]`; `(1, "a")`; `{"k": 1}` for maps; `{1, 2}` for sets; `Todo { id: 1, title: "x" }`; `Circle(2.0)`, `Box { w: 1.0 }`, `Dot`; `Some(1)`, `None`; `1..3`, `1..=3`. Every show dictionary also has `nested(a)`, the form used inside others.
+
+Functions of the prelude keep their names: `print(text)`, `panic(message)`, `assert(condition)`, `assert_eq(dEq, dShow, actual, expected)`, `spawn(promise)`. A `Fail` or `Trap` in a spawned promise is reported once through `$.onTaskError(error)`, which can be replaced with `$.setTaskErrorHandler(f)`.
+
+A built-in method is `Type_method`: `str_len(s)`, `i32_to_u32(x)`, `i64_wrapping_add(a, b)`, `List_push(xs, v)`, `List_new()`, `Option_is_some(o)`. If it has an `effect` parameter, `__bs_ctx` comes first and is passed to the callback: `List_map(ctx, xs, f)` calls `f(ctx, x)`. Methods of `Map` and `Set` take the key dictionary first: `Map_get(dKey, m, k)`. `index(xs, i)` and `setIndex(xs, i, v)` work on lists, bytes, and float arrays and trap when out of range; `Bytes` elements are `u32` and storing more than 255 traps with `convert`. Iterating a `Map` yields `[key, value]` arrays, a `Set` its values, both in insertion order.
+
+## Services
+`browserServices()` from the runtime and `serverServices({ db })` from `runtime/server.js` return a frozen context. Each service is an object whose methods take the written arguments (preceded by `__bs_ctx` if that method has needs; no built-in one does). Their failures are `Fail` with a value of the declared enum, for example `{ tag: 0, _0: "message" }` for `HttpError.Network`.
+
+## Source maps
+The emitter marks a position with U+0001, the decimal byte offset in the `.bs` source, and U+0002, directly before the token it belongs to. These two characters never appear otherwise: string literals escape them.

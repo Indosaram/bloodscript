@@ -1,0 +1,81 @@
+/// Patterns as a test and the names they bind.
+namespace js
+
+/// Statements declaring the names an or-pattern binds; its test assigns them.
+fn pattern_prepare(mut g: Gen, p: types.TPattern) {
+    let ids: Vec<u64> = []
+    pattern_or_locals(p, false, mut ids)
+    for id in ids { g.line("let ${g.local(id)};") }
+}
+
+/// Whether running the test is what binds some of the names.
+fn pattern_binds_in_test(p: types.TPattern) -> bool {
+    let ids: Vec<u64> = []
+    pattern_or_locals(p, false, mut ids)
+    !ids.is_empty()
+}
+
+/// The names bound anywhere below an or-pattern.
+priv fn pattern_or_locals(p: types.TPattern, inside: bool, mut out: Vec<u64>) {
+    match p.kind {
+        .Bind { local } => { if inside && !out.contains(local) { out.push(local) } }
+        .Tuple { items } => { for i in items { pattern_or_locals(i, inside, mut out) } }
+        .Or { options } => { for i in options { pattern_or_locals(i, true, mut out) } }
+        .Variant { fields, .. } | .Struct { fields, .. } => { for f in fields { pattern_or_locals(f.pattern, inside, mut out) } }
+        _ => {}
+    }
+}
+
+/// A condition that holds when the value at `path` matches, or "" when it always does.
+fn pattern_test(env: types.Env, mut g: Gen, p: types.TPattern, path: str) -> str {
+    pattern_test_in(env, mut g, p, path, false)
+}
+
+priv fn pattern_test_in(env: types.Env, mut g: Gen, p: types.TPattern, path: str, assign: bool) -> str {
+    let parts: Vec<str> = []
+    match p.kind {
+        .Bind { local } => { if assign { parts.push("((${g.local(local)} = $path), true)") } }
+        .Literal { value } => {
+            if value.view().ty != .Unit { parts.push("$path === ${expr(env, mut g, value.view()).code}") }
+        }
+        .Tuple { items } => {
+            for i in 0..items.len() { pattern_add(mut parts, pattern_test_in(env, mut g, items[i], "$path[$i]", assign)) }
+        }
+        .Struct { fields, .. } => {
+            for f in fields { pattern_add(mut parts, pattern_test_in(env, mut g, f.pattern, "$path.${gen_prop(f.name)}", assign)) }
+        }
+        .Variant { index, fields, .. } => {
+            parts.push("$path.tag === $index")
+            for f in fields { pattern_add(mut parts, pattern_test_in(env, mut g, f.pattern, "$path.${gen_prop(f.name)}", assign)) }
+        }
+        .Or { options } => {
+            let any: Vec<str> = []
+            let always = false
+            for o in options {
+                let t = pattern_test_in(env, mut g, o, path, true)
+                if t.is_empty() { always = true }
+                any.push(t)
+            }
+            if !always { parts.push("(${std.text.join(any, " || ")})") }
+        }
+        .Wild | .Error => {}
+    }
+    std.text.join(parts, " && ")
+}
+
+priv fn pattern_add(mut parts: Vec<str>, when: str) { if !when.is_empty() { parts.push(when.clone()) } }
+
+/// Declare the names bound outside or-patterns.
+fn pattern_bind(mut g: Gen, p: types.TPattern, path: str) {
+    match p.kind {
+        .Bind { local } => {
+            let word = if g.locals[local].kind == .Var { "let" } else { "const" }
+            g.line("$word ${g.local(local)} = $path;")
+        }
+        .Tuple { items } => { for i in 0..items.len() { pattern_bind(mut g, items[i], "$path[$i]") } }
+        .Variant { fields, .. } | .Struct { fields, .. } => {
+            for f in fields { pattern_bind(mut g, f.pattern, "$path.${gen_prop(f.name)}") }
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,14 @@
+fn main() {
+    let zero: f64 = 0.0
+    let neg_zero: f64 = -0.0
+    let inf: f64 = 1.0 / zero
+    let neg_inf: f64 = -1.0 / zero
+    let nan: f64 = inf + neg_inf
+    print("${zero} ${neg_zero} ${inf} ${neg_inf} ${nan}")
+    print("${zero == neg_zero} ${nan == nan} ${nan != nan} ${nan.is_nan()}")
+    let a: f64 = 2.5
+    let b: f64 = 4.0
+    print("${a + b} ${a - b} ${a * b} ${b / a}")
+    print("${(-3.7).abs()} ${9.0.sqrt()} ${(-3.2).floor()} ${3.2.ceil()}")
+    print("${(-3.9).to_i32()} ${3.9.to_u32()} ${(-100.5).to_i64()} ${42.8.to_u64()}")
+}
