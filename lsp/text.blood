@@ -1,0 +1,89 @@
+/// Places in text. The protocol counts lines from 0 and columns in UTF-16 units.
+namespace lsp
+
+fn text_width(b: u8) -> u64 { if b >= 128 && b < 192 { 0 } else if b >= 240 { 2 } else { 1 } }
+
+/// The byte at a line and column; past the end of a line means its end.
+fn text_offset(source: str, line: u64, column: u64) -> u64 {
+    let at: u64 = 0
+    let n: u64 = 0
+    while n < line && at < source.len() {
+        if source.byte(at) == 10 { n += 1 }
+        at += 1
+    }
+    if n < line { return source.len() }
+    let units: u64 = 0
+    while at < source.len() && source.byte(at) != 10 {
+        let w = text_width(source.byte(at))
+        if units + w > column { break }
+        units += w
+        at += 1
+    }
+    source.floor_char_boundary(at)
+}
+
+fn text_place(source: str, offset: u64) -> str {
+    let end = std.num.min(offset, source.len())
+    let line: u64 = 0
+    let start: u64 = 0
+    for i in 0..end { if source.byte(i) == 10 { line += 1; start = i + 1 } }
+    let column: u64 = 0
+    for i in start..end { column += text_width(source.byte(i)) }
+    "{\"line\":$line,\"character\":$column}"
+}
+
+fn text_range(source: str, s: syntax.Span) -> str { "{\"start\":${text_place(source, s.start)},\"end\":${text_place(source, s.end)}}" }
+
+fn text_is_word(b: u8) -> bool { (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 }
+
+/// The name that touches `at`. Empty when there is none.
+fn text_word(source: str, at: u64) -> syntax.Span {
+    let start = std.num.min(at, source.len())
+    let end = start
+    while start > 0 && text_is_word(source.byte(start - 1)) { start -= 1 }
+    while end < source.len() && text_is_word(source.byte(end)) { end += 1 }
+    syntax.Span { start, end }
+}
+
+/// Where `word` first stands on its own at or after `from`, preceded by `before`.
+fn text_find(source: str, from: u64, before: str, word: str) -> Option<syntax.Span> {
+    let want = "$before$word"
+    let i = from
+    while i + want.len() <= source.len() {
+        if source.byte(i) == want.byte(0) && std.bytes.of_str(source)[i..i + want.len()] == std.bytes.of_str(want) {
+            let start = i + before.len()
+            let end = i + want.len()
+            let alone = (i == 0 || !text_is_word(source.byte(i - 1))) && (end == source.len() || !text_is_word(source.byte(end)))
+            if alone { return .Some(syntax.Span { start, end }) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// "a%20b" as "a b".
+fn text_decode_uri(uri: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, uri)
+    out
+}
+fn text_encode_path(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(path) {
+        if text_is_word(b) || b == 45 || b == 46 || b == 47 || b == 126 { out.push_byte(b) } else {
+            out.push_str("%")
+            out.push_str(std.enc.hex_str([b]).upper())
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "t17_places_count_utf16_units" {
+    let s = "a\n한😀x"
+    assert text_offset(s, 1, 3) == 9
+    assert text_offset(s, 1, 2) == 5
+    assert text_offset(s, 0, 9) == 1
+    assert text_offset(s, 7, 0) == s.len()
+    assert text_place(s, 9) == "{\"line\":1,\"character\":3}"
+}
+test "t17_uris_round_trip" { assert text_decode_uri(text_encode_path("/a b/한.bs")) == "/a b/한.bs" }

@@ -1,0 +1,128 @@
+/// Finding what is at a place in a checked body, for editors.
+namespace types
+
+/// `scopes` are the parts of the text outside which the names declared in them are unknown.
+struct Walk { at: u64, ending: bool, best: Option<TExpr>, scopes: Vec<syntax.Span> }
+
+/// The smallest expression that contains `at`, or with `ending`, that ends there.
+pub fn expr_at(b: TBody, at: u64, ending: bool) -> Option<TExpr> {
+    let w = Walk { at, ending, best: .None, scopes: [] }
+    walk_block(mut w, b.body)
+    w.best
+}
+
+/// The locals that can be used at `at`, in the order they are declared.
+pub fn locals_at(b: TBody, at: u64) -> Vec<Local> {
+    let w = Walk { at, ending: false, best: .None, scopes: [] }
+    walk_block(mut w, b.body)
+    let out: Vec<Local> = []
+    for l in b.locals {
+        if l.span.end > at { continue }
+        let seen = true
+        for s in w.scopes { if span_has(s, l.span.start) && !span_has(s, at) { seen = false } }
+        if seen { out.push(l.clone()) }
+    }
+    out
+}
+
+pub fn span_has(s: syntax.Span, at: u64) -> bool { s.start <= at && at <= s.end }
+
+priv fn walk_block(mut w: Walk, b: TBlock) {
+    w.scopes.push(b.span)
+    for s in b.stmts { walk_stmt(mut w, s) }
+    if b.tail is .Some(e) { walk_expr(mut w, e.view()) }
+}
+
+priv fn walk_stmt(mut w: Walk, s: TStmt) {
+    match s.kind {
+        .Let { value, otherwise, .. } => {
+            walk_expr(mut w, value)
+            if otherwise is .Some(b) { walk_block(mut w, b) }
+        }
+        .Reactive { value, .. } | .Fail { value } | .Expr { value } => walk_expr(mut w, value),
+        .Effect { body } => walk_block(mut w, body),
+        .Assign { target, value, .. } => { walk_expr(mut w, target); walk_expr(mut w, value) }
+        .Return { value } => { if value is .Some(e) { walk_expr(mut w, e) } }
+        .For { iter, body, .. } => {
+            w.scopes.push(s.span)
+            walk_expr(mut w, iter)
+            walk_block(mut w, body)
+        }
+        .While { cond, body } => { walk_expr(mut w, cond); walk_block(mut w, body) }
+        .Break | .Continue | .Error => {}
+    }
+}
+
+priv fn walk_all(mut w: Walk, items: Vec<TExpr>) { for e in items { walk_expr(mut w, e) } }
+priv fn walk_fields(mut w: Walk, items: Vec<TField>) { for f in items { walk_expr(mut w, f.value) } }
+priv fn walk_arms(mut w: Walk, arms: Vec<TArm>) {
+    for a in arms {
+        w.scopes.push(syntax.Span { start: a.pattern.span.start, end: a.body.span.end })
+        if a.guard is .Some(g) { walk_expr(mut w, g) }
+        walk_expr(mut w, a.body)
+    }
+}
+
+priv fn walk_expr(mut w: Walk, e: TExpr) {
+    let hit = if w.ending { e.span.end == w.at && e.span.start < w.at } else { span_has(e.span, w.at) }
+    if hit {
+        let smaller = if w.best is .Some(b) { e.span.end - e.span.start <= b.span.end - b.span.start } else { true }
+        if smaller { w.best = .Some(e.clone()) }
+    }
+    match e.kind {
+        .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } | .Unit | .Local { .. } | .Const { .. } | .Error => {}
+        .FnRef { callee } => walk_callee(mut w, callee),
+        .Interp { parts } => { for p in parts { if p is .Show { value } { walk_expr(mut w, value) } } }
+        .Tuple { items } | .List { items } => walk_all(mut w, items),
+        .Struct { fields, base, .. } => {
+            walk_fields(mut w, fields)
+            if base is .Some(b) { walk_expr(mut w, b.view()) }
+        }
+        .Variant { fields, .. } => walk_fields(mut w, fields),
+        .Field { target, .. } => walk_expr(mut w, target.view()),
+        .Index { target, index } => { walk_expr(mut w, target.view()); walk_expr(mut w, index.view()) }
+        .Call { callee, args, .. } => { walk_callee(mut w, callee); walk_all(mut w, args) }
+        .Propagate { inner, .. } | .Not { inner } | .Neg { inner } | .Await { inner } | .ToDyn { inner, .. } => walk_expr(mut w, inner.view()),
+        .Coalesce { left, right, .. } | .Binary { left, right, .. } => { walk_expr(mut w, left.view()); walk_expr(mut w, right.view()) }
+        .If { cond, then, otherwise } => {
+            w.scopes.push(e.span)
+            match cond.view() { .Expr { value } | .Let { value, .. } => walk_expr(mut w, value) }
+            walk_block(mut w, then)
+            if otherwise is .Some(o) { walk_expr(mut w, o.view()) }
+        }
+        .Match { subject, arms } => { walk_expr(mut w, subject.view()); walk_arms(mut w, arms) }
+        .Closure { body, .. } => { w.scopes.push(e.span); walk_block(mut w, body) }
+        .Provide { body, .. } => walk_block(mut w, body),
+        .Try { body, arms, .. } => { walk_block(mut w, body); walk_arms(mut w, arms) }
+        .Block { block } => walk_block(mut w, block),
+        .Markup { node } => walk_markup(mut w, node.view()),
+    }
+}
+
+priv fn walk_callee(mut w: Walk, c: Callee) { if c is .Value { callee } { walk_expr(mut w, callee.view()) } }
+
+priv fn walk_nodes(mut w: Walk, nodes: Vec<TMarkup>) { for n in nodes { walk_markup(mut w, n) } }
+priv fn walk_markup(mut w: Walk, n: TMarkup) {
+    match n {
+        .Text { .. } => {}
+        .Fragment { children } => walk_nodes(mut w, children),
+        .Dynamic { value } => walk_expr(mut w, value),
+        .Element { attrs, children, .. } => {
+            for a in attrs { walk_expr(mut w, a.value) }
+            walk_nodes(mut w, children)
+        }
+        .View { props, .. } => walk_fields(mut w, props),
+        .For { each, key, body } => { walk_expr(mut w, each); walk_expr(mut w, key); walk_expr(mut w, body) }
+        .Show { when, fallback, children } => {
+            walk_expr(mut w, when)
+            if fallback is .Some(f) { walk_expr(mut w, f) }
+            walk_nodes(mut w, children)
+        }
+        .Suspense { fallback, error, children } => {
+            walk_expr(mut w, fallback)
+            if error is .Some(f) { walk_expr(mut w, f) }
+            walk_nodes(mut w, children)
+        }
+        .Portal { target, children } => { walk_expr(mut w, target); walk_nodes(mut w, children) }
+    }
+}

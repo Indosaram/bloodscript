@@ -6,7 +6,7 @@ test "t3_concurrent_writers_lose_nothing" {
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("cache.db")?
         let saved = std.tasks.for_n_bounded(16, 8, |i| {
-            let s = Store.open(path) ?? Store { path: "", warning: .None }
+            let s = Store.open(path) ?? Store.in_memory()
             let ok = s.put(concurrent_key(i), Entry { reads: [], value: "v$i" })
             ok
         })

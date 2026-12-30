@@ -1,0 +1,69 @@
+too early: {"jsonrpc":"2.0","error":{"code":-32002,"message":"initialize comes first"},"id":1}
+capabilities: positionEncoding,textDocumentSync,hoverProvider,definitionProvider,completionProvider
+open: []
+inc(1)
+  "fn inc(n: i32) -> i32\n\nAdds one."
+  lib.bs:2:11-14
+Todo {
+  "struct Todo { title: str, done: bool }"
+  lib.bs:3:15-19
+stamp(todo
+  "fn stamp(name: str) -> str needs { Clock }"
+  main.bs:3:4-9
+todo.flip
+  "let todo: Todo"
+  main.bs:5:9-13
+flip()
+  "fn flip(self: Todo) -> Todo"
+  lib.bs:4:16-20
+.title)}
+  "title: str"
+  lib.bs:3:22-27
+now_ms()
+  "fn now_ms() -> f64"
+  null
+Clock }
+  "trait Clock {\n    fn now_ms() -> f64\n    async fn sleep_ms(ms: i32)\n}"
+  null
+Rgb(3)
+  "Color.Rgb(i32)"
+  lib.bs:5:26-29
+total}
+  "let total: i32"
+  main.bs:6:9-14
+x + total
+  "x: i32"
+  main.bs:16:26-27
+map(fn
+  "fn map<U, effect e>(self: List<T>, f: Fn(T) -> U needs { e }) -> List<U> needs { e }"
+  null
+let total
+  "let total: i32"
+  main.bs:6:9-14
+"red"
+  nothing
+  null
+print(word)
+  "fn print(text: str)"
+  null
+todo.: title,done,flip
+todo.fl: title,done,flip
+Color.: Red,Rgb
+Clock.: now_ms,sleep_ms
+list: len,is_empty,get,push,pop
+names: c,total,todo,stamp,main,inc,Todo,Color; hidden 
+in a string: 0
+mistakes: [{"range":{"start":{"line":5,"character":16},"end":{"line":5,"character":27}},"severity":1,"source":"bs","code":"E_ARG_COUNT","message":"expected at most 1 arguments, got 2"},{"range":{"start":{"line":5,"character":20},"end":{"line":5,"character":23}},"severity":1,"source":"bs","code":"E_TYPE","message":"expected i32, found str"},{"range":{"start":{"line":11,"character":22},"end":{"line":11,"character":25}},"severity":1,"source":"bs","code":"E_TYPE","message":"expected i32, found str"}]
+broken: true
+hover in broken text: {"contents":{"kind":"markdown","value":"```bloodscript\nfn main(: _)\n```"},"range":{"start":{"line":0,"character":10},"end":{"line":0,"character":14}}}
+fixed: []
+unsaved change in another file: [{"range":{"start":{"line":5,"character":20},"end":{"line":5,"character":21}},"severity":1,"source":"bs","code":"E_TYPE","message":"expected str, found _"}]
+closed without saving: []
+not JSON: {"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}
+unknown method: {"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found: textDocument/nothing"},"id":42}
+bad parameters: {"jsonrpc":"2.0","error":{"code":-32602,"message":"the parameters of textDocument/hover are wrong"},"id":43}
+past the end: {"jsonrpc":"2.0","result":null,"id":44}
+still answers: true
+shutdown: {"jsonrpc":"2.0","result":null,"id":46}
+after shutdown: {"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request"},"id":47}
+exit 0, files on disk: false

@@ -8,6 +8,7 @@ priv const USAGE: str = "usage:
   bs new DIR                      start a project
   bs check [FILE] [options]       report mistakes
   bs build [FILE] [options]       check, then write JavaScript
+  bs lsp                          run the language server for an editor
   bs --version
 
 Without FILE, both main.bs (a program for Node and Bun) and app.bsx (a page) are used if they exist.
@@ -44,6 +45,7 @@ priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             std.sys.Stdio.write_out("created ${args[1]}\n\n  cd ${args[1]}\n  bs build\n  node out/main.js\n")?
             return 0
         }
+        "lsp" => { return lsp.serve(SOURCE_HASH)? }
         "check" | "build" => {}
         other => { return main_failed("unknown command `$other`\n${USAGE}") }
     }

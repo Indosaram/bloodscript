@@ -14,6 +14,14 @@ priv fn cli_run(name: str, script: str) -> str needs { std.sys.Fs, std.sys.Proce
     "${r.stdout}${r.stderr}"
 }
 
+/// An editor's session: every method, unsaved text, broken programs, and broken requests.
+test "t17_editor_session" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("lsp", "node $$root/fixtures/lsp/session.mjs $$bs project")?
+        assert got == std.sys.Fs.read_text("fixtures/lsp/session.out")?
+    }
+}
+
 test "t10_new_project_builds_and_runs" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
         let got = cli_run("new", "$$bs new demo && cd demo && $$bs check && $$bs build && node out/main.js && bun out/main.js && ls out && find . -name \"*.js\" ! -perm 644

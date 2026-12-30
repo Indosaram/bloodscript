@@ -1,0 +1,260 @@
+/// What a name in a program is, where it is defined, and what can be written at a place.
+namespace lsp
+
+struct Program { entry: str, graph: hir.Graph, env: types.Env }
+
+/// `module` is "" for what is built in.
+struct Found { text: str, docs: Vec<str>, module: str, span: syntax.Span }
+struct Suggestion { name: str, kind: u64, detail: str }
+
+fn find_module(p: Program, path: str) -> Option<hir.Module> {
+    for m in p.graph.modules { if m.path == path { return .Some(m.clone()) } }
+    .None
+}
+
+priv fn find_in_comment(m: hir.Module, at: u64) -> bool {
+    for c in m.file.comments { if c.span.start <= at && at <= c.span.end { return true } }
+    false
+}
+
+priv fn find_nowhere(text: str) -> Found { Found { text: text.clone(), docs: [], module: "", span: syntax.Span { start: 0, end: 0 } } }
+
+/// The bodies of the definition around `at`.
+priv fn find_bodies(p: Program, m: hir.Module, at: u64) -> Vec<types.TBody> {
+    for d in m.defs {
+        if d.item < m.file.items.len() && types.span_has(m.file.items[d.item].span, at) { return types.check_def(p.env, m, d).bodies.clone() }
+    }
+    []
+}
+
+fn find_at(p: Program, m: hir.Module, at: u64) -> Option<Found> {
+    let span = text_word(m.source, at)
+    if span.start == span.end || find_in_comment(m, at) { return .None }
+    let word = m.source[span.start..span.end].clone()
+    let best: Option<types.TExpr> = .None
+    let inside: Option<types.TBody> = .None
+    for b in find_bodies(p, m, at) {
+        for l in b.locals { if l.span == span { return .Some(find_local(m, l)) } }
+        if types.expr_at(b, at, false) is .Some(e) {
+            let smaller = if best is .Some(o) { e.span.end - e.span.start < o.span.end - o.span.start } else { true }
+            if smaller { best = .Some(e.clone()); inside = .Some(b.clone()) }
+        }
+    }
+    if best is .Some(e) {
+        match e.kind {
+            .Str { .. } | .Int { .. } | .Float { .. } => { return .None }
+            .Local { id } => { if inside is .Some(b) { if b.locals[id].name == word { return .Some(find_local(m, b.locals[id])) } } }
+            .Field { target, name } => {
+                if name == word && e.ty != .Error {
+                    let out = find_nowhere("$name: ${types.show_ty(e.ty)}")
+                    if target.view().ty is .Named { id, .. } { find_place(p, id, "", name, mut out) }
+                    return .Some(out)
+                }
+            }
+            .Call { callee, .. } | .FnRef { callee } => { if find_callee(p, callee, word) is .Some(f) { return .Some(f) } }
+            .Variant { id, name, .. } => { if name == word { return .Some(find_variant(p, id, name)) } }
+            _ => {}
+        }
+    }
+    let cx = types.Cx.new(m.path)
+    let .Some(meaning) = p.env.lookup(mut cx, word) else { return .None }
+    let out = find_nowhere(types.describe(word, meaning))
+    find_place(p, find_id(m.path, word, meaning), "", "", mut out)
+    .Some(out)
+}
+
+priv fn find_local(m: hir.Module, l: types.Local) -> Found { Found { text: types.describe_local(l), docs: [], module: m.path.clone(), span: l.span } }
+
+priv fn find_variant(p: Program, id: hir.DefId, name: str) -> Found {
+    let out = find_nowhere(name)
+    if p.env.meanings.lookup(types.def_key(id)) is .Some(.Enum { info }) {
+        for v in info.variants { if v.name == name { out.text = "${id.name}.${types.describe_variant(v)}" } }
+    }
+    find_place(p, id, "", name, mut out)
+    out
+}
+
+/// The definition a name stands for. An alias has no id of its own, so its import is looked up.
+priv fn find_id(module: str, name: str, m: types.Meaning) -> hir.DefId {
+    match m {
+        .Fn { info } | .ExternFn { info } => info.id.clone(),
+        .Struct { info } => info.id.clone(), .Enum { info } => info.id.clone(), .Trait { info } => info.id.clone(),
+        .Layer { info } => info.id.clone(), .View { info } => info.id.clone(),
+        .Const { id, .. } | .ExternType { id } => id.clone(),
+        .Alias { .. } => hir.DefId { module: module.clone(), name: name.clone() },
+    }
+}
+
+/// Fill in where `id` is, or with `member` the first such name after it, and its documentation.
+priv fn find_place(p: Program, id: hir.DefId, before: str, member: str, mut out: Found) {
+    let .Some(m) = find_module(p, id.module) else { return }
+    for d in m.defs {
+        if d.item >= m.file.items.len() { continue }
+        let item = m.file.items[d.item]
+        if d.id.name == id.name {
+            let from = d.start
+            if !member.is_empty() && d.kind != .Impl { if text_find(m.source, from, "", id.name) is .Some(s) { from = s.end } }
+            let name = if member.is_empty() { id.name.clone() } else { member.clone() }
+            out.module = m.path.clone()
+            out.span = text_find(m.source, from, before, name) ?? item.span
+            if member.is_empty() { for line in item.docs { out.docs.push((if line.starts_with("///") { line[3..line.len()] } else { line }).trim().clone()) } }
+            return
+        }
+        if item.kind is .Extern { .. } {
+            for word in ["fn ", "type "] {
+                if text_find(m.source, d.start, word, id.name) is .Some(s) {
+                    if s.end <= item.span.end { out.module = m.path.clone(); out.span = s; return }
+                }
+            }
+        }
+    }
+    // An alias that is used through an import.
+    for i in m.imports { if i.name.text == id.name && i.target != id { find_place(p, i.target, before, member, mut out); return } }
+}
+
+priv fn find_method(p: Program, owner: hir.DefId, methods: Vec<types.FnInfo>, name: str) -> Option<Found> {
+    for f in methods {
+        if f.name == name {
+            let out = find_nowhere(types.describe_fn(f))
+            find_place(p, owner, "fn ", name, mut out)
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+priv fn find_callee(p: Program, c: types.Callee, word: str) -> Option<Found> {
+    match c {
+        .Fn { id, .. } => {
+            if id.name != word { return .None }
+            let .Some(m) = p.env.meanings.lookup(types.def_key(id)) else { return .None }
+            let out = find_nowhere(types.describe(word, m))
+            find_place(p, id, "", "", mut out)
+            .Some(out)
+        }
+        .Extern { id, name } => {
+            if name != word { return .None }
+            let key = hir.DefId { module: id.module.clone(), name: name.clone() }
+            let .Some(m) = p.env.meanings.lookup(types.def_key(key)) else { return .None }
+            let out = find_nowhere(types.describe(word, m))
+            find_place(p, key, "", "", mut out)
+            .Some(out)
+        }
+        .Method { owner, name, .. } => {
+            if name != word { return .None }
+            for i in p.env.impls { if i.id == owner { return find_method(p, owner, i.methods, name) } }
+            .None
+        }
+        .Builtin { ty, name, .. } => {
+            if name != word { return .None }
+            for i in p.env.impls {
+                if i.id.module == "std" && types.show_ty(i.self_ty).split("<")[0] == ty {
+                    if find_method(p, i.id, i.methods, name) is .Some(f) { return .Some(f) }
+                }
+            }
+            .None
+        }
+        .Bound { owner, name, .. } | .Dyn { owner, name } => if name == word { find_trait_method(p, owner, name) } else { .None },
+        .Service { service, name, .. } => if name == word { find_trait_method(p, service, name) } else { .None },
+        .Value { .. } => .None,
+    }
+}
+
+priv fn find_trait_method(p: Program, id: hir.DefId, name: str) -> Option<Found> {
+    let .Some(.Trait { info }) = p.env.meanings.lookup(types.def_key(id)) else { return .None }
+    find_method(p, id, info.methods, name)
+}
+
+// Kinds of the protocol.
+priv const KIND_METHOD: u64 = 2
+priv const KIND_FIELD: u64 = 5
+priv const KIND_LOCAL: u64 = 6
+priv const KIND_KEYWORD: u64 = 14
+
+priv fn suggest(mut out: Vec<Suggestion>, name: str, kind: u64, detail: str) {
+    if name.is_empty() { return }
+    for s in out { if s.name == name { return } }
+    out.push(Suggestion { name: name.clone(), kind, detail: detail.clone() })
+}
+
+/// What can follow the dot after an expression that ends at `at`.
+fn suggest_members(p: Program, m: hir.Module, at: u64) -> Vec<Suggestion> {
+    let out: Vec<Suggestion> = []
+    let bodies = find_bodies(p, m, at)
+    for b in bodies {
+        let .Some(e) = types.expr_at(b, at, true) else { continue }
+        if e.ty == .Error { continue }
+        if e.ty is .Named { id, .. } {
+            match p.env.meanings.lookup(types.def_key(id)) {
+                .Some(.Struct { info }) => { for f in info.fields { suggest(mut out, f.name, KIND_FIELD, types.show_ty(f.ty)) } }
+                .Some(.Trait { info }) => suggest_methods(mut out, info.methods, true),
+                _ => {}
+            }
+        }
+        let head = types.show_ty(e.ty).split("<")[0].clone()
+        for i in p.env.impls { if suggest_same_type(i.self_ty, e.ty, head) { suggest_methods(mut out, i.methods, true) } }
+        return out
+    }
+    let span = text_word(m.source, at)
+    if span.start == span.end { return out }
+    let cx = types.Cx.new(m.path)
+    let name = m.source[span.start..span.end].clone()
+    match p.env.lookup(mut cx, name) {
+        .Some(.Enum { info }) => { for v in info.variants { suggest(mut out, v.name, 20, types.describe_variant(v)) } }
+        .Some(.Trait { info }) => suggest_methods(mut out, info.methods, false),
+        _ => {}
+    }
+    for i in p.env.impls { if types.show_ty(i.self_ty).split("<")[0] == name { suggest_methods(mut out, i.methods, false) } }
+    out
+}
+
+priv fn suggest_same_type(a: types.Ty, b: types.Ty, head: str) -> bool {
+    if a is .Named { id: x, .. } { if b is .Named { id: y, .. } { return x == y } }
+    types.show_ty(a) == head
+}
+
+priv fn suggest_methods(mut out: Vec<Suggestion>, methods: Vec<types.FnInfo>, on_value: bool) {
+    for f in methods { if f.has_self == on_value { suggest(mut out, f.name, KIND_METHOD, types.describe_fn(f)) } }
+}
+
+/// Every name that can be written at `at`. Inner locals come first.
+fn suggest_names(p: Program, m: hir.Module, at: u64) -> Vec<Suggestion> {
+    let out: Vec<Suggestion> = []
+    if find_in_comment(m, at) { return out }
+    for b in find_bodies(p, m, at) {
+        if types.expr_at(b, at, false) is .Some(e) { if e.kind is .Str { .. } && e.span.start < at && at < e.span.end { return out } }
+        let locals = types.locals_at(b, at)
+        let i = locals.len()
+        while i > 0 {
+            i -= 1
+            suggest(mut out, locals[i].name, KIND_LOCAL, types.describe_local(locals[i]))
+        }
+    }
+    let names: Vec<str> = []
+    for d in m.defs {
+        if d.kind == .Extern && d.item < m.file.items.len() {
+            if m.file.items[d.item].kind is .Extern { .. } {
+                for (key, v) in p.env.meanings.entries() {
+                    if (v is .ExternFn { .. } || v is .ExternType { .. }) && key.starts_with("${m.path}#") { names.push(key[m.path.len() + 1..key.len()].clone()) }
+                }
+            }
+        } else if d.kind != .Impl && d.kind != .Test { names.push(d.id.name.clone()) }
+    }
+    for i in m.file.imports { for n in i.names { names.push(n.text.clone()) } }
+    for n in types.prelude_names() { names.push(n.clone()) }
+    for n in names {
+        let cx = types.Cx.new(m.path)
+        if p.env.lookup(mut cx, n) is .Some(v) {
+            let kind: u64 = match v {
+                .Fn { .. } | .ExternFn { .. } | .View { .. } => 3, .Struct { .. } => 22, .Enum { .. } => 13,
+                .Trait { .. } => 8, .Const { .. } => 21, .Alias { .. } | .Layer { .. } | .ExternType { .. } => 7,
+            }
+            suggest(mut out, n, kind, types.describe(n, v).split("\n")[0])
+        }
+    }
+    for n in ["i32", "u32", "i64", "u64", "f64", "str", "bool"] { suggest(mut out, n, 25, "") }
+    for n in ["async", "await", "break", "catch", "client", "continue", "derived", "effect", "else", "enum", "export", "extern", "fail", "fails", "false",
+        "fn", "for", "if", "impl", "import", "in", "is", "layer", "let", "match", "needs", "provide", "resource", "return", "signal", "struct", "test", "trait",
+        "true", "try", "type", "var", "view", "while"] { suggest(mut out, n, KIND_KEYWORD, "") }
+    out
+}

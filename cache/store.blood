@@ -1,6 +1,9 @@
 namespace cache
 
-pub struct Store { pub path: str, pub warning: Option<str> }
+/// `memory` is set for a store that never touches the disk.
+pub struct Store { pub path: str, pub warning: Option<str>, priv memory: Option<Map<str, Entry>> }
+
+pub fn Store.in_memory() -> Store { Store { path: "", warning: .None, memory: .Some(Map.new()) } }
 
 priv fn store_schema_version() -> i64 { 1 }
 
@@ -151,7 +154,7 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { std.sys.IoErr
     defer std.sys.Fs.Lock.release(move lock)
     if !std.sys.Fs.exists(path)? {
         let warn = store_create_fresh(path)
-        return Store { path: path.clone(), warning: warn }
+        return Store { path: path.clone(), warning: warn, memory: .None }
     }
     let verify_warn: Option<str> = try {
         store_verify_existing(path)?
@@ -166,9 +169,9 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { std.sys.IoErr
         std.sys.Fs.write(path, [])?
         let init_warn = store_create_fresh(path)
         let final_warn = if init_warn is .Some(w) { w } else { msg }
-        return Store { path: path.clone(), warning: .Some(final_warn) }
+        return Store { path: path.clone(), warning: .Some(final_warn), memory: .None }
     }
-    Store { path: path.clone(), warning: .None }
+    Store { path: path.clone(), warning: .None, memory: .None }
 }
 
 /// The stored entry for `key`. Any database problem is a miss.
@@ -176,6 +179,11 @@ pub fn Store.get(mut s: Store, key: Key) -> Option<Entry> needs { std.sys.Fs } {
 
 /// The stored entry for each key, in order. Opening the file once is much faster than calling `get` for each.
 pub fn Store.get_all(mut s: Store, keys: Vec<Key>) -> Vec<Option<Entry>> needs { std.sys.Fs } {
+    if s.memory is .Some(kept) {
+        let out: Vec<Option<Entry>> = []
+        for k in keys { out.push(kept.lookup(store_key_hash(k))) }
+        return out
+    }
     try {
         store_get_all(s.path, keys)?
     } catch {
@@ -193,6 +201,14 @@ pub fn Store.put(mut s: Store, key: Key, entry: Entry) -> bool needs { std.sys.F
 
 /// Store all entries or, when that fails, none. One write to disk is much faster than one for each.
 pub fn Store.put_all(mut s: Store, items: Vec<(Key, Entry)>) -> bool needs { std.sys.Fs } {
+    if s.memory.is_some() {
+        let kept = s.memory.take() ?? Map.new()
+        // Entries for text that is gone are never asked for again.
+        if kept.len() > 100000 { kept = Map.new() }
+        for (k, e) in items { kept.insert(store_key_hash(k), e.clone()) }
+        s.memory = .Some(kept)
+        return true
+    }
     try {
         let lock = std.sys.Fs.lock_path("${s.path}.lock")?
         defer std.sys.Fs.Lock.release(move lock)

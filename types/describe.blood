@@ -1,0 +1,67 @@
+/// Signatures as text, for editors.
+namespace types
+
+priv fn describe_generics(names: Vec<str>) -> str { if names.is_empty() { "" } else { "<${std.text.join(names, ", ")}>" } }
+priv fn describe_params(params: Vec<ParamInfo>) -> str {
+    let out: Vec<str> = []
+    for p in params { out.push("${p.name}: ${show_ty(p.ty)}") }
+    std.text.join(out, ", ")
+}
+priv fn describe_fields(fields: Vec<FieldInfo>) -> str {
+    let out: Vec<str> = []
+    for f in fields { out.push("${f.name}: ${show_ty(f.ty)}") }
+    std.text.join(out, ", ")
+}
+
+pub fn describe_fn(f: FnInfo) -> str {
+    let names = f.generics.clone()
+    for e in f.effects { names.push("effect $e") }
+    let ret = if f.sig.ret == .Unit { "" } else { " -> ${show_ty(f.sig.ret)}" }
+    let fails = if f.sig.fails is .Some(t) { " fails ${show_ty(t)}" } else { "" }
+    "${if f.sig.is_async { "async " } else { "" }}fn ${f.name}${describe_generics(names)}(${describe_params(f.params)})$ret${infer_show_needs(f.sig.needs)}$fails"
+}
+
+pub fn describe_variant(v: VariantInfo) -> str {
+    match v.shape {
+        .Unit => v.name.clone(),
+        .Tuple => {
+            let out: Vec<str> = []
+            for f in v.fields { out.push(show_ty(f.ty)) }
+            "${v.name}(${std.text.join(out, ", ")})"
+        }
+        .Record => "${v.name} { ${describe_fields(v.fields)} }",
+    }
+}
+
+pub fn describe_local(l: Local) -> str {
+    let word = match l.kind { .Param => "", .Let => "let ", .Var => "var ", .Signal => "signal ", .Derived => "derived ", .Resource => "resource " }
+    "$word${l.name}: ${show_ty(l.ty)}"
+}
+
+pub fn describe(name: str, m: Meaning) -> str {
+    match m {
+        .Fn { info } | .ExternFn { info } => describe_fn(info),
+        .Struct { info } => {
+            let head = "struct $name${describe_generics(info.generics)}"
+            if info.fields.is_empty() { head } else { "$head { ${describe_fields(info.fields)} }" }
+        }
+        .Enum { info } => {
+            let out: Vec<str> = []
+            for v in info.variants { out.push(describe_variant(v)) }
+            "enum $name${describe_generics(info.generics)} { ${std.text.join(out, ", ")} }"
+        }
+        .Trait { info } => {
+            let out: Vec<str> = []
+            for f in info.methods { out.push("\n    ${describe_fn(f)}") }
+            "trait $name${describe_generics(info.generics)} {${std.text.join(out, "")}\n}"
+        }
+        .Alias { generics, ty } => "type $name${describe_generics(generics)} = ${show_ty(ty)}",
+        .Const { ty, .. } => "let $name: ${show_ty(ty)}",
+        .Layer { info } => "layer $name for ${info.service.name}",
+        .View { info } => {
+            let client = infer_show_needs(info.client)
+            "view $name${describe_generics(info.generics)}(${describe_params(info.params)})${infer_show_needs(info.render)}${if client.is_empty() { "" } else { " client$client" }}"
+        }
+        .ExternType { .. } => "type $name",
+    }
+}

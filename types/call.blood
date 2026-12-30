@@ -163,7 +163,7 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
             let recv = check_expr(env, mut cx, target.view().clone(), .None)
             let recv_ty = cx.infer.head(recv.ty)
             if recv_ty == .Error {
-                return TExpr.error(span)
+                return TExpr { kind: .Field { target: Box.new(move recv), name: name.text.clone() }, ty: .Error, span }
             }
             if find_method(env, mut cx, recv_ty, name.text, name.span) is .Some(m) {
                 return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .Some(recv), args, span, .None)
@@ -173,7 +173,8 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                 return call_invoke_value(env, mut cx, move field_expr, type_args, args, span)
             }
             cx.error("E_UNKNOWN_NAME", name.span, "no method or field `${name.text}` on `${show_ty(recv_ty)}`")
-            TExpr.error(span)
+            // The value before the dot is kept for editors.
+            TExpr { kind: .Field { target: Box.new(move recv), name: name.text.clone() }, ty: .Error, span }
         }
         _ => {
             let fn_expr = check_expr(env, mut cx, callee, .None)
@@ -239,13 +240,13 @@ pub fn check_field(env: Env, mut cx: Cx, target: syntax.Expr, name: syntax.Name,
     let t = check_expr(env, mut cx, target, .None)
     let ty = cx.infer.head(t.ty)
     if ty == .Error {
-        return TExpr.error(span)
+        return TExpr { kind: .Field { target: Box.new(move t), name: name.text.clone() }, ty: .Error, span }
     }
     if call_lookup_field_ty(env, mut cx, ty, name.text) is .Some(fty) {
         return TExpr { kind: .Field { target: Box.new(move t), name: name.text.clone() }, ty: fty, span }
     }
     cx.error("E_FIELD_UNKNOWN", name.span, "no field `${name.text}` on `${show_ty(ty)}`")
-    TExpr.error(span)
+    TExpr { kind: .Field { target: Box.new(move t), name: name.text.clone() }, ty: .Error, span }
 }
 
 /// A default value filled in at a use site. Mistakes in it are reported where it is declared.

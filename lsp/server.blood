@@ -1,0 +1,259 @@
+/// `bs lsp`: the language server, over standard input and output.
+namespace lsp
+
+/// Paths are relative to `root`. `shown` is what was last published for each URI. Nothing here is written to disk.
+struct Server {
+    root: str, compiler: str, open: Map<str, str>, store: cache.Store, programs: Vec<Program>,
+    shown: Map<str, str>, diags: Vec<hir.ModuleDiag>, unsent: bool, changed: bool, started: bool, stopped: bool,
+}
+
+/// Runs until the editor says "exit" or closes the input. Returns the exit code.
+pub fn serve(compiler: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let s = Server {
+        root: "", compiler: compiler.clone(), open: Map.new(), store: cache.Store.in_memory(), programs: [],
+        shown: Map.new(), diags: [], unsent: false, changed: false, started: false, stopped: false,
+    }
+    let input = std.bytes.Bytes.new()
+    while true {
+        while server_take(mut input) is .Some(body) {
+            if server_message(mut s, body)? { return if s.stopped { 0 } else { 1 } }
+        }
+        // Checked once for everything typed so far.
+        server_check(mut s)?
+        if std.sys.Stdio.read_in(mut input)? == 0 { return if s.stopped { 0 } else { 1 } }
+    }
+    1
+}
+
+/// The next whole message, without its header. A header that gives no length is skipped.
+priv fn server_take(mut input: std.bytes.Bytes) -> Option<str> {
+    while true {
+        let all = input.view_of()
+        let end: u64 = 0
+        while end + 4 <= all.len() && !(all[end] == 13 && all[end + 1] == 10 && all[end + 2] == 13 && all[end + 3] == 10) { end += 1 }
+        if end + 4 > all.len() { return .None }
+        let length: Option<u64> = .None
+        for line in std.text.from_utf8_lossy(all[0..end]).split("\r\n") {
+            let parts = line.split(":")
+            if parts.len() == 2 && parts[0].trim().lower() == "content-length" { length = server_number(parts[1].trim()) }
+        }
+        let .Some(n) = length else { input.consume(end + 4); continue }
+        if all.len() - end - 4 < n { return .None }
+        let body = std.text.from_utf8_lossy(all[end + 4..end + 4 + n])
+        input.consume(end + 4 + n)
+        return .Some(body)
+    }
+    .None
+}
+
+priv fn server_number(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 9 { return .None }
+    let n: u64 = 0
+    for b in std.bytes.of_str(text) {
+        if b < 48 || b > 57 { return .None }
+        n = n * 10 + (b - 48).to_u64()
+    }
+    .Some(n)
+}
+
+priv fn server_send(body: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Content-Length: ${body.len()}\r\n\r\n$body")?
+}
+
+/// Returns true when the server must stop.
+priv fn server_message(mut s: Server, body: str) -> bool needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let parsed: Result<jsonrpc.Message, jsonrpc.RpcError> = try { .Ok(jsonrpc.parse_message(body)?) } catch {
+        jsonrpc.Error { kind, .. } => .Err(if kind is .ParseError { jsonrpc.RpcError.parse_error() } else { jsonrpc.RpcError.invalid_request() }),
+    }
+    match parsed {
+        .Err(e) => server_send(server_answer(jsonrpc.Id.null(), .Err(e)))?,
+        .Ok(.Notification { notification: n }) => {
+            if n.method == "exit" { return true }
+            // A bad notification has nobody to tell.
+            let _ = try { server_notify(mut s, n.method, n.params ?? "{}")?; true } catch { std.json.Bad { .. } => false }
+        }
+        .Ok(.Request { request: r }) => {
+            let result = server_request(mut s, r.method, r.params ?? "{}")
+            server_send(server_answer(r.id, result))?
+        }
+        .Ok(.Response { .. }) => {}
+    }
+    false
+}
+
+priv fn server_answer(id: jsonrpc.Id, r: Result<str, jsonrpc.RpcError>) -> str {
+    let out = std.bytes.Bytes.new()
+    let problem: Option<jsonrpc.RpcError> = match r {
+        .Ok(json) => try { jsonrpc.encode_result_raw_into(id, json, mut out)?; Option<jsonrpc.RpcError>.None } catch {
+            jsonrpc.Error { .. } => .Some(jsonrpc.RpcError.internal_error("the answer is not JSON")),
+        },
+        .Err(e) => .Some(e.clone()),
+    }
+    if problem is .Some(e) { jsonrpc.encode_error_into(id, e, mut out) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn server_notify(mut s: Server, method: str, params: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(params))
+    match method {
+        "textDocument/didOpen" => {
+            let doc = c.field("textDocument")?
+            let uri = doc.field("uri")?.as_str()?
+            if !uri.starts_with("file://") { return }
+            if s.root.is_empty() { s.root = std.path.parent(server_file(uri)) ?? "/" }
+            s.open.insert(server_path(s, uri), doc.field("text")?.as_str()?)
+            s.changed = true
+        }
+        "textDocument/didChange" => {
+            let path = server_path(s, c.field("textDocument")?.field("uri")?.as_str()?)
+            if s.open.get_view(path).is_none() { return }
+            let changes = c.field("contentChanges")?
+            while changes.next_elem()? is .Some(change) { s.open.insert(path.clone(), change.field("text")?.as_str()?) }
+            s.changed = true
+        }
+        "textDocument/didClose" => {
+            let _ = s.open.remove(server_path(s, c.field("textDocument")?.field("uri")?.as_str()?))
+            s.changed = true
+        }
+        // Another file may have changed too.
+        "textDocument/didSave" | "workspace/didChangeWatchedFiles" => { s.changed = true }
+        _ => {}
+    }
+}
+
+priv fn server_request(mut s: Server, method: str, params: str) -> Result<str, jsonrpc.RpcError> needs { std.sys.Fs } {
+    if s.stopped { return .Err(jsonrpc.RpcError.invalid_request()) }
+    if !s.started && method != "initialize" { return .Err(jsonrpc.RpcError.new(-32002, "initialize comes first")) }
+    try {
+        match method {
+            "initialize" => {
+                let c = std.json.Cursor.new(std.bytes.of_str(params))
+                let uri = ""
+                if c.opt_field("workspaceFolders")? is .Some(folders) {
+                    if folders.kind()? is .Array { let list = folders; if list.next_elem()? is .Some(f) { uri = f.field("uri")?.as_str()? } }
+                }
+                if uri.is_empty() { uri = c.opt_str("rootUri")? ?? "" }
+                if uri.starts_with("file://") { s.root = server_file(uri) }
+                s.started = true
+                .Ok("{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]}},\"serverInfo\":{\"name\":\"bs\"}}")
+            }
+            "shutdown" => { s.stopped = true; .Ok("null") }
+            "textDocument/hover" | "textDocument/definition" | "textDocument/completion" => {
+                let c = std.json.Cursor.new(std.bytes.of_str(params))
+                let path = server_path(s, c.field("textDocument")?.field("uri")?.as_str()?)
+                let place = c.field("position")?
+                .Ok(server_look(mut s, method, path, place.field("line")?.as_u64()?, place.field("character")?.as_u64()?))
+            }
+            _ => .Err(jsonrpc.RpcError.method_not_found_name(method)),
+        }
+    } catch { std.json.Bad { .. } => .Err(jsonrpc.RpcError.invalid_params("the parameters of $method are wrong")) }
+}
+
+priv fn server_look(mut s: Server, method: str, path: str, line: u64, column: u64) -> str needs { std.sys.Fs } {
+    if s.changed { server_refresh(mut s) }
+    let nothing = if method == "textDocument/completion" { "[]" } else { "null" }
+    let .Some(source) = s.open.lookup(path) else { return nothing }
+    let at = text_offset(source, line, column)
+    if method == "textDocument/completion" { return server_complete(s, path, source, at) }
+    for p in s.programs {
+        let .Some(m) = find_module(p, path) else { continue }
+        let .Some(f) = find_at(p, m, at) else { return nothing }
+        if method == "textDocument/hover" {
+            let docs = if f.docs.is_empty() { "" } else { "\n\n${std.text.join(f.docs, "\n")}" }
+            return "{\"contents\":{\"kind\":\"markdown\",\"value\":${js.json_quote("```bloodscript\n${f.text}\n```$docs")}},\"range\":${text_range(source, text_word(source, at))}}"
+        }
+        let .Some(home) = find_module(p, f.module) else { return nothing }
+        return "{\"uri\":${js.json_quote(server_uri(s, f.module))},\"range\":${text_range(home.source, f.span)}}"
+    }
+    nothing
+}
+
+priv fn server_complete(s: Server, path: str, source: str, at: u64) -> str needs { std.sys.Fs } {
+    let word = text_word(source, at)
+    let found: Vec<Suggestion> = []
+    if word.start > 0 && source.byte(word.start - 1) == 46 {
+        // "a." does not parse, so the program is read with some name after the dot.
+        let end = word.start - 1
+        let open = s.open.clone()
+        open.insert(path.clone(), "${source[0..word.start]}unfinished_${source[word.end..source.len()]}")
+        let graph = hir.load_open(s.root, path, open)
+        let env = types.Env.build(graph)
+        let p = Program { entry: path.clone(), graph, env }
+        if find_module(p, path) is .Some(m) { found = suggest_members(p, m, end) }
+    } else {
+        for p in s.programs { if find_module(p, path) is .Some(m) { found = suggest_names(p, m, at); break } }
+    }
+    let items: Vec<str> = []
+    for f in found {
+        let detail = if f.detail.is_empty() { "" } else { ",\"detail\":${js.json_quote(f.detail)}" }
+        items.push("{\"label\":${js.json_quote(f.name)},\"kind\":${f.kind}$detail}")
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+/// Check the project's entries, like `bs check`, and open files that belong to none of them.
+priv fn server_refresh(mut s: Server) needs { std.sys.Fs } {
+    s.changed = false
+    s.unsent = true
+    let entries: Vec<str> = []
+    for f in ["main.bs", "app.bsx"] {
+        let there = s.open.get_view(f).is_some() || (try { std.sys.Fs.exists(std.path.join(s.root, f))? } catch { std.sys.IoError { .. } => false })
+        if there { entries.push(f.clone()) }
+    }
+    let others: Vec<str> = []
+    for (path, _) in s.open.entries() { others.push(path.clone()) }
+    others.sort()
+    for path in others { if !entries.contains(path) { entries.push(path.clone()) } }
+    s.diags = []
+    s.programs = []
+    for entry in entries {
+        let known = false
+        for p in s.programs { if find_module(p, entry).is_some() { known = true } }
+        if known { continue }
+        let graph = hir.load_open(s.root, entry, s.open)
+        let target: types.Target = if entry.ends_with(".bsx") { .Browser } else { .Server }
+        let r = driver.check_types(graph, mut s.store, "", s.compiler, target, entry)
+        for d in r.diags { if !s.diags.contains(d) { s.diags.push(d.clone()) } }
+        let driver.CheckResult { env, .. } = move r
+        s.programs.push(Program { entry: entry.clone(), graph, env })
+    }
+}
+
+/// Check after a change and publish what is different.
+priv fn server_check(mut s: Server) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if s.changed { server_refresh(mut s) }
+    if !s.unsent { return }
+    s.unsent = false
+    let now: Map<str, Vec<str>> = Map.new()
+    for (uri, _) in s.shown.entries() { now.insert(uri.clone(), []) }
+    for (path, _) in s.open.entries() { now.insert(server_uri(s, path), []) }
+    for d in s.diags {
+        let source = ""
+        for p in s.programs { if find_module(p, d.module) is .Some(m) { source = m.source.clone() } }
+        let uri = server_uri(s, d.module)
+        let list = now.lookup(uri) ?? []
+        list.push("{\"range\":${text_range(source, d.diag.span)},\"severity\":1,\"source\":\"bs\",\"code\":${js.json_quote(d.diag.code)},\"message\":${js.json_quote(d.diag.message)}}")
+        now.insert(uri, list)
+    }
+    let uris: Vec<str> = []
+    for (uri, _) in now.entries() { uris.push(uri.clone()) }
+    uris.sort()
+    for uri in uris {
+        let text = "[${std.text.join(now.lookup(uri) ?? [], ",")}]"
+        if s.shown.lookup(uri) == .Some(text.clone()) { continue }
+        server_send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":${js.json_quote(uri)},\"diagnostics\":$text}}")?
+        s.shown.insert(uri.clone(), text.clone())
+    }
+}
+
+priv fn server_file(uri: str) -> str {
+    let path = text_decode_uri(uri[7..uri.len()])
+    if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path }
+}
+/// The file as modules name it. One outside the root keeps its whole path.
+priv fn server_path(s: Server, uri: str) -> str {
+    if !uri.starts_with("file://") { return uri.clone() }
+    let file = server_file(uri)
+    if file.starts_with("${s.root}/") { file[s.root.len() + 1..file.len()].clone() } else { file }
+}
+priv fn server_uri(s: Server, path: str) -> str { "file://${text_encode_path(if path.starts_with("/") { path.clone() } else { "${s.root}/$path" })}" }

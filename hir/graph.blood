@@ -8,6 +8,7 @@ priv enum GraphResolve {
 
 priv struct GraphState {
     root: str,
+    open: Map<str, str>,
     visited: Set<str>,
     visiting: Vec<str>,
     modules: Vec<Module>,
@@ -103,23 +104,26 @@ priv fn graph_resolve_specifier(from_mod: str, spec: str) -> GraphResolve {
     }
 }
 
-priv fn graph_resolve_with_ext(root: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+priv fn graph_module_exists(state: GraphState, rel: str) -> bool needs { std.sys.Fs } {
+    state.open.get_view(rel).is_some() || graph_file_exists(graph_full_path(state.root, rel))
+}
+
+priv fn graph_resolve_with_ext(state: GraphState, rel: str) -> Option<str> needs { std.sys.Fs } {
     if rel.ends_with(".bs") || rel.ends_with(".bsx") {
-        let full = graph_full_path(root, rel)
-        if graph_file_exists(full) {
+        if graph_module_exists(state, rel) {
             return .Some(rel.clone())
         }
         return .None
     }
     let try_bs = "${rel}.bs"
-    if graph_file_exists(graph_full_path(root, try_bs)) {
+    if graph_module_exists(state, try_bs) {
         return .Some(try_bs)
     }
     let try_bsx = "${rel}.bsx"
-    if graph_file_exists(graph_full_path(root, try_bsx)) {
+    if graph_module_exists(state, try_bsx) {
         return .Some(try_bsx)
     }
-    if graph_file_exists(graph_full_path(root, rel)) {
+    if graph_module_exists(state, rel) {
         return .Some(rel.clone())
     }
     .None
@@ -216,7 +220,8 @@ priv fn graph_load_module(mut state: GraphState, mod_path: str) needs { std.sys.
         return
     }
     let full = graph_full_path(state.root, mod_path)
-    let .Some(source) = graph_read_text_opt(full) else {
+    let found = if state.open.lookup(mod_path) is .Some(text) { Option.Some(text) } else { graph_read_text_opt(full) }
+    let .Some(source) = found else {
         graph_push_diag(mut state, mod_path, "E_IMPORT_MISSING", syntax.Span { start: 0, end: 0 }, "missing module: ${mod_path}")
         return
     }
@@ -245,7 +250,7 @@ priv fn graph_load_module(mut state: GraphState, mod_path: str) needs { std.sys.
                 graph_push_diag(mut state, mod_path, "E_IMPORT_MISSING", imp.span, "cannot resolve import: ${imp.source}")
             }
             .Ok { path } => {
-                if graph_resolve_with_ext(state.root, path) is .Some(target_path) {
+                if graph_resolve_with_ext(state, path) is .Some(target_path) {
                     if graph_find_in_stack(state.visiting, target_path) is .Some(idx) {
                         let msg = graph_cycle_message(state.visiting, idx, target_path)
                         graph_push_diag(mut state, mod_path, "E_IMPORT_CYCLE", imp.span, msg)
@@ -280,9 +285,13 @@ priv fn graph_load_module(mut state: GraphState, mod_path: str) needs { std.sys.
 }
 
 /// Load `entry` and everything it imports. Paths are relative to `root`. Problems become diagnostics.
-pub fn load(root: str, entry: str) -> Graph needs { std.sys.Fs } {
+pub fn load(root: str, entry: str) -> Graph needs { std.sys.Fs } { load_open(root, entry, Map.new()) }
+
+/// Like `load`, but modules in `open` have that text instead of what is on disk.
+pub fn load_open(root: str, entry: str, open: Map<str, str>) -> Graph needs { std.sys.Fs } {
     let state = GraphState {
         root: root.clone(),
+        open: open.clone(),
         visited: Set.new(),
         visiting: [],
         modules: [],
@@ -300,7 +309,7 @@ pub fn load(root: str, entry: str) -> Graph needs { std.sys.Fs } {
             graph_push_diag(mut state, entry, "E_IMPORT_MISSING", syntax.Span { start: 0, end: 0 }, "invalid entry: ${entry}")
         }
         .Ok { path } => {
-            if graph_resolve_with_ext(state.root, path) is .Some(entry_path) {
+            if graph_resolve_with_ext(state, path) is .Some(entry_path) {
                 graph_load_module(mut state, entry_path)
             } else {
                 graph_push_diag(mut state, entry, "E_IMPORT_MISSING", syntax.Span { start: 0, end: 0 }, "missing entry module: ${entry}")
