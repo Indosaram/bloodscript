@@ -11,5 +11,5 @@ const props = { posts: [{ id: 1, title: bad, tags: tags("new", "a") }, { id: 2, 
 // The server's clock is an hour behind the browser's.
 const real = serverServices();
 const ctx = { ...real, std$Clock: { ...real.std$Clock, now_ms: () => Date.now() - 3600000 + Math.random() } };
-const html = $.renderToString(Page, ctx, props, { nonce: "n0", script: "/out/test-ssr/main.js" });
+const html = $.renderToString(Page, ctx, props, { nonce: "n0", script: import.meta.url.slice(import.meta.url.lastIndexOf("/out/")).replace("render.mjs", "main.js") });
 console.log('<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="script-src \'nonce-n0\' \'self\'"><title>t</title></head><body>' + html + "</body></html>");

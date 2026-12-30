@@ -1,9 +1,8 @@
-// Runs a page in headless Chromium: node scripts/dom.mjs PAGE.js [DOCUMENT.html]. The page's default export returns lines to print.
+// Runs a page in a headless browser: node scripts/dom.mjs PAGE.js [DOCUMENT.html]. The page's default export returns lines to print.
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { extname, join, normalize } from "node:path";
-const { chromium } = createRequire(process.env.BS_PLAYWRIGHT ?? process.cwd() + "/")("playwright-core");
+import { launch } from "./browser.mjs";
 
 const types = { ".js": "text/javascript", ".mjs": "text/javascript", ".html": "text/html; charset=utf-8", ".wasm": "application/wasm" };
 const server = createServer(async (req, res) => {
@@ -13,7 +12,7 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, { "content-type": types[path === "/" ? ".html" : extname(path)] ?? "application/octet-stream" }).end(body);
   } catch { res.writeHead(404).end(); }
 }).listen(0);
-const browser = await chromium.launch();
+const browser = await launch();
 try {
   const page = await browser.newPage();
   page.on("pageerror", (e) => console.log("pageerror: " + (e.message ?? e)));

@@ -37,6 +37,13 @@ test "t18_web_app" {
     }
 }
 
+test "t19_four_runtimes" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("four-runtimes", std.sys.Fs.read_text("fixtures/cli/four_runtimes.sh")?)?
+        assert got == std.sys.Fs.read_text("fixtures/cli/four_runtimes.out")?
+    }
+}
+
 /// What runs again after an edit, and what a failure says.
 test "t16_affected_tests" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {

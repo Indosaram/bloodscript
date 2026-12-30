@@ -1,16 +1,15 @@
-// Streams page_three to headless Chromium and prints what a person sees: node stream.mjs, beside server/ and browser/.
+// Streams page_three to a headless browser and prints what a person sees: node stream.mjs, beside server/ and browser/.
 // Nothing here waits for time to pass: the test itself finishes each load and holds back the app's script.
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { extname } from "node:path";
 import { Page } from "./server/page_three.js";
 import * as $ from "../../runtime/index.js";
 import { serverServices } from "../../runtime/server.js";
-const { chromium } = createRequire(process.env.BS_PLAYWRIGHT)("playwright-core");
+import { launch } from "../../scripts/browser.mjs";
 
-const root = fileURLToPath(new URL("../../", import.meta.url));
+const root = fileURLToPath(new URL("../../", import.meta.url)), at = fileURLToPath(new URL("main.js", import.meta.url)).slice(root.length - 1);
 const gate = () => { const g = {}; g.wait = new Promise((ok, no) => { g.open = ok; g.fail = no; }); return g; };
 let loads, script, logged = [], streamed;
 const load = (name) => (loads[name] ??= gate());
@@ -25,7 +24,7 @@ globalThis.slow = (name) => { calls.push(name); return globalThis.never && name 
 $.setTaskErrorHandler((e) => calls.push("logged " + e.message));
 const real = $.browserServices();
 globalThis.stop = $.hydrate(Page, real);
-globalThis.ready = true;`;
+document.documentElement.dataset.ready = "";`;
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, "http://x").pathname;
   try {
@@ -34,7 +33,7 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, html).write('<!doctype html><title>t</title><div id="side"></div>');
       const real = serverServices();
       const ctx = { ...real, std$Clock: { ...real.std$Clock, now_ms: () => 1000 } };
-      const reader = $.renderToStream(Page, ctx, {}, { nonce: "n1", script: "/out/test-stream/main.js" }).getReader();
+      const reader = $.renderToStream(Page, ctx, {}, { nonce: "n1", script: at }).getReader();
       for (;;) {
         const { done, value } = await reader.read();
         if (done || streamed.cut) break;
@@ -44,23 +43,30 @@ const server = createServer(async (req, res) => {
       res.end();
       streamed.open();
     } else {
-      if (path === "/out/test-stream/main.js") await script.wait;
-      const body = path === "/out/test-stream/main.js" ? main : await readFile(root + path.slice(1));
+      if (path === at) await script.wait;
+      const body = path === at ? main : await readFile(root + path.slice(1));
       res.writeHead(200, { "content-type": "text/javascript" }).end(body);
     }
   } catch (e) { res.writeHead(404).end(String(e)); }
 }).listen(0);
 
-const browser = await chromium.launch();
+const browser = await launch();
 const answer = { user: "USER", one: "</script><b>1</b>", two: "TWO", deep: "DEEP", row: "ROW", inner: "INNER" };
 const finish = (name) => (name === "bad" ? load(name).fail(new Error("secret")) : load(name).open(answer[name]));
+// Playwright's waitForFunction and click wait for frames, and WebKit draws no frames while the page is still arriving.
+const until = (page, test, arg) => page.evaluate(({ test, arg }) => new Promise((done) => {
+  const f = (0, eval)(test), look = () => { if (f(arg)) { watch.disconnect(); done(); } };
+  const watch = new MutationObserver(look);
+  watch.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
+  look();
+}), { test: String(test), arg });
 async function visit(f) {
   loads = {}; script = gate(); streamed = gate();
   const page = await browser.newPage();
   page.on("pageerror", (e) => console.log("pageerror: " + e.message));
   page.on("console", (m) => { if (m.type() === "error") console.log("console: " + m.text()); });
   await page.goto("http://localhost:" + server.address().port + "/", { waitUntil: "commit" });
-  const text = (s) => page.waitForFunction((t) => document.querySelector("main")?.innerText.includes(t), s);
+  const text = (s) => until(page, (t) => document.querySelector("main")?.innerText.includes(t), s);
   const show = async (name) => console.log(name + ": " + (await page.evaluate(() => document.querySelector("#app").innerHTML.replace(/<!--.*?-->/g, "").replace(/\d{13}\.0/, "the real time"))));
   await f(page, text, show);
   await page.close();
@@ -71,8 +77,8 @@ try {
     await page.waitForSelector("output");
     await show("shell");
     script.open();
-    await page.waitForFunction(() => globalThis.ready);
-    await page.click("#n");
+    await until(page, () => "ready" in document.documentElement.dataset);
+    await page.dispatchEvent("#n", "click");
     for (const name of ["deep", "two", "one", "row", "bad", "user", "inner"]) finish(name);
     await streamed.wait;
     await text("INNER");
@@ -109,7 +115,7 @@ try {
       watch.observe(document.querySelector("#app"), { subtree: true, childList: true, characterData: true, attributes: true });
     });
     script.open();
-    await page.waitForFunction(() => globalThis.ready);
+    await until(page, () => "ready" in document.documentElement.dataset);
     console.log("mutations: " + (await page.evaluate(() => seen.push(...watch.takeRecords()) && seen.length)) + ", calls: " + (await page.evaluate(() => calls.join())));
     await page.click("#n");
     console.log("live: " + (await page.evaluate(() => document.querySelector("section").innerText + " | " + document.querySelector("em").innerText)));
@@ -119,7 +125,7 @@ try {
   await visit(async (page, text, show) => {
     await page.waitForSelector("output");
     script.open();
-    await page.waitForFunction(() => globalThis.ready);
+    await until(page, () => "ready" in document.documentElement.dataset);
     streamed.cut = true;
     finish("one");
     await streamed.wait;

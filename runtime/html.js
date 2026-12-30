@@ -137,8 +137,8 @@ function shell(view, ctx, props, { id = "app", nonce, script }, stream) {
   const html = "<div" + attrOut("id", id) + ">" + out.join("") + '</div><script type="application/json"' + attrOut("id", id + "-state") + mark + ">" +
     stateOut({ now, props, stream: Boolean(stream) }) + "</script>" +
     (stream ? "<script" + mark + ">" + reveal + "</script>" : "") +
-    // An async script need not wait for the end of the stream.
-    (script === undefined ? "" : '<script type="module"' + (stream ? " async" : "") + mark + attrOut("src", script) + "></script>");
+    // While the page is still arriving, WebKit does not run a script with a src, not even an async one, but it does this.
+    (script === undefined ? "" : stream ? "<script" + mark + ">import(" + JSON.stringify(script).replace(/</g, "\\u003c") + ")</script>" : '<script type="module"' + mark + attrOut("src", script) + "></script>");
   return { html, page, mark, id };
 }
 export const renderToString = (view, ctx, props = {}, options = {}) => shell(view, ctx, props, options).html;

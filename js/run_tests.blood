@@ -44,6 +44,12 @@ priv fn run_program(tool: str, args: Vec<str>) -> str needs { std.sys.Process } 
     "${r.stdout}${r.stderr}"
 }
 
+priv fn run_browser(name: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let all: Vec<str> = ["BS_BROWSER=$name", "node"]
+    for a in args { all.push(a.clone()) }
+    run_program("env", all)?
+}
+
 priv fn run_starter(name: str) -> str {
     "import { main } from \"./$name.js\";\nimport { serverServices, Trap } from \"../../runtime/server.js\";\ntry { await (main.takesServices ? main(serverServices()) : main()); } catch (e) { if (e instanceof Trap) console.log(\"trap: \" + e.code); else throw e; }\n"
 }
@@ -137,17 +143,16 @@ test "t13_values_are_those_of_javascript" {
     }
 }
 
-/// Views in headless Chromium. fixtures/dom/page.js uses them the way a person would and prints what it sees.
-test "t8_views_in_a_browser" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs } {
-        let out = "out/test-dom"
+/// Views in a browser. fixtures/dom/page.js uses them the way a person would and prints what it sees.
+priv fn run_views(browser: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+        let out = "out/test-dom-$browser"
         std.sys.Fs.make_dir_all(out)?
         let maps: Map<str, ModuleMap> = Map.new()
         assert run_compile("fixtures/dom", "app.bsx", out, "../../runtime/index.js", false, mut maps)? == ""
         std.sys.Fs.write("$out/page.js", std.sys.Fs.read("fixtures/dom/page.js")?)?
-        assert run_program("node", ["scripts/dom.mjs", "$out/page.js"])? == std.sys.Fs.read_text("fixtures/dom/page.out")?
-    }
+        assert run_browser(browser, ["scripts/dom.mjs", "$out/page.js"])? == std.sys.Fs.read_text("fixtures/dom/page.out")?
 }
+test "t8_views_in_a_browser" { provide { std.sys.SystemProcess, std.sys.SystemFs } { run_views("chromium")? } }
 
 test "t8_signal_tests_pass" {
     provide { std.sys.SystemProcess } {
@@ -156,10 +161,9 @@ test "t8_signal_tests_pass" {
     }
 }
 
-/// A page rendered on Node and on Bun, and taken over by Chromium without a change.
-test "t9_browser_takes_over_the_page" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs } {
-        let out = "out/test-ssr"
+/// A page rendered on Node and on Bun, and taken over by a browser without a change.
+priv fn run_take_over(browser: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+        let out = "out/test-ssr-$browser"
         std.sys.Fs.make_dir_all("$out/server")?
         std.sys.Fs.make_dir_all("$out/browser")?
         let maps: Map<str, ModuleMap> = Map.new()
@@ -168,25 +172,29 @@ test "t9_browser_takes_over_the_page" {
         for f in ["render.mjs", "hydrate.js", "main.js"] { std.sys.Fs.write("$out/$f", std.sys.Fs.read("fixtures/dom/$f")?)? }
         for tool in ["node", "bun"] {
             std.sys.Fs.write("$out/$tool.html", std.bytes.of_str(run_program(tool, ["$out/render.mjs"])?))?
-            let seen = run_program("node", ["scripts/dom.mjs", "$out/hydrate.js", "$out/$tool.html"])?
+            let seen = run_browser(browser, ["scripts/dom.mjs", "$out/hydrate.js", "$out/$tool.html"])?
             assert seen == std.sys.Fs.read_text("fixtures/dom/hydrate.out")?
         }
-    }
 }
+test "t9_browser_takes_over_the_page" { provide { std.sys.SystemProcess, std.sys.SystemFs } { run_take_over("chromium")? } }
 
-/// Streaming over HTTP to Chromium, with data arriving after and before the app's script.
-test "t12_streamed_page" {
-    provide { std.sys.SystemProcess, std.sys.SystemFs } {
-        let out = "out/test-stream"
+/// Streaming over HTTP to a browser, with data arriving after and before the app's script.
+priv fn run_stream(browser: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+        let out = "out/test-stream-$browser"
         std.sys.Fs.make_dir_all("$out/server")?
         std.sys.Fs.make_dir_all("$out/browser")?
         let maps: Map<str, ModuleMap> = Map.new()
         assert run_compile("fixtures/dom", "page_three.bsx", "$out/server", "../../../runtime/index.js", true, mut maps)? == ""
         assert run_compile("fixtures/dom", "page_three.bsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
         std.sys.Fs.write("$out/stream.mjs", std.sys.Fs.read("fixtures/dom/stream.mjs")?)?
-        assert run_program("node", ["$out/stream.mjs"])? == std.sys.Fs.read_text("fixtures/dom/stream.out")?
-    }
+        assert run_browser(browser, ["$out/stream.mjs"])? == std.sys.Fs.read_text("fixtures/dom/stream.out")?
 }
+test "t12_streamed_page" { provide { std.sys.SystemProcess, std.sys.SystemFs } { run_stream("chromium")? } }
+
+/// WebKit shows and does what Chromium does.
+test "t19_views_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { run_views("webkit")? } }
+test "t19_webkit_takes_over_the_page" { provide { std.sys.SystemProcess, std.sys.SystemFs } { run_take_over("webkit")? } }
+test "t19_streamed_page_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { run_stream("webkit")? } }
 
 /// The signals and DOM code every page loads.
 test "t8_runtime_is_small" {

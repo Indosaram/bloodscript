@@ -12,7 +12,7 @@ case "$mode" in
     blood check
     if [ ! -d "$BS_PLAYWRIGHT/node_modules/playwright-core" ]; then
       npm install --silent --no-save --prefix "$BS_PLAYWRIGHT" playwright-core@1.66.1
-      node "$BS_PLAYWRIGHT/node_modules/playwright-core/cli.js" install --with-deps --only-shell chromium >/dev/null
+      node "$BS_PLAYWRIGHT/node_modules/playwright-core/cli.js" install --with-deps --only-shell chromium webkit >/dev/null
     fi
     [ -d "$HOME/tools/binaryen/node_modules/binaryen" ] || npm install --silent --no-save --prefix "$HOME/tools/binaryen" binaryen@134.0.0
     case "$filter" in t1[0-9]*) blood build cli.main -o out/test-bs ;; esac

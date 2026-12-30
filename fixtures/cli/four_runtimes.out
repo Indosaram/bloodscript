@@ -1,0 +1,64 @@
+8
+200 text/html; charset=utf-8 /
+200 text/javascript; charset=utf-8 /app.js
+200 application/json /app.js.map
+200 application/wasm /app.wasm
+200 application/wasm /app.gc.wasm
+200 text/css; charset=utf-8 /style.css
+200 image/svg+xml /icon.svg
+200 application/json /api/runs
+404 text/plain /main.js
+404 text/plain /modules/memory_db.js
+404 text/plain /../package.json
+400 The distance must be between 0.1 and 500 km.
+400 The run could not be read.
+413 
+403 
+404 This run is already gone.
+in order: true
+wasm: /app.gc.wasm /app.wasm, api calls: 0
+taken over: true
+25.5 km in 2 runs, week of 21 Dec | New Year 10 10 Jan, 10 km 53:00 5:18 per km
+refused: The distance must be between 0.1 and 500 km.
+added: 28 Dec 10 km 48:00 4:48 <b>fast</b>  | Added 10 km on 28 Dec. | km "", focus km
+10 km in 1 run, week of 28 Dec | New Year 10 10 Jan, 10 km 48:00 4:48 per km
+dialog: true,true
+focused by app.bsx: effect { Dom.focus("keep") }
+kept: 0 dialogs, 12 runs, inert false
+deleted: 11 runs, focus runs
+offline: The server did not answer. Try again. km 5
+server ended, errors: 0
+== chromium, node
+same
+== chromium, node, no objects in WebAssembly
+18c18
+< wasm: /app.gc.wasm /app.wasm, api calls: 0
+---
+> wasm: /app.wasm, api calls: 0
+== chromium, bun
+same
+== chromium, bun, no objects in WebAssembly
+18c18
+< wasm: /app.gc.wasm /app.wasm, api calls: 0
+---
+> wasm: /app.wasm, api calls: 0
+== webkit, node
+same
+== webkit, node, no objects in WebAssembly
+18c18
+< wasm: /app.gc.wasm /app.wasm, api calls: 0
+---
+> wasm: /app.wasm, api calls: 0
+== webkit, bun
+same
+== webkit, bun, no objects in WebAssembly
+18c18
+< wasm: /app.gc.wasm /app.wasm, api calls: 0
+---
+> wasm: /app.wasm, api calls: 0
+== a service that nobody allowed
+app.bsx:2:11: E_NEEDS `Dom` is used here but not allowed; add it to `needs` or `provide` it
+  fn go() { Dom.focus("a") }
+            ^^^^^^^^^^^^^^
+1 mistake
+1
