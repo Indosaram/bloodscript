@@ -1,0 +1,6 @@
+Package {
+    name: "lsp"
+    version: "0.1.0"
+    caps: [.Stdio]
+    deps: [Dep { name: "jsonrpc", source: .Blood, caps: [] }]
+}

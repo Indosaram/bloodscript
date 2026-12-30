@@ -1,0 +1,4 @@
+namespace cli
+
+/// Replaced by CI with the hash of every tracked Blood source file.
+pub const SOURCE_HASH: str = "dev"

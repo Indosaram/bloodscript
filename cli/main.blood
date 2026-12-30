@@ -1,0 +1,19 @@
+namespace cli
+
+pub fn version_text() -> str {
+    "bs 0.1.0 $SOURCE_HASH\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--version" {
+        std.sys.Stdio.write_out(version_text())?
+        return 0
+    }
+    std.sys.Stdio.eprintln("usage: bs --version")
+    2
+}
+
+test "t1_version_names_the_tool" {
+    assert version_text().starts_with("bs 0.1.0 ")
+}

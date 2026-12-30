@@ -1,0 +1,3 @@
+Workspace {
+    members: ["syntax", "hir", "types", "effects", "emit_js", "emit_wasm", "cache", "testkit", "lsp", "cli"]
+}

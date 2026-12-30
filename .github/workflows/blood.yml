@@ -1,0 +1,40 @@
+name: blood
+on:
+  workflow_dispatch:
+    inputs:
+      mode: { description: "check, test or build", required: true, type: choice, options: [check, test, build] }
+      filter: { description: "test name filter", required: false, default: "" }
+permissions: { contents: read }
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04-arm, name: linux, asset: linux-arm64, sha: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce }
+          - { os: macos-15, name: macos, asset: macos-arm64, sha: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 }
+        exclude:
+          - { name: ${{ inputs.mode == 'build' && 'none' || 'macos' }} }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with: { persist-credentials: false }
+      - name: Install Blood v0.0.28
+        env: { ASSET: "${{ matrix.asset }}", SHA: "${{ matrix.sha }}" }
+        run: |
+          mkdir -p "$HOME/blood" && cd "$HOME/blood"
+          curl -fsSL --retry 3 -o z.tgz "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-$ASSET.tar.gz"
+          echo "$SHA  z.tgz" | shasum -a 256 -c
+          tar xzf z.tgz && rm z.tgz && echo "$HOME/blood" >> "$GITHUB_PATH"
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with: { path: ~/.cache/blood, key: "blood-${{ matrix.name }}-${{ github.run_id }}", restore-keys: "blood-${{ matrix.name }}-" }
+      - name: Run
+        env: { MODE: "${{ inputs.mode }}", FILTER: "${{ inputs.filter }}" }
+        run: scripts/ci.sh "$MODE" "$FILTER"
+      - if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with: { path: ~/.cache/blood, key: "blood-${{ matrix.name }}-${{ github.run_id }}" }
+      - if: inputs.mode == 'build'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with: { name: "bs-${{ matrix.name }}", path: out/bs, if-no-files-found: error }
