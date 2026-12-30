@@ -263,8 +263,30 @@ pub fn Infer.resolve(i: Infer, ty: Ty) -> Ty {
 }
 
 /// Make two types equal, or return false and leave bindings that were already made. Error and Never fit anything.
-/// Function needs are ignored here; `coerce` records them.
+/// Two function types must need the same services, which is recorded in `uses`.
 pub fn Infer.unify(mut i: Infer, a: Ty, b: Ty) -> bool {
+    if !i.unify_types(a, b) { return false }
+    if i.head(a) is .Fn { sig: x } && i.head(b) is .Fn { sig: y } {
+        i.uses.push(EffectUse { actual: x.view().needs.clone(), allowed: y.view().needs.clone(), span: i.at })
+        i.uses.push(EffectUse { actual: y.view().needs.clone(), allowed: x.view().needs.clone(), span: i.at })
+    }
+    true
+}
+
+/// Like `unify`, but a function may need fewer services than `want` allows.
+pub fn Infer.unify_into(mut i: Infer, found: Ty, want: Ty) -> bool {
+    // Taken first: an unknown that becomes the other type must not count as the same function.
+    let a = i.head(found)
+    let b = i.head(want)
+    if !i.unify_types(found, want) { return false }
+    if a is .Fn { sig: x } && b is .Fn { sig: y } {
+        i.uses.push(EffectUse { actual: x.view().needs.clone(), allowed: y.view().needs.clone(), span: i.at })
+    }
+    true
+}
+
+/// Everything about `unify` except the needs of the two types themselves.
+priv fn Infer.unify_types(mut i: Infer, a: Ty, b: Ty) -> bool {
     let left = i.head(a)
     let right = i.head(b)
     match (left, right) {

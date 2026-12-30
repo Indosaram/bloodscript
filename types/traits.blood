@@ -273,7 +273,7 @@ priv fn traits_implements_rec(
         .Error | .Never => return true,
         .Var { .. } => {
             // Decided once the body is checked and the type is known.
-            cx.infer.pending.push(Pending { ty: rty.clone(), trait_id: trait_id.clone(), span: cx.at })
+            cx.infer.pending.push(Pending { ty: rty.clone(), trait_id: trait_id.clone(), span: cx.infer.at })
             return true
         }
         .Named { id, .. } => { if id == trait_id { return true } }
@@ -319,30 +319,6 @@ priv fn traits_auto_method_trait(name: str) -> Option<hir.DefId> {
         "key" => .Some(std_id("Key")),
         "cmp" => .Some(std_id("Ord")),
         _ => .None,
-    }
-}
-
-priv fn traits_record_fn_effects(mut cx: Cx, actual: Ty, expected: Ty, span: syntax.Span, depth: u64) {
-    if depth >= 64 { return }
-    match (actual, expected) {
-        (.Fn { sig: a }, .Fn { sig: b }) => {
-            cx.effect_uses.push(EffectUse { actual: a.view().needs.clone(), allowed: b.view().needs.clone(), span })
-        },
-        (.Named { args: aa, .. }, .Named { args: bb, .. }) => {
-            let i: u64 = 0
-            while i < aa.len() && i < bb.len() {
-                traits_record_fn_effects(mut cx, aa[i], bb[i], span, depth + 1)
-                i += 1
-            }
-        },
-        (.Tuple { items: aa }, .Tuple { items: bb }) => {
-            let i: u64 = 0
-            while i < aa.len() && i < bb.len() {
-                traits_record_fn_effects(mut cx, aa[i], bb[i], span, depth + 1)
-                i += 1
-            }
-        },
-        _ => {}
     }
 }
 
@@ -499,7 +475,7 @@ pub fn find_static(env: Env, mut cx: Cx, ty: Ty, name: str) -> Option<MethodMatc
 }
 
 /// Fit `e` into `want`, or report E_TYPE. Handles Never, a concrete value used as a trait type (ToDyn), and a function
-/// whose needs are allowed by the wanted type, which is recorded in cx.effect_uses.
+/// whose needs are allowed by the wanted type, which is recorded in `Infer.uses`.
 pub fn coerce(env: Env, mut cx: Cx, move e: TExpr, want: Ty) -> TExpr {
     let actual = cx.infer.resolve(e.ty)
     let expected = cx.infer.resolve(want)
@@ -529,8 +505,8 @@ pub fn coerce(env: Env, mut cx: Cx, move e: TExpr, want: Ty) -> TExpr {
     }
 
     let snap = cx.infer.snapshot()
-    if cx.infer.unify(actual, expected) {
-        traits_record_fn_effects(mut cx, cx.infer.resolve(actual), cx.infer.resolve(expected), e.span, 0)
+    cx.infer.at = e.span
+    if cx.infer.unify_into(actual, expected) {
         return e
     }
     cx.infer = snap

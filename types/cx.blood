@@ -30,36 +30,48 @@ namespace types
 @derive(Copy, Eq, Show) pub enum LitKind { Any, Int, Float }
 /// A trait that a still unknown type must turn out to implement.
 @derive(Eq, Show) pub struct Pending { pub ty: Ty, pub trait_id: hir.DefId, pub span: syntax.Span }
+/// `uses` lists which services must be allowed where, and `at` is the expression being checked.
 /// Unification state. `binds[i]` is what Var i stands for; `lits[i]` restricts an unbound one to number types.
-pub struct Infer { pub binds: Vec<Option<Ty>>, pub lits: Vec<LitKind>, pub next_needs: u64, pub pending: Vec<Pending> }
+pub struct Infer { pub binds: Vec<Option<Ty>>, pub lits: Vec<LitKind>, pub next_needs: u64, pub pending: Vec<Pending>, pub uses: Vec<EffectUse>, pub at: syntax.Span }
 
 /// One enclosing function or closure. `tries` collects the error type of each enclosing try body, innermost last.
 pub struct Frame { pub ret: Ty, pub fails: Option<Ty>, pub is_async: bool, pub needs: Needs, pub loops: u64, pub tries: Vec<Ty> }
 pub struct ScopeName { pub name: str, pub local: u64 }
 
-/// `at` is the expression being checked and `read` lists the locals used so far. `view` is set while checking a view body; only there are signals, resources, effects, and markup allowed.
+/// `read` lists the locals used so far. `client` is what a view may use in the browser only. `view` is set while checking a view body; only there are signals, resources, effects, and markup allowed.
 pub struct Cx {
     pub module: str, pub self_ty: Option<Ty>, pub generics: Vec<str>, pub effects: Vec<str>, pub bounds: Vec<Bound>,
-    pub infer: Infer, pub at: syntax.Span, pub locals: Vec<Local>, pub read: Vec<u64>, pub scopes: Vec<Vec<ScopeName>>, pub frames: Vec<Frame>, pub view: bool,
-    pub diags: Vec<syntax.Diag>, pub asked: Vec<Question>, pub effect_uses: Vec<EffectUse>,
+    pub infer: Infer, pub locals: Vec<Local>, pub read: Vec<u64>, pub scopes: Vec<Vec<ScopeName>>, pub frames: Vec<Frame>, pub view: bool,
+    pub diags: Vec<syntax.Diag>, pub asked: Vec<Question>, pub client: Needs,
 }
 
-pub fn Infer.new() -> Infer { Infer { binds: [], lits: [], next_needs: 0, pending: [] } }
+pub fn Infer.new() -> Infer { Infer { binds: [], lits: [], next_needs: 0, pending: [], uses: [], at: syntax.Span { start: 0, end: 0 } } }
 /// A copy to go back to when an attempt fails.
 pub fn Infer.snapshot(i: Infer) -> Infer {
-    Infer { binds: i.binds.clone(), lits: i.lits.clone(), next_needs: i.next_needs, pending: i.pending.clone() }
+    Infer { binds: i.binds.clone(), lits: i.lits.clone(), next_needs: i.next_needs, pending: i.pending.clone(), uses: i.uses.clone(), at: i.at }
 }
 
 pub fn Cx.new(module: str) -> Cx {
     Cx {
         module: module.clone(), self_ty: .None, generics: [], effects: [], bounds: [],
-        infer: Infer.new(), at: syntax.Span { start: 0, end: 0 }, locals: [], read: [], scopes: [[]], frames: [], view: false,
-        diags: [], asked: [], effect_uses: [],
+        infer: Infer.new(), locals: [], read: [], scopes: [[]], frames: [], view: false,
+        diags: [], asked: [], client: Needs.none(),
     }
 }
 
 pub fn Cx.error(mut cx: Cx, code: str, span: syntax.Span, message: str) {
     cx.diags.push(syntax.Diag { code: code.clone(), span, message: message.clone() })
+}
+
+/// The services allowed where the current code runs.
+pub fn Cx.frame_needs(cx: Cx) -> Needs {
+    if cx.frames.is_empty() { return Needs.none() }
+    cx.frames[cx.frames.len() - 1].needs.clone()
+}
+
+/// Require `actual` to be allowed by `allowed`; checked when the body is complete.
+pub fn Cx.use_needs(mut cx: Cx, actual: Needs, allowed: Needs, span: syntax.Span) {
+    cx.infer.uses.push(EffectUse { actual: actual.clone(), allowed: allowed.clone(), span })
 }
 
 pub fn Cx.ask(mut cx: Cx, kind: str, key: str) {

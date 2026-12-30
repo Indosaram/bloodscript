@@ -11,6 +11,7 @@ pub fn finish_body(env: Env, mut cx: Cx, move body: TBody) -> TBody {
         if cx.infer.lits[i] == .Int { cx.infer.binds[i] = .Some(.I32) }
         if cx.infer.lits[i] == .Float { cx.infer.binds[i] = .Some(.F64) }
     }
+    check_needs(mut cx)
     // Checking one can leave more behind when it meets another unknown; those get E_INFER below.
     let pending = cx.infer.pending.clone()
     for p in pending {
@@ -34,12 +35,12 @@ pub fn finish_body(env: Env, mut cx: Cx, move body: TBody) -> TBody {
     }
     TBody {
         name: body.name.clone(), params: body.params.clone(), sig: body.sig.clone(), locals,
-        body: finish_block(mut cx, mut f, body.body), effect_uses: body.effect_uses.clone(),
+        body: finish_block(mut cx, mut f, body.body),
     }
 }
 
 priv fn finish_ty(mut cx: Cx, mut f: Finish, ty: Ty, span: syntax.Span) -> Ty {
-    let t = cx.infer.resolve(ty)
+    let t = finish_needs(cx.infer.resolve(ty))
     let open: Vec<u64> = []
     finish_vars(t, mut open)
     if open.is_empty() { return t }
@@ -49,6 +50,28 @@ priv fn finish_ty(mut cx: Cx, mut f: Finish, ty: Ty, span: syntax.Span) -> Ty {
     }
     if is_new { cx.error("E_INFER", span, "cannot tell the type here; it is `${show_ty(t)}` so far") }
     .Error
+}
+
+priv fn finish_known(n: Needs) -> Needs { Needs { services: n.services.clone(), params: n.params.clone(), vars: [] } }
+
+/// The type without unknown needs, which were settled by `check_needs`.
+priv fn finish_needs(ty: Ty) -> Ty {
+    match ty {
+        .Named { id, args } => .Named { id: id.clone(), args: finish_needs_all(args) },
+        .Tuple { items } => .Tuple { items: finish_needs_all(items) },
+        .Fn { sig } => {
+            let s = sig.view()
+            let fails: Option<Ty> = if s.fails is .Some(x) { Option.Some(finish_needs(x)) } else { Option<Ty>.None }
+            .Fn { sig: Box.new(FnTy { is_async: s.is_async, params: finish_needs_all(s.params), ret: finish_needs(s.ret), needs: finish_known(s.needs), fails }) }
+        }
+        _ => ty.clone(),
+    }
+}
+
+priv fn finish_needs_all(tys: Vec<Ty>) -> Vec<Ty> {
+    let out: Vec<Ty> = []
+    for t in tys { out.push(finish_needs(t)) }
+    out
 }
 
 priv fn finish_tys(mut cx: Cx, mut f: Finish, tys: Vec<Ty>, span: syntax.Span) -> Vec<Ty> {
@@ -75,7 +98,7 @@ priv fn finish_sig(mut cx: Cx, mut f: Finish, sig: FnTy, span: syntax.Span) -> F
     let fails: Option<Ty> = if sig.fails is .Some(x) { Option.Some(finish_ty(mut cx, mut f, x, span)) } else { Option<Ty>.None }
     FnTy {
         is_async: sig.is_async, params: finish_tys(mut cx, mut f, sig.params, span), ret: finish_ty(mut cx, mut f, sig.ret, span),
-        needs: sig.needs.clone(), fails,
+        needs: finish_known(sig.needs), fails,
     }
 }
 

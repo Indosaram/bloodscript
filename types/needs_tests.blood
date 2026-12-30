@@ -1,0 +1,157 @@
+namespace types
+
+/// Fixtures see the browser services without importing them one by one.
+priv fn needs_test_codes(src: str) -> str { check_test_codes("import { Clock, Dom, Random } from \"std/web\"\n$src") }
+
+priv fn needs_test_target(src: str, target: Target) -> str {
+    let r = syntax.parse(src, true)
+    for d in r.diags { assert "$d" == "" }
+    let ignored: Vec<hir.ModuleDiag> = []
+    let defs = hir.module_defs("a.bsx", src, r.file, mut ignored)
+    let g = hir.Graph { modules: [hir.Module { path: "a.bsx", source: src.clone(), file: r.file, imports: [], defs }], externs: [], diags: [] }
+    let codes: Vec<str> = []
+    for d in check_target(g, Env.build(g), target, "a.bsx") { codes.push(d.diag.code.clone()) }
+    std.text.join(codes, " ")
+}
+
+test "t5_accepts_closure_infers" {
+    assert needs_test_codes("""
+fn f() needs { Clock } { let now = fn() { Clock.now_ms() }
+ let twice = fn() { now() + now() }
+ print("$${twice()}") }
+""") == ""
+}
+
+test "t5_accepts_provided" {
+    assert needs_test_codes("""
+provide Fixed for Clock { fn now_ms() -> f64 { 1.0 }
+ async fn sleep_ms(ms: i32) { } }
+fn late() -> f64 needs { Clock } { Clock.now_ms() }
+fn f() -> f64 { provide Fixed { let g = fn() { late() }
+ g() } }
+""") == ""
+}
+
+test "t5_accepts_effect_params" {
+    assert needs_test_codes("""
+fn each<effect e>(xs: List<i32>, f: Fn(i32) -> () needs e) needs e { for x in xs { f(x) } }
+fn pure() { each([1], fn(x) { }) }
+fn timed() needs { Clock } { each([1], fn(x) { print("$${Clock.now_ms()}") }) }
+""") == ""
+}
+
+test "t5_accepts_fewer_is_fine" {
+    assert needs_test_codes("""
+fn run(f: Fn() -> f64 needs { Clock, Random }) -> f64 needs { Clock, Random } { f() }
+fn f() -> f64 needs { Clock, Random } { run(fn() { Clock.now_ms() }) }
+""") == ""
+}
+
+test "t5_accepts_trait_methods" {
+    assert needs_test_codes("""
+trait Job { fn run(self: Self) -> f64 needs { Clock } }
+struct A { }
+impl Job for A { fn run(self: A) -> f64 needs { Clock } { Clock.now_ms() } }
+fn go<T: Job>(j: T) -> f64 needs { Clock } { j.run() }
+fn dynamic(j: Job) -> f64 needs { Clock } { j.run() }
+""") == ""
+}
+
+test "t5_accepts_views" {
+    assert needs_test_codes("""
+view Inner() client needs { Dom } { effect { Dom.set_title("x") }
+ <button on:click={fn() { Dom.focus("a") }}>go</button> }
+view Outer() client needs { Dom } { <Portal target="#m"><Inner/></Portal> }
+""") == ""
+}
+
+test "t5_accepts_render_needs" {
+    assert needs_test_codes("""
+view V() needs { Clock } { <Show when={Clock.now_ms() > 0.0}><i>x</i></Show> }
+""") == ""
+}
+
+test "t5_rejects_0" {
+    let found = needs_test_codes("fn f() -> f64 { Clock.now_ms() }\n")
+    assert found.starts_with("E_NEEDS:") && !found.contains("; E_")
+}
+
+test "t5_rejects_1" {
+    let found = needs_test_codes("fn f() -> f64 { let g = fn() { Clock.now_ms() }\n g() }\n")
+    assert found.starts_with("E_NEEDS:") && !found.contains("; E_")
+}
+
+test "t5_rejects_2" {
+    let found = needs_test_codes("fn a() -> f64 needs { Clock } { Clock.now_ms() }\nfn b() -> f64 needs { Clock } { a() }\nfn c() -> f64 { b() }\n")
+    assert found.starts_with("E_NEEDS:") && !found.contains("; E_")
+}
+
+test "t5_rejects_3" {
+    let found = needs_test_codes("fn each<effect e>(f: Fn() -> () needs e) needs e { f() }\nfn f() { each(fn() { Dom.focus(\"x\") }) }\n")
+    assert found.starts_with("E_NEEDS:") && !found.contains("; E_")
+}
+
+test "t5_rejects_4" {
+    let found = needs_test_codes("fn each<effect e>(f: Fn() -> () needs e) { f() }\n")
+    assert found.starts_with("E_NEEDS:") && !found.contains("; E_")
+}
+
+test "t5_rejects_5" {
+    let found = needs_test_codes("fn run(f: Fn() -> f64) -> f64 { f() }\nfn f() needs { Clock } { let x = run(fn() { Clock.now_ms() }) }\n")
+    assert found.starts_with("E_NEEDS:") && !found.contains("; E_")
+}
+
+test "t5_rejects_6" {
+    let found = needs_test_codes("fn f() -> List<Fn() -> f64> { let xs = [fn() { 1.0 }]\n xs.push(fn() { Clock.now_ms() })\n xs }\n")
+    assert found.starts_with("E_NEEDS:") && !found.contains("; E_")
+}
+
+test "t5_rejects_7" {
+    let found = needs_test_codes("fn put(xs: List<Fn() -> f64 needs { Clock }>) { xs.push(fn() { Clock.now_ms() }) }\nfn f(xs: List<Fn() -> f64>) { put(xs) }\n")
+    assert found.starts_with("E_NEEDS:") && !found.contains("; E_")
+}
+
+test "t5_rejects_8" {
+    let found = needs_test_codes("trait Job { fn run(self: Self) -> f64 needs { Clock } }\nfn go<T: Job>(j: T) -> f64 { j.run() }\n")
+    assert found.starts_with("E_NEEDS:") && !found.contains("; E_")
+}
+
+test "t5_rejects_9" {
+    let found = needs_test_codes("provide Fixed for Clock { fn now_ms() -> f64 { 1.0 }\n async fn sleep_ms(ms: i32) { } }\nfn f() -> f64 { let g = provide Fixed { fn() { Clock.now_ms() } }\n g() }\n")
+    assert found.starts_with("E_NEEDS:") && !found.contains("; E_")
+}
+
+test "t5_rejects_10" {
+    let found = needs_test_codes("view V() { <button on:click={fn() { Dom.focus(\"a\") }}>x</button> }\n")
+    assert found.starts_with("E_NEEDS:") && !found.contains("; E_")
+}
+
+test "t5_rejects_11" {
+    let found = needs_test_codes("view I() client needs { Dom } { effect { Dom.focus(\"a\") }\n <i/> }\nview V() { <I/> }\n")
+    assert found.starts_with("E_NEEDS:") && !found.contains("; E_")
+}
+
+test "t5_rejects_12" {
+    let found = needs_test_codes("view V() client needs { Clock } { <i>{Clock.now_ms()}</i> }\n")
+    assert found.starts_with("E_NEEDS:") && !found.contains("; E_")
+}
+
+test "t5_rendering_cannot_use_browser_services" {
+    assert needs_test_codes("view V() needs { Dom } { <i/> }\n").starts_with("E_RENDER_SERVICE")
+    assert needs_test_codes("view V() needs { Random } { <i/> }\n").starts_with("E_RENDER_SERVICE")
+}
+
+test "t5_wasm_has_no_services" {
+    assert needs_test_codes("@wasm\nfn f() -> f64 needs { Clock } { Clock.now_ms() }\n").starts_with("E_WASM_SERVICE")
+}
+
+test "t5_targets_limit_entries" {
+    let db = "import { Db } from \"std/server\"\nasync fn main() needs { Db } { }\n"
+    assert needs_test_target(db, .Server) == "" && needs_test_target(db, .Browser) == "E_TARGET E_TARGET"
+    let dom = "import { Dom } from \"std/web\"\nfn main() needs { Dom } { Dom.focus(\"a\") }\n"
+    assert needs_test_target(dom, .Browser) == "" && needs_test_target(dom, .Server) == "E_TARGET"
+    // A server may render a view whose handlers use the browser.
+    let view = "import { Dom } from \"std/web\"\nexport view App() client needs { Dom } { <i/> }\n"
+    assert needs_test_target(view, .Browser) == "" && needs_test_target(view, .Server) == ""
+    assert needs_test_target(view, .Shared) == "E_TARGET E_TARGET"
+}

@@ -7,7 +7,7 @@ priv fn check_round(a: str, b: str) -> str needs { std.sys.Fs } fails { std.sys.
     std.sys.Fs.write("/p/b.bs", std.bytes.of_str(b))?
     let g = hir.load("/p", "b.bs")
     let store = cache.Store.open("/c/cache.db")?
-    let r = check_types(g, mut store, "p", "build1")
+    let r = check_types(g, mut store, "p", "build1", .Browser, "b.bs")
     let names: Vec<str> = []
     for c in r.checked { names.push(c.name.clone()) }
     let codes: Vec<str> = []
@@ -57,4 +57,24 @@ test "t4_mistakes_survive_storage" {
     let all: Vec<syntax.Diag> = [d.clone(), d.clone()]
     assert check_decode(check_encode(all, 10), 10) == all
     assert check_decode("", 3).is_empty()
+}
+
+test "t5_service_changes_reach_callers_through_a_warm_cache" {
+    provide { std.sys.MemFs } {
+        let plain = "import { Clock } from \"std/web\"\nexport fn now() -> f64 { 1.0 }\n"
+        let timed = "import { Clock } from \"std/web\"\nexport fn now() -> f64 needs { Clock } { Clock.now_ms() }\n"
+        let user = "import { now } from \"./a\"\nfn f() -> f64 { let g = fn() { now() }\n g() }\nfn other() -> i32 { 1 }\n"
+        assert check_round(plain, user)? == "now f other|"
+        let found = check_round(timed, user)?
+        assert found.starts_with("now f|b.bs:E_NEEDS@") && !found.contains(" b.bs")
+        assert check_round(timed, user)?.starts_with("|b.bs:E_NEEDS@")
+        assert check_round(plain, user)? == "f|"
+    }
+}
+
+test "t5_server_modules_stay_out_of_the_browser" {
+    provide { std.sys.MemFs } {
+        let db = "import { Db, DbError } from \"std/server\"\nexport async fn count() -> i32 needs { Db } fails DbError { await Db.execute(\"x\", [])? }\n"
+        assert check_round(db, "import { count } from \"./a\"\nfn f() { }\n")?.contains("a.bs:E_TARGET@0")
+    }
 }

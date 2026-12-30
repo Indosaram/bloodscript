@@ -4,7 +4,9 @@ namespace driver
 /// Every mistake found in the project. `reused` counts definitions answered from the cache.
 pub struct CheckResult { pub diags: Vec<hir.ModuleDiag>, pub checked: Vec<hir.DefId>, pub reused: u64 }
 
-pub fn check_types(g: hir.Graph, mut store: cache.Store, project: str, compiler: str) -> CheckResult needs { std.sys.Fs } {
+pub fn check_types(
+    g: hir.Graph, mut store: cache.Store, project: str, compiler: str, target: types.Target, entry: str,
+) -> CheckResult needs { std.sys.Fs } {
     let env = types.Env.build(g)
     let facts = Facts.new(g)
     let done = check_all(g, facts, mut store, project, compiler, "any", |m, d, rec| {
@@ -16,6 +18,7 @@ pub fn check_types(g: hir.Graph, mut store: cache.Store, project: str, compiler:
     for m in g.modules { for d in m.defs { starts.insert(types.def_key(d.id), d.start) } }
     let out = CheckResult { diags: g.diags.clone(), checked: [], reused: 0 }
     for d in env.diags { out.diags.push(d.clone()) }
+    for d in types.check_target(g, env, target, entry) { out.diags.push(d.clone()) }
     for c in done {
         for d in check_decode(c.value, starts.get(types.def_key(c.id)) ?? 0) {
             out.diags.push(hir.ModuleDiag { module: c.id.module.clone(), diag: d.clone() })

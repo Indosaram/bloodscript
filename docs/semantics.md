@@ -55,5 +55,10 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - A trait used as a type, `dyn`-free, is dynamic dispatch: `let x: Show = todo`. The impl must be in the module of the trait or of the type, so there is only ever one, and it names a type: `impl<T> Show for T` is an error.
 - Function types compare parameters exactly, except that a function needing fewer services may be used where more are allowed.
 
+## Services
+- A function lists the services it uses in `needs`. A closure needs what its body uses. Calling, passing, or storing a function never hides a service: it must be listed by the caller or given with `provide`.
+- A view's `needs` cover rendering, which cannot use `Dom` or `Random`. Event handlers, `effect`, bindings, and portal contents run only in the browser and use `client needs`. A view must list what the views inside it list.
+- Browser builds provide `Clock Dom Http Random UnsafeJs`, server builds `Clock Db Fs Http Random UnsafeJs`, shared builds `Clock Http Random`, and `@wasm` functions none. Only the entry's `main` and exported views are compared with this. A browser build cannot contain a module that imports `std/server`.
+
 ## Names
 The prelude provides `Option Some None Result Ok Err List Map Set Eq Ord Show Key print assert spawn`. Service modules come from `std/web` and `std/server`. A local name may shadow an outer local but not a parameter of the same function, an item, or an import.

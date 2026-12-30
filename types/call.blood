@@ -411,13 +411,6 @@ priv fn call_prim_ty(name: str) -> Option<Ty> {
     }
 }
 
-priv fn call_frame_needs(cx: Cx) -> Needs {
-    if cx.frames.len() > 0 {
-        return cx.frames[cx.frames.len() - 1].needs.clone()
-    }
-    Needs.none()
-}
-
 priv fn call_parse_index(s: str) -> Option<u64> {
     if s.len() == 0 {
         return .None
@@ -538,8 +531,7 @@ priv fn call_invoke_value(env: Env, mut cx: Cx, move fn_expr: TExpr, type_args: 
             targs.push(move val)
             i += 1
         }
-        let allowed = call_frame_needs(cx)
-        cx.effect_uses.push(EffectUse { actual: s.needs.clone(), allowed, span })
+        cx.use_needs(s.needs, cx.frame_needs(), span)
         let res_ty = if s.is_async { std_ty("Promise", [s.ret.clone()]) } else { s.ret.clone() }
         return TExpr { kind: .Call { callee: .Value { callee: Box.new(move fn_expr) }, args: targs, sig: Box.new(move s) }, ty: res_ty, span }
     }
@@ -638,8 +630,7 @@ priv fn call_invoke_fn(
     if info.trusted {
         actual = needs_union(actual, Needs { services: ["std#UnsafeJs"], params: [], vars: [] })
     }
-    let allowed = call_frame_needs(cx)
-    cx.effect_uses.push(EffectUse { actual, allowed, span })
+    cx.use_needs(actual, cx.frame_needs(), span)
     let final_callee = call_attach_type_args(callee, resolved_targs)
     let res_ty = if sig.is_async { std_ty("Promise", [sig.ret.clone()]) } else { sig.ret.clone() }
     TExpr { kind: .Call { callee: final_callee, args: targs, sig: Box.new(move sig) }, ty: res_ty, span }

@@ -420,9 +420,10 @@ fn f(t: (i32, str)) -> str { let n = ((t, 1), 2)
 
 test "t4_accepts_extern_mod" {
     assert check_test_codes("""
+import { UnsafeJs } from "std/web"
 extern module "m" { @trusted_extern fn raw(x: i32) -> i32
  type Handle }
-fn f() -> i32 { raw(1) }
+fn f() -> i32 needs { UnsafeJs } { raw(1) }
 """) == ""
 }
 

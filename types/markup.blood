@@ -138,6 +138,7 @@ priv fn markup_check_event_attr(env: Env, mut cx: Cx, attr: syntax.MarkupAttr) -
                     } else {
                         false
                     }
+                    cx.use_needs(sig.view().needs, cx.client, te.span)
                     let ok_ret = cx.infer.unify(sig.view().ret.clone(), .Unit)
                     let ok_fails = sig.view().fails.is_none()
                     if !ok_params || !ok_ret || !ok_fails {
@@ -336,6 +337,7 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
             match kh {
                 .Error | .Never => kte,
                 .Fn { sig } => {
+                    cx.use_needs(sig.view().needs, cx.frame_needs(), kte.span)
                     if sig.view().params.len() != 1 || !cx.infer.unify(sig.view().params[0].clone(), elem_ty) {
                         let shown = show_ty(cx.infer.resolve(kte.ty))
                         cx.error("E_KEY_TYPE", kte.span, "For key must take one item parameter, got $shown")
@@ -373,6 +375,7 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
                 match bh {
                     .Error | .Never => bte,
                     .Fn { sig } => {
+                        cx.use_needs(sig.view().needs, cx.frame_needs(), bte.span)
                         let ok_param = sig.view().params.len() == 1 && cx.infer.unify(sig.view().params[0].clone(), elem_ty)
                         let ok_ret = cx.infer.unify(sig.view().ret.clone(), std_ty("ViewNode", []))
                         if !ok_param || !ok_ret {
@@ -510,7 +513,12 @@ priv fn markup_check_portal(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup
             TExpr.error(el.tag.span)
         }
     }
+    // Portals are filled in the browser only.
+    let outer = cx.frame_needs()
+    let last = cx.frames.len()
+    if last > 0 { cx.frames[last - 1].needs = cx.client.clone() }
     let tchildren = markup_check_children(env, mut cx, el.children)
+    if last > 0 { cx.frames[last - 1].needs = move outer }
     .Portal { target: target_te, children: tchildren }
 }
 
@@ -537,13 +545,8 @@ priv fn markup_check_view(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
         subst_map.insert(g.clone(), v)
     }
     let eff_map: Map<str, Needs> = Map.new()
-    let allowed = if cx.frames.len() > 0 {
-        cx.frames[cx.frames.len() - 1].needs.clone()
-    } else {
-        Needs.none()
-    }
-    let actual = subst_needs(info.render, eff_map)
-    cx.effect_uses.push(EffectUse { actual, allowed, span: el.tag.span })
+    cx.use_needs(info.render, cx.frame_needs(), el.tag.span)
+    cx.use_needs(info.client, cx.client, el.tag.span)
 
     let seen: Vec<str> = []
     let provided: Map<str, TExpr> = Map.new()

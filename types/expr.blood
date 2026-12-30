@@ -17,7 +17,7 @@ pub fn check_expr(env: Env, mut cx: Cx, e: syntax.Expr, expect: Option<Ty>) -> T
 /// `check_expr` for the operand of `?`, `??`, and `await`, which may still fail.
 pub fn check_operand(env: Env, mut cx: Cx, e: syntax.Expr, expect: Option<Ty>) -> TExpr {
     let span = e.span
-    cx.at = span
+    cx.infer.at = span
     match e.kind {
         .Bool { value } => expr_new(.Bool { value }, .Bool, span),
         .Unit => expr_new(.Unit, .Unit, span),

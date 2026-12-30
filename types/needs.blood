@@ -1,0 +1,101 @@
+/// Checks that every service used is allowed where it is used, and what each build target offers.
+namespace types
+
+/// Solve the unknown needs of closures and effect parameters, then report E_NEEDS for each service that is used where
+/// nothing allows it. An unknown takes the smallest set that satisfies its uses.
+pub fn check_needs(mut cx: Cx) {
+    let solved: Vec<Needs> = []
+    for _ in 0..cx.infer.next_needs { solved.push(Needs.none()) }
+    let changed = true
+    while changed {
+        changed = false
+        for u in cx.infer.uses {
+            if u.allowed.vars.is_empty() { continue }
+            let missing = needs_missing(needs_solve(u.actual, solved), needs_solve(u.allowed, solved))
+            if missing.services.is_empty() && missing.params.is_empty() { continue }
+            let v = u.allowed.vars[0]
+            solved[v] = needs_union(solved[v], missing)
+            changed = true
+        }
+    }
+    let uses = cx.infer.uses.clone()
+    for u in uses {
+        if !u.allowed.vars.is_empty() { continue }
+        let missing = needs_missing(needs_solve(u.actual, solved), u.allowed)
+        for s in missing.services {
+            let name = service_name(s)
+            cx.error("E_NEEDS", u.span, "`$name` is used here but not allowed; add it to `needs` or `provide` it")
+        }
+        for p in missing.params { cx.error("E_NEEDS", u.span, "the services in `$p` are not allowed here; write `needs $p`") }
+    }
+}
+
+/// "std#Db" as "Db".
+pub fn service_name(key: str) -> str { key.split("#")[1].clone() }
+
+priv fn needs_solve(n: Needs, solved: Vec<Needs>) -> Needs {
+    let out = Needs { services: n.services.clone(), params: n.params.clone(), vars: [] }
+    for v in n.vars { out = needs_union(out, solved[v]) }
+    out
+}
+
+priv fn needs_missing(actual: Needs, allowed: Needs) -> Needs {
+    let out = Needs.none()
+    for s in actual.services { if !allowed.services.contains(s) { out.services.push(s.clone()) } }
+    for p in actual.params { if !allowed.params.contains(p) { out.params.push(p.clone()) } }
+    out
+}
+
+/// Where a build runs. `Shared` code runs in both.
+@derive(Copy, Eq, Show) pub enum Target { Browser, Server, Shared }
+
+/// The services a target provides by itself.
+pub fn Target.services(t: Target) -> Vec<str> {
+    let names: Vec<str> = ["Clock", "Http", "Random"]
+    match t {
+        .Browser => { names.push("Dom"); names.push("UnsafeJs") }
+        .Server => { names.push("Db"); names.push("Fs"); names.push("UnsafeJs") }
+        .Shared => {}
+    }
+    let out: Vec<str> = []
+    for n in names { out.push("std#$n") }
+    out
+}
+
+/// What the entry module may ask of its target. `main` and exported views may need only services the target provides,
+/// so nothing they reach can use another. A server renders views and never runs their client part. Browser and shared
+/// builds cannot contain a module that imports "std/server", nor shared ones "std/web".
+pub fn check_target(g: hir.Graph, env: Env, target: Target, entry: str) -> Vec<hir.ModuleDiag> {
+    let out: Vec<hir.ModuleDiag> = []
+    let offered = Needs { services: target.services(), params: [], vars: [] }
+    for m in g.modules {
+        for i in m.file.imports {
+            let wrong = (i.source == "std/server" && target != .Server) || (i.source == "std/web" && target == .Shared)
+            if wrong { out.push(needs_target_diag(m.path, i.span, "`${i.source}` cannot be part of a ${needs_target_name(target)} build")) }
+        }
+        if m.path != entry { continue }
+        for d in m.defs {
+            let used = Needs.none()
+            if env.meanings.get_view(def_key(d.id)) is .Some(meaning) {
+                match meaning.to_owned() {
+                    .Fn { info } => { if d.id.name == "main" { used = info.sig.needs } }
+                    .View { info } => { if d.exported { used = if target == .Server { info.render } else { needs_union(info.render, info.client) } } }
+                    _ => {}
+                }
+            }
+            for s in needs_missing(used, offered).services {
+                let message = "`${d.id.name}` needs `${service_name(s)}`, which a ${needs_target_name(target)} build does not provide"
+                out.push(needs_target_diag(m.path, m.file.items[d.item].span, message))
+            }
+        }
+    }
+    out
+}
+
+priv fn needs_target_name(t: Target) -> str {
+    match t { .Browser => "browser", .Server => "server", .Shared => "shared" }
+}
+
+priv fn needs_target_diag(module: str, span: syntax.Span, message: str) -> hir.ModuleDiag {
+    hir.ModuleDiag { module: module.clone(), diag: syntax.Diag { code: "E_TARGET", span, message: message.clone() } }
+}

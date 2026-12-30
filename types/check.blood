@@ -33,6 +33,11 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
         .Fn { decl } => {
             let .Some(.Fn { info }) = env.get(mut cx, d.id) else { return }
             if d.exported { check_private_sig(mut cx, m, info.sig, decl.name.span) }
+            for a in item.attrs {
+                if a.name.text == "wasm" && info.sig.needs != Needs.none() {
+                    cx.error("E_WASM_SERVICE", decl.name.span, "WebAssembly code cannot use services")
+                }
+            }
             if check_fn(env, mut cx, info, decl) is .Some(b) { bodies.push(b.clone()) }
         }
         .Test { title, params, is_property, effects, body } => {
@@ -58,6 +63,12 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
             if d.exported { check_private_sig(mut cx, m, sig, item.span) }
             check_defaults(env, mut cx, info.params)
             cx.view = true
+            cx.client = info.client.clone()
+            for s in ["Dom", "Random"] {
+                if info.render.services.contains("std#$s") {
+                    cx.error("E_RENDER_SERVICE", item.span, "`$s` cannot be used while rendering; move it to `client needs`")
+                }
+            }
             bodies.push(check_body(env, mut cx, "render", params, sig, body))
         }
         .Const { name, value, .. } => {
@@ -224,13 +235,12 @@ priv fn check_body(env: Env, mut cx: Cx, name: str, params: Vec<syntax.Param>, s
 
 /// Resolve the finished body and clear what belongs to it, so the next method starts fresh.
 priv fn check_finish(env: Env, mut cx: Cx, name: str, params: Vec<u64>, sig: FnTy, move body: TBlock) -> TBody {
-    let raw = TBody { name: name.clone(), params: params.clone(), sig: sig.clone(), locals: cx.locals.clone(), body, effect_uses: cx.effect_uses.clone() }
+    let raw = TBody { name: name.clone(), params: params.clone(), sig: sig.clone(), locals: cx.locals.clone(), body }
     let out = finish_body(env, mut cx, move raw)
     cx.locals = []
     cx.read = []
     cx.scopes = [[]]
     cx.frames = []
-    cx.effect_uses = []
     cx.infer = Infer.new()
     out
 }

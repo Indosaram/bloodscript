@@ -249,8 +249,7 @@ priv fn stmt_check_effect(env: Env, mut cx: Cx, body: syntax.Block, span: syntax
     if !cx.view || cx.frames.len() != 1 {
         cx.error("E_REACTIVE_OUTSIDE_VIEW", span, "effect is only allowed in a view body")
     }
-    let client_needs = cx.fresh_needs()
-    cx.frames.push(Frame { ret: .Unit, fails: .None, is_async: false, needs: client_needs, loops: 0, tries: [] })
+    cx.frames.push(Frame { ret: .Unit, fails: .None, is_async: false, needs: cx.client.clone(), loops: 0, tries: [] })
     let tb = check_block_as(env, mut cx, body, .Unit)
     stmt_pop_frame(mut cx)
     (TStmt { kind: .Effect { body: tb }, span }, false)
