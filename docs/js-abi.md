@@ -57,6 +57,11 @@ For the server, the same view compiles to `(out) => void`, which adds HTML text 
 
 In the browser, `hydrate(view, ctx, { id })` runs the browser build over those nodes without changing them. During this first run `Clock` returns the time of rendering. Text typed before the page was ready is kept. If the page does not match the view, an error is logged and the view is shown from scratch. Props must be data: functions cannot be sent.
 
+## What `bs build` writes
+`main.bs` gives `main.js` for Node and Bun. `app.bsx` gives `app.js` (one minified file), `app.html` that loads it, and `app.server.js`, whose `render(props, { services, id, nonce, script })` returns HTML that `app.js` takes over. `modules/` and `runtime/` belong to the server files. Browser builds need Bun installed. If anything is wrong, no file is written. Results of checks are kept in `.bs/cache.db`.
+
+After changing `runtime/*.js`, run `scripts/embed-runtime.sh`: `bs` carries a copy.
+
 ## Imports
 An imported function is a constant made by `$.importSync` or `$.importAsync` from the place it lives and one converter per parameter, result, and failure. It always takes `__bs_ctx` first, passes it to callbacks, and never to JavaScript. Converters are `{ in(value, where), out(value, ctx) }` objects in `runtime/ffi.js`; results go through `__bs_marshal_in`.
 

@@ -3,4 +3,13 @@ Package {
     version: "0.1.0"
     entry: "cli.main"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "cache", caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
+        Dep { name: "driver", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] },
+        Dep { name: "hir", caps: [.Fs] },
+        Dep { name: "js", caps: [.Env, .Fs, .Process] },
+        Dep { name: "syntax" },
+        Dep { name: "types", caps: [.Fs] },
+    ]
 }

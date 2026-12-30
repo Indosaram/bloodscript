@@ -34,6 +34,14 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
     JsModule { path: output_path(m.path), code: "$head${g.templates}$types_code${g.maker_code}${g.shared_code}$consts$functions", imports: g.imports.clone(), diags: g.diags.clone() }
 }
 
+/// The mistakes in one definition that only show when it is turned into JavaScript.
+pub fn check_emit(env: types.Env, m: hir.Module, d: hir.Def, typed: types.TypedDef) -> Vec<syntax.Diag> {
+    let g = Gen.new(m.path)
+    g.open()
+    if d.kind == .Const { module_const(env, mut g, typed) } else { module_def(env, mut g, d.kind, typed) }
+    g.diags.clone()
+}
+
 priv fn module_kind(m: hir.Module, d: types.TypedDef) -> hir.DefKind {
     for x in m.defs { if x.id == d.id { return x.kind } }
     .Test

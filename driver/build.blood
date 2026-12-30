@@ -1,0 +1,32 @@
+/// JavaScript for a checked program.
+namespace driver
+
+/// A finished file, relative to the output directory.
+pub struct OutFile { pub path: str, pub text: str }
+/// `maps` is keyed by module output path, for `js.compose_bundle`.
+pub struct Emitted { pub files: Vec<OutFile>, pub maps: Map<str, js.ModuleMap>, pub diags: Vec<hir.ModuleDiag> }
+
+/// Call only when `check_types` found nothing. Modules go below `dir`; `runtime` is relative to it.
+pub fn emit_all(g: hir.Graph, dir: str, runtime: str, server: bool) -> Emitted {
+    let env = types.Env.build(g)
+    let out = Emitted { files: [], maps: Map.new(), diags: [] }
+    for m in g.modules {
+        let defs: Vec<types.TypedDef> = []
+        for d in m.defs { defs.push(types.check_def(env, m, d)) }
+        let made = js.emit_module(env, m, defs, runtime, server)
+        for x in made.diags { out.diags.push(hir.ModuleDiag { module: m.path.clone(), diag: x.clone() }) }
+        let rendered = js.render_marked(made.code, m.source)
+        let name = build_file_name(made.path)
+        let source = js.MapSource { path: m.path.clone(), text: m.source.clone() }
+        let map = js.write_map(name, [js.MapSource { path: m.path.clone(), text: m.source.clone() }], rendered.mappings)
+        out.files.push(OutFile { path: "$dir/${made.path}", text: "${rendered.code}\n//# sourceMappingURL=$name.map\n" })
+        out.files.push(OutFile { path: "$dir/${made.path}.map", text: map })
+        out.maps.insert(made.path.clone(), js.ModuleMap { source, mappings: rendered.mappings })
+    }
+    out
+}
+
+priv fn build_file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}

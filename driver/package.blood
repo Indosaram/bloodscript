@@ -1,8 +1,9 @@
 Package {
     name: "driver"
     version: "0.1.0"
-    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
     deps: [
+        Dep { name: "js", caps: [.Env, .Fs, .Process] },
         Dep { name: "cache", caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
         Dep { name: "hir", caps: [.Fs] },
         Dep { name: "syntax" },

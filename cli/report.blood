@@ -1,0 +1,70 @@
+/// Results as text or JSON.
+namespace cli
+
+/// A place in a file. Lines and columns start at 1; columns count UTF-16 units.
+@derive(Copy, Eq, Show) struct Place { line: u64, column: u64 }
+
+fn place_of(source: str, offset: u64) -> Place {
+    let p = Place { line: 1, column: 1 }
+    let end = if offset < source.len() { offset } else { source.len() }
+    for i in 0..end {
+        let b = source.byte(i)
+        if b == 10 { p = Place { line: p.line + 1, column: 1 } }
+        else if b < 128 || b >= 192 { p = Place { line: p.line, column: p.column + (if b >= 240 { 2 } else { 1 }) } }
+    }
+    p
+}
+
+/// Prints everything and returns the exit code.
+fn print_report(o: Options, r: Report, written: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if o.json { std.sys.Stdio.write_out(report_json(r, written))? } else { report_text(r, written)? }
+    if r.diags.is_empty() { 0 } else { 1 }
+}
+
+priv fn report_text(r: Report, written: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !r.warning.is_empty() { std.sys.Stdio.eprintln("bs: ${r.warning}") }
+    for d in r.diags {
+        let source = r.sources.get(d.module) ?? ""
+        let at = place_of(source, d.diag.span.start)
+        let to = place_of(source, d.diag.span.end)
+        std.sys.Stdio.eprintln("${d.module}:${at.line}:${at.column}: ${d.diag.code} ${d.diag.message}")
+        let lines = source.split("\n")
+        if d.diag.span.end == 0 || at.line > lines.len() { continue }
+        let line = lines[at.line - 1].clone()
+        let width = if to.line == at.line && to.column > at.column { to.column - at.column } else { 1 }
+        std.sys.Stdio.eprintln("  ${line.replace("\t", " ")}\n  ${" ".repeat(at.column - 1)}${"^".repeat(width)}")
+    }
+    let total = r.checked.len() + r.reused
+    if !r.diags.is_empty() {
+        std.sys.Stdio.eprintln("${r.diags.len()} ${if r.diags.len() == 1 { "mistake" } else { "mistakes" }}")
+    } else if written.is_empty() {
+        std.sys.Stdio.write_out("no mistakes in $total definitions (${r.reused} unchanged)\n")?
+    } else {
+        for f in written { if f.split("/").len() == 2 { std.sys.Stdio.write_out("wrote $f\n")? } }
+    }
+}
+
+priv fn report_json(r: Report, written: Vec<str>) -> str {
+    let diags: Vec<str> = []
+    for d in r.diags {
+        let source = r.sources.get(d.module) ?? ""
+        let at = place_of(source, d.diag.span.start)
+        let to = place_of(source, d.diag.span.end)
+        diags.push("{\"file\":${json_text(d.module)},\"line\":${at.line},\"column\":${at.column},\"end_line\":${to.line},\"end_column\":${to.column},\"code\":${json_text(d.diag.code)},\"message\":${json_text(d.diag.message)}}")
+    }
+    "{\"diagnostics\":[${std.text.join(diags, ",")}],\"checked\":${json_list(r.checked)},\"reused\":${r.reused},\"written\":${json_list(written)}}\n"
+}
+
+priv fn json_list(items: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in items { out.push(json_text(i)) }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Text as a JSON string.
+fn json_text(text: str) -> str { js.json_quote(text) }
+
+test "t10_places_count_utf16_units" {
+    assert place_of("a\n한😀x", 9) == Place { line: 2, column: 4 }
+    assert place_of("", 5) == Place { line: 1, column: 1 }
+}

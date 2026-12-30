@@ -4,14 +4,90 @@ pub fn version_text() -> str {
     "bs 0.1.0 $SOURCE_HASH\n"
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv const USAGE: str = "usage:
+  bs new DIR                      start a project
+  bs check [FILE] [options]       report mistakes
+  bs build [FILE] [options]       check, then write JavaScript
+  bs --version
+
+Without FILE, both main.bs (a program for Node and Bun) and app.bsx (a page) are used if they exist.
+
+options:
+  --target browser|server|shared  where the code runs; .bsx files default to browser, others to server
+  --out DIR                       where bs build writes (default: out)
+  --format text|json              how to report
+"
+
+struct Options { files: Vec<str>, target: Option<types.Target>, out: str, json: bool }
+
+/// Exit codes: 0 fine, 1 mistakes in the program, 2 the command could not run.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let args = std.os.args()
-    if args.len() == 1 && args[0] == "--version" {
-        std.sys.Stdio.write_out(version_text())?
-        return 0
-    }
-    std.sys.Stdio.eprintln("usage: bs --version")
+    let result = try { main_run(args)? } catch { std.sys.IoError { path, .. } => main_failed("cannot read or write `$path`") }
+    result
+}
+
+priv fn main_failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bs: $why")
     2
+}
+
+priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if args.is_empty() { return main_failed("no command\n${USAGE}") }
+    match args[0] {
+        "--version" => { std.sys.Stdio.write_out(version_text())?; return 0 }
+        "--help" | "-h" | "help" => { std.sys.Stdio.write_out(USAGE)?; return 0 }
+        "new" => {
+            if args.len() != 2 || args[1].starts_with("-") { return main_failed("bs new takes one directory") }
+            let problem = new_project(args[1])?
+            if !problem.is_empty() { return main_failed(problem) }
+            std.sys.Stdio.write_out("created ${args[1]}\n\n  cd ${args[1]}\n  bs build\n  node out/main.js\n")?
+            return 0
+        }
+        "check" | "build" => {}
+        other => { return main_failed("unknown command `$other`\n${USAGE}") }
+    }
+    let options = Options { files: [], target: .None, out: "out", json: false }
+    let problem = main_options(args, mut options)
+    if !problem.is_empty() { return main_failed(problem) }
+    if options.files.is_empty() {
+        for f in ["main.bs", "app.bsx"] { if std.sys.Fs.exists(f)? { options.files.push(f.clone()) } }
+        if options.files.is_empty() { return main_failed("there is no main.bs or app.bsx here; name a file") }
+    }
+    if args[0] == "check" { check_command(options)? } else { build_command(options)? }
+}
+
+/// Read what follows the command. Returns what is wrong, or "".
+priv fn main_options(args: Vec<str>, mut o: Options) -> str {
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("-") {
+            if !o.files.is_empty() { return "only one file can be named" }
+            if !(a.ends_with(".bs") || a.ends_with(".bsx")) { return "`$a` is not a .bs or .bsx file" }
+            o.files.push(a)
+            continue
+        }
+        if !(a == "--target" || a == "--out" || a == "--format") { return "unknown option `$a`" }
+        if i == args.len() { return "`$a` needs a value" }
+        let v = args[i].clone()
+        i += 1
+        if a == "--out" {
+            if v.is_empty() { return "`--out` needs a directory" }
+            o.out = v
+        } else if a == "--format" {
+            if v == "json" { o.json = true } else if v == "text" { o.json = false } else { return "unknown format `$v`" }
+        } else {
+            match v {
+                "browser" => { o.target = .Some(types.Target.Browser) }
+                "server" => { o.target = .Some(types.Target.Server) }
+                "shared" => { o.target = .Some(types.Target.Shared) }
+                _ => { return "unknown target `$v`" }
+            }
+        }
+    }
+    ""
 }
 
 test "t1_version_names_the_tool" {

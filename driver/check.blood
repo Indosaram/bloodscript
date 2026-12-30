@@ -12,7 +12,10 @@ pub fn check_types(
     let done = check_all(g, facts, mut store, project, compiler, "any", |m, d, rec| {
         let t = types.check_def(env, m, d)
         for q in t.asked { rec.note(q.kind, q.key, facts.answer(q.kind, q.key)) }
-        check_encode(t.diags, d.start)
+        let diags = t.diags.clone()
+        // Code is only made from definitions without mistakes.
+        if diags.is_empty() { diags = js.check_emit(env, m, d, t) }
+        check_encode(diags, d.start)
     })
     let starts: Map<str, u64> = Map.new()
     for m in g.modules { for d in m.defs { starts.insert(types.def_key(d.id), d.start) } }
