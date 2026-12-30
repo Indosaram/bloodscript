@@ -157,7 +157,20 @@ fn stmt(env: types.Env, mut g: Gen, s: types.TStmt) {
             g.line("}")
         }
         .Expr { value } => into(env, mut g, value, .Discard),
-        .Reactive { .. } | .Effect { .. } => { let _ = g.unsupported(s.span, "a view") }
+        .Reactive { local, value } => {
+            let name = g.local(local)
+            match g.locals[local].kind {
+                .Signal => { let v = expr(env, mut g, value); g.line("const $name = $$.signal(${v.code});") }
+                .Derived => g.line("const $name = $$.derived(${view_thunk(env, mut g, value).code});"),
+                _ => g.line("const $name = $$.resource(${view_thunk(env, mut g, value).code});"),
+            }
+        }
+        .Effect { body } => {
+            g.open()
+            block(env, mut g, body, .Discard)
+            let text = g.close()
+            g.line("$$.effect(() => {\n$text});")
+        }
         .Error => {}
     }
 }
@@ -220,10 +233,16 @@ priv fn stmt_assign(env: types.Env, mut g: Gen, target: types.TExpr, op: syntax.
         }
         return
     }
-    let name = if target.kind is .Local { id } { g.local(id) } else { "" }
+    let .Local { id } = target.kind else { return }
+    let name = g.local(id)
+    let is_signal = g.locals[id].kind == .Signal
     if bin is .Some(b) {
         let parts = operands(env, mut g, [target.clone(), value.clone()])
-        g.line("$name = ${expr_arith(b, target.ty, parts[0].code, parts[1].code)};")
+        let sum = expr_arith(b, target.ty, parts[0].code, parts[1].code)
+        g.line(if is_signal { "$name.set($sum);" } else { "$name = $sum;" })
+    } else if is_signal {
+        let v = expr(env, mut g, value)
+        if value.ty == .Never { if !v.stable { g.line("${v.code};") } } else { g.line("$name.set(${v.code});") }
     } else {
         into(env, mut g, value, .Set { name })
     }

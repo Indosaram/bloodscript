@@ -30,7 +30,7 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
         head.push("import * as $$m$i from ${gen_quote(module_relative(m.path, output_path(g.imports[i])))};\n")
     }
     for i in 0..g.externs.len() { head.push("import * as $$j$i from ${gen_quote(g.externs[i])};\n") }
-    JsModule { path: output_path(m.path), code: "$head$types_code${g.maker_code}${g.shared_code}$consts$functions", imports: g.imports.clone(), diags: g.diags.clone() }
+    JsModule { path: output_path(m.path), code: "$head${g.templates}$types_code${g.maker_code}${g.shared_code}$consts$functions", imports: g.imports.clone(), diags: g.diags.clone() }
 }
 
 priv fn module_kind(m: hir.Module, d: types.TypedDef) -> hir.DefKind {
@@ -159,7 +159,7 @@ priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.Typed
                 }
             }
         }
-        .View => { for b in d.bodies { let _ = g.unsupported(b.body.span, "a view") } }
+        .View => { for b in d.bodies { view_fn(env, mut g, b, gen_ident(d.id.name)) } }
         _ => {}
     }
 }

@@ -1,0 +1,330 @@
+// Signals and DOM output. A view's value is a block: (parent, before) => first node. Blocks always start and end with
+// a node that stays, so whoever mounts one can remove or move it.
+import { onTaskError, trap } from "./core.js";
+
+const CHECK = 1, DIRTY = 2, GONE = 3;
+let watcher = null, owner = null, depth = 0, count = 0, queue = [], sorted = true;
+
+// A signal has no fn. An effect has a rank: rendering in creation order, so parents go before what is inside them,
+// then the effects written in views.
+class Node {
+  constructor(v, fn, rank) {
+    this.v = v;
+    this.fn = fn;
+    this.rank = rank;
+    this.state = fn ? DIRTY : 0;
+    this.from = this.fromAt = this.to = this.toAt = this.kids = null;
+    if (fn) adopt(this);
+  }
+  get() {
+    if (this.state) refresh(this);
+    if (watcher && this.state !== GONE) link(this, watcher);
+    return this.v;
+  }
+  set(v) {
+    if (Object.is(v, this.v)) return;
+    this.v = v;
+    mark(this, DIRTY);
+    if (!depth) flush();
+  }
+}
+export const adopt = (kid) => { if (owner) (owner.kids ??= []).push(kid); };
+
+function link(source, node) {
+  const from = (node.from ??= []);
+  if (from.length && from[from.length - 1] === source) return;
+  const to = (source.to ??= []);
+  from.push(source);
+  (node.fromAt ??= []).push(to.length);
+  to.push(node);
+  (source.toAt ??= []).push(from.length - 1);
+}
+function clear(node) {
+  if (node.kids) {
+    const kids = node.kids;
+    node.kids = null;
+    for (const kid of kids) typeof kid === "function" ? kid() : dispose(kid);
+  }
+  while (node.from?.length) {
+    const { to, toAt } = node.from.pop(), at = node.fromAt.pop(), last = to.pop(), lastAt = toAt.pop();
+    if (at < to.length) {
+      to[at] = last;
+      toAt[at] = lastAt;
+      last.fromAt[lastAt] = at;
+    }
+  }
+}
+function dispose(node) {
+  node.state = GONE;
+  clear(node);
+}
+function mark(node, state) {
+  if (node.to) for (const o of node.to) {
+    if (o.state >= state) continue;
+    const was = o.state;
+    o.state = state;
+    if (was) continue;
+    if (o.rank) { queue.push(o); sorted = false; } else mark(o, CHECK);
+  }
+}
+function refresh(node) {
+  if (node.state === CHECK) {
+    for (const s of node.from) {
+      if (s.state) refresh(s);
+      if (node.state === DIRTY) break;
+    }
+  }
+  if (node.state === DIRTY) run(node); else if (node.state === CHECK) node.state = 0;
+}
+function run(node) {
+  clear(node);
+  node.state = 0;
+  let v;
+  try { v = inside(node, node, node.fn); } catch (e) {
+    if (!node.rank && node.state !== GONE) node.state = DIRTY;
+    throw e;
+  }
+  if (!node.rank && !Object.is(v, node.v)) {
+    node.v = v;
+    if (node.to) for (const o of node.to) if (o.state === CHECK) o.state = DIRTY;
+  }
+}
+function inside(newOwner, newWatcher, f) {
+  const o = owner, w = watcher;
+  owner = newOwner;
+  watcher = newWatcher;
+  try { return f(); } finally { owner = o; watcher = w; }
+}
+function flush() {
+  let failed = false, error;
+  const runs = new Map();
+  depth++;
+  for (let i = 0; i < queue.length; i++) {
+    if (!sorted) {
+      queue = queue.slice(i).sort((a, b) => a.rank - b.rank);
+      i = 0;
+      sorted = true;
+    }
+    const node = queue[i], times = (runs.get(node) ?? 0) + 1;
+    if (times > 100) { queue = []; depth--; trap("reactive_cycle"); }
+    runs.set(node, times);
+    try { if (node.state !== GONE) refresh(node); } catch (e) { if (!failed) { failed = true; error = e; } }
+  }
+  queue = [];
+  depth--;
+  if (failed) throw error;
+}
+
+export const signal = (v) => new Node(v);
+export const derived = (fn) => new Node(undefined, fn);
+export function batch(f) {
+  depth++;
+  try { return f(); } finally { if (!--depth) flush(); }
+}
+export const untrack = (f) => inside(owner, null, f);
+// Runs now and again whenever something it read changes.
+export function render(fn) { run(new Node(undefined, fn, ++count)); }
+// Runs once the page is up to date.
+export function effect(fn) {
+  queue.push(new Node(undefined, fn, ++count + 1e15));
+  sorted = false;
+  if (!depth) flush();
+}
+function scope(f, free) {
+  const node = new Node();
+  if (!free) adopt(node);
+  inside(node, null, () => f(node));
+  return node;
+}
+// While hydrating, cursor is the next existing node to take over; otherwise it is undefined.
+let cursor, lastNode;
+export const template = (html, single, svg) => ({ html, single, svg, node: null });
+function parse(t) {
+  const el = document.createElement("template");
+  el.innerHTML = t.svg ? "<svg>" + t.html + "</svg>" : t.html;
+  let content = el.content;
+  if (t.svg) {
+    content = document.createDocumentFragment();
+    content.append(...el.content.firstChild.childNodes);
+  }
+  return (t.node = t.single ? content.firstChild : content);
+}
+export function open(t) {
+  if (cursor !== undefined) return cursor;
+  const node = document.importNode(t.node ?? parse(t), true);
+  return t.single ? node : node.firstChild;
+}
+export function close(first, last, parent, before) {
+  if (cursor !== undefined) cursor = last.nextSibling; else parent.insertBefore(first.parentNode ?? first, before);
+  lastNode = last;
+  return first;
+}
+// The comment that ends the changing part started by the given one.
+export function end(start) {
+  let node = start.nextSibling;
+  if (cursor !== undefined) for (let open = 0; open || node.data !== "]" || node.nodeType !== 8; node = node.nextSibling) {
+    if (node.nodeType === 8) open += node.data === "[" ? 1 : node.data === "]" ? -1 : 0;
+  }
+  return node;
+}
+// A changing part is all of el, or what lies between start and its end.
+function place(el, start) {
+  const before = start && end(start);
+  if (cursor !== undefined) cursor = start ? start.nextSibling : el.firstChild;
+  return {
+    before,
+    get parent() { return before ? before.parentNode : el; },
+    empty() {
+      if (!start) el.textContent = ""; else while (start.nextSibling !== before) start.nextSibling.remove();
+    },
+  };
+}
+function put(v, at) {
+  if (typeof v === "function") v(at.parent, at.before);
+  else if (Array.isArray(v)) for (const x of v) put(x, at);
+  else if (v.tag === 1) put(v._0, at);
+}
+export function mount(el, start, v) { put(v, place(el, start)); }
+export function insert(el, start, f) {
+  const at = place(el, start);
+  let inner;
+  render(() => {
+    const v = f();
+    if (inner) { dispose(inner); at.empty(); }
+    inner = scope(() => put(v, at));
+  });
+}
+export function show(el, start, when, yes, no) {
+  const on = derived(when);
+  insert(el, start, () => (on.get() ? yes : no ? untrack(no) : []));
+}
+
+function remove(row) {
+  dispose(row.scope);
+  for (let n = row.first; n; ) {
+    const next = n === row.last ? null : n.nextSibling;
+    n.remove();
+    n = next;
+  }
+}
+function move(row, parent, before) {
+  for (let n = row.first; n; ) {
+    const next = n === row.last ? null : n.nextSibling;
+    parent.insertBefore(n, before);
+    n = next;
+  }
+}
+// With live set, body takes the item as a signal and rows survive a new item with the same key.
+export function each(el, start, list, key, body, live) {
+  const at = place(el, start);
+  let rows = [];
+  adopt(() => { for (const row of rows) dispose(row.scope); });
+  const create = (k, item, before) => {
+    const row = { k, item: live ? signal(item) : item, first: null, last: null, scope: null };
+    row.scope = scope(() => {
+      row.first = body(row.item)(at.parent, before);
+      row.last = lastNode;
+    }, true);
+    return row;
+  };
+  render(() => {
+    const items = list();
+    untrack(() => {
+      const old = rows, next = new Array(items.length), n = items.length;
+      const seen = new Set();
+      const keys = items.map((x) => {
+        const k = key(x);
+        if (seen.has(k)) trap("duplicate_key", String(k));
+        seen.add(k);
+        return k;
+      });
+      if (!old.length) {
+        rows = items.map((x, i) => create(keys[i], x, at.before));
+        return;
+      }
+      if (!n) {
+        rows = [];
+        for (const row of old) dispose(row.scope);
+        at.empty();
+        return;
+      }
+      // Rows at both ends that kept their place need no work.
+      let head = 0, tail = 0;
+      while (head < n && head < old.length && old[head].k === keys[head]) next[head] = old[head++];
+      while (tail < n - head && tail < old.length - head && old[old.length - 1 - tail].k === keys[n - 1 - tail]) next[n - 1 - tail] = old[old.length - 1 - tail++];
+      const from = new Map();
+      for (let i = head; i < old.length - tail; i++) {
+        if (seen.has(old[i].k)) from.set(old[i].k, i); else remove(old[i]);
+      }
+      const olds = [];
+      for (let i = head; i < n - tail; i++) olds.push(from.get(keys[i]) ?? -1);
+      const stay = longest(olds);
+      let before = n - tail < n ? next[n - tail].first : at.before;
+      for (let i = n - tail - 1; i >= head; i--) {
+        const o = olds[i - head];
+        const row = (next[i] = o < 0 ? create(keys[i], items[i], before) : old[o]);
+        if (o >= 0 && !stay.has(i - head)) move(row, at.parent, before);
+        before = row.first;
+      }
+      rows = next;
+      for (let i = 0; i < n; i++) {
+        const row = next[i];
+        if (live) row.item.set(items[i]);
+        else if (row.item !== items[i]) {
+          const after = row.last.nextSibling;
+          remove(row);
+          next[i] = create(keys[i], items[i], after);
+        }
+      }
+    });
+  });
+}
+// Positions of a longest rising run, ignoring -1. Those rows need not move.
+function longest(xs) {
+  const ends = [], prev = new Array(xs.length);
+  for (let i = 0; i < xs.length; i++) {
+    if (xs[i] < 0) continue;
+    let lo = 0, hi = ends.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (xs[ends[mid]] < xs[i]) lo = mid + 1; else hi = mid;
+    }
+    prev[i] = lo ? ends[lo - 1] : -1;
+    ends[lo] = i;
+  }
+  const out = new Set();
+  for (let i = ends.length ? ends[ends.length - 1] : -1; i >= 0; i = prev[i]) out.add(i);
+  return out;
+}
+
+// The text inside an element whose only child is text. An empty one has no node after parsing.
+export const textIn = (el) => el.firstChild ?? el.appendChild(document.createTextNode(""));
+export function textAt(start) {
+  const next = start.nextSibling;
+  return next.nodeType === 3 ? next : start.parentNode.insertBefore(document.createTextNode(""), next);
+}
+export function text(node, v) { v += ""; if (node.data !== v) node.data = v; }
+export function attr(el, name, v) {
+  if (v === null) el.removeAttribute(name);
+  else if (el.getAttribute(name) !== v) el.setAttribute(name, v);
+}
+export function prop(el, name, v) { if (el[name] !== v) el[name] = v; }
+export { checkUrl as url } from "./services.js";
+
+export function on(el, name, f, ctx) {
+  const listener = (e) => batch(() => {
+    const r = f(ctx, e);
+    if (r instanceof Promise) r.catch((e) => onTaskError(e));
+  });
+  el.addEventListener(name, listener);
+  adopt(() => el.removeEventListener(name, listener));
+}
+// Show a view in an element. Returns a function that takes it away.
+export function renderTo(el, view, ctx, props = {}) {
+  let root;
+  batch(() => { root = scope(() => view(ctx, props)(el, null)); });
+  return () => {
+    dispose(root);
+    el.textContent = "";
+  };
+}

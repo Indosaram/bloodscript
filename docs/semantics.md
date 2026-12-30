@@ -60,6 +60,13 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - A view's `needs` cover rendering, which cannot use `Dom` or `Random`. Event handlers, `effect`, bindings, and portal contents run only in the browser and use `client needs`. A view must list what the views inside it list.
 - Browser builds provide `Clock Dom Http Random UnsafeJs`, server builds `Clock Db Fs Http Random UnsafeJs`, shared builds `Clock Http Random`, and `@wasm` functions none. Only the entry's `main` and exported views are compared with this. A browser build cannot contain a module that imports `std/server`.
 
+## Views
+- A view's body runs once. A `let` keeps the value from that moment; `signal`, `derived`, `resource`, and props read in markup, in `derived`, and in `effect` stay current.
+- Changes made in one event handler are shown together. Rendering goes from parents to children, then `effect` blocks run. One that keeps changing what it reads is stopped with a `reactive_cycle` trap.
+- `<For>` keeps the nodes of an item whose key stays. If its function is only markup, a new item with the same key updates just what differs; otherwise that row is made again. Two equal keys trap with `duplicate_key`.
+- `false` and `None` leave an attribute out; `aria-*`, `contenteditable`, `draggable`, and `spellcheck` write `true` or `false`. `bind:value` on a number ignores text that is not one.
+- `javascript:`, `data:`, and `vbscript:` URLs are refused, at compile time when written out (`E_URL`). Markup that a parser would rearrange is `E_HTML_NESTING`.
+
 ## JavaScript imports
 - `extern module "./tools.js"` and `"package"` import a module's exports. `"global"` and `"global:Math"` read functions of `globalThis` or of an object in it.
 - JavaScript sees `Option` as the value or `undefined`, `Map` and `Set` as its own, a variant without fields as its name, any other as `{ tag: "Name", ... }` with tuple fields `_0`, `_1`. Values are copied both ways, so neither side can change the other's; only `Bytes`, `F64Array`, and external types are shared.

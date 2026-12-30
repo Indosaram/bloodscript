@@ -16,8 +16,8 @@ export function failValue(e) {
   throw e;
 }
 
-export const noCtx = Object.freeze({});
-export const None = Object.freeze({ tag: 0 });
+export const noCtx = /*#__PURE__*/ Object.freeze({});
+export const None = /*#__PURE__*/ Object.freeze({ tag: 0 });
 const some = (x) => ({ tag: 1, _0: x });
 
 const int32 = (r) => (r === (r | 0) ? r | 0 : trap("overflow"));
@@ -128,15 +128,15 @@ export const showWith = (d) => ({ ...d, nested: d.show });
 // A value of trait type carries its own dictionary.
 export const Show$dyn = { show: (x) => x.dict.show(x.value), nested: (x) => x.dict.nested(x.value) };
 export const Key$dyn = { key: (x) => x.dict.key(x.value) };
-export const showInt = shower(String);
-export const showBool = shower(String);
-export const showUnit = shower(() => "()");
-export const showF64 = shower((x) => {
+export const showInt = /*#__PURE__*/ shower(String);
+export const showBool = /*#__PURE__*/ shower(String);
+export const showUnit = /*#__PURE__*/ shower(() => "()");
+export const showF64 = /*#__PURE__*/ shower((x) => {
   if (Object.is(x, -0)) return "-0.0";
   const s = String(x);
   return Number.isInteger(x) && !s.includes("e") ? s + ".0" : s;
 });
-export const showStr = shower((s) => s, (s) => JSON.stringify(s));
+export const showStr = /*#__PURE__*/ shower((s) => s, (s) => JSON.stringify(s));
 
 const eqAll = (fields, a, b) => {
   for (const [name, d] of fields) if (!now(d).eq(a[name], b[name])) return false;

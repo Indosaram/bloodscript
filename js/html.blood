@@ -1,0 +1,81 @@
+/// HTML text and the rules a parser applies to it.
+namespace js
+
+fn html_text(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\r", "&#13;") }
+fn html_attr(text: str) -> str { text.replace("&", "&amp;").replace("\"", "&quot;").replace("\r", "&#13;") }
+
+fn html_is_void(tag: str) -> bool {
+    tag is "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr"
+}
+/// Elements whose content is text for the parser, so it cannot contain comments.
+fn html_is_text_only(tag: str) -> bool { tag is "textarea" | "title" }
+fn html_is_raw(tag: str) -> bool { tag is "script" | "style" }
+/// The parser drops a newline directly after these.
+fn html_drops_newline(tag: str) -> bool { tag is "pre" | "textarea" | "listing" }
+fn html_is_url(name: str) -> bool { name is "href" | "src" | "action" | "formaction" | "data" }
+/// Attributes that spell out both answers.
+fn html_is_true_false(name: str) -> bool { name.starts_with("aria-") || name is "contenteditable" | "draggable" | "spellcheck" }
+/// State that lives in a property; the attribute is only its first value.
+fn html_is_property(tag: str, name: str) -> bool {
+    match name {
+        "checked" | "selected" | "muted" => true,
+        "value" => tag is "input" | "textarea" | "select",
+        _ => false,
+    }
+}
+/// Elements that need the SVG namespace when a block starts with them.
+fn html_is_svg_part(tag: str) -> bool {
+    tag is "g" | "path" | "circle" | "rect" | "line" | "polyline" | "polygon" | "ellipse" | "text" | "tspan" | "defs" | "use" | "clipPath"
+        | "mask" | "pattern" | "marker" | "linearGradient" | "radialGradient" | "stop" | "symbol" | "filter" | "image" | "foreignObject"
+}
+
+/// The URL would run code. Control characters and spaces are ignored, as browsers do.
+fn html_runs_code(url: str) -> bool {
+    let clean = std.bytes.Bytes.new()
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == 58 {
+            let scheme = std.text.from_utf8_lossy(clean.view_of())
+            return scheme == "javascript" || scheme == "data" || scheme == "vbscript"
+        }
+        if b > 32 && b < 127 { clean.push_byte(std.text.ascii_lower(b)) }
+    }
+    false
+}
+
+/// Why a parser would move `tag` out of `parent`, or "". The page would then differ from what the view says.
+fn html_misplaced(parent: str, tag: str) -> str {
+    // The start of a block: whoever uses it decides where it goes.
+    if parent.is_empty() { return "" }
+    let wants = match tag {
+        "tr" => "thead, tbody, or tfoot",
+        "td" | "th" => "tr",
+        "thead" | "tbody" | "tfoot" | "caption" | "colgroup" => "table",
+        _ => "",
+    }
+    let fits = match tag {
+        "tr" => parent is "thead" | "tbody" | "tfoot",
+        "td" | "th" => parent == "tr",
+        "thead" | "tbody" | "tfoot" | "caption" | "colgroup" => parent == "table",
+        _ => true,
+    }
+    if !fits { return "<$tag> belongs in $wants" }
+    if parent is "table" | "thead" | "tbody" | "tfoot" | "tr" && wants.is_empty() && !(tag is "script" | "template") {
+        return "<$tag> cannot be directly inside <$parent>"
+    }
+    if parent == "p" && html_is_block(tag) { return "<$tag> cannot be inside <p>" }
+    if parent == tag && tag is "a" | "button" | "form" | "option" { return "<$tag> cannot be inside <$tag>" }
+    ""
+}
+
+priv fn html_is_block(tag: str) -> bool {
+    tag is "address" | "article" | "aside" | "blockquote" | "details" | "div" | "dl" | "fieldset" | "figure" | "footer" | "form" | "h1" | "h2"
+        | "h3" | "h4" | "h5" | "h6" | "header" | "hr" | "main" | "menu" | "nav" | "ol" | "p" | "pre" | "section" | "table" | "ul"
+}
+
+test "t8_html_rules" {
+    assert html_text("a<b>&\r") == "a&lt;b&gt;&amp;&#13;" && html_attr("\"&<") == "&quot;&amp;<"
+    assert html_runs_code(" java\tscript:x") && html_runs_code("DATA:text/html,x") && !html_runs_code("/a:javascript:") && !html_runs_code("https://x")
+    assert !html_misplaced("table", "tr").is_empty() && html_misplaced("tbody", "tr").is_empty() && html_misplaced("", "p").is_empty()
+    assert !html_misplaced("p", "div").is_empty() && html_misplaced("div", "span").is_empty()
+}

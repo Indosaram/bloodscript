@@ -74,8 +74,8 @@ export const eqSet = () => ({
 });
 export const showSet = (d) => shower((s) => "{" + Array.from(s, (v) => now(d).nested(v)).join(", ") + "}");
 export const eqBytes = { eq: eqItems };
-export const showBytes = shower((b) => "[" + b.join(", ") + "]");
+export const showBytes = /*#__PURE__*/ shower((b) => "[" + b.join(", ") + "]");
 export const eqF64Array = { eq: eqItems };
-export const showF64Array = shower((a) => "[" + Array.from(a, (x) => showF64.show(x)).join(", ") + "]");
+export const showF64Array = /*#__PURE__*/ shower((a) => "[" + Array.from(a, (x) => showF64.show(x)).join(", ") + "]");
 export const eqRange = { eq: (a, b) => a.start === b.start && a.end === b.end && a.inclusive === b.inclusive };
 export const showRange = (d) => shower((r) => now(d).nested(r.start) + (r.inclusive ? "..=" : "..") + now(d).nested(r.end));

@@ -25,17 +25,17 @@ const prim = (expected, take) => ({
 });
 export const jsRaw = { in: same, out: same };
 export const jsUnit = { in: () => undefined, out: same };
-export const jsBool = prim("bool", (v) => (typeof v === "boolean" ? v : undefined));
+export const jsBool = /*#__PURE__*/ prim("bool", (v) => (typeof v === "boolean" ? v : undefined));
 // Adding 0 turns -0 into 0.
-export const jsI32 = prim("i32", (v) => (typeof v === "number" && v === (v | 0) ? v + 0 : undefined));
-export const jsU32 = prim("u32", (v) => (typeof v === "number" && v === v >>> 0 ? v + 0 : undefined));
-export const jsI64 = prim("i64", (v) => (typeof v === "bigint" && v === BigInt.asIntN(64, v) ? v : undefined));
-export const jsU64 = prim("u64", (v) => (typeof v === "bigint" && v === BigInt.asUintN(64, v) ? v : undefined));
-export const jsF64 = prim("f64", (v) => (typeof v === "number" ? v : undefined));
-export const jsStr = prim("str", (v) => (typeof v === "string" ? v.toWellFormed() : undefined));
-export const jsObject = prim("an object", (v) => v ?? undefined);
-export const jsBytes = prim("Uint8Array", (v) => (v instanceof Uint8Array ? v : undefined));
-export const jsF64Array = prim("Float64Array", (v) => (v instanceof Float64Array ? v : undefined));
+export const jsI32 = /*#__PURE__*/ prim("i32", (v) => (typeof v === "number" && v === (v | 0) ? v + 0 : undefined));
+export const jsU32 = /*#__PURE__*/ prim("u32", (v) => (typeof v === "number" && v === v >>> 0 ? v + 0 : undefined));
+export const jsI64 = /*#__PURE__*/ prim("i64", (v) => (typeof v === "bigint" && v === BigInt.asIntN(64, v) ? v : undefined));
+export const jsU64 = /*#__PURE__*/ prim("u64", (v) => (typeof v === "bigint" && v === BigInt.asUintN(64, v) ? v : undefined));
+export const jsF64 = /*#__PURE__*/ prim("f64", (v) => (typeof v === "number" ? v : undefined));
+export const jsStr = /*#__PURE__*/ prim("str", (v) => (typeof v === "string" ? v.toWellFormed() : undefined));
+export const jsObject = /*#__PURE__*/ prim("an object", (v) => v ?? undefined);
+export const jsBytes = /*#__PURE__*/ prim("Uint8Array", (v) => (v instanceof Uint8Array ? v : undefined));
+export const jsF64Array = /*#__PURE__*/ prim("Float64Array", (v) => (v instanceof Float64Array ? v : undefined));
 
 export const jsOption = (c) => ({
   in: (v, where) => (v === undefined || v === null ? None : { tag: 1, _0: c.in(v, where) }),
@@ -168,9 +168,9 @@ function functions(call, wrap) {
 }
 const argsIn = (params, args) => params.map((p, i) => p.in(args[i], "callback argument " + (i + 1)));
 const failOut = (e, fails, ctx) => (e instanceof Fail && fails ? fails.out(e.value, ctx) : e);
-export const jsFn = functions(syncCall, (f, ctx, params, ret, fails) => (...args) => {
+export const jsFn = /*#__PURE__*/ functions(syncCall, (f, ctx, params, ret, fails) => (...args) => {
   try { return ret.out(f(ctx, ...argsIn(params, args)), ctx); } catch (e) { throw failOut(e, fails, ctx); }
 });
-export const jsAsyncFn = functions(asyncCall, (f, ctx, params, ret, fails) => async (...args) => {
+export const jsAsyncFn = /*#__PURE__*/ functions(asyncCall, (f, ctx, params, ret, fails) => async (...args) => {
   try { return ret.out(await f(ctx, ...argsIn(params, args)), ctx); } catch (e) { throw failOut(e, fails, ctx); }
 });

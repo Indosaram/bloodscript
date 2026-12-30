@@ -1,0 +1,76 @@
+import { Clock, Event } from "std/web"
+
+export struct Row { id: i32, label: str }
+
+view Badge(count: i32, on_reset: Fn() -> ()) {
+    derived big = count > 2
+    <span class="badge" class:big={big}>{count} left<button on:click={on_reset}>reset</button></span>
+}
+
+view Panel(title: str, children: ViewNode) { <section title={title}><h2>{title}</h2>{children}</section> }
+
+export view Counter(start: i32) client needs { Clock } {
+    signal count = start
+    derived double = count * 2
+    derived label = "${count}/${double}"
+    signal log = ""
+    effect { log = "<${label}>" }
+    <div>
+        <p>{label}</p>
+        <button id="add" on:click={fn() { count += 1
+            count += 1 }}>+</button>
+        <Badge count={count} on_reset={fn() { count = 0 }}/>
+        <output>{log}</output>
+        <Show when={count > 2} fallback={<i>small</i>}><b>big {count}</b> text</Show>
+        <Panel title={"n${count}"}>inside {double}</Panel>
+    </div>
+}
+
+export view Table(rows: List<Row>, picked: i32) {
+    signal items = rows
+    signal chosen = picked
+    <div>
+        <button id="swap" on:click={fn() {
+            let next = items.copy()
+            let first = next[1]
+            next[1] = next[next.len() - 2]
+            next[next.len() - 2] = first
+            items = next
+        }}>swap</button>
+        <button id="edit" on:click={fn() { items = items.map(fn(r: Row) -> Row { if r.id == 3 { Row { label: "changed", ..r } } else { Row { label: r.label, ..r } } }) }}>edit</button>
+        <button id="drop" on:click={fn() { items = items.filter(fn(r: Row) -> bool { r.id % 2 == 0 }) }}>drop</button>
+        <button id="front" on:click={fn() { items = [Row { id: 99, label: "new" }].concat(items) }}>front</button>
+        <button id="clear" on:click={fn() { items = [] }}>clear</button>
+        <table><tbody><For each={items} key={fn(r: Row) -> i32 { r.id }}>{fn(r: Row) -> ViewNode {
+            <tr class:on={r.id == chosen} on:click={fn() { chosen = r.id }}><td>{r.id}</td><td>{r.label}</td></tr>
+        }}</For></tbody></table>
+        <ul><For each={items} key={fn(r: Row) -> (i32, str) { (r.id, "k") }}>{fn(r: Row) -> ViewNode {
+            let shown = r.label.to_upper()
+            <li>{shown}</li>
+        }}</For></ul>
+    </div>
+}
+
+export view Form(url: str) {
+    signal name = "a"
+    signal age = 1
+    signal ok = false
+    signal pick = "y"
+    signal ratio = 0.5
+    signal seen = ""
+    signal note: Option<str> = None
+    <form on:submit={fn(e: Event) { e.prevent_default() }}>
+        <input id="name" bind:value={name}/><input id="age" bind:value={age}/><input id="ok" type="checkbox" bind:checked={ok}/>
+        <select id="pick" bind:value={pick}><option value="x">x</option><option value="y">y</option></select>
+        <textarea>Dear {name}, {age}</textarea>
+        <p>{name} {age} {ratio}{if ok { "!" } else { "?" }}</p>
+        <a id="link" href={url} title={note} aria-hidden={ok} hidden={ok}>link</a>
+        <input id="key" on:keydown={fn(e: Event) { seen = "${seen}${e.key()}" 
+            note = Some("n") }}/><i>{seen}</i>
+        <svg><circle r={age}/><Show when={ok}><circle r="9"/></Show></svg>
+        <pre>
+{name}</pre>
+        {if ok { <em>yes</em> } else { <u>no</u> }}
+        {[<s>1</s>, <s>2</s>]}
+    </form>
+}

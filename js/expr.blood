@@ -37,8 +37,10 @@ fn expr(env: types.Env, mut g: Gen, e: types.TExpr) -> Val {
         .Interp { parts } => expr_interp(env, mut g, parts),
         .Local { id } => {
             let kind = g.locals[id].kind
-            if kind is .Signal | .Derived | .Resource { return g.unsupported(e.span, "a view") }
-            Val { code: g.local(id), stable: kind is .Let | .Param }
+            if kind is .Signal | .Derived | .Resource || g.reads.contains(id) || view_holds_fn(env, g.locals[id].ty) { view_dep(mut g, g.local(id)) }
+            if g.reads.get_view(id) is .Some(code) { return gen_val(code.to_owned()) }
+            if kind is .Signal | .Derived { return gen_val("${g.local(id)}.get()") }
+            Val { code: g.local(id), stable: kind is .Let | .Param | .Resource }
         }
         .Const { id } => gen_stable(g.item(id.module, id.name)),
         .FnRef { callee } => expr_fn_ref(env, mut g, callee, e),
@@ -89,7 +91,7 @@ fn expr(env: types.Env, mut g: Gen, e: types.TExpr) -> Val {
             expr_by_statements(env, mut g, e)
         }
         .Match { .. } | .Block { .. } | .Provide { .. } | .Try { .. } => expr_by_statements(env, mut g, e),
-        .Markup { .. } => g.unsupported(e.span, "markup"),
+        .Markup { node } => gen_val(view_block(env, mut g, [node.view().to_owned()])),
         .Error => gen_stable("undefined"),
     }
 }

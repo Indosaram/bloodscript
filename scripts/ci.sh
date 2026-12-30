@@ -3,12 +3,17 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 export PATH="$HOME/tools/node/bin:$HOME/tools/bun/bin:$PATH"
+export BS_PLAYWRIGHT="$HOME/tools/pw/"
 mode="$1"; filter="${2:-}"
 case "$mode" in
   check) blood check; blood lint ;;
   test)
     [ -n "$filter" ] || { echo "test needs a filter" >&2; exit 2; }
     blood check
+    if [ ! -d "$BS_PLAYWRIGHT/node_modules/playwright-core" ]; then
+      npm install --silent --no-save --prefix "$BS_PLAYWRIGHT" playwright-core@1.66.1
+      node "$BS_PLAYWRIGHT/node_modules/playwright-core/cli.js" install --with-deps --only-shell chromium >/dev/null
+    fi
     n="$(blood test --list -k "$filter" --no-color | grep -c -F -- "$filter" || true)"
     [ "$n" -gt 0 ] || { echo "no test matches '$filter'" >&2; exit 1; }
     echo "matched tests: $n"

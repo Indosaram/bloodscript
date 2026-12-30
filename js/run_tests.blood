@@ -62,6 +62,35 @@ test "t6_programs_print_what_was_recorded" {
     }
 }
 
+/// Views in headless Chromium. fixtures/dom/page.js uses them the way a person would and prints what it sees.
+test "t8_views_in_a_browser" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = "out/test-dom"
+        std.sys.Fs.make_dir_all(out)?
+        let maps: Map<str, ModuleMap> = Map.new()
+        assert run_compile("fixtures/dom", "app.bsx", out, mut maps)? == ""
+        std.sys.Fs.write("$out/page.js", std.sys.Fs.read("fixtures/dom/page.js")?)?
+        assert run_program("node", ["scripts/dom.mjs", "$out/page.js"])? == std.sys.Fs.read_text("fixtures/dom/page.out")?
+    }
+}
+
+test "t8_signal_tests_pass" {
+    provide { std.sys.SystemProcess } {
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/ui.test.js"])?.contains("# pass 5\n")
+        assert run_program("bun", ["test", "runtime/ui.test.js"])?.contains(" 5 pass")
+    }
+}
+
+/// The signals and DOM code every page loads.
+test "t8_runtime_is_small" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("out/size")?
+        let _ = run_program("bun", ["build", "runtime/ui.js", "--minify", "--target=browser", "--outfile=out/size/ui.js"])?
+        let count = run_program("node", ["-p", "require('zlib').gzipSync(require('fs').readFileSync('out/size/ui.js')).length < 3000"])?
+        assert count == "true\n"
+    }
+}
+
 test "t7_imports_are_checked" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } { assert run_compare(["imports"])? == "" }
 }
@@ -94,7 +123,7 @@ test "t6_unsupported_is_an_error" {
         std.sys.Fs.make_dir_all("out/test-js")?
         let maps: Map<str, ModuleMap> = Map.new()
         let found = run_compile("fixtures/bundle", "view.bsx", "out/test-js", mut maps)?
-        assert found == "view.bsx@13 E_JS_UNSUPPORTED a view cannot be turned into JavaScript yet"
+        assert found == "view.bsx@35 E_JS_UNSUPPORTED <Suspense> cannot be turned into JavaScript yet"
     }
 }
 

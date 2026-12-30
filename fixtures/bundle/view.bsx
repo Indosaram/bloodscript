@@ -1,1 +1,1 @@
-view Hello() { <p>hi</p> }
+view Hello() { <Suspense fallback={<i>…</i>}><p>hi</p></Suspense> }
