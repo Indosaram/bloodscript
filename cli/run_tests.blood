@@ -29,6 +29,14 @@ test "t13_from_the_command_line" {
     }
 }
 
+/// The example application, from a clean directory to a person using it.
+test "t18_web_app" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("web-app", std.sys.Fs.read_text("fixtures/cli/web_app.sh")?)?
+        assert got == std.sys.Fs.read_text("fixtures/cli/web_app.out")?
+    }
+}
+
 /// What runs again after an edit, and what a failure says.
 test "t16_affected_tests" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {

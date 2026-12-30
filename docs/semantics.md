@@ -61,12 +61,12 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - Browser builds provide `Clock Dom Http Random UnsafeJs`, server builds `Clock Db Fs Http Random UnsafeJs`, shared builds `Clock Http Random`, and `@wasm` functions none. Only the entry's `main` and exported views are compared with this. A browser build cannot contain a module that imports `std/server`.
 
 ## Views
-- A view's body runs once. A `let` keeps the value from that moment; `signal`, `derived`, `resource`, and props read in markup, in `derived`, and in `effect` stay current.
+- A view shows the last expression of its body. Markup before that is `E_MARKUP_DROPPED`; put several elements in one, or in a list. The body runs once. A `let` keeps the value from that moment; `signal`, `derived`, `resource`, and props read in markup, in `derived`, and in `effect` stay current.
 - Changes made in one event handler are shown together. Rendering goes from parents to children, then `effect` blocks run. One that keeps changing what it reads is stopped with a `reactive_cycle` trap.
 - One listener on the document serves every `on:click`, so JavaScript that stops a click before the document also stops these. Other events are listened to on the element.
 - `<For>` keeps the nodes of an item whose key stays. If its function is only markup, a new item with the same key updates just what differs; otherwise that row is made again. Two equal keys trap with `duplicate_key`.
 - `false` and `None` leave an attribute out; `aria-*`, `contenteditable`, `draggable`, and `spellcheck` write `true` or `false`. `bind:value` on a number ignores text that is not one.
-- `<Suspense fallback={..} error={..}>` shows its content when every resource read in it has arrived, or `error` if one failed. Without `error`, a failed resource stays `None`. A resource read outside any `<Suspense>` starts as `None`.
+- `<Suspense fallback={..} error={..}>` shows its content when every resource read in it has arrived, or `error` if one failed. A `resource` may call a function that `fails`, without `?`. Without `error`, a failed resource stays `None`. A resource read outside any `<Suspense>` starts as `None`.
 - When streaming, the server stops making a boundary's content at the first missing resource. Resources of one view load together, but those of the views after it start only later. Declare them in a common parent to load them together.
 - `<Portal target="#id">` adds its content to the end of that element, in the browser only. A missing target is a `portal_target` trap.
 - `javascript:`, `data:`, and `vbscript:` URLs are refused, at compile time when written out (`E_URL`). Markup that a parser would rearrange is `E_HTML_NESTING`.

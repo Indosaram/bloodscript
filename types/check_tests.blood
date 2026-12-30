@@ -468,6 +468,18 @@ view V() { resource r = load()
 """) == ""
 }
 
+test "t4_accepts_failing_resource" {
+    let view = "async fn load(n: i32) -> i32 fails str { n }\nview V() { "
+    let use = "\n <Suspense fallback={<i>wait</i>} error={<i>bad</i>}>{r.get() ?? 0}</Suspense> }\n"
+    assert check_test_codes("${view}resource r = load(1)$use") == ""
+    assert check_test_codes("${view}resource r: i32 = load(1)$use") == ""
+}
+
+test "t4_rejects_dropped_markup" {
+    assert check_test_codes("view V() { <i/>\n <b/> }").starts_with("E_MARKUP_DROPPED")
+    assert check_test_codes("view V() { for _ in 0..2 { <i/> }\n <b/> }").starts_with("E_MARKUP_DROPPED")
+}
+
 test "t4_accepts_static_generic" {
     assert check_test_codes("""
 struct Box2<T> { v: T }

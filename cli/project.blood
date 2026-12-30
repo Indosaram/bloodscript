@@ -220,12 +220,15 @@ try {
 
 priv fn build_page_server(module: str, stem: str) -> str {
     "// render(props, { services, id, nonce, script }) returns the page's HTML, which $stem.js takes over in the browser.
+// stream(...) returns a ReadableStream of it, with what <Suspense> waits for at the end.
 import { App } from \"./modules/$module\";
-import { renderToString } from \"./runtime/index.js\";
+import { renderToStream, renderToString } from \"./runtime/index.js\";
 import { serverServices } from \"./runtime/server.js\";
 
 export const render = (props = {}, { services, ...options } = {}) =>
   renderToString(App, serverServices(services), props, { script: \"./$stem.js\", ...options });
+export const stream = (props = {}, { services, ...options } = {}) =>
+  renderToStream(App, serverServices(services), props, { script: \"./$stem.js\", ...options });
 "
 }
 

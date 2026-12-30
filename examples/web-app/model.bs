@@ -1,0 +1,241 @@
+// What the page and the server share: the data, its checks, and the arithmetic.
+export struct Run { id: i32, day: str, km: f64, minutes: f64, note: str }
+export struct Race { id: i32, name: str, day: str, km: f64 }
+export struct Week { start: i32, km: f64, runs: i32 }
+
+// JSON can hold anything. Each value is checked against these types where it enters.
+extern module "./wire.js" {
+    fn parse_runs(json: str) -> List<Run> fails str
+    fn parse_races(json: str) -> List<Race> fails str
+    fn parse_run(json: str) -> Run fails str
+    fn runs_to_json(runs: List<Run>) -> str
+    fn races_to_json(races: List<Race>) -> str
+    fn run_to_json(run: Run) -> str
+}
+export fn runs_json(runs: List<Run>) -> str { runs_to_json(runs) }
+export fn races_json(races: List<Race>) -> str { races_to_json(races) }
+export fn run_json(run: Run) -> str { run_to_json(run) }
+export fn read_runs(json: str) -> List<Run> fails str { parse_runs(json)? }
+export fn read_races(json: str) -> List<Race> fails str { parse_races(json)? }
+
+/// A run that may be stored, or what is wrong with it.
+export fn read_run(json: str) -> Result<Run, str> {
+    let run = try { parse_run(json)? } catch { _ => { return Err("The run could not be read.") } }
+    let why = problem(run)
+    if why == "" { Ok(run) } else { Err(why) }
+}
+
+/// What is wrong with a run, or "".
+export fn problem(run: Run) -> str {
+    if day_number(run.day).is_none() { return "Enter the day of the run." }
+    if !(run.km >= 0.1 && run.km <= 500.0) { return "The distance must be between 0.1 and 500 km." }
+    if !(run.minutes >= 1.0 && run.minutes <= 6000.0) { return "The time must be between 1 and 6000 minutes." }
+    if run.note.len() > 80 { return "The note can have 80 characters." }
+    ""
+}
+
+let MONTHS: List<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// Days since 1 January 1970, for a day written as 2026-12-30.
+export fn day_number(day: str) -> Option<i32> {
+    if day.len() != 10 { return None }
+    let parts = day.split("-")
+    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 { return None }
+    let year = parts[0].parse_i32()?
+    let month = parts[1].parse_i32()?
+    let date = parts[2].parse_i32()?
+    if year < 1970 || month < 1 || month > 12 || date < 1 { return None }
+    let n = first_of(year, month) + date - 1
+    if day_of(n) == (year, month, date) { Some(n) } else { None }
+}
+
+fn first_of(year: i32, month: i32) -> i32 {
+    // Years are counted from March, so that the leap day is the last one.
+    let y = if month > 2 { year } else { year - 1 }
+    let m = if month > 2 { month - 3 } else { month + 9 }
+    365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 - 719468
+}
+
+fn day_of(n: i32) -> (i32, i32, i32) {
+    let z = n + 719468
+    let era = z / 146097
+    let left = z % 146097
+    let of_era = (left - left / 1460 + left / 36524 - left / 146096) / 365
+    let rest = left - (365 * of_era + of_era / 4 - of_era / 100)
+    let m = (5 * rest + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    let year = of_era + era * 400
+    (if month > 2 { year } else { year + 1 }, month, rest - (153 * m + 2) / 5 + 1)
+}
+
+/// 20817 as "2026-12-30"
+export fn day_text(n: i32) -> str {
+    let (year, month, date) = day_of(n)
+    "${year}-${two(month)}-${two(date)}"
+}
+
+/// "30 Dec"
+export fn short_day(n: i32) -> str {
+    let (_, month, date) = day_of(n)
+    "${date} ${MONTHS[month - 1]}"
+}
+
+export fn show_day(day: str) -> str { match day_number(day) { Some(n) => short_day(n), None => day } }
+
+/// 5.0 as "5", 12.34 as "12.3"
+export fn show_km(km: f64) -> str {
+    let tenths = (km * 10.0 + 0.5).floor().to_i32()
+    if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+}
+
+/// 75.5 as "1:15:30"
+export fn show_time(minutes: f64) -> str {
+    let s = (minutes * 60.0 + 0.5).floor().to_i32()
+    let rest = "${two(s / 60 % 60)}:${two(s % 60)}"
+    if s >= 3600 { "${s / 3600}:${rest}" } else { "${s / 60}:${two(s % 60)}" }
+}
+fn two(n: i32) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// The kilometres of each week from the first run to the last, weeks without a run included.
+@wasm
+export fn by_week(days: List<i32>, kms: List<f64>) -> List<Week> {
+    if days.is_empty() { return [] }
+    let found: Map<i32, Week> = Map.new()
+    var first = monday(days[0])
+    var last = first
+    for i in 0..days.len() {
+        let start = monday(days[i])
+        if start < first { first = start }
+        if start > last { last = start }
+        let w = found.get(start) ?? Week { start, km: 0.0, runs: 0 }
+        found.set(start, Week { start, km: w.km + kms[i], runs: w.runs + 1 })
+    }
+    let out: List<Week> = []
+    var at = first
+    while at <= last {
+        out.push(found.get(at) ?? Week { start: at, km: 0.0, runs: 0 })
+        at += 7
+    }
+    out
+}
+// Day 0 was a Thursday.
+fn monday(day: i32) -> i32 { day - (day + 3) % 7 }
+
+/// Minutes for each of `races`, from the runs so far. Time grows as a power of distance (Riegel, 1981). The power is
+/// fitted to the runs but kept between 1.03 and 1.12, because runs of one length say little about it.
+@wasm(mode = "linear")
+export fn predict(kms: F64Array, minutes: F64Array, races: F64Array) -> F64Array {
+    let out = F64Array.new(races.len())
+    let n = kms.len()
+    if n == 0 { return out }
+    var mean_x = 0.0
+    var mean_y = 0.0
+    for i in 0..n {
+        mean_x += ln(kms[i]) / n.to_f64()
+        mean_y += ln(minutes[i]) / n.to_f64()
+    }
+    var xy = 0.0
+    var xx = 0.0
+    for i in 0..n {
+        let dx = ln(kms[i]) - mean_x
+        xy += dx * (ln(minutes[i]) - mean_y)
+        xx += dx * dx
+    }
+    var power = if xx > 0.0 { xy / xx } else { 1.06 }
+    if power < 1.03 { power = 1.03 }
+    if power > 1.12 { power = 1.12 }
+    // The fastest run counts, not the average one: people race harder than they train.
+    var best = 0.0
+    for i in 0..n {
+        let level = ln(minutes[i]) - power * ln(kms[i])
+        if i == 0 || level < best { best = level }
+    }
+    for i in 0..races.len() { out[i] = exp(best + power * ln(races[i])) }
+    out
+}
+
+let LN2: f64 = 0.6931471805599453
+
+/// The natural logarithm of a positive number.
+fn ln(x: f64) -> f64 {
+    var m = x
+    var twos = 0
+    while m > 1.5 { m = m / 2.0
+        twos += 1 }
+    while m < 0.75 { m = m * 2.0
+        twos -= 1 }
+    let t = (m - 1.0) / (m + 1.0)
+    var term = t
+    var sum = 0.0
+    var k = 1
+    while k < 40 {
+        sum += term / k.to_f64()
+        term = term * t * t
+        k += 2
+    }
+    2.0 * sum + twos.to_f64() * LN2
+}
+
+fn exp(x: f64) -> f64 {
+    var part = x
+    var twos = 0
+    while part > 0.5 { part = part - LN2
+        twos += 1 }
+    while part < -0.5 { part = part + LN2
+        twos -= 1 }
+    var term = 1.0
+    var sum = 1.0
+    for k in 1..20 {
+        term = term * part / k.to_f64()
+        sum += term
+    }
+    while twos > 0 { sum = sum * 2.0
+        twos -= 1 }
+    while twos < 0 { sum = sum / 2.0
+        twos += 1 }
+    sum
+}
+
+fn run(day: str, km: f64, minutes: f64) -> Run { Run { id: 0, day, km, minutes, note: "" } }
+
+test "days" {
+    assert_eq(day_number("1970-01-01"), Some(0))
+    assert_eq(day_number("2026-12-30"), Some(20817))
+    assert_eq(day_number("2024-02-29").map(short_day), Some("29 Feb"))
+    for bad in ["2025-02-29", "2026-13-01", "2026-1-011", "today", ""] { assert_eq(day_number(bad), None) }
+}
+property "a day is read as it was written"(n: i32) {
+    let day = n % 20000
+    if day >= 0 { assert_eq(day_number(day_text(day)), Some(day)) }
+}
+
+test "what a run may be" {
+    assert_eq(problem(run("2026-12-30", 5.0, 25.0)), "")
+    assert(problem(run("", 5.0, 25.0)) != "")
+    assert(problem(run("2026-12-30", 0.0 / 0.0, 25.0)) != "")
+    assert(problem(run("2026-12-30", 5.0, 0.0)) != "")
+}
+
+test "weeks start on Monday and none is left out" {
+    // 30 Dec 2026 is a Wednesday, 3 Jan 2027 the Sunday after it.
+    let days = ["2026-12-30", "2027-01-03", "2027-01-11"].map(fn(d) { day_number(d) ?? 0 })
+    assert_eq(by_week(days, [5.0, 3.0, 2.0]).map(fn(w) { "${short_day(w.start)} ${w.km} ${w.runs}" }), ["28 Dec 8.0 2", "4 Jan 0.0 0", "11 Jan 2.0 1"])
+    assert_eq(by_week([], []).len(), 0)
+}
+
+property "logarithms"(n: i32) {
+    let x = ((n % 5000).to_f64()).abs() / 7.0 + 0.1
+    assert((exp(ln(x)) / x - 1.0).abs() < 0.000000001)
+}
+
+test "a longer race takes longer, and the same distance the same time" {
+    let out = predict(F64Array.from_list([5.0, 10.0]), F64Array.from_list([25.0, 52.0]), F64Array.from_list([5.0, 10.0, 42.195]))
+    assert((out[0] - 25.0).abs() < 0.2)
+    assert(out[1] > out[0] * 2.0 && out[2] > out[1] * 4.0)
+    assert_eq(predict(F64Array.new(0), F64Array.new(0), F64Array.new(2)).to_list(), [0.0, 0.0])
+}
+
+test "how numbers are shown" {
+    assert_eq([show_km(5.0), show_km(12.34), show_km(0.96)], ["5", "12.3", "1"])
+    assert_eq([show_time(25.0), show_time(75.5), show_time(3.05)], ["25:00", "1:15:30", "3:03"])
+}

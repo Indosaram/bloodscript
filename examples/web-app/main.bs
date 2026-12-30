@@ -1,0 +1,90 @@
+// The server: `bs build`, then `node out/main.js` or `bun out/main.js`. Only this file knows the database.
+import { Db, DbError, Response } from "std/server"
+import { Race, Run, races_json, read_run, runs_json } from "./model.bs"
+
+extern module "./memory_db.js" {
+    async fn select(sql: str, args: List<str>) -> List<Map<str, str>> fails str
+    async fn change(sql: str, args: List<str>) -> i32 fails str
+}
+extern module "./host.js" {
+    async fn serve(answer: async Fn(str, str, str) -> Response needs { Db }) needs { Db }
+}
+
+provide MemoryDb for Db {
+    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError {
+        try { await select(sql, args)? } catch { why => { fail DbError.Failed(why) } }
+    }
+    async fn execute(sql: str, args: List<str>) -> i32 fails DbError {
+        try { await change(sql, args)? } catch { why => { fail DbError.Failed(why) } }
+    }
+}
+
+fn number(row: Map<str, str>, name: str) -> f64 { (row.get(name) ?? "").parse_f64() ?? 0.0 }
+fn text(row: Map<str, str>, name: str) -> str { row.get(name) ?? "" }
+
+async fn all_runs() -> List<Run> needs { Db } fails DbError {
+    let rows = await Db.query("select id, day, km, minutes, note from runs order by day desc, id desc", [])?
+    rows.map(fn(r) {
+        Run { id: number(r, "id").to_i32(), day: text(r, "day"), km: number(r, "km"), minutes: number(r, "minutes"), note: text(r, "note") }
+    })
+}
+
+async fn all_races() -> List<Race> needs { Db } fails DbError {
+    let rows = await Db.query("select id, name, day, km from races order by day", [])?
+    rows.map(fn(r) { Race { id: number(r, "id").to_i32(), name: text(r, "name"), day: text(r, "day"), km: number(r, "km") } })
+}
+
+fn reply(status: i32, body: str) -> Response { Response { status, body } }
+
+/// Every request below /api/. Input is checked here again: a request need not come from the page.
+async fn answer(method: str, path: str, body: str) -> Response needs { Db } {
+    try {
+        match "${method} ${path}" {
+            "GET /api/runs" => reply(200, runs_json(await all_runs()?))
+            "GET /api/races" => reply(200, races_json(await all_races()?))
+            "POST /api/runs" => match read_run(body) {
+                Err(why) => reply(400, why)
+                Ok(run) => {
+                    let _ = await Db.execute("insert into runs (day, km, minutes, note) values (?, ?, ?, ?)", [run.day, "${run.km}", "${run.minutes}", run.note])?
+                    reply(201, "")
+                }
+            }
+            "POST /api/runs/delete" => {
+                let gone = await Db.execute("delete from runs where id = ?", [body])?
+                if gone == 1 { reply(200, "") } else { reply(404, "This run is already gone.") }
+            }
+            _ => reply(404, "There is nothing here.")
+        }
+    } catch {
+        Failed(why) => {
+            print("database: ${why}")
+            reply(500, "The log could not be read or changed.")
+        }
+    }
+}
+
+export async fn main() { provide MemoryDb { await serve(answer) } }
+
+provide Broken for Db {
+    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError { fail DbError.Failed("secret") }
+    async fn execute(sql: str, args: List<str>) -> i32 fails DbError { fail DbError.Failed("secret") }
+}
+provide Empty for Db {
+    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError { [] }
+    async fn execute(sql: str, args: List<str>) -> i32 fails DbError { 0 }
+}
+
+test "a broken database is a 500 that does not say why" {
+    let r = provide Broken { await answer("GET", "/api/runs", "") }
+    assert_eq(r.status, 500)
+    assert(!r.body.contains("secret"))
+}
+
+test "unknown runs, unknown paths, and bad input are refused" {
+    provide Empty {
+        assert_eq((await answer("POST", "/api/runs/delete", "7")).status, 404)
+        assert_eq((await answer("GET", "/api/secret", "")).status, 404)
+        assert_eq((await answer("POST", "/api/runs", "{")).status, 400)
+        assert_eq((await answer("GET", "/api/runs", "")).body, "[]")
+    }
+}

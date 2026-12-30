@@ -3,7 +3,8 @@ import { Fail, trap } from "./core.js";
 
 export const message = (e) => String(e?.message ?? e);
 
-export function sharedServices({ httpTimeoutMs = 30000 } = {}) {
+// A server gives its own "fetch" to answer requests to itself, which have no host, without the network.
+export function sharedServices({ httpTimeoutMs = 30000, fetch = (...args) => globalThis.fetch(...args) } = {}) {
   const request = async (url, init) => {
     const signal = AbortSignal.timeout(httpTimeoutMs);
     try {

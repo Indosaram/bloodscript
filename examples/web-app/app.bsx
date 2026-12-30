@@ -1,0 +1,186 @@
+import { Clock, Dom, Event, Http } from "std/web"
+import { Race, Run, Week, by_week, day_number, day_text, predict, problem, read_races, read_runs, run_json, short_day, show_day, show_km, show_time } from "./model.bs"
+
+async fn load(url: str) -> str needs { Http } fails str {
+    let r = try { await Http.get(url)? } catch {
+        Network(why) => { fail why }
+        Timeout => { fail "the server took too long" }
+    }
+    if r.status != 200 { fail r.body }
+    r.body
+}
+async fn load_runs() -> List<Run> needs { Http } fails str { read_runs(await load("/api/runs")?)? }
+async fn load_races() -> List<Race> needs { Http } fails str { read_races(await load("/api/races")?)? }
+
+/// Returns what went wrong, or "".
+async fn send(url: str, body: str) -> str needs { Http } {
+    let r = try { await Http.post(url, body)? } catch { _ => { return "The server did not answer. Try again." } }
+    if r.status < 300 { "" } else { r.body }
+}
+
+struct Bar { week: Week, height: f64 }
+
+fn bars(runs: List<Run>) -> List<Bar> {
+    let all = by_week(runs.map(fn(r) { day_number(r.day) ?? 0 }), runs.map(fn(r) { r.km }))
+    let weeks = if all.len() > 8 { all.slice(all.len() - 8, all.len()) } else { all }
+    let most = weeks.fold(1.0, fn(a, w) { if w.km > a { w.km } else { a } })
+    weeks.map(fn(w) { Bar { week: w, height: 100.0 * w.km / most } })
+}
+
+view Weeks(runs: List<Run>) {
+    <ol class="weeks"><For each={bars(runs)} key={fn(b) { b.week.start }}>{fn(b) {
+        <li>
+            <span class="km">{show_km(b.week.km)}<span class="unseen"> km in {b.week.runs} {if b.week.runs == 1 { "run" } else { "runs" }}, week of</span></span>
+            <svg class="bar" viewBox="0 0 10 100" preserveAspectRatio="none" aria-hidden="true"><rect y={100.0 - b.height} width="10" height={b.height}/></svg>
+            <span class="week">{short_day(b.week.start)}</span>
+        </li>
+    }}</For></ol>
+}
+
+view Runs(runs: List<Run>, on_remove: Fn(Run) -> ()) {
+    <Show when={!runs.is_empty()} fallback={<p class="empty">No runs yet. Add the first one.</p>}>
+        <table class="runs">
+            <thead><tr><th>Day</th><th class="number">Distance</th><th class="number">Time</th><th class="number pace">Per km</th><th class="note">Note</th><th><span class="unseen">Delete</span></th></tr></thead>
+            <tbody><For each={runs} key={fn(r) { r.id }}>{fn(r) {
+                <tr>
+                    <td>{show_day(r.day)}</td>
+                    <td class="number">{show_km(r.km)} km</td>
+                    <td class="number">{show_time(r.minutes)}</td>
+                    <td class="number pace">{show_time(r.minutes / r.km)}</td>
+                    <td class="note">{r.note}</td>
+                    <td class="act"><button class="quiet" type="button" title="Delete" aria-label={"Delete the run of ${show_day(r.day)}"} on:click={fn() { on_remove(r) }}>
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>
+                    </button></td>
+                </tr>
+            }}</For></tbody>
+        </table>
+    </Show>
+}
+
+struct Goal { race: Race, minutes: f64 }
+
+fn goals(races: List<Race>, runs: List<Run>) -> List<Goal> {
+    let times = predict(
+        F64Array.from_list(runs.map(fn(r) { r.km })),
+        F64Array.from_list(runs.map(fn(r) { r.minutes })),
+        F64Array.from_list(races.map(fn(r) { r.km })),
+    )
+    let out: List<Goal> = []
+    for i in 0..races.len() { out.push(Goal { race: races[i], minutes: times[i] }) }
+    out
+}
+
+view Races(races: List<Race>, runs: List<Run>) {
+    <ul class="races"><For each={goals(races, runs)} key={fn(g) { g.race.id }}>{fn(g) {
+        <li>
+            <span><b>{g.race.name}</b><small>{show_day(g.race.day)}, {show_km(g.race.km)} km</small></span>
+            <Show when={g.minutes > 0.0} fallback={<span class="empty">no runs yet</span>}>
+                <span class="number"><b>{show_time(g.minutes)}</b><small>{show_time(g.minutes / g.race.km)} per km</small></span>
+            </Show>
+        </li>
+    }}</For></ul>
+}
+
+view AddRun(on_added: Fn() -> ()) needs { Clock } client needs { Clock, Http, Dom } {
+    signal day = day_text((Clock.now_ms() / 86400000.0).to_i32())
+    signal km = ""
+    signal minutes = ""
+    signal note = ""
+    signal saving = false
+    signal wrong = ""
+    signal done = ""
+    let add = async fn() {
+        let run = Run { id: 0, day, km: km.parse_f64() ?? 0.0, minutes: minutes.parse_f64() ?? 0.0, note: note.trim() }
+        done = ""
+        wrong = problem(run)
+        if wrong != "" || saving { return }
+        saving = true
+        wrong = await send("/api/runs", run_json(run))
+        saving = false
+        if wrong != "" { return }
+        done = "Added ${show_km(run.km)} km on ${show_day(run.day)}."
+        km = ""
+        minutes = ""
+        note = ""
+        on_added()
+        Dom.focus("km")
+    }
+    <form novalidate={true} on:submit={fn(e: Event) { e.prevent_default()
+        spawn(add()) }}>
+        <label for="day">Day</label>
+        <input id="day" type="date" bind:value={day}/>
+        <div class="pair">
+            <div><label for="km">Distance (km)</label><input id="km" inputmode="decimal" autocomplete="off" bind:value={km}/></div>
+            <div><label for="minutes">Time (minutes)</label><input id="minutes" inputmode="decimal" autocomplete="off" bind:value={minutes}/></div>
+        </div>
+        <label for="note">Note <small>optional</small></label>
+        <input id="note" maxlength="80" autocomplete="off" bind:value={note}/>
+        <button class="main" aria-disabled={saving}>Add run</button>
+        <p class="wrong" role="alert">{wrong}</p>
+        <p class="done" role="status">{done}</p>
+    </form>
+}
+
+view Confirm(run: Run, wrong: str, on_yes: Fn() -> () needs { Dom, Http }, on_no: Fn() -> ()) client needs { Dom, Http } {
+    effect { Dom.focus("keep") }
+    <div class="veil" on:keydown={fn(e: Event) { if e.key() == "Escape" { on_no() } }}>
+        <div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="ask" aria-describedby="which">
+            <h2 id="ask">Delete this run?</h2>
+            <p id="which">{show_km(run.km)} km on {show_day(run.day)}. This cannot be undone.</p>
+            <p class="wrong" role="alert">{wrong}</p>
+            <div class="buttons">
+                <button id="keep" type="button" on:click={on_no}>Keep it</button>
+                <button class="danger" type="button" on:click={on_yes}>Delete</button>
+            </div>
+        </div>
+    </div>
+}
+
+view Waiting() { <div class="waiting"><span class="unseen">Loading</span><i/><i/><i/></div> }
+
+export view App() needs { Clock, Http } client needs { Clock, Http, Dom } {
+    resource runs = load_runs()
+    resource races = load_races()
+    signal removing: Option<Run> = None
+    signal wrong = ""
+    let remove = async fn(run: Run) {
+        wrong = await send("/api/runs/delete", "${run.id}")
+        if wrong != "" { return }
+        removing = None
+        runs.refetch()
+        Dom.focus("runs")
+    }
+    <main inert={removing.is_some()}>
+        <header><h1>Running log</h1></header>
+        <section class="weekly">
+            <h2>Kilometres a week</h2>
+            <Suspense fallback={<Waiting/>} error={<p class="empty">The runs could not be loaded. Reload the page to try again.</p>}>
+                <Weeks runs={runs.get() ?? []}/>
+            </Suspense>
+        </section>
+        <section class="add">
+            <h2>Add a run</h2>
+            <AddRun on_added={fn() { runs.refetch() }}/>
+        </section>
+        <section class="next">
+            <h2>Next races</h2>
+            <p class="about">Times you could run today, going by your fastest runs.</p>
+            <Suspense fallback={<Waiting/>} error={<p class="empty">The races could not be loaded.</p>}>
+                <Races races={races.get() ?? []} runs={runs.get() ?? []}/>
+            </Suspense>
+        </section>
+        <section class="all">
+            <h2 id="runs" tabindex="-1">All runs</h2>
+            <Suspense fallback={<Waiting/>} error={<p class="empty">The runs could not be loaded.</p>}>
+                <Runs runs={runs.get() ?? []} on_remove={fn(r: Run) { wrong = ""
+                    removing = Some(r) }}/>
+            </Suspense>
+        </section>
+        <Show when={removing.is_some()}><Portal target="#dialog">
+            {match removing {
+                Some(run) => <Confirm run={run} wrong={wrong} on_yes={fn() { spawn(remove(run)) }} on_no={fn() { removing = None }}/>
+                None => <i/>
+            }}
+        </Portal></Show>
+    </main>
+}

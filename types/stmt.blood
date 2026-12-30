@@ -43,7 +43,7 @@ priv fn stmt_check_block_inner(env: Env, mut cx: Cx, b: syntax.Block, expect: Op
                     .Some(want) => {
                         let found = check_expr(env, mut cx, tail_expr.view(), .Some(want.clone()))
                         if cx.infer.head(want) == .Unit && stmt_unwrap_std1(cx, found.ty, "Promise").is_some() {
-                            stmt_check_dropped_promise(mut cx, found.ty, found.span)
+                            stmt_check_dropped(mut cx, found.ty, found.span)
                             found
                         } else {
                             coerce(env, mut cx, move found, want)
@@ -114,7 +114,7 @@ priv fn stmt_check_stmt(env: Env, mut cx: Cx, s: syntax.Stmt) -> (TStmt, bool) {
         },
         .Expr { value } => {
             let tv = check_expr(env, mut cx, value, .None)
-            stmt_check_dropped_promise(mut cx, tv.ty, tv.span)
+            stmt_check_dropped(mut cx, tv.ty, tv.span)
             let diverges = stmt_is_never(cx, tv.ty)
             (TStmt { kind: .Expr { value: tv }, span: s.span }, diverges)
         },
@@ -189,6 +189,7 @@ priv fn stmt_check_signal_or_derived(env: Env, mut cx: Cx, local_kind: LocalKind
     (TStmt { kind: .Reactive { local, value: val }, span }, diverges)
 }
 
+/// The view deals with a failure: `<Suspense error={..}>` shows it, and the value stays `None`.
 priv fn stmt_check_resource(env: Env, mut cx: Cx, name: syntax.Name, ty: Option<syntax.Type>, value: syntax.Expr, span: syntax.Span) -> (TStmt, bool) {
     let val = TExpr.error(value.span)
     let local_ty: Ty = .Error
@@ -196,20 +197,22 @@ priv fn stmt_check_resource(env: Env, mut cx: Cx, name: syntax.Name, ty: Option<
         .Some(ann) => {
             let ann_ty = env.lower(mut cx, ann)
             if stmt_is_error(cx, ann_ty) {
-                val = check_expr(env, mut cx, value, .None)
+                val = check_operand(env, mut cx, value, .None)
                 local_ty = .Error
             } else {
                 match stmt_unwrap_std1(cx, ann_ty, "Resource") {
                     .Some(inner) => {
                         let pargs: Vec<Ty> = [inner]
                         let want_val = std_ty("Promise", move pargs)
-                        val = check_as(env, mut cx, value, want_val)
+                        let found = check_operand(env, mut cx, value, .Some(want_val.clone()))
+                        val = coerce(env, mut cx, move found, want_val)
                         local_ty = ann_ty
                     },
                     .None => {
                         let pargs: Vec<Ty> = [ann_ty.clone()]
                         let want_val = std_ty("Promise", move pargs)
-                        val = check_as(env, mut cx, value, want_val)
+                        let found = check_operand(env, mut cx, value, .Some(want_val.clone()))
+                        val = coerce(env, mut cx, move found, want_val)
                         let rargs: Vec<Ty> = [ann_ty]
                         local_ty = std_ty("Resource", move rargs)
                     },
@@ -217,7 +220,7 @@ priv fn stmt_check_resource(env: Env, mut cx: Cx, name: syntax.Name, ty: Option<
             }
         },
         .None => {
-            val = check_expr(env, mut cx, value, .None)
+            val = check_operand(env, mut cx, value, .None)
             let vh = cx.infer.head(val.ty)
             if vh == .Error {
                 local_ty = .Error
@@ -383,7 +386,7 @@ priv fn stmt_check_for(env: Env, mut cx: Cx, pattern: syntax.Pattern, iter: synt
     let res = check_block(env, mut cx, body, .None)
     let t_body = res.0
     if t_body.tail is .Some(tail_expr) {
-        stmt_check_dropped_promise(mut cx, tail_expr.view().ty.clone(), tail_expr.view().span)
+        stmt_check_dropped(mut cx, tail_expr.view().ty.clone(), tail_expr.view().span)
     }
     if has_frame { stmt_leave_loop(mut cx) }
     cx.pop_scope()
@@ -397,7 +400,7 @@ priv fn stmt_check_while(env: Env, mut cx: Cx, cond: syntax.Expr, body: syntax.B
     let res = check_block(env, mut cx, body, .None)
     let t_body = res.0
     if t_body.tail is .Some(tail_expr) {
-        stmt_check_dropped_promise(mut cx, tail_expr.view().ty.clone(), tail_expr.view().span)
+        stmt_check_dropped(mut cx, tail_expr.view().ty.clone(), tail_expr.view().span)
     }
     if has_frame { stmt_leave_loop(mut cx) }
     (TStmt { kind: .While { cond: t_cond, body: t_body }, span }, diverges)
@@ -429,10 +432,13 @@ priv fn stmt_iter_elem(mut cx: Cx, iter_ty: Ty, span: syntax.Span) -> Ty {
     }
 }
 
-priv fn stmt_check_dropped_promise(mut cx: Cx, ty: Ty, span: syntax.Span) {
+/// Values that are always meant to be used.
+priv fn stmt_check_dropped(mut cx: Cx, ty: Ty, span: syntax.Span) {
     if stmt_unwrap_std1(cx, ty, "Promise").is_some() {
         let shown = show_ty(cx.infer.resolve(ty))
         cx.error("E_PROMISE_DROPPED", span, "unused $shown; use await or spawn")
+    } else if cx.infer.head(ty) is .Named { id, .. } && id.module == "std" && id.name == "ViewNode" {
+        cx.error("E_MARKUP_DROPPED", span, "this markup is not shown; only the last expression of a block is, so put both in one element")
     }
 }
 
