@@ -1,0 +1,11 @@
+namespace cache
+
+pub struct Store { pub path: str, pub warning: Option<str> }
+
+/// Open or create the database. A damaged or old-schema file is replaced and described in `warning`.
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { std.sys.IoError } { Store { path: path.clone(), warning: .None } }
+/// The stored entry for `key`. Any database problem is a miss.
+pub fn Store.get(mut s: Store, key: Key) -> Option<Entry> needs { std.sys.Fs } { .None }
+/// Store `entry`, replacing an older one. Returns false when it could not be saved.
+pub fn Store.put(mut s: Store, key: Key, entry: Entry) -> bool needs { std.sys.Fs } { false }
+pub fn Store.close(move s: Store) needs { std.sys.Fs } { }

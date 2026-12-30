@@ -1,0 +1,17 @@
+namespace hir
+
+/// SHA-256 of the parts as lowercase hex. Lengths are included, so moving text between parts changes the hash.
+pub fn hash_parts(parts: [str]) -> str {
+    let buf = std.bytes.Bytes.new()
+    for p in parts {
+        buf.push_u64(p.len())
+        buf.push_byte(58)
+        buf.push_str(p)
+    }
+    std.enc.hex_str(std.crypto.sha256(buf.view_of()))
+}
+
+test "t3_hash_separates_parts" {
+    assert hash_parts(["ab", "c"]) != hash_parts(["a", "bc"])
+    assert hash_parts(["ab"]).len() == 64
+}

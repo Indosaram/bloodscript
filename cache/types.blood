@@ -1,0 +1,12 @@
+/// Frozen contract for the persistent result cache.
+namespace cache
+
+/// One question the checker asked and the hash of the answer it got, including "not found" answers.
+@derive(Eq, Show) pub struct Read { pub kind: str, pub key: str, pub answer: str }
+@derive(Eq, Show) pub struct Entry { pub reads: Vec<Read>, pub value: str }
+
+/// Everything that identifies a stored result. `space` is "check" or "codegen".
+@derive(Eq, Show) pub struct Key {
+    pub space: str, pub project: str, pub compiler: str, pub target: str, pub options: str,
+    pub module: str, pub name: str, pub sig_hash: str, pub body_hash: str,
+}

@@ -1,0 +1,30 @@
+/// Frozen contract for definitions and the module graph.
+namespace hir
+
+/// `module` is the path from the project root, such as "shared/todo.bs".
+/// `name` is the item name. An impl is named "impl Trait for Type" or "impl Type"; a test is "test Title".
+@derive(Eq, Hash, Show) pub struct DefId { pub module: str, pub name: str }
+
+@derive(Copy, Eq, Show) pub enum DefKind { Fn, Struct, Enum, Trait, Impl, Alias, Const, Extern, Layer, View, Test }
+
+/// `sig_hash` covers everything a caller can observe. `body_hash` covers the exact source text of the item, so
+/// cached diagnostics may use offsets relative to `start`.
+@derive(Eq, Show) pub struct Def {
+    pub id: DefId, pub kind: DefKind, pub exported: bool,
+    pub sig_hash: str, pub body_hash: str,
+    pub item: u64, pub start: u64,
+}
+
+@derive(Eq, Show) pub struct ModuleDiag { pub module: str, pub diag: syntax.Diag }
+@derive(Eq, Show) pub struct ResolvedImport { pub name: syntax.Name, pub target: DefId }
+
+@derive(Eq, Show) pub struct Module {
+    pub path: str, pub source: str, pub file: syntax.File,
+    pub imports: Vec<ResolvedImport>, pub defs: Vec<Def>,
+}
+
+/// A JavaScript file or package named by `extern module`. `hash` is "" for a runtime built-in or package.
+@derive(Eq, Show) pub struct ExternFile { pub specifier: str, pub path: str, pub hash: str }
+
+/// Modules are in dependency order: a module comes after everything it imports.
+@derive(Eq, Show) pub struct Graph { pub modules: Vec<Module>, pub externs: Vec<ExternFile>, pub diags: Vec<ModuleDiag> }

@@ -1,0 +1,4 @@
+namespace hir
+
+/// Every definition in a parsed file, in source order. Duplicate names report E_DUPLICATE and keep the first.
+pub fn module_defs(path: str, source: str, file: syntax.File, mut diags: Vec<ModuleDiag>) -> Vec<Def> { [] }

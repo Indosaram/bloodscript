@@ -1,0 +1,27 @@
+namespace cache
+
+/// Records questions while one definition is checked. Asking the same question twice records it once.
+pub struct Recorder { pub reads: Vec<Read> }
+pub fn Recorder.new() -> Recorder { Recorder { reads: [] } }
+
+pub fn Recorder.note(mut r: Recorder, kind: str, key: str, answer: str) {
+    for seen in r.reads { if seen.kind == kind && seen.key == key { return } }
+    r.reads.push(Read { kind: kind.clone(), key: key.clone(), answer: answer.clone() })
+}
+
+/// An entry may be reused only when every recorded question still has the same answer.
+pub fn Entry.still_valid(e: Entry, answer: (str, str) -> str) -> bool {
+    for r in e.reads { if answer(r.kind, r.key) != r.answer { return false } }
+    true
+}
+
+test "t3_reads_decide_reuse" {
+    let r = Recorder.new()
+    r.note("sig", "a.bs#f", "1")
+    r.note("sig", "a.bs#f", "1")
+    r.note("name", "a.bs#g", "missing")
+    assert r.reads.len() == 2
+    let e = Entry { reads: r.reads.clone(), value: "ok" }
+    assert e.still_valid() { (kind: str, key: str) -> str => if kind == "sig" { "1" } else { "missing" } }
+    assert !e.still_valid() { (kind: str, key: str) -> str => if kind == "sig" { "1" } else { "2" } }
+}

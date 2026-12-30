@@ -1,0 +1,4 @@
+namespace hir
+
+/// Load `entry` and everything it imports. Paths are relative to `root`. Problems become diagnostics.
+pub fn load(root: str, entry: str) -> Graph needs { std.sys.Fs } { Graph { modules: [], externs: [], diags: [] } }
