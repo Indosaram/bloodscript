@@ -10,6 +10,10 @@ struct Val { code: str, stable: bool }
 /// Where the value of an `if`, `match`, or block goes.
 enum Dest { Discard, Set { name: str }, Return }
 
+/// Branches of a changing part that are written before it, so that the same branch is the same block each time.
+/// `locals` are the names made since the part began, which such a block reads through signals.
+struct Arms { code: str, locals: Vec<u64>, ctx: str }
+
 struct Gen {
     module: str,
     /// Paths of the modules read by this one; the alias of number N is `$mN`.
@@ -25,6 +29,8 @@ struct Gen {
     dicts: Vec<DictParam>,
     /// How to read a local that is not a plain variable: a prop, a row's item.
     reads: Map<u64, str>,
+    /// Not empty while the value of a changing part is written: one entry.
+    arms: Vec<Arms>,
     /// What the expressions written so far read that may change while a view is shown.
     deps: Vec<str>,
     /// Views become text instead of nodes.
@@ -45,7 +51,7 @@ struct Gen {
 
 fn Gen.new(module: str) -> Gen {
     Gen {
-        module: module.clone(), imports: [], externs: [], bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", dicts: [], reads: Map.new(), deps: [], server: false, tests: .None,
+        module: module.clone(), imports: [], externs: [], bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", dicts: [], reads: Map.new(), arms: [], deps: [], server: false, tests: .None,
         uses: view_use(module, ""), views: [],
         templates: "", template_count: 0,
         autos: Map.new(), maker_code: "", shared_code: "", diags: [], wasm: .None, uses_wasm: false, lifted: Set.new(),
@@ -78,6 +84,13 @@ fn Gen.keep(mut g: Gen, v: Val) -> str {
     t
 }
 
+fn Gen.bind(mut g: Gen, id: u64) { if !g.arms.is_empty() { g.arms[0].locals.push(id) } }
+/// Whether a branch can be written before the part: names that are assigned, or that are signals, must stay with it.
+fn Gen.can_lift_arm(g: Gen) -> bool {
+    if g.arms.is_empty() || g.arms[0].ctx != g.ctx { return false }
+    for id in g.arms[0].locals { if g.locals[id].kind != .Let { return false } }
+    true
+}
 fn Gen.local(g: Gen, id: u64) -> str { "${g.locals[id].name}$$$id" }
 
 fn gen_mark(span: syntax.Span) -> str { "\u{1}${span.start}\u{2}" }

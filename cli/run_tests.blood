@@ -142,6 +142,8 @@ $$bs build --format json; echo $$?
 $$bs build; echo $$?
 printf 'export view App() { <p><div>x</div></p> }' > app.bsx
 $$bs check app.bsx --format json; echo $$?
+printf 'export view App() { <table><For each={[1]} key={fn(x: i32) -> i32 { x }}>{fn(x: i32) -> ViewNode { <tr><td>{x}</td></tr> }}</For></table> }' > app.bsx
+$$bs check app.bsx --format json; echo $$?
 printf 'fn helper() { }' > main.bs
 $$bs build main.bs --format json; echo $$?
 $$bs build missing.bs; echo $$?

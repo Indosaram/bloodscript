@@ -12,13 +12,16 @@ export function putOut(out, v) {
   else if (Array.isArray(v)) for (const x of v) putOut(out, x);
   else if (v.tag === 1) putOut(out, v._0);
 }
-export function eachOut(out, items, key, body) {
+// With marks set, a row is a changing part.
+export function eachOut(out, items, key, body, marks) {
   const seen = new Set();
   for (const x of items) {
     const k = key(x);
     if (seen.has(k)) trap("duplicate_key", String(k));
     seen.add(k);
-    body(x)(out);
+    if (marks) out.push("<!--[-->");
+    putOut(out, body(x));
+    if (marks) out.push("<!--]-->");
   }
 }
 

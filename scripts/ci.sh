@@ -12,14 +12,14 @@ case "$mode" in
     blood check
     if [ ! -d "$BS_PLAYWRIGHT/node_modules/playwright-core" ]; then
       npm install --silent --no-save --prefix "$BS_PLAYWRIGHT" playwright-core@1.66.1
-      node "$BS_PLAYWRIGHT/node_modules/playwright-core/cli.js" install --with-deps --only-shell chromium webkit >/dev/null
+      timeout 300 node "$BS_PLAYWRIGHT/node_modules/playwright-core/cli.js" install --with-deps --only-shell chromium webkit firefox >/dev/null
     fi
     [ -d "$HOME/tools/binaryen/node_modules/binaryen" ] || npm install --silent --no-save --prefix "$HOME/tools/binaryen" binaryen@134.0.0
     case "$filter" in t[3-9]_*) ;; *) blood build cli.main -o out/test-bs ;; esac
     n="$(blood test --list -k "$filter" --no-color | grep -c -F -- "$filter" || true)"
     [ "$n" -gt 0 ] || { echo "no test matches '$filter'" >&2; exit 1; }
     echo "matched tests: $n"
-    blood test -k "$filter" --show-output ;;
+    blood test -k "$filter" --show-output || { tail -n +1 out/test-*/seen.txt 2>/dev/null; exit 1; } ;;
   build)
     h="$(scripts/source-hash.sh)"
     printf 'namespace cli\n\npub const SOURCE_HASH: str = "%s"\n' "$h" > cli/build_info.blood
