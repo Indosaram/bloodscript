@@ -10,11 +10,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-24.04-arm, name: linux, asset: linux-arm64, sha: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce }
-          - { os: macos-15, name: macos, asset: macos-arm64, sha: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 }
-        exclude:
-          - { name: ${{ inputs.mode == 'build' && 'none' || 'macos' }} }
+        include: >-
+          ${{ fromJSON(inputs.mode == 'build'
+          && '[{"os":"ubuntu-24.04-arm","name":"linux","asset":"linux-arm64","sha":"657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"},{"os":"macos-15","name":"macos","asset":"macos-arm64","sha":"67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"}]'
+          || '[{"os":"ubuntu-24.04-arm","name":"linux","asset":"linux-arm64","sha":"657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
