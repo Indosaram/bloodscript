@@ -1,0 +1,29 @@
+namespace cache
+
+test "t3_concurrent_writers_lose_nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("cache.db")?
+        let saved = std.tasks.for_n_bounded(16, 8, |i| {
+            let s = Store.open(path) ?? Store { path: "", warning: .None }
+            let ok = s.put(concurrent_key(i), Entry { reads: [], value: "v$i" })
+            Store.close(move s)
+            ok
+        })
+        let s = Store.open(path)?
+        assert s.warning.is_none()
+        for i in 0..16 {
+            assert saved[i]
+            assert s.get(concurrent_key(i)) == .Some(Entry { reads: [], value: "v$i" })
+        }
+        Store.close(move s)
+    }
+}
+
+priv fn concurrent_key(i: u64) -> Key {
+    Key {
+        space: "check", project: "p", compiler: "c", target: "js", options: "",
+        module: "m.bs", name: "f$i", sig_hash: "s", body_hash: "b",
+    }
+}

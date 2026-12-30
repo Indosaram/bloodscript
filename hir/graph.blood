@@ -1,4 +1,315 @@
 namespace hir
 
+priv enum GraphResolve {
+    Ok { path: str },
+    RootEscape,
+    Invalid,
+}
+
+priv struct GraphState {
+    root: str,
+    visited: Set<str>,
+    visiting: Vec<str>,
+    modules: Vec<Module>,
+    defs_by_mod: Map<str, Vec<Def>>,
+    externs: Vec<ExternFile>,
+    seen_externs: Set<str>,
+    diags: Vec<ModuleDiag>,
+}
+
+priv fn graph_full_path(root: str, rel: str) -> str {
+    if root.is_empty() || root == "." {
+        rel.clone()
+    } else if rel.is_empty() {
+        root.clone()
+    } else {
+        std.path.join(root, rel)
+    }
+}
+
+priv fn graph_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn graph_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn graph_read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn graph_normalize_parts(move base: Vec<str>, rel: str) -> GraphResolve {
+    let parts: Vec<str> = base
+    let segs = rel.split("/")
+    for seg in segs {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if parts.is_empty() {
+                return .RootEscape
+            }
+            let _ = parts.pop() ?? ""
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    if parts.is_empty() {
+        return .Invalid
+    }
+    .Ok { path: std.text.join(parts, "/") }
+}
+
+priv fn graph_dir_parts(mod_path: str) -> Vec<str> {
+    let segs = mod_path.split("/")
+    let parts: Vec<str> = []
+    if segs.len() <= 1 {
+        return parts
+    }
+    let limit = segs.len() - 1
+    for i in 0..limit {
+        if segs.get_view(i) is .Some(seg) {
+            if !seg.is_empty() && seg != "." {
+                parts.push(seg.to_owned())
+            }
+        }
+    }
+    parts
+}
+
+priv fn graph_resolve_specifier(from_mod: str, spec: str) -> GraphResolve {
+    if spec.starts_with("./") || spec.starts_with("../") {
+        let base = graph_dir_parts(from_mod)
+        graph_normalize_parts(move base, spec)
+    } else if spec.starts_with("/") {
+        let base: Vec<str> = []
+        graph_normalize_parts(move base, spec)
+    } else {
+        .Invalid
+    }
+}
+
+priv fn graph_resolve_with_ext(root: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    if rel.ends_with(".bs") || rel.ends_with(".bsx") {
+        let full = graph_full_path(root, rel)
+        if graph_file_exists(full) {
+            return .Some(rel.clone())
+        }
+        return .None
+    }
+    let try_bs = "${rel}.bs"
+    if graph_file_exists(graph_full_path(root, try_bs)) {
+        return .Some(try_bs)
+    }
+    let try_bsx = "${rel}.bsx"
+    if graph_file_exists(graph_full_path(root, try_bsx)) {
+        return .Some(try_bsx)
+    }
+    if graph_file_exists(graph_full_path(root, rel)) {
+        return .Some(rel.clone())
+    }
+    .None
+}
+
+priv fn graph_find_in_stack(stack: Vec<str>, target: str) -> Option<u64> {
+    for i in 0..stack.len() {
+        if stack.get_view(i) is .Some(item) {
+            if item == target {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn graph_cycle_message(stack: Vec<str>, start: u64, target: str) -> str {
+    let parts: Vec<str> = []
+    for i in start..stack.len() {
+        if stack.get_view(i) is .Some(item) {
+            parts.push(item.to_owned())
+        }
+    }
+    parts.push(target.clone())
+    let chain = std.text.join(parts, " -> ")
+    "import cycle: ${chain}"
+}
+
+priv fn graph_push_diag(mut state: GraphState, module: str, code: str, span: syntax.Span, message: str) {
+    state.diags.push(ModuleDiag {
+        module: module.clone(),
+        diag: syntax.Diag {
+            code: code.clone(),
+            span,
+            message: message.clone(),
+        },
+    })
+}
+
+priv fn graph_record_extern(mut state: GraphState, specifier: str, path: str, hash: str) {
+    let key = "${specifier}\n${path}"
+    if state.seen_externs.contains(key) {
+        return
+    }
+    let _ = state.seen_externs.insert(move key)
+    state.externs.push(ExternFile {
+        specifier: specifier.clone(),
+        path: path.clone(),
+        hash: hash.clone(),
+    })
+}
+
+priv fn graph_handle_externs(mut state: GraphState, mod_path: str, file: syntax.File) needs { std.sys.Fs } {
+    for item in file.items {
+        if item.kind is .Extern { source, .. } {
+            if source.starts_with("./") || source.starts_with("../") {
+                match graph_resolve_specifier(mod_path, source) {
+                    .Ok { path } => {
+                        let full = graph_full_path(state.root, path)
+                        if graph_read_bytes_opt(full) is .Some(bytes) {
+                            let digest = std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+                            graph_record_extern(mut state, source, path, digest)
+                        } else {
+                            graph_push_diag(mut state, mod_path, "E_EXTERN_MISSING", item.span, "missing extern module: ${source}")
+                        }
+                    }
+                    .RootEscape => {
+                        graph_push_diag(mut state, mod_path, "E_EXTERN_MISSING", item.span, "extern module leaves project root: ${source}")
+                    }
+                    .Invalid => {
+                        graph_push_diag(mut state, mod_path, "E_EXTERN_MISSING", item.span, "invalid extern module: ${source}")
+                    }
+                }
+            } else {
+                graph_record_extern(mut state, source, "", "")
+            }
+        }
+    }
+}
+
+priv fn graph_find_exported_def(state: GraphState, target_mod: str, name: str) -> Option<DefId> {
+    if state.defs_by_mod.get_view(target_mod) is .Some(defs) {
+        for d in defs {
+            if d.id.name == name && d.exported {
+                return .Some(d.id.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn graph_load_module(mut state: GraphState, mod_path: str) needs { std.sys.Fs } {
+    if state.visited.contains(mod_path) {
+        return
+    }
+    let full = graph_full_path(state.root, mod_path)
+    let .Some(source) = graph_read_text_opt(full) else {
+        graph_push_diag(mut state, mod_path, "E_IMPORT_MISSING", syntax.Span { start: 0, end: 0 }, "missing module: ${mod_path}")
+        return
+    }
+
+    state.visiting.push(mod_path.clone())
+
+    let is_bsx = mod_path.ends_with(".bsx")
+    let parsed = syntax.parse(source, is_bsx)
+    for d in parsed.diags {
+        state.diags.push(ModuleDiag { module: mod_path.clone(), diag: d.clone() })
+    }
+
+    let defs = module_defs(mod_path, source, parsed.file, mut state.diags)
+    state.defs_by_mod.insert(mod_path.clone(), defs.clone())
+
+    let resolved_imports: Vec<ResolvedImport> = []
+    for imp in parsed.file.imports {
+        if imp.source.starts_with("std/") {
+            continue
+        }
+        match graph_resolve_specifier(mod_path, imp.source) {
+            .RootEscape => {
+                graph_push_diag(mut state, mod_path, "E_IMPORT_ROOT", imp.span, "import leaves project root: ${imp.source}")
+            }
+            .Invalid => {
+                graph_push_diag(mut state, mod_path, "E_IMPORT_MISSING", imp.span, "cannot resolve import: ${imp.source}")
+            }
+            .Ok { path } => {
+                if graph_resolve_with_ext(state.root, path) is .Some(target_path) {
+                    if graph_find_in_stack(state.visiting, target_path) is .Some(idx) {
+                        let msg = graph_cycle_message(state.visiting, idx, target_path)
+                        graph_push_diag(mut state, mod_path, "E_IMPORT_CYCLE", imp.span, msg)
+                    } else if !state.visited.contains(target_path) {
+                        graph_load_module(mut state, target_path)
+                    }
+                    for name in imp.names {
+                        if graph_find_exported_def(state, target_path, name.text) is .Some(def_id) {
+                            resolved_imports.push(ResolvedImport { name: name.clone(), target: move def_id })
+                        } else {
+                            graph_push_diag(mut state, mod_path, "E_IMPORT_NAME", name.span, "module '${target_path}' does not export '${name.text}'")
+                        }
+                    }
+                } else {
+                    graph_push_diag(mut state, mod_path, "E_IMPORT_MISSING", imp.span, "missing module: ${imp.source}")
+                }
+            }
+        }
+    }
+
+    graph_handle_externs(mut state, mod_path, parsed.file)
+
+    let _ = state.visiting.pop() ?? ""
+    let _ = state.visited.insert(mod_path.clone())
+    state.modules.push(Module {
+        path: mod_path.clone(),
+        source: move source,
+        file: parsed.file,
+        imports: move resolved_imports,
+        defs: move defs,
+    })
+}
+
 /// Load `entry` and everything it imports. Paths are relative to `root`. Problems become diagnostics.
-pub fn load(root: str, entry: str) -> Graph needs { std.sys.Fs } { Graph { modules: [], externs: [], diags: [] } }
+pub fn load(root: str, entry: str) -> Graph needs { std.sys.Fs } {
+    let state = GraphState {
+        root: root.clone(),
+        visited: Set.new(),
+        visiting: [],
+        modules: [],
+        defs_by_mod: Map.new(),
+        externs: [],
+        seen_externs: Set.new(),
+        diags: [],
+    }
+    let base: Vec<str> = []
+    match graph_normalize_parts(move base, entry) {
+        .RootEscape => {
+            graph_push_diag(mut state, entry, "E_IMPORT_ROOT", syntax.Span { start: 0, end: 0 }, "entry leaves project root: ${entry}")
+        }
+        .Invalid => {
+            graph_push_diag(mut state, entry, "E_IMPORT_MISSING", syntax.Span { start: 0, end: 0 }, "invalid entry: ${entry}")
+        }
+        .Ok { path } => {
+            if graph_resolve_with_ext(state.root, path) is .Some(entry_path) {
+                graph_load_module(mut state, entry_path)
+            } else {
+                graph_push_diag(mut state, entry, "E_IMPORT_MISSING", syntax.Span { start: 0, end: 0 }, "missing entry module: ${entry}")
+            }
+        }
+    }
+    Graph {
+        modules: state.modules,
+        externs: state.externs,
+        diags: state.diags,
+    }
+}

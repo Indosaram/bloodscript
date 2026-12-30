@@ -1,0 +1,249 @@
+namespace hir
+
+priv fn defs_test_parse(path: str, src: str, is_bsx: bool) -> (Vec<Def>, Vec<ModuleDiag>) {
+    let parsed = syntax.parse(src, is_bsx)
+    let diags: Vec<ModuleDiag> = []
+    let defs = module_defs(path, src, parsed.file, mut diags)
+    (defs, diags)
+}
+
+priv fn defs_test_name(text: str) -> syntax.Name {
+    syntax.Name { text: text.clone(), span: syntax.Span { start: 0, end: 0 } }
+}
+
+priv fn defs_test_named_type(text: str) -> syntax.Type {
+    syntax.Type {
+        kind: .Named { path: [defs_test_name(text)], args: [] },
+        span: syntax.Span { start: 0, end: 0 },
+    }
+}
+
+priv fn defs_test_empty_effects() -> syntax.Effects {
+    syntax.Effects { needs: .Empty, fails: .None }
+}
+
+priv fn defs_test_block(val: str) -> syntax.Block {
+    let sp = syntax.Span { start: 0, end: 0 }
+    syntax.Block {
+        stmts: [],
+        tail: .Some(Box.new(syntax.Expr { kind: .Int { text: val.clone(), suffix: .None }, span: sp })),
+        span: sp,
+    }
+}
+
+test "t3_body_edit_keeps_sig_hash" {
+    let src1 = "fn add(a: i64, b: i64) -> i64 { a + b }"
+    let src2 = "fn add(a: i64, b: i64) -> i64 { b + a + 0 }"
+    let r1 = defs_test_parse("a.bs", src1, false)
+    let r2 = defs_test_parse("a.bs", src2, false)
+    assert r1.0.len() == 1
+    assert r2.0.len() == 1
+    assert r1.0[0].sig_hash == r2.0[0].sig_hash
+    assert r1.0[0].body_hash != r2.0[0].body_hash
+}
+
+test "t3_param_edit_changes_sig_hash" {
+    let src1 = "fn add(a: i64, b: i64) -> i64 { a + b }"
+    let src2 = "fn add(a: i64, c: i64) -> i64 { a + c }"
+    let r1 = defs_test_parse("a.bs", src1, false)
+    let r2 = defs_test_parse("a.bs", src2, false)
+    assert r1.0.len() == 1
+    assert r2.0.len() == 1
+    assert r1.0[0].sig_hash != r2.0[0].sig_hash
+}
+
+test "t3_effect_edit_changes_sig_hash" {
+    let sp = syntax.Span { start: 0, end: 10 }
+    let d1 = syntax.FnDecl {
+        attrs: [],
+        is_async: false,
+        name: defs_test_name("load"),
+        generics: [],
+        params: [],
+        ret: .Some(defs_test_named_type("i64")),
+        effects: syntax.Effects { needs: .Names { names: [[defs_test_name("Db")]] }, fails: .None },
+        body: .Some(defs_test_block("1")),
+        span: sp,
+    }
+    let d2 = syntax.FnDecl {
+        attrs: [],
+        is_async: false,
+        name: defs_test_name("load"),
+        generics: [],
+        params: [],
+        ret: .Some(defs_test_named_type("i64")),
+        effects: syntax.Effects { needs: .Names { names: [[defs_test_name("Net")]] }, fails: .None },
+        body: .Some(defs_test_block("1")),
+        span: sp,
+    }
+    let f1 = syntax.File {
+        imports: [],
+        items: [syntax.Item { attrs: [], exported: false, docs: [], kind: .Fn { decl: d1 }, span: sp }],
+        comments: [],
+    }
+    let f2 = syntax.File {
+        imports: [],
+        items: [syntax.Item { attrs: [], exported: false, docs: [], kind: .Fn { decl: d2 }, span: sp }],
+        comments: [],
+    }
+    let diags1: Vec<ModuleDiag> = []
+    let diags2: Vec<ModuleDiag> = []
+    let out1 = module_defs("a.bs", "fn load(){}", f1, mut diags1)
+    let out2 = module_defs("a.bs", "fn load(){}", f2, mut diags2)
+    assert out1.len() == 1
+    assert out2.len() == 1
+    assert out1[0].sig_hash != out2[0].sig_hash
+}
+
+test "t3_client_effect_edit_changes_sig_hash" {
+    let sp = syntax.Span { start: 0, end: 12 }
+    let v1 = syntax.Item {
+        attrs: [],
+        exported: true,
+        docs: [],
+        kind: .View {
+            name: defs_test_name("Card"),
+            generics: [],
+            params: [],
+            render: .Empty,
+            client: .Names { names: [[defs_test_name("Dom")]] },
+            body: defs_test_block("1"),
+        },
+        span: sp,
+    }
+    let v2 = syntax.Item {
+        attrs: [],
+        exported: true,
+        docs: [],
+        kind: .View {
+            name: defs_test_name("Card"),
+            generics: [],
+            params: [],
+            render: .Empty,
+            client: .Names { names: [[defs_test_name("Storage")]] },
+            body: defs_test_block("1"),
+        },
+        span: sp,
+    }
+    let v3 = syntax.Item {
+        attrs: [],
+        exported: true,
+        docs: [],
+        kind: .View {
+            name: defs_test_name("Card"),
+            generics: [],
+            params: [],
+            render: .Empty,
+            client: .Names { names: [[defs_test_name("Dom")]] },
+            body: defs_test_block("2"),
+        },
+        span: sp,
+    }
+    let d1: Vec<ModuleDiag> = []
+    let d2: Vec<ModuleDiag> = []
+    let d3: Vec<ModuleDiag> = []
+    let out1 = module_defs("v.bsx", "view Card {}", syntax.File { imports: [], items: [v1], comments: [] }, mut d1)
+    let out2 = module_defs("v.bsx", "view Card {}", syntax.File { imports: [], items: [v2], comments: [] }, mut d2)
+    let out3 = module_defs("v.bsx", "view Card {}", syntax.File { imports: [], items: [v3], comments: [] }, mut d3)
+    assert out1[0].sig_hash != out2[0].sig_hash
+    assert out1[0].sig_hash == out3[0].sig_hash
+}
+
+test "t3_attr_edit_changes_sig_hash" {
+    let sp = syntax.Span { start: 0, end: 10 }
+    let decl = syntax.FnDecl {
+        attrs: [],
+        is_async: false,
+        name: defs_test_name("ping"),
+        generics: [],
+        params: [],
+        ret: .None,
+        effects: defs_test_empty_effects(),
+        body: .Some(defs_test_block("1")),
+        span: sp,
+    }
+    let i1 = syntax.Item {
+        attrs: [],
+        exported: false,
+        docs: [],
+        kind: .Fn { decl: decl.clone() },
+        span: sp,
+    }
+    let i2 = syntax.Item {
+        attrs: [syntax.Attribute { name: defs_test_name("inline"), args: [], span: sp }],
+        exported: false,
+        docs: [],
+        kind: .Fn { decl },
+        span: sp,
+    }
+    let d1: Vec<ModuleDiag> = []
+    let d2: Vec<ModuleDiag> = []
+    let out1 = module_defs("a.bs", "fn ping(){}", syntax.File { imports: [], items: [i1], comments: [] }, mut d1)
+    let out2 = module_defs("a.bs", "fn ping(){}", syntax.File { imports: [], items: [i2], comments: [] }, mut d2)
+    assert out1[0].sig_hash != out2[0].sig_hash
+}
+
+test "t3_export_edit_changes_sig_hash" {
+    let src1 = "fn f() -> i64 { 1 }"
+    let src2 = "export fn f() -> i64 { 1 }"
+    let r1 = defs_test_parse("a.bs", src1, false)
+    let r2 = defs_test_parse("a.bs", src2, false)
+    assert r1.0.len() == 1
+    assert r2.0.len() == 1
+    assert !r1.0[0].exported
+    assert r2.0[0].exported
+    assert r1.0[0].sig_hash != r2.0[0].sig_hash
+}
+
+test "t3_move_item_down_keeps_hashes" {
+    let src1 = "fn f() -> i64 { 1 }"
+    let src2 = "\n\n\nfn f() -> i64 { 1 }"
+    let r1 = defs_test_parse("a.bs", src1, false)
+    let r2 = defs_test_parse("a.bs", src2, false)
+    assert r1.0.len() == 1
+    assert r2.0.len() == 1
+    assert r1.0[0].sig_hash == r2.0[0].sig_hash
+    assert r1.0[0].body_hash == r2.0[0].body_hash
+    assert r2.0[0].start > r1.0[0].start
+}
+
+test "t3_duplicate_reports_e_duplicate" {
+    let src = "fn dup() -> i64 { 1 }\nfn dup() -> i64 { 2 }"
+    let res = defs_test_parse("a.bs", src, false)
+    assert res.0.len() == 1
+    assert res.0[0].id.name == "dup"
+    assert res.0[0].item == 0
+    assert res.1.len() == 1
+    assert res.1[0].diag.code == "E_DUPLICATE"
+}
+
+test "t3_error_skipped_and_bad_utf8_span_clamped" {
+    let src = "fn café() {}"
+    let bad_span = syntax.Span { start: 6, end: 999 }
+    let err_item = syntax.Item { attrs: [], exported: false, docs: [], kind: .Error, span: bad_span }
+    let fn_item = syntax.Item {
+        attrs: [],
+        exported: false,
+        docs: [],
+        kind: .Fn {
+            decl: syntax.FnDecl {
+                attrs: [],
+                is_async: false,
+                name: defs_test_name("ok"),
+                generics: [],
+                params: [],
+                ret: .None,
+                effects: defs_test_empty_effects(),
+                body: .Some(defs_test_block("0")),
+                span: bad_span,
+            },
+        },
+        span: bad_span,
+    }
+    let diags: Vec<ModuleDiag> = []
+    let out = module_defs("u.bs", src, syntax.File { imports: [], items: [err_item, fn_item], comments: [] }, mut diags)
+    assert out.len() == 1
+    assert out[0].id.name == "ok"
+    assert out[0].item == 1
+    assert diags.len() == 0
+}

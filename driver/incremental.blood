@@ -1,0 +1,77 @@
+/// Runs a check over every definition, reusing stored results whose questions still have the same answers.
+namespace driver
+
+/// Answers the questions recorded in cache entries. Checkers must ask through this, so that reuse stays sound.
+pub struct Facts { priv sigs: Map<str, str>, priv bodies: Map<str, str>, priv impls: Map<str, str> }
+
+pub fn Facts.new(g: hir.Graph) -> Facts {
+    let sigs: Map<str, str> = Map.new()
+    let bodies: Map<str, str> = Map.new()
+    let impls: Map<str, str> = Map.new()
+    for m in g.modules {
+        for d in m.defs {
+            let key = "${d.id.module}#${d.id.name}"
+            sigs.insert(key.clone(), d.sig_hash.clone())
+            bodies.insert(key.clone(), d.body_hash.clone())
+            if d.kind is .Impl {
+                // "impl Show for Todo" is a candidate for "Show"; "impl Todo" is one for "Todo".
+                let words = d.id.name.split(" ")
+                let subject = words[1].clone()
+                let old = impls.get(subject) ?? ""
+                impls.insert(move subject, hir.hash_parts([old, key, d.sig_hash.clone()]))
+            }
+        }
+    }
+    Facts { sigs, bodies, impls }
+}
+
+/// Kinds: "sig" and "body" take "module#name", "impls" takes a trait or type name. The answer to anything unknown
+/// is "missing", which is recorded like any other answer.
+pub fn Facts.answer(f: Facts, kind: str, key: str) -> str {
+    match kind {
+        "sig" => f.sigs.get(key) ?? "missing",
+        "body" => f.bodies.get(key) ?? "missing",
+        "impls" => f.impls.get(key) ?? "missing",
+        _ => "missing",
+    }
+}
+
+@derive(Eq, Show) pub struct Checked { pub id: hir.DefId, pub value: str, pub reused: bool }
+
+/// `run` checks one definition, records every question it asks, and returns the text to store.
+pub fn check_all(
+    g: hir.Graph,
+    facts: Facts,
+    mut store: cache.Store,
+    project: str,
+    compiler: str,
+    target: str,
+    run: |hir.Module, hir.Def, mut cache.Recorder| -> str,
+) -> Vec<Checked> needs { std.sys.Fs } {
+    let out: Vec<Checked> = []
+    for m in g.modules {
+        for d in m.defs {
+            let key = cache.Key {
+                space: "check", project: project.clone(), compiler: compiler.clone(), target: target.clone(), options: "",
+                module: d.id.module.clone(), name: d.id.name.clone(),
+                sig_hash: d.sig_hash.clone(), body_hash: d.body_hash.clone(),
+            }
+            if store.get(key) is .Some(entry) {
+                let valid = true
+                for r in entry.reads {
+                    if facts.answer(r.kind, r.key) != r.answer { valid = false }
+                }
+                if valid {
+                    out.push(Checked { id: d.id.clone(), value: entry.value.clone(), reused: true })
+                    continue
+                }
+            }
+            let rec = cache.Recorder.new()
+            let value = run(m, d, mut rec)
+            // A failed save only costs a recheck next time.
+            let _ = store.put(key, cache.Entry { reads: rec.reads, value: value.clone() })
+            out.push(Checked { id: d.id.clone(), value, reused: false })
+        }
+    }
+    out
+}

@@ -1,4 +1,234 @@
 namespace hir
 
+priv fn defs_empty_span() -> syntax.Span {
+    syntax.Span { start: 0, end: 0 }
+}
+
+priv fn defs_empty_block() -> syntax.Block {
+    syntax.Block { stmts: [], tail: .None, span: defs_empty_span() }
+}
+
+priv fn defs_slice_clamped(source: str, span: syntax.Span) -> str {
+    let n = source.len()
+    let s = if span.start > n { n } else { span.start }
+    let e = if span.end > n { n } else { span.end }
+    let s2 = source.floor_char_boundary(s)
+    let e2 = source.floor_char_boundary(e)
+    if s2 >= e2 {
+        return ""
+    }
+    source[s2..e2].clone()
+}
+
+priv fn defs_type_name(ty: syntax.Type) -> str {
+    let empty = defs_empty_span()
+    let item = syntax.Item {
+        attrs: [],
+        exported: false,
+        docs: [],
+        kind: .Alias {
+            name: syntax.Name { text: "_", span: empty },
+            generics: [],
+            ty: ty.clone(),
+        },
+        span: empty,
+    }
+    let printed = syntax.print_file(syntax.File { imports: [], items: [item], comments: [] })
+    let trimmed = printed.trim()
+    if trimmed.starts_with("type _ = ") {
+        let rest = trimmed[9..trimmed.len()]
+        rest.trim().clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+priv fn defs_kind_tag(kind: DefKind) -> str {
+    match kind {
+        .Fn => "Fn",
+        .Struct => "Struct",
+        .Enum => "Enum",
+        .Trait => "Trait",
+        .Impl => "Impl",
+        .Alias => "Alias",
+        .Const => "Const",
+        .Extern => "Extern",
+        .Layer => "Layer",
+        .View => "View",
+        .Test => "Test",
+    }
+}
+
+priv fn defs_strip_fn_decl(decl: syntax.FnDecl) -> syntax.FnDecl {
+    let body: Option<syntax.Block> = if decl.body is .Some(_) { Option.Some(defs_empty_block()) } else { Option.None }
+    syntax.FnDecl {
+        attrs: decl.attrs.clone(),
+        is_async: decl.is_async,
+        name: decl.name.clone(),
+        generics: decl.generics.clone(),
+        params: decl.params.clone(),
+        ret: decl.ret.clone(),
+        effects: decl.effects.clone(),
+        body,
+        span: defs_empty_span(),
+    }
+}
+
+priv fn defs_strip_methods(methods: Vec<syntax.FnDecl>) -> Vec<syntax.FnDecl> {
+    let out: Vec<syntax.FnDecl> = []
+    for m in methods {
+        out.push(defs_strip_fn_decl(m))
+    }
+    out
+}
+
+priv fn defs_sig_item(item: syntax.Item) -> syntax.Item {
+    let kind: syntax.ItemKind = match item.kind {
+        .Fn { decl } => .Fn { decl: defs_strip_fn_decl(decl) },
+        .Struct { name, generics, fields } => .Struct {
+            name: name.clone(),
+            generics: generics.clone(),
+            fields: fields.clone(),
+        },
+        .Enum { name, generics, variants } => .Enum {
+            name: name.clone(),
+            generics: generics.clone(),
+            variants: variants.clone(),
+        },
+        .Trait { name, generics, methods } => .Trait {
+            name: name.clone(),
+            generics: generics.clone(),
+            methods: methods.clone(),
+        },
+        .Impl { generics, trait_ty, self_ty, methods } => .Impl {
+            generics: generics.clone(),
+            trait_ty: trait_ty.clone(),
+            self_ty: self_ty.clone(),
+            methods: defs_strip_methods(methods),
+        },
+        .Alias { name, generics, ty } => .Alias {
+            name: name.clone(),
+            generics: generics.clone(),
+            ty: ty.clone(),
+        },
+        .Const { name, ty, .. } => .Const {
+            name: name.clone(),
+            ty: ty.clone(),
+            value: syntax.Expr { kind: .Unit, span: defs_empty_span() },
+        },
+        .Extern { source, members } => .Extern {
+            source: source.clone(),
+            members: members.clone(),
+        },
+        .Layer { name, service, methods } => .Layer {
+            name: name.clone(),
+            service: service.clone(),
+            methods: defs_strip_methods(methods),
+        },
+        .View { name, generics, params, render, client, .. } => .View {
+            name: name.clone(),
+            generics: generics.clone(),
+            params: params.clone(),
+            render: render.clone(),
+            client: client.clone(),
+            body: defs_empty_block(),
+        },
+        .Test { title, params, is_property, effects, .. } => .Test {
+            title: title.clone(),
+            params: params.clone(),
+            is_property,
+            effects: effects.clone(),
+            body: defs_empty_block(),
+        },
+        .Error => .Error,
+    }
+    syntax.Item {
+        attrs: item.attrs.clone(),
+        exported: item.exported,
+        docs: [],
+        kind,
+        span: defs_empty_span(),
+    }
+}
+
+priv fn defs_sig_hash(source: str, file: syntax.File, kind: DefKind, item: syntax.Item) -> str {
+    let sig_item = defs_sig_item(item)
+    let printed = syntax.print_file(syntax.File { imports: [], items: [sig_item], comments: [] })
+    let exp = if item.exported { "1" } else { "0" }
+    // Imports decide what the names in a signature mean.
+    let parts: Vec<str> = [defs_kind_tag(kind), exp, printed]
+    for imp in file.imports { parts.push(defs_slice_clamped(source, imp.span)) }
+    hash_parts(parts.view_of())
+}
+
+priv fn defs_body_hash(source: str, file: syntax.File, item: syntax.Item) -> str {
+    let parts: Vec<str> = []
+    parts.push(defs_slice_clamped(source, item.span))
+    for imp in file.imports {
+        parts.push(defs_slice_clamped(source, imp.span))
+    }
+    hash_parts(parts.view_of())
+}
+
+priv fn defs_item_meta(item: syntax.Item) -> Option<(DefKind, str)> {
+    match item.kind {
+        .Fn { decl } => .Some((.Fn, decl.name.text.clone())),
+        .Struct { name, .. } => .Some((.Struct, name.text.clone())),
+        .Enum { name, .. } => .Some((.Enum, name.text.clone())),
+        .Trait { name, .. } => .Some((.Trait, name.text.clone())),
+        .Impl { trait_ty, self_ty, .. } => {
+            let self_name = defs_type_name(self_ty)
+            let full = match trait_ty {
+                .Some(t) => {
+                    let tr_name = defs_type_name(t)
+                    "impl $tr_name for $self_name"
+                },
+                .None => "impl $self_name",
+            }
+            .Some((.Impl, full))
+        },
+        .Alias { name, .. } => .Some((.Alias, name.text.clone())),
+        .Const { name, .. } => .Some((.Const, name.text.clone())),
+        .Extern { source, .. } => .Some((.Extern, "extern $source")),
+        .Layer { name, .. } => .Some((.Layer, name.text.clone())),
+        .View { name, .. } => .Some((.View, name.text.clone())),
+        .Test { title, .. } => .Some((.Test, "test $title")),
+        .Error => .None,
+    }
+}
+
 /// Every definition in a parsed file, in source order. Duplicate names report E_DUPLICATE and keep the first.
-pub fn module_defs(path: str, source: str, file: syntax.File, mut diags: Vec<ModuleDiag>) -> Vec<Def> { [] }
+pub fn module_defs(path: str, source: str, file: syntax.File, mut diags: Vec<ModuleDiag>) -> Vec<Def> {
+    let out: Vec<Def> = []
+    let seen = Set.new<str>()
+    for idx in 0..file.items.len() {
+        let item = file.items[idx]
+        let .Some(meta) = defs_item_meta(item) else { continue }
+        let kind = meta.0
+        let name = meta.1
+        if seen.contains(name) {
+            diags.push(ModuleDiag {
+                module: path.clone(),
+                diag: syntax.Diag {
+                    code: "E_DUPLICATE",
+                    span: item.span,
+                    message: "duplicate definition '$name'",
+                },
+            })
+            continue
+        }
+        let _ = seen.insert(name.clone())
+        let sig_hash = defs_sig_hash(source, file, kind, item)
+        let body_hash = defs_body_hash(source, file, item)
+        out.push(Def {
+            id: DefId { module: path.clone(), name },
+            kind,
+            exported: item.exported,
+            sig_hash,
+            body_hash,
+            item: idx,
+            start: item.span.start,
+        })
+    }
+    out
+}

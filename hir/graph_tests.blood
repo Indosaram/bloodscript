@@ -1,0 +1,163 @@
+namespace hir
+
+priv fn graph_test_has_diag(diags: Vec<ModuleDiag>, code: str) -> bool {
+    for d in diags {
+        if d.diag.code == code {
+            return true
+        }
+    }
+    false
+}
+
+priv fn graph_test_count_diag(diags: Vec<ModuleDiag>, code: str) -> u64 {
+    let n: u64 = 0
+    for d in diags {
+        if d.diag.code == code {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn graph_test_index_of(mods: Vec<Module>, path: str) -> Option<u64> {
+    for i in 0..mods.len() {
+        if mods.get_view(i) is .Some(m) {
+            if m.path == path {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+test "t3_graph_single_module" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/main.bs", "export fn main() -> i64 { 1 }\n")?
+        let g = load("/proj", "main.bs")
+        assert g.modules.len() == 1
+        assert g.diags.is_empty()
+        assert graph_test_index_of(g.modules, "main.bs") == .Some(0)
+    }
+}
+
+test "t3_graph_dependency_order_and_dedup" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/d.bs", "export fn d() -> i64 { 1 }\n")?
+        std.sys.write_text("/proj/b.bs", "import { d } from \"./d\"\nexport fn b() -> i64 { d() }\n")?
+        std.sys.write_text("/proj/c.bs", "import { d } from \"./d\"\nexport fn c() -> i64 { d() }\n")?
+        std.sys.write_text("/proj/a.bs", "import { b } from \"./b\"\nimport { c } from \"./c\"\nexport fn a() -> i64 { b() + c() }\n")?
+        let g = load("/proj", "a.bs")
+        assert g.modules.len() == 4
+        let .Some(id) = graph_test_index_of(g.modules, "d.bs") else { assert false; return }
+        let .Some(ib) = graph_test_index_of(g.modules, "b.bs") else { assert false; return }
+        let .Some(ic) = graph_test_index_of(g.modules, "c.bs") else { assert false; return }
+        let .Some(ia) = graph_test_index_of(g.modules, "a.bs") else { assert false; return }
+        assert id < ib
+        assert id < ic
+        assert ib < ia
+        assert ic < ia
+    }
+}
+
+test "t3_graph_omitted_ext_and_root_import" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/sub")?
+        std.sys.Fs.make_dir_all("/proj/shared")?
+        std.sys.write_text("/proj/shared/util.bs", "export fn util() -> i64 { 1 }\n")?
+        std.sys.write_text("/proj/sub/ui.bsx", "export fn ui() -> i64 { 2 }\n")?
+        std.sys.write_text("/proj/sub/app.bs", "import { ui } from \"./ui\"\nimport { util } from \"/shared/util\"\nexport fn run() -> i64 { ui() + util() }\n")?
+        let g = load("/proj", "sub/app")
+        assert g.modules.len() == 3
+        assert graph_test_index_of(g.modules, "sub/ui.bsx").is_some()
+        assert graph_test_index_of(g.modules, "shared/util.bs").is_some()
+        assert graph_test_index_of(g.modules, "sub/app.bs").is_some()
+    }
+}
+
+test "t3_graph_std_import_ignored" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/main.bs", "import { print } from \"std/io\"\nexport fn main() -> i64 { 0 }\n")?
+        let g = load("/proj", "main.bs")
+        assert g.modules.len() == 1
+        assert g.diags.is_empty()
+        if g.modules.get_view(0) is .Some(m) {
+            assert m.imports.is_empty()
+        } else {
+            assert false
+        }
+    }
+}
+
+test "t3_graph_missing_file_diag" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/main.bs", "import { nope } from \"./missing\"\nexport fn main() -> i64 { 0 }\n")?
+        let g = load("/proj", "main.bs")
+        assert g.modules.len() == 1
+        assert graph_test_has_diag(g.diags, "E_IMPORT_MISSING")
+    }
+}
+
+test "t3_graph_escape_root_diag" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/sub")?
+        std.sys.write_text("/proj/sub/main.bs", "import { secret } from \"../../outside\"\nexport fn main() -> i64 { 0 }\n")?
+        let g = load("/proj", "sub/main.bs")
+        assert g.modules.len() == 1
+        assert graph_test_has_diag(g.diags, "E_IMPORT_ROOT")
+    }
+}
+
+test "t3_graph_unknown_or_private_name_diag" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/lib.bs", "fn hidden() -> i64 { 1 }\nexport fn shown() -> i64 { 2 }\n")?
+        std.sys.write_text("/proj/main.bs", "import { hidden, nope } from \"./lib\"\nexport fn main() -> i64 { 0 }\n")?
+        let g = load("/proj", "main.bs")
+        assert g.modules.len() == 2
+        assert graph_test_count_diag(g.diags, "E_IMPORT_NAME") == 2
+    }
+}
+
+test "t3_graph_cycle_diag_and_returns_all" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/a.bs", "import { b } from \"./b\"\nexport fn a() -> i64 { 1 }\n")?
+        std.sys.write_text("/proj/b.bs", "import { a } from \"./a\"\nexport fn b() -> i64 { 2 }\n")?
+        let g = load("/proj", "a.bs")
+        assert g.modules.len() == 2
+        assert graph_test_index_of(g.modules, "a.bs").is_some()
+        assert graph_test_index_of(g.modules, "b.bs").is_some()
+        assert graph_test_count_diag(g.diags, "E_IMPORT_CYCLE") == 1
+    }
+}
+
+test "t3_graph_extern_module_hash_and_missing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/native.js", "export const x = 1;\n")?
+        std.sys.write_text("/proj/main.bs", "extern module \"./native.js\" { fn x() -> i64 }\nextern module \"node:fs\" { fn read() -> str }\nextern module \"./missing.js\" { fn bad() -> i64 }\n")?
+        let g = load("/proj", "main.bs")
+        assert g.modules.len() == 1
+        assert g.externs.len() == 2
+        assert graph_test_has_diag(g.diags, "E_EXTERN_MISSING")
+        let found_rel = false
+        let found_pkg = false
+        for ext in g.externs {
+            if ext.specifier == "./native.js" {
+                assert ext.path == "native.js"
+                assert ext.hash.len() == 64
+                found_rel = true
+            }
+            if ext.specifier == "node:fs" {
+                assert ext.hash == ""
+                found_pkg = true
+            }
+        }
+        assert found_rel
+        assert found_pkg
+    }
+}

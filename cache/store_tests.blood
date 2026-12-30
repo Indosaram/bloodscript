@@ -1,0 +1,183 @@
+namespace cache
+
+priv fn store_test_base_key() -> Key {
+    Key {
+        space: "check",
+        project: "proj",
+        compiler: "0.1.0",
+        target: "js",
+        options: "strict",
+        module: "app/main.bs",
+        name: "main",
+        sig_hash: "sig1",
+        body_hash: "body1",
+    }
+}
+
+test "t3_store_round_trip" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/cache/rt.db")?
+        assert s.warning.is_none()
+        let key = store_test_base_key()
+        let entry = Entry {
+            reads: [
+                Read { kind: "sig", key: "a.bs#f", answer: "h1" },
+                Read { kind: "name", key: "a.bs#g", answer: "missing" },
+            ],
+            value: "ok-result",
+        }
+        assert s.put(key, entry)
+        let got = s.get(key)
+        assert got == .Some(entry)
+        Store.close(move s)
+    }
+}
+
+test "t3_store_replacement" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/cache/replace.db")?
+        let key = store_test_base_key()
+        let first = Entry {
+            reads: [
+                Read { kind: "sig", key: "m#a", answer: "1" },
+                Read { kind: "sig", key: "m#b", answer: "2" },
+            ],
+            value: "old",
+        }
+        let second = Entry {
+            reads: [Read { kind: "sig", key: "m#c", answer: "3" }],
+            value: "new",
+        }
+        assert s.put(key, first)
+        assert s.put(key, second)
+        assert s.get(key) == .Some(second)
+        Store.close(move s)
+    }
+}
+
+test "t3_store_key_fields_separate_entries" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/cache/keys.db")?
+        let base = store_test_base_key()
+        let keys = [
+            base.clone(),
+            Key { space: "codegen", ..base.clone() },
+            Key { project: "proj2", ..base.clone() },
+            Key { compiler: "0.2.0", ..base.clone() },
+            Key { target: "wasm", ..base.clone() },
+            Key { options: "fast", ..base.clone() },
+            Key { module: "app/other.bs", ..base.clone() },
+            Key { name: "helper", ..base.clone() },
+            Key { sig_hash: "sig2", ..base.clone() },
+            Key { body_hash: "body2", ..base.clone() },
+        ]
+        for i in 0..keys.len() {
+            let e = Entry { reads: [], value: "val-$i" }
+            assert s.put(keys[i], e)
+        }
+        for i in 0..keys.len() {
+            let expected = Entry { reads: [], value: "val-$i" }
+            assert s.get(keys[i]) == .Some(expected)
+        }
+        Store.close(move s)
+    }
+}
+
+test "t3_store_reopen_persists" {
+    provide { std.sys.MemFs } {
+        let key = store_test_base_key()
+        let entry = Entry {
+            reads: [Read { kind: "dep", key: "x", answer: "y" }],
+            value: "persisted",
+        }
+        let s1 = Store.open("/cache/reopen.db")?
+        assert s1.warning.is_none()
+        assert s1.put(key, entry)
+        Store.close(move s1)
+
+        let s2 = Store.open("/cache/reopen.db")?
+        assert s2.warning.is_none()
+        assert s2.get(key) == .Some(entry)
+        Store.close(move s2)
+    }
+}
+
+test "t3_store_garbage_file_replaced_with_warning" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cache")?
+        std.sys.Fs.write("/cache/bad.db", std.bytes.of_str("not a sqlite file at all!!!"))?
+        let s = Store.open("/cache/bad.db")?
+        assert s.warning.is_some()
+        let key = store_test_base_key()
+        let entry = Entry { reads: [], value: "recovered" }
+        assert s.put(key, entry)
+        assert s.get(key) == .Some(entry)
+        Store.close(move s)
+    }
+}
+
+priv fn store_test_write_old_schema(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?
+    let _ = db.exec("INSERT INTO meta (k, v) VALUES ('schema_version', 999)")?
+}
+
+test "t3_store_schema_mismatch_replaced_with_warning" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cache")?
+        store_test_write_old_schema("/cache/old_schema.db")?
+
+        let s = Store.open("/cache/old_schema.db")?
+        assert s.warning.is_some()
+        let key = store_test_base_key()
+        let entry = Entry { reads: [], value: "fresh" }
+        assert s.put(key, entry)
+        assert s.get(key) == .Some(entry)
+        Store.close(move s)
+    }
+}
+
+test "t3_store_special_characters" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/cache/special.db")?
+        let key = Key {
+            space: "check",
+            project: "proj'\"\\;\n",
+            compiler: "0.1.0",
+            target: "js",
+            options: "opt\t1\r\n2",
+            module: "dir/한글/mod.bs",
+            name: "fn'DROP TABLE entries;--",
+            sig_hash: "s1",
+            body_hash: "b1",
+        }
+        let entry = Entry {
+            reads: [
+                Read {
+                    kind: "quote'\"\\test",
+                    key: "line1\nline2\r\nline3",
+                    answer: "unicode: café 日本語 🚀",
+                },
+                Read { kind: "", key: "", answer: "" },
+            ],
+            value: "line1\n'single' \"double\" \\backslash\\ 日本語\tend",
+        }
+        assert s.put(key, entry)
+        assert s.get(key) == .Some(entry)
+        Store.close(move s)
+    }
+}
+
+test "t3_store_parent_dirs_and_miss" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/deep/nested/dir/cache.db")?
+        assert s.warning.is_none()
+        let key = store_test_base_key()
+        assert s.get(key).is_none()
+        let empty_entry = Entry { reads: [], value: "" }
+        assert s.put(key, empty_entry)
+        assert s.get(key) == .Some(empty_entry)
+        Store.close(move s)
+    }
+}

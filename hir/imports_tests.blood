@@ -1,0 +1,14 @@
+namespace hir
+
+priv fn imports_test_sig(src: str) -> str {
+    let r = syntax.parse(src, false)
+    let diags: Vec<ModuleDiag> = []
+    let defs = module_defs("a.bs", src, r.file, mut diags)
+    defs[0].sig_hash.clone()
+}
+
+test "t3_changed_import_changes_signature" {
+    let one = imports_test_sig("import { Todo } from \"./one\"\nfn f(t: Todo) -> Todo { t }\n")
+    let two = imports_test_sig("import { Todo } from \"./two\"\nfn f(t: Todo) -> Todo { t }\n")
+    assert one != two
+}

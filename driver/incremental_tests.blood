@@ -1,0 +1,39 @@
+namespace driver
+
+/// Names of the definitions that were really checked, for a two-module project where caller uses callee.
+priv fn incremental_round(project: str, callee: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/p")?
+    std.sys.Fs.write("/p/a.bs", std.bytes.of_str(callee))?
+    std.sys.Fs.write("/p/b.bs", std.bytes.of_str("import { callee } from \"./a\"\nfn caller() -> i32 { callee() }\n"))?
+    let g = hir.load("/p", "b.bs")
+    let facts = Facts.new(g)
+    let store = cache.Store.open("/c/cache.db")?
+    let done = check_all(g, facts, mut store, project, "build1", "js", |_m, d, rec| {
+        if d.id.name == "caller" {
+            rec.note("sig", "a.bs#callee", facts.answer("sig", "a.bs#callee"))
+            rec.note("impls", "Show", facts.answer("impls", "Show"))
+        }
+        "ok"
+    })
+    cache.Store.close(move store)
+    let ran: Vec<str> = []
+    for c in done { if !c.reused { ran.push(c.id.name.clone()) } }
+    std.text.join(ran, " ")
+}
+
+test "t3_edits_recheck_only_what_changed" {
+    provide { std.sys.MemFs } {
+        assert incremental_round("one", "export fn callee() -> i32 { 1 }\n")? == "callee caller"
+        assert incremental_round("one", "export fn callee() -> i32 { 1 }\n")? == ""
+        assert incremental_round("one", "export fn callee() -> i32 { 2 }\n")? == "callee"
+        assert incremental_round("one", "export fn callee() -> i64 { 2 }\n")? == "callee caller"
+        assert incremental_round("one", "export fn callee() -> i64 { 2 }\nstruct T { x: i32 }\nimpl Show for T { fn show(t: T) -> str { \"t\" } }\n")? == "T impl Show for T caller"
+    }
+}
+
+test "t3_projects_never_share" {
+    provide { std.sys.MemFs } {
+        assert incremental_round("one", "export fn callee() -> i32 { 1 }\n")? == "callee caller"
+        assert incremental_round("two", "export fn callee() -> i32 { 1 }\n")? == "callee caller"
+    }
+}
