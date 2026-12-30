@@ -1,0 +1,15 @@
+Point { x: 1, y: 2.5, name: Some("n") } x,y,name true
+[Poly { points: [Point { x: 1, y: 2.5, name: Some("n") }] }, Circle(1.5), Dot, Poly { points: [Point { x: 1, y: 2.5, name: Some("n") }] }, Circle(1.5), Dot]
+2 [2, 2]
+2 13 7
+21
+none code 404 3
+-5 -5
+4 4
+closed handle
+{"a": 9007199254740993, "b": 2} Some(2) 3 1
+true true false
+Tree { value: 1, kids: [Tree { value: 2, kids: [] }] } None
+15.0
+42
+5.0 a%20b y.txt

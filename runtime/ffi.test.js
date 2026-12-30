@@ -1,0 +1,47 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { Fail, None, Trap, keyPrim } from "./core.js";
+import * as $ from "./ffi.js";
+
+const make = (value, ret, fails) => $.importSync("m", () => ({ f() { return typeof value === "function" ? value() : value; } }), "f", [], ret, fails);
+const point = $.jsStruct("Point", [["x", "x", () => $.jsI32], ["y", "y", () => $.jsF64]]);
+
+test("a wrong value is a structured error", () => {
+  for (const [value, type, where, expected, got] of [
+    ["1", $.jsI32, "m f()", "i32", "string"], [1.5, $.jsI32, "m f()", "i32", "number 1.5"], [undefined, $.jsStr, "m f()", "str", "undefined"],
+    [null, point, "m f()", "Point", "null"], [{ x: 1 }, point, "m f().y", "f64", "undefined"], [[1, , 3], $.jsList($.jsI32), "m f()[1]", "i32", "undefined"],
+    [[{ x: 1, y: 2 }, { x: 4294967296, y: 1 }], $.jsList(point), "m f()[1].x", "i32", "number 4294967296"], [1, $.jsI64, "m f()", "i64", "number 1"],
+    [[1], $.jsTuple([$.jsI32, $.jsI32]), "m f()", "an array of 2", "an array"], [{ then() {} }, $.jsI32, "m f()", "i32", "object"],
+    ["Circle", $.jsEnum("Shape", [["Dot", []], ["Circle", [["_0", "_0", () => $.jsF64]]]]), "m f()", "Shape", "string"],
+    [new Map([["a", "b"]]), $.jsMap(keyPrim, $.jsStr, $.jsI32), "m f()[a]", "i32", "string"],
+  ]) {
+    assert.throws(() => make(value, type)($), (e) => e instanceof $.BoundaryError && e.code === "boundary" && e.where === where && e.expected === expected && e.got === got, where + " " + expected);
+  }
+});
+
+test("values are copied in the declared key order, without -0", () => {
+  const theirs = { y: 0.5, x: -0 };
+  const ours = make(theirs, point)($);
+  assert.deepEqual(Object.keys(ours), ["x", "y"]);
+  assert.ok(Object.is(ours.x, 0) && ours !== theirs);
+  assert.equal(make(null, $.jsOption($.jsI32))($), None);
+  assert.equal(make("a\ud800", $.jsStr)($), "a\ufffd");
+});
+
+test("only declared failures become failures", async () => {
+  const boom = () => { throw new TypeError("boom"); };
+  assert.throws(() => make(boom, $.jsI32)($), (e) => e instanceof Trap && e.code === "js_error" && e.cause instanceof TypeError);
+  assert.throws(() => make(boom, $.jsI32, point)($), (e) => e instanceof Trap && e.code === "js_error");
+  assert.throws(() => make(boom, $.jsI32, $.jsStr)($), (e) => e instanceof Fail && e.value === "boom");
+  const later = $.importAsync("m", () => ({ f: async () => boom() }), "f", [], $.jsI32, $.jsStr);
+  await assert.rejects(later($), (e) => e instanceof Fail && e.value === "boom");
+  assert.throws(() => $.importSync("m", () => undefined, "f", [], $.jsI32)($), $.BoundaryError);
+});
+
+test("a trap inside a callback comes back as itself, and callback arguments are checked", () => {
+  const call = (f, js) => $.importSync("m", () => ({ f: js }), "f", [$.jsFn([$.jsI32], $.jsUnit, $.jsStr)], $.jsUnit, $.jsStr)($, f);
+  const trap = new Trap("index");
+  assert.throws(() => call(() => { throw trap; }, (f) => f(1)), (e) => e === trap);
+  assert.throws(() => call(() => {}, (f) => f("1")), $.BoundaryError);
+  assert.throws(() => call(() => { throw new Fail("why"); }, (f) => { try { f(1); } catch (e) { throw e + "!"; } }), (e) => e instanceof Fail && e.value === "why!");
+});

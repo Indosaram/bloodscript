@@ -20,6 +20,7 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
     let types_code = g.close()
     g.open()
     for d in defs { if d.bodies.len() == 1 && module_kind(m, d) == .Const { module_const(env, mut g, d) } }
+    for item in m.file.items { if item.kind is .Extern { source, members } { extern_module(env, mut g, source, members) } }
     let consts = g.close()
     g.open()
     for d in defs { module_def(env, mut g, module_kind(m, d), d) }
@@ -28,6 +29,7 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
     for i in 0..g.imports.len() {
         head.push("import * as $$m$i from ${gen_quote(module_relative(m.path, output_path(g.imports[i])))};\n")
     }
+    for i in 0..g.externs.len() { head.push("import * as $$j$i from ${gen_quote(g.externs[i])};\n") }
     JsModule { path: output_path(m.path), code: "$head$types_code${g.maker_code}${g.shared_code}$consts$functions", imports: g.imports.clone(), diags: g.diags.clone() }
 }
 
@@ -59,7 +61,7 @@ priv fn module_types(env: types.Env, mut g: Gen, d: types.TypedDef) {
         .Enum { info } => {
             for i in 0..info.variants.len() {
                 if info.variants[i].fields.is_empty() {
-                    g.line("export const ${info.id.name}$$${info.variants[i].name} = Object.freeze({ tag: $i });")
+                    g.line("export const ${info.id.name}$$${info.variants[i].name} = /*#__PURE__*/ Object.freeze({ tag: $i });")
                 }
             }
         }
@@ -67,7 +69,7 @@ priv fn module_types(env: types.Env, mut g: Gen, d: types.TypedDef) {
         .Layer { info } => {
             let parts: Vec<str> = []
             for f in info.methods { parts.push("${gen_prop(f.name)}: ${info.id.name}$$${f.name}") }
-            g.line("export const ${gen_ident(info.id.name)} = Object.freeze({ ${std.text.join(parts, ", ")} });")
+            g.line("export const ${gen_ident(info.id.name)} = /*#__PURE__*/ Object.freeze({ ${std.text.join(parts, ", ")} });")
         }
         _ => {}
     }
@@ -96,7 +98,7 @@ priv fn module_dict(env: types.Env, mut g: Gen, imp: types.ImplInfo) {
     let object = "{ ${std.text.join(parts, ", ")} }"
     if imp.trait_ty is .Some(t) && t == types.std_ty("Show", []) {
         // Hand-written text is used as it is inside other values.
-        object = "$$.showWith($object)"
+        object = "/*#__PURE__*/ $$.showWith($object)"
     }
     if params.is_empty() {
         g.line("export const $name = $object;")

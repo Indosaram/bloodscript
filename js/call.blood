@@ -80,7 +80,11 @@ fn call_code(env: types.Env, mut g: Gen, callee: types.Callee, args: Vec<Val>, s
             if call_trait_method(env, service, name) is .Some(m) && call_takes_ctx(m) { list.push(g.ctx.clone()) }
             "${g.ctx}.${gen_service(service)}.${gen_prop(name)}"
         }
-        .Extern { .. } => return g.unsupported(span, "an imported JavaScript function").code,
+        .Extern { id, .. } => {
+            // Every imported function takes the services, for its callbacks.
+            list.push(g.ctx.clone())
+            g.item(id.module, id.name)
+        }
         .Value { .. } => return "undefined",
     }
     for a in args { list.push(a.code.clone()) }

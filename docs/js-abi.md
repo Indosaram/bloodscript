@@ -34,7 +34,7 @@ A dictionary is an object with one function per trait method, taking (services i
 An async function is a JavaScript async function. `fail e` throws `new $.Fail(e)`. A trap throws `$.Trap` with a `code`; `try` and `??` never catch it.
 
 ## Runtime exports
-Traps: `Trap`, `trap(code)`, `Fail`, `noCtx`, and `failValue(caught)`, which returns the value of a `Fail` and throws anything else again. Codes: `overflow`, `divide_by_zero`, `index`, `convert`, `surrogate`, `panic`, `assert`, `length`.
+Traps: `Trap`, `trap(code)`, `Fail`, `noCtx`, and `failValue(caught)`, which returns the value of a `Fail` and throws anything else again. Codes: `overflow`, `divide_by_zero`, `index`, `convert`, `surrogate`, `panic`, `assert`, `length`, `boundary`, `js_error`.
 
 Integers, with `I32 U32 I64 U64` as suffix: `addI32 subI32 mulI32 divI32 remI32 negI32 shlI32 shrI32` and so on for each type (`negU32` and `negU64` do not exist). `& | ^` are `andI32 orI32 xorI32`. `f64` uses plain operators.
 
@@ -48,6 +48,9 @@ A built-in method is `Type_method`: `str_len(s)`, `i32_to_u32(x)`, `i64_wrapping
 
 ## Services
 `browserServices()` from the runtime and `serverServices({ db })` from `runtime/server.js` return a frozen context. Each service is an object whose methods take the written arguments (preceded by `__bs_ctx` if that method has needs; no built-in one does). Their failures are `Fail` with a value of the declared enum, for example `{ tag: 0, _0: "message" }` for `HttpError.Network`.
+
+## Imports
+An imported function is a constant made by `$.importSync` or `$.importAsync` from the place it lives and one converter per parameter, result, and failure. It always takes `__bs_ctx` first, passes it to callbacks, and never to JavaScript. Converters are `{ in(value, where), out(value, ctx) }` objects in `runtime/ffi.js`; results go through `__bs_marshal_in`.
 
 ## Source maps
 The emitter marks a position with U+0001, the decimal byte offset in the `.bs` source, and U+0002, directly before the token it belongs to. These two characters never appear otherwise: string literals escape them.

@@ -539,3 +539,21 @@ test "t4_rejects_more_promise_dropped_9" {
 test "t4_rejects_more_operator_10" {
     assert check_test_codes("fn f() { let g = fn() { 1 }\n g() == g }\n").starts_with("E_OPERATOR")
 }
+
+test "t7_extern_types_must_be_checkable" {
+    let src = "trait Named { fn title(self: Self) -> str }\nextern module \"m\" { type H\n fn a(x: Named)\n fn b<T>(x: T) -> T\n fn c() -> Option<Option<i32>>\n fn d() -> Option<()>\n fn e(f: Fn() -> () needs { Clock })\n fn f() -> Promise<i32>\n fn g(r: Range<i32>) }\nextern module \"global:a-b\" { fn h() }\n"
+    let found = check_test_diags("import { Clock } from \"std/web\"\n$src")
+    let types_found: u64 = 0
+    for d in found { if d.code == "E_EXTERN_TYPE" { types_found += 1 } }
+    assert types_found == 7
+    assert found.len() == 8
+    let ok = "struct T { kids: List<T>, h: Option<H> }\nextern module \"m\" { type H\n fn a(x: T) -> Map<str, H>\n fn e<effect e>(f: Fn() -> () needs e) needs e\n fn s() -> Option<(i32, bool)> fails str }\n"
+    assert check_test_diags(ok).is_empty()
+}
+
+test "t7_trusted_extern_needs_unsafe" {
+    let head = "extern module \"m\" { @trusted_extern fn raw<T>(x: T) -> T\n fn safe() }\n"
+    assert check_test_diags("${head}fn f() { safe() }\n").is_empty()
+    assert !check_test_diags("${head}fn f() { let _ = raw(1) }\n").is_empty()
+    assert !check_test_diags("${head}fn f() -> Fn(i32) -> i32 { raw }\n").is_empty()
+}

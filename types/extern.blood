@@ -1,0 +1,105 @@
+/// What may cross between BloodScript and JavaScript. See "JavaScript imports" in docs/semantics.md.
+namespace types
+
+/// `source` as the JavaScript objects to read from globalThis, or None when it names a module.
+pub fn extern_global(source: str) -> Option<Vec<str>> {
+    if source == "global" { return .Some([]) }
+    if !source.starts_with("global:") { return .None }
+    let out: Vec<str> = []
+    let path = source[7..source.len()].clone()
+    for p in path.split(".") { out.push(p.clone()) }
+    .Some(out)
+}
+
+priv fn extern_is_name(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let is_letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36
+        if !is_letter && (i == 0 || b < 48 || b > 57) { return false }
+    }
+    !text.is_empty()
+}
+
+priv fn check_extern_source(mut cx: Cx, source: str, span: syntax.Span) {
+    if source.is_empty() { cx.error("E_EXTERN_MISSING", span, "the module has no name") }
+    if extern_global(source) is .Some(path) {
+        for p in path { if !extern_is_name(p) { cx.error("E_EXTERN_MISSING", span, "`$p` is not the name of a global object") } }
+    }
+}
+
+priv fn check_extern_fn(env: Env, mut cx: Cx, info: FnInfo, span: syntax.Span) {
+    if !info.bounds.is_empty() { cx.error("E_EXTERN_TYPE", span, "JavaScript cannot use trait conditions") }
+    if !info.generics.is_empty() && !info.trusted {
+        cx.error("E_EXTERN_TYPE", span, "values of type `${info.generics[0]}` cannot be checked; name the type or use @trusted_extern")
+        return
+    }
+    let all: Vec<Ty> = []
+    if !info.trusted {
+        for t in info.sig.params { all.push(t.clone()) }
+        all.push(info.sig.ret.clone())
+    }
+    if info.sig.fails is .Some(f) { all.push(f.clone()) }
+    for t in all {
+        let seen: Vec<Ty> = []
+        let why = extern_problem(env, mut cx, t, info.sig.needs, mut seen)
+        if !why.is_empty() { cx.error("E_EXTERN_TYPE", span, why) }
+    }
+}
+
+/// Why a type cannot cross, or "". `needs` is what the imported function itself needs: its callbacks get those.
+priv fn extern_problem(env: Env, mut cx: Cx, ty: Ty, needs: Needs, mut seen: Vec<Ty>) -> str {
+    if seen.contains(ty) { return "" }
+    if seen.len() > 200 { return "`${show_ty(ty)}` grows without end" }
+    seen.push(ty.clone())
+    let parts: Vec<Ty> = []
+    let checked: Vec<str> = ["Option", "Result", "HttpError", "DbError", "FsError", "Response"]
+    let buffers: Vec<str> = ["List", "Map", "Set", "Bytes", "F64Array"]
+    match ty {
+        .Tuple { items } => { for t in items { parts.push(t.clone()) } }
+        .Fn { sig } => {
+            let s = sig.view()
+            for n in s.needs.services {
+                if !needs.services.contains(n) { return "JavaScript cannot give a callback its services; list them in the imported function's `needs`" }
+            }
+            for n in s.needs.params { if !needs.params.contains(n) { return "the imported function does not have the effect `$n`" } }
+            for t in s.params { parts.push(t.clone()) }
+            parts.push(s.ret.clone())
+            if s.fails is .Some(f) { parts.push(f.clone()) }
+        }
+        .Param { .. } => return "values of type `${show_ty(ty)}` cannot be checked",
+        .Named { id, args } => {
+            if id.module == "std" && !checked.contains(id.name) {
+                if !buffers.contains(id.name) { return "a `${id.name}` cannot be passed to or from JavaScript" }
+                for t in args { parts.push(t.clone()) }
+            } else {
+                if id.name == "Option" && id.module == "std" && extern_is_absent(args[0]) {
+                    return "`${show_ty(ty)}` cannot be told apart in JavaScript, where None is undefined"
+                }
+                match env.get(mut cx, id) {
+                    .Some(.Struct { info }) => {
+                        let map = zip_types(info.generics, args)
+                        for f in info.fields { parts.push(subst(f.ty, map, Map.new())) }
+                    }
+                    .Some(.Enum { info }) => {
+                        let map = zip_types(info.generics, args)
+                        for v in info.variants { for f in v.fields { parts.push(subst(f.ty, map, Map.new())) } }
+                    }
+                    .Some(.ExternType { .. }) => {}
+                    _ => return "a `${id.name}` cannot be passed to or from JavaScript",
+                }
+            }
+        }
+        _ => {}
+    }
+    for t in parts {
+        let why = extern_problem(env, mut cx, t, needs, mut seen)
+        if !why.is_empty() { return why }
+    }
+    ""
+}
+
+/// Types with a value that JavaScript also writes as undefined.
+priv fn extern_is_absent(ty: Ty) -> bool {
+    if ty is .Named { id, .. } { return id == std_id("Option") }
+    ty == .Unit
+}

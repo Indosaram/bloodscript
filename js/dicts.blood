@@ -56,7 +56,7 @@ priv fn dict_auto(env: types.Env, mut g: Gen, ty: types.Ty, trait_id: hir.DefId)
         .Tuple { items } => {
             let parts: Vec<str> = []
             for t in items { parts.push(dict_expr(env, mut g, t, trait_id)) }
-            dict_shared(mut g, ty, kind, "$$.${kind}Tuple([${std.text.join(parts, ", ")}])")
+            dict_once(mut g, ty, kind, "$$.${kind}Tuple([${std.text.join(parts, ", ")}])")
         }
         .Named { id, args } => {
             let parts: Vec<str> = []
@@ -72,10 +72,10 @@ priv fn dict_auto(env: types.Env, mut g: Gen, ty: types.Ty, trait_id: hir.DefId)
                     "List" => "$$.${kind}List($list)",
                     _ => "",
                 }
-                if !code.is_empty() { return dict_shared(mut g, ty, kind, code) }
+                if !code.is_empty() { return dict_once(mut g, ty, kind, code) }
             }
             let maker = dict_maker(env, mut g, id, trait_id, kind)
-            if args.is_empty() { maker } else { dict_shared(mut g, ty, kind, "$maker($list)") }
+            if args.is_empty() { maker } else { dict_once(mut g, ty, kind, "$maker($list)") }
         }
     }
 }
@@ -99,15 +99,24 @@ priv fn dict_prim(ty: types.Ty, kind: str) -> str {
     }
 }
 
-/// Build a dictionary once per module, unless it depends on the current function's type parameters.
-priv fn dict_shared(mut g: Gen, ty: types.Ty, kind: str, code: str) -> str {
-    if dict_has_param(ty) { return code.clone() }
-    let key = "$kind $ty"
+/// A module-level constant for `code`, made once. `dict_once` keeps what depends on the current function's type
+/// parameters where it is.
+fn dict_shared(mut g: Gen, key: str, code: str) -> str {
     if g.autos.get_view(key) is .Some(name) { return name.to_owned() }
-    let name = "$$auto${g.autos.len()}"
-    g.autos.insert(key, name.clone())
-    g.shared_code.push("const $name = $code;\n")
+    let name = dict_reserve(mut g, key)
+    g.shared_code.push("const $name = /*#__PURE__*/ $code;\n")
     name
+}
+
+/// The name of a module-level constant that is written later.
+fn dict_reserve(mut g: Gen, key: str) -> str {
+    let name = "$$auto${g.autos.len()}"
+    g.autos.insert(key.clone(), name.clone())
+    name
+}
+
+priv fn dict_once(mut g: Gen, ty: types.Ty, kind: str, code: str) -> str {
+    if dict_has_param(ty) { code.clone() } else { dict_shared(mut g, "$kind $ty", code) }
 }
 
 priv fn dict_has_param(ty: types.Ty) -> bool {
@@ -129,9 +138,8 @@ priv fn dict_has_param(ty: types.Ty) -> bool {
 priv fn dict_maker(env: types.Env, mut g: Gen, id: hir.DefId, trait_id: hir.DefId, kind: str) -> str {
     let key = "maker $kind ${types.def_key(id)}"
     if g.autos.get_view(key) is .Some(name) { return name.to_owned() }
-    let name = "$$auto${g.autos.len()}"
     // Named before its fields are visited, so that a type may contain itself.
-    g.autos.insert(key, name.clone())
+    let name = dict_reserve(mut g, key)
     let meaning: Option<types.Meaning> = if env.meanings.get_view(types.def_key(id)) is .Some(m) { Option.Some(m.to_owned()) } else { Option<types.Meaning>.None }
     let outer = g.dicts.clone()
     let generics: Vec<str> = match meaning {
@@ -163,7 +171,7 @@ priv fn dict_maker(env: types.Env, mut g: Gen, id: hir.DefId, trait_id: hir.DefI
     }
     g.dicts = outer
     if params.is_empty() {
-        g.maker_code.push("const $name = $body;\n")
+        g.maker_code.push("const $name = /*#__PURE__*/ $body;\n")
     } else {
         g.maker_code.push("const $name = (${std.text.join(params, ", ")}) => $body;\n")
     }

@@ -142,11 +142,17 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
             let .Some(.Alias { ty, .. }) = env.get(mut cx, d.id) else { return }
             if d.exported { check_private(mut cx, m, ty, name.span) }
         }
-        .Extern { members, .. } => {
+        .Extern { source, members } => {
+            check_extern_source(mut cx, source, item.span)
             let names: Vec<syntax.Name> = []
             for x in members {
                 match x {
-                    .Fn { decl } => { names.push(decl.name.clone()); check_param_names(mut cx, decl.params) }
+                    .Fn { decl } => {
+                        names.push(decl.name.clone())
+                        check_param_names(mut cx, decl.params)
+                        let id = hir.DefId { module: d.id.module.clone(), name: decl.name.text.clone() }
+                        if env.get(mut cx, id) is .Some(.ExternFn { info }) { check_extern_fn(env, mut cx, info, decl.name.span) }
+                    }
                     .Type { name } => names.push(name.clone()),
                 }
             }

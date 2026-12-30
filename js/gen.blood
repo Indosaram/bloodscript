@@ -12,8 +12,10 @@ enum Dest { Discard, Set { name: str }, Return }
 
 struct Gen {
     module: str,
-    /// Paths of the modules read by this one; the alias of number N is `mN`.
+    /// Paths of the modules read by this one; the alias of number N is `$mN`.
     imports: Vec<str>,
+    /// JavaScript modules read by this one; the alias of number N is `$jN`.
+    externs: Vec<str>,
     /// Statement text being built, innermost last.
     bufs: Vec<str>,
     locals: Vec<types.Local>,
@@ -30,7 +32,7 @@ struct Gen {
 
 fn Gen.new(module: str) -> Gen {
     Gen {
-        module: module.clone(), imports: [], bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", dicts: [],
+        module: module.clone(), imports: [], externs: [], bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", dicts: [],
         autos: Map.new(), maker_code: "", shared_code: "", diags: [],
     }
 }

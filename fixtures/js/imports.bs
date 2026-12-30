@@ -1,0 +1,64 @@
+import { Clock, UnsafeJs } from "std/server"
+
+struct Point { x: i32, y: f64, name: Option<str> }
+enum Shape { Dot, Circle(f64), Poly { points: List<Point> } }
+enum Oops { NotFound, Code(i32) }
+struct Tree { value: i32, kids: List<Tree> }
+
+extern module "./parts/tools.js" {
+    type Handle
+    fn shuffled() -> Point
+    fn keys_of(p: Point) -> str
+    fn shapes(xs: List<Shape>) -> List<Shape>
+    fn count_args(a: i32, b: i32) -> i32
+    fn apply(f: Fn(i32, str) -> i32) -> i32
+    fn adder(n: i32) -> Fn(i32) -> i32
+    async fn later(x: i32, f: async Fn(i32) -> i32) -> i32
+    fn find(id: i32) -> i32 fails Oops
+    async fn find_later(id: i32) -> i32 fails Oops
+    fn message(kind: i32) -> i32 fails str
+    fn open() -> Handle
+    fn close(h: Handle) -> str
+    fn tally(m: Map<str, i64>, s: Set<Point2>) -> (Map<str, i64>, i32)
+    fn on(f: Fn() -> ()) -> bool
+    fn off(f: Fn() -> ()) -> bool
+    fn tree() -> Tree
+    fn timed<effect e>(f: Fn() -> f64 needs e) -> f64 needs e
+    fn nothing() -> Option<i32>
+    @trusted_extern fn trust<T>(x: T, f: Fn(T) -> T) -> T
+}
+struct Point2 { x: i32, y: i32 }
+extern module "global:Math" { fn max(a: f64, b: f64) -> f64 }
+extern module "global" { fn encodeURIComponent(text: str) -> str }
+extern module "node:path" { fn basename(path: str) -> str }
+
+provide Fixed for Clock { fn now_ms() -> f64 { 7.5 }  async fn sleep_ms(ms: i32) { } }
+
+fn lookup(n: i32) -> str { try { "${find(n)?}" } catch { NotFound => "none", Code(c) => "code ${c}" } }
+fn trusted() -> i32 needs { UnsafeJs } { trust(20, fn(x: i32) -> i32 { x + 1 }) }
+
+async fn main() needs { UnsafeJs } {
+    let p = shuffled()
+    print("${p} ${keys_of(p)} ${p == Point { x: 1, y: 2.5, name: Some("n") }}")
+    print("${shapes([Shape.Dot, Shape.Circle(1.5), Shape.Poly { points: [p] }])}")
+    print("${count_args(1, 2)} ${[3, 4].map(fn(x: i32) -> i32 { count_args(x, x) })}")
+    let f = count_args
+    print("${f(5, 6)} ${apply(fn(n: i32, s: str) -> i32 { n + s.len() })} ${adder(3)(4)}")
+    print("${await later(2, async fn(x: i32) -> i32 { x * 10 })}")
+    print("${lookup(1)} ${lookup(2)} ${lookup(3)}")
+    print("${await find_later(2) ?? -5} ${await find_later(1) ?? -5}")
+    print("${try { message(1)? } catch { m => m.len() }} ${try { message(2)? } catch { m => m.len() }}")
+    print("${close(open())}")
+    let m: Map<str, i64> = Map.new()
+    m.set("a", 9007199254740993)
+    let s: Set<Point2> = Set.new()
+    let _ = s.add(Point2 { x: 1, y: 2 })
+    let (m2, n) = tally(m, s)
+    print("${m2} ${m2.get("b")} ${n} ${m.len()}")
+    let listener = fn() { }
+    print("${on(listener)} ${off(listener)} ${off(fn() { })}")
+    print("${tree()} ${nothing()}")
+    provide Fixed { print("${timed(fn() -> f64 { Clock.now_ms() })}") }
+    print("${trusted()}")
+    print("${[1.0, 5.0].fold(2.0, max)} ${encodeURIComponent("a b")} ${basename("/x/y.txt")}")
+}

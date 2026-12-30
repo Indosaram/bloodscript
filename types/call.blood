@@ -627,9 +627,6 @@ priv fn call_invoke_fn(
     if extra_service is .Some(svc_key) {
         actual = needs_union(actual, Needs { services: [svc_key.clone()], params: [], vars: [] })
     }
-    if info.trusted {
-        actual = needs_union(actual, Needs { services: ["std#UnsafeJs"], params: [], vars: [] })
-    }
     cx.use_needs(actual, cx.frame_needs(), span)
     let final_callee = call_attach_type_args(callee, resolved_targs)
     let res_ty = if sig.is_async { std_ty("Promise", [sig.ret.clone()]) } else { sig.ret.clone() }

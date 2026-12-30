@@ -21,6 +21,8 @@ priv fn run_compile(root: str, entry: str, out: str, mut maps: Map<str, ModuleMa
         std.sys.Fs.write("$out/${js.path}", std.bytes.of_str(rendered.code))?
         maps.insert(js.path.clone(), ModuleMap { source: MapSource { path: m.path.clone(), text: m.source.clone() }, mappings: rendered.mappings })
     }
+    // Imported files keep their place beside the compiled modules.
+    for x in g.externs { if !x.path.is_empty() { std.sys.Fs.write("$out/${x.path}", std.sys.Fs.read("$root/${x.path}")?)? } }
     std.text.join(problems, "\n")
 }
 
@@ -32,29 +34,36 @@ priv fn run_program(tool: str, args: Vec<str>) -> str needs { std.sys.Process } 
     "${r.stdout}${r.stderr}"
 }
 
-/// Every fixtures/js/NAME.bs prints exactly NAME.out on Node and on Bun.
+/// Run fixtures/js/NAME.bs on Node and on Bun; both must print exactly NAME.out. Returns the differences.
+priv fn run_compare(names: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let out = "out/test-js"
+    std.sys.Fs.make_dir_all("$out/parts")?
+    let failures: Vec<str> = []
+    for name in names {
+        let maps: Map<str, ModuleMap> = Map.new()
+        let problems = run_compile("fixtures/js", "$name.bs", out, mut maps)?
+        if !problems.is_empty() { failures.push("== $name does not compile\n$problems"); continue }
+        let runner = "import { main } from \"./$name.js\";\nimport { serverServices, Trap } from \"../../runtime/server.js\";\ntry { await (main.takesServices ? main(serverServices()) : main()); } catch (e) { if (e instanceof Trap) console.log(\"trap: \" + e.code); else throw e; }\n"
+        std.sys.Fs.write("$out/$name.run.mjs", std.bytes.of_str(runner))?
+        let want = std.sys.Fs.read_text("fixtures/js/$name.out")?
+        for tool in ["node", "bun"] {
+            let got = run_program(tool, ["$out/$name.run.mjs"])?
+            if got != want { failures.push("== $name on $tool\n$got-- expected\n$want") }
+        }
+    }
+    std.text.join(failures, "\n")
+}
+
 test "t6_programs_print_what_was_recorded" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
-        let out = "out/test-js"
-        std.sys.Fs.make_dir_all("$out/parts")?
-        let all = std.sys.Fs.read_text("fixtures/js/all.txt")?
-        let failures: Vec<str> = []
-        for name in all.trim().split("\n") {
-            let maps: Map<str, ModuleMap> = Map.new()
-            let problems = run_compile("fixtures/js", "$name.bs", out, mut maps)?
-            if !problems.is_empty() { failures.push("== $name does not compile\n$problems"); continue }
-            let runner = "import { main } from \"./$name.js\";\nimport { serverServices, Trap, Fail } from \"../../runtime/server.js\";\ntry { await (main.takesServices ? main(serverServices()) : main()); } catch (e) { if (e instanceof Trap) console.log(\"trap: \" + e.code); else throw e; }\n"
-            std.sys.Fs.write("$out/$name.run.mjs", std.bytes.of_str(runner))?
-            let want = std.sys.Fs.read_text("fixtures/js/$name.out")?
-            for tool in ["node", "bun"] {
-                let got = run_program(tool, ["$out/$name.run.mjs"])?
-                if got != want { failures.push("== $name on $tool\n$got-- expected\n$want") }
-            }
-        }
-        let report = std.text.join(failures, "\n")
-        std.sys.Fs.write("out/test-js/report.txt", std.bytes.of_str(report))?
-        assert report == ""
+        let names: Vec<str> = ["closures_capture", "collections", "div_by_zero", "enums", "eval_order", "expr_early_return", "f64_edge", "failures",
+            "int_arith", "int_overflow", "loops_match", "names", "services", "str_methods", "surrogate_slice", "traits"]
+        assert run_compare(names)? == ""
     }
+}
+
+test "t7_imports_are_checked" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } { assert run_compare(["imports"])? == "" }
 }
 
 /// An error inside a minified bundle points at the line of the `.bs` file.
@@ -95,5 +104,13 @@ test "t6_runtime_tests_pass" {
         assert node.contains("# fail 0") && !node.contains("# pass 0")
         let bun = run_program("bun", ["test", "runtime"])?
         assert bun.contains(" 0 fail")
+    }
+}
+
+test "t7_boundary_tests_pass" {
+    provide { std.sys.SystemProcess } {
+        let node = run_program("node", ["--test", "--test-reporter=tap", "runtime/ffi.test.js"])?
+        assert node.contains("# fail 0") && !node.contains("# pass 0")
+        assert run_program("bun", ["test", "runtime/ffi.test.js"])?.contains(" 0 fail")
     }
 }

@@ -60,5 +60,13 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - A view's `needs` cover rendering, which cannot use `Dom` or `Random`. Event handlers, `effect`, bindings, and portal contents run only in the browser and use `client needs`. A view must list what the views inside it list.
 - Browser builds provide `Clock Dom Http Random UnsafeJs`, server builds `Clock Db Fs Http Random UnsafeJs`, shared builds `Clock Http Random`, and `@wasm` functions none. Only the entry's `main` and exported views are compared with this. A browser build cannot contain a module that imports `std/server`.
 
+## JavaScript imports
+- `extern module "./tools.js"` and `"package"` import a module's exports. `"global"` and `"global:Math"` read functions of `globalThis` or of an object in it.
+- JavaScript sees `Option` as the value or `undefined`, `Map` and `Set` as its own, a variant without fields as its name, any other as `{ tag: "Name", ... }` with tuple fields `_0`, `_1`. Values are copied both ways, so neither side can change the other's; only `Bytes`, `F64Array`, and external types are shared.
+- Every value coming in is checked: results, callback arguments, and what a returned function returns. A wrong one is a `boundary` trap that names the place, what was expected, and what came.
+- Types without a check, such as traits and type parameters, cannot cross (`E_EXTERN_TYPE`). `@trusted_extern` allows them: values pass unchanged and unchecked, and callers need `UnsafeJs`.
+- A callback may use only the services the imported function lists, and gets those of its caller. JavaScript receives just the written arguments.
+- Something thrown becomes the declared failure if it has that form; `fails str` takes any error's message. Everything else is a `js_error` trap. Constructors and properties need a small JavaScript helper.
+
 ## Names
 The prelude provides `Option Some None Result Ok Err List Map Set Eq Ord Show Key print assert spawn`. Service modules come from `std/web` and `std/server`. A local name may shadow an outer local but not a parameter of the same function, an item, or an import.
