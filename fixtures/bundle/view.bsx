@@ -1,1 +1,5 @@
-view Hello() { <Suspense fallback={<i>…</i>}><p>hi</p></Suspense> }
+trait Show2 { fn show2<T: Show>(self: Self, x: T) -> str }
+struct A {}
+impl Show2 for A { fn show2<T: Show>(self: A, x: T) -> str { x.show() } }
+fn go(d: Show2) -> str { d.show2(1) }
+export view V() { <p>{go(A {})}</p> }

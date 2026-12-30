@@ -1,0 +1,125 @@
+// Data that arrives later, content that waits for it, and content shown elsewhere in the page.
+import { onTaskError, trap } from "./core.js";
+import { adopt, batch, derived, dispose, effect, nextNode, place, put, render, scope, signal, untrack, withCursor } from "./ui.js";
+
+// While taking over a streamed page: which part this is and how many resources and boundaries it has made so far.
+// Server and browser count alike, so the numbers name the same things. page is { read, waits, sameTime }.
+let part = null, reads = null;
+const nextId = () => part && part.id + "." + part.next++;
+export function withPart(page, id, f) {
+  const outer = part;
+  part = page && { page, id, next: 0 };
+  try { return f(); } finally { part = outer; }
+}
+
+// load starts the work. track only reads what load depends on; without it nothing can be taken from the server.
+export function resource(load, track) {
+  const value = signal({ tag: 0 }), loading = signal(true), failed = signal(false), again = signal(0);
+  const page = part?.page, id = "r" + nextId();
+  let turn = 0, held = page && track;
+  const finish = (v) => batch(() => {
+    if (v) value.set(v); else failed.set(true);
+    loading.set(false);
+  });
+  const refetch = () => again.set(untrack(() => again.get()) + 1);
+  if (held) {
+    const take = (sent) => { if (turn) return; if (sent) finish(sent.v); else refetch(); };
+    const sent = page.read(id);
+    if (sent) take(sent); else page.waits.set(id, () => take(page.read(id)));
+  }
+  adopt(() => { turn = -1; });
+  render(() => {
+    again.get();
+    if (held) { held = false; track(); return; }
+    const mine = ++turn;
+    loading.set(true);
+    failed.set(false);
+    load().then((v) => { if (mine === turn) finish({ tag: 1, _0: v }); }, (e) => { if (mine === turn) finish(); onTaskError(e); });
+  });
+  const read = (s) => { reads?.add(r); return s.get(); };
+  const r = { get: () => read(value), isLoading: () => read(loading), refetch, loading, failed };
+  return r;
+}
+export const Resource_get = (r) => r.get();
+export const Resource_is_loading = (r) => r.isLoading();
+export const Resource_refetch = (r) => r.refetch();
+
+// Shows fallback until everything that content reads while it is first made has arrived, or error if one of those failed.
+export function suspense(el, start, content, fallback, error) {
+  const at = place(el, start), page = part?.page, id = nextId(), mark = nextNode();
+  const make = () => put(content, at), view = (f) => untrack(() => put(f(), at));
+  if (!mark) return wait(at, content, fallback, error);
+  const first = mark.nextSibling, kind = mark.data[0];
+  if (kind === "!") return withCursor(first, () => withPart(page, id, make));
+  if (kind === "x") return withCursor(first, () => withPart(null, "", () => view(error)));
+  if (!page) return wait(at, content, fallback, error, first);
+  const sent = signal(false);
+  render(() => {
+    if (!sent.get()) { withCursor(first, () => withPart(null, "", () => view(fallback))); return; }
+    const chunk = page.read("b" + id);
+    at.empty();
+    untrack(() => {
+      if (!chunk) return wait(at, content, fallback, error);
+      const node = chunk.content.firstChild;
+      at.parent.insertBefore(chunk.content, at.before);
+      let made;
+      try {
+        withCursor(node, () => scope((s) => {
+          made = s;
+          if (chunk.dataset.bad === undefined) page.sameTime(() => withPart(page, id, make)); else view(error);
+        }));
+      } catch (e) {
+        console.error("could not take over a part of the page, so it is made again:", e);
+        dispose(made);
+        at.empty();
+        wait(at, content, fallback, error);
+      }
+    });
+  });
+  page.waits.set("b" + id, () => sent.set(true));
+}
+// Make content out of sight and show it when it is ready. first is the fallback's first node if the server made it.
+function wait(at, content, fallback, error, first) {
+  const hidden = document.createDocumentFragment(), used = new Set(), outer = reads;
+  let made, state = 0, drawn = false;
+  reads = used;
+  try {
+    withCursor(undefined, () => withPart(null, "", () => scope((s) => {
+      made = s;
+      put(content, { parent: hidden, before: null });
+    })));
+  } finally { reads = outer; }
+  const now = derived(() => {
+    if (state) return state;
+    let s = 1;
+    for (const r of used) {
+      if (error && r.failed.get()) return (state = 2);
+      if (r.loading.get()) s = 0;
+    }
+    return (state = s);
+  });
+  render(() => {
+    const s = now.get(), view = (f) => untrack(() => put(f(), at));
+    if (drawn || (s && first)) at.empty();
+    if (s === 1) at.parent.insertBefore(hidden, at.before);
+    else if (s === 2) { dispose(made); view(error); }
+    else withCursor(drawn ? undefined : first, () => view(fallback));
+    drawn = true;
+  });
+}
+
+// Shows content at the end of the element that target selects. It is made once the page is up to date.
+export function portal(target, content) {
+  effect(() => {
+    const to = target(), el = document.querySelector(to);
+    if (!el) trap("portal_target", to);
+    const start = document.createComment("["), end = document.createComment("]");
+    el.append(start, end);
+    untrack(() => put(content, place(null, start)));
+    adopt(() => {
+      while (start.nextSibling !== end) start.nextSibling.remove();
+      start.remove();
+      end.remove();
+    });
+  });
+}

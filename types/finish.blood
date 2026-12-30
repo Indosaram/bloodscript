@@ -328,7 +328,11 @@ priv fn finish_markup(mut cx: Cx, mut f: Finish, n: TMarkup) -> TMarkup {
             let other = finish_opt(mut cx, mut f, fallback)
             .Show { when: w, fallback: other, children: finish_nodes(mut cx, mut f, children) }
         }
-        .Suspense { fallback, children } => .Suspense { fallback: finish_expr(mut cx, mut f, fallback), children: finish_nodes(mut cx, mut f, children) },
+        .Suspense { fallback, error, children } => {
+            let waiting = finish_expr(mut cx, mut f, fallback)
+            let failed = finish_opt(mut cx, mut f, error)
+            .Suspense { fallback: waiting, error: failed, children: finish_nodes(mut cx, mut f, children) }
+        }
         .Portal { target, children } => .Portal { target: finish_expr(mut cx, mut f, target), children: finish_nodes(mut cx, mut f, children) },
     }
 }

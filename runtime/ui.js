@@ -53,7 +53,7 @@ function clear(node) {
     }
   }
 }
-function dispose(node) {
+export function dispose(node) {
   node.state = GONE;
   clear(node);
 }
@@ -129,7 +129,7 @@ export function effect(fn) {
   sorted = false;
   if (!depth) flush();
 }
-function scope(f, free) {
+export function scope(f, free) {
   const node = new Node(), o = owner, w = watcher;
   if (!free) adopt(node);
   owner = node;
@@ -173,7 +173,7 @@ export function end(start) {
   return node;
 }
 // A changing part is all of el, or what lies between start and its end.
-function place(el, start) {
+export function place(el, start) {
   const before = start && end(start);
   if (cursor !== undefined) cursor = start ? start.nextSibling : el.firstChild;
   return {
@@ -184,7 +184,7 @@ function place(el, start) {
     },
   };
 }
-function put(v, at) {
+export function put(v, at) {
   if (typeof v === "function") v(at.parent, at.before);
   else if (Array.isArray(v)) for (const x of v) put(x, at);
   else if (v.tag === 1) put(v._0, at);
@@ -376,4 +376,10 @@ export function hydrateIn(el, view, ctx, props, done) {
     });
   } finally { cursor = undefined; }
 }
-export const isHydrating = () => cursor !== undefined;
+export const nextNode = () => cursor;
+// Run f taking over nodes from the given one, or making new ones when it is undefined.
+export function withCursor(node, f) {
+  const c = cursor;
+  cursor = node;
+  try { return f(); } finally { cursor = c; }
+}

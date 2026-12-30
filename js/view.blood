@@ -446,8 +446,16 @@ priv fn view_part(env: types.Env, mut g: Gen, mut v: View, n: types.TMarkup, el:
             g.line("$$.show($el, $start, ${cond.code}, $yes$no);")
         }
         .For { each, key, body } => view_for(env, mut g, each, key, body, el, start),
-        .Suspense { fallback, .. } => { let _ = g.unsupported(fallback.span, "<Suspense>") }
-        .Portal { target, .. } => { let _ = g.unsupported(target.span, "<Portal>") }
+        .Suspense { fallback, error, children } => {
+            let content = view_block(env, mut g, children)
+            let waiting = view_thunk(env, mut g, fallback).code
+            let failed = if error is .Some(e) { ", ${view_thunk(env, mut g, e).code}" } else { "" }
+            g.line("$.suspense($el, $start, $content, $waiting$failed);")
+        }
+        .Portal { target, children } => {
+            let to = view_thunk(env, mut g, target).code
+            g.line("$.portal($to, ${view_block(env, mut g, children)});")
+        }
         _ => {}
     }
     view_step(mut g, mut v, outer)

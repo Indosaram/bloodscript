@@ -1,7 +1,6 @@
-// Views as HTML on the server, and the data the browser needs to take over the page.
+// Views as HTML on the server, whole or in parts, and the data the browser needs to take over the page.
 import { BsMap, BsSet } from "./collections.js";
-import { None, trap } from "./core.js";
-import { signal } from "./ui.js";
+import { None, onTaskError, trap } from "./core.js";
 
 const codes = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "\r": "&#13;" };
 export const textOut = (v) => String(v).replace(/[&<>\r]/g, (c) => codes[c]);
@@ -22,7 +21,6 @@ export function eachOut(out, items, key, body) {
     body(x)(out);
   }
 }
-export const waiting = () => ({ value: signal(None), loading: signal(true) });
 
 // Values as JSON. What JSON cannot say is written as [kind, data]; plain arrays become ["a", items].
 function encode(v) {
@@ -62,13 +60,133 @@ function decode(v) {
 export const stateOut = (v) => JSON.stringify(encode(v)).replace(/</g, "\\u003c");
 export const stateIn = (text) => decode(JSON.parse(text));
 
+
+// Resources and boundaries are numbered in the order they are made inside their part ("0" is the page outside every
+// boundary). What a boundary makes before it reads something missing is always the same, so it can be made again from
+// the start when that arrives, and the numbers in `log` find what was already begun.
+let part = null;
+const STOP = {}, FAILED = {};
+const newPart = (id, stream, boundary, catches) => ({ id, stream, boundary, catches, log: [], next: 0, waiting: [], missing: null });
+function inPart(p, f) {
+  const outer = part;
+  part = p;
+  try { return f(); } finally { part = outer; }
+}
+function logged(make) {
+  const at = part.next++;
+  return (part.log[at] ??= make(part.id + "." + at));
+}
+
+export const resourceOut = (load) => logged((id) => {
+  const { stream } = part, r = { value: None, state: 0, arrived: null, isLoading: () => (read(r), !r.state), get: () => (read(r), r.value) };
+  if (stream) r.arrived = stream.task(async () => {
+    try {
+      r.value = { tag: 1, _0: await load() };
+      stream.chunk("r" + id, stateOut({ v: r.value }));
+      r.state = 1;
+    } catch (e) {
+      r.value = None;
+      r.state = 2;
+      stream.chunk("r" + id, stateOut({}));
+      onTaskError(e);
+    }
+  });
+  return r;
+});
+function read(r) {
+  if (part.boundary && !r.state) { part.missing = r; throw STOP; }
+  if (part.catches && r.state === 2) throw FAILED;
+}
+const alone = (f) => { const out = newOut(); inPart(newPart("", null), () => putOut(out, f())); return out.join(""); };
+const newOut = () => Object.assign([], { select: [] });
+
+export function suspenseOut(out, content, fallback, error) {
+  const { stream } = part, b = logged((id) => newPart(id, stream, true, Boolean(error)));
+  b.content = content;
+  b.error = error;
+  const done = attempt(b);
+  if (done) {
+    out.push("<!--" + done.kind + b.id + "-->" + done.html);
+    part.waiting.push(...b.waiting);
+  } else {
+    out.push("<!--?" + b.id + "-->" + alone(fallback));
+    part.waiting.push(b);
+  }
+}
+// The boundary's HTML, or null when it reads something that is not there yet.
+function attempt(b) {
+  const out = newOut();
+  b.next = 0;
+  b.waiting = [];
+  try {
+    inPart(b, () => putOut(out, b.content));
+    return { kind: "!", html: out.join("") };
+  } catch (e) {
+    b.waiting = [];
+    if (e === STOP) return null;
+    if (e === FAILED) return { kind: "x", html: alone(b.error) };
+    throw e;
+  }
+}
+
 // Everything read from the clock while rendering is one moment, which the browser uses again for its first rendering.
-export function renderToString(view, ctx, props = {}, { id = "app", nonce, script } = {}) {
-  const now = ctx.std$Clock.now_ms();
-  const out = [];
-  out.select = [];
-  view(Object.freeze({ ...ctx, std$Clock: { ...ctx.std$Clock, now_ms: () => now } }), props)(out);
+function shell(view, ctx, props, { id = "app", nonce, script }, stream) {
+  const now = ctx.std$Clock.now_ms(), out = newOut(), page = newPart("0", stream);
+  inPart(page, () => view(Object.freeze({ ...ctx, std$Clock: { ...ctx.std$Clock, now_ms: () => now } }), props)(out));
   const mark = nonce === undefined ? "" : attrOut("nonce", nonce);
-  return "<div" + attrOut("id", id) + ">" + out.join("") + '</div><script type="application/json"' + attrOut("id", id + "-state") + mark + ">" +
-    stateOut({ now, props }) + "</script>" + (script === undefined ? "" : '<script type="module"' + mark + attrOut("src", script) + "></script>");
+  const html = "<div" + attrOut("id", id) + ">" + out.join("") + '</div><script type="application/json"' + attrOut("id", id + "-state") + mark + ">" +
+    stateOut({ now, props, stream: Boolean(stream) }) + "</script>" +
+    (stream ? "<script" + mark + ">" + reveal + "</script>" : "") +
+    // An async script need not wait for the end of the stream.
+    (script === undefined ? "" : '<script type="module"' + (stream ? " async" : "") + mark + attrOut("src", script) + "></script>");
+  return { html, page, mark, id };
+}
+export const renderToString = (view, ctx, props = {}, options = {}) => shell(view, ctx, props, options).html;
+
+// Puts a boundary's content in place of its fallback, or hands it to the app if that has already taken over the page.
+const reveal = "$bs=(a,k)=>{const e=document.getElementById(a),t=document.getElementById(a+'-'+k),i=k.slice(1);if(e.$arrive)return e.$arrive(k);if(k[0]!='b')return;" +
+  "const w=document.createTreeWalker(e,128);let m,n,d=0;while((m=w.nextNode())&&m.data!='?'+i);if(!m)return;" +
+  "while((n=m.nextSibling)&&(d||n.data!=']'||n.nodeType!=8)){if(n.nodeType==8)d+=n.data=='['?1:n.data==']'?-1:0;n.remove()}" +
+  "m.data=(t.dataset.bad==null?'!':'x')+i;m.after(t.content)}";
+
+// The page at once with fallbacks, then each boundary when its data is there. A ReadableStream of UTF-8.
+export function renderToStream(view, ctx, props = {}, options = {}) {
+  const encoder = new TextEncoder();
+  let open = 0, closed = false, control, made;
+  const write = (text) => { if (!closed) control.enqueue(encoder.encode(text)); };
+  const ran = (key) => "<script" + made.mark + ">$bs(" + JSON.stringify(made.id).replace(/</g, "\\u003c") + "," + JSON.stringify(key) + ")</script>";
+  const stream = {
+    // The stream stays open until every task has ended.
+    task(f) {
+      open++;
+      // Later than the shell, which is still being made.
+      const work = Promise.resolve().then(f).catch(onTaskError);
+      work.then(() => { if (!--open && !closed) { closed = true; control.close(); } });
+      return work;
+    },
+    chunk(key, json) {
+      write('<script type="application/json"' + attrOut("id", made.id + "-" + key) + made.mark + ">" + json + "</script>" + ran(key));
+    },
+  };
+  const follow = (boundaries) => {
+    for (const b of boundaries) stream.task(async () => {
+      let done = null;
+      while (!done && !closed) {
+        await b.missing.arrived;
+        done = attempt(b);
+      }
+      if (closed) return;
+      write("<template" + attrOut("id", made.id + "-b" + b.id) + (done.kind === "x" ? " data-bad" : "") + ">" + done.html + "</template>" + ran("b" + b.id));
+      follow(b.waiting);
+    });
+  };
+  return new ReadableStream({
+    start(c) {
+      control = c;
+      made = shell(view, ctx, props, options, stream);
+      write(made.html);
+      stream.task(() => follow(made.page.waiting));
+    },
+    cancel() { closed = true; },
+  });
 }

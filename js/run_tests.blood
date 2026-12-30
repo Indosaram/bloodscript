@@ -99,6 +99,20 @@ test "t9_browser_takes_over_the_page" {
     }
 }
 
+/// Streaming over HTTP to Chromium, with data arriving after and before the app's script.
+test "t12_streamed_page" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = "out/test-stream"
+        std.sys.Fs.make_dir_all("$out/server")?
+        std.sys.Fs.make_dir_all("$out/browser")?
+        let maps: Map<str, ModuleMap> = Map.new()
+        assert run_compile("fixtures/dom", "page_three.bsx", "$out/server", "../../../runtime/index.js", true, mut maps)? == ""
+        assert run_compile("fixtures/dom", "page_three.bsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
+        std.sys.Fs.write("$out/stream.mjs", std.sys.Fs.read("fixtures/dom/stream.mjs")?)?
+        assert run_program("node", ["$out/stream.mjs"])? == std.sys.Fs.read_text("fixtures/dom/stream.out")?
+    }
+}
+
 /// The signals and DOM code every page loads.
 test "t8_runtime_is_small" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
@@ -141,7 +155,7 @@ test "t6_unsupported_is_an_error" {
         std.sys.Fs.make_dir_all("out/test-js")?
         let maps: Map<str, ModuleMap> = Map.new()
         let found = run_compile("fixtures/bundle", "view.bsx", "out/test-js", "../../runtime/index.js", false, mut maps)?
-        assert found == "view.bsx@35 E_JS_UNSUPPORTED <Suspense> cannot be turned into JavaScript yet"
+        assert found == "view.bsx@170 E_JS_UNSUPPORTED a bounded generic method on a trait value cannot be turned into JavaScript yet"
     }
 }
 

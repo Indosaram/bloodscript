@@ -1,0 +1,17 @@
+== the app takes over first
+shell: <main><button id="n">0</button><button id="who">who</button><button id="open">open</button><p id="shell">loading none</p><section><i>wait user</i></section><i>wait both</i><i>wait bad</i><table><tbody><tr><td>wait row</td></tr></tbody></table><q>ready 0</q><input id="age" value="1"><input id="ok" type="checkbox"><output>1 no</output></main>
+all: <main><button id="n">1</button><button id="who">who</button><button id="open">open</button><p id="shell">loaded USER</p><section><p>USER 1 <b title="inner">INNER</b><time>1000.0</time></p></section><b title="one">&lt;/script&gt;&lt;b&gt;1&lt;/b&gt;</b><b title="two">TWO</b><b title="deep">DEEP</b><em>failed 1</em><table><tbody><tr><td><b title="row">ROW</b></td></tr></tbody></table><q>ready 1</q><input id="age" value="1"><input id="ok" type="checkbox"><output>1 no</output></main>
+still live: USER 2 INNER1000.0 | failed 2 | ready 2 | calls 
+reload: loaded local next | local next 2 1000.0 | calls next
+portal: side 12 12
+portal closed: 0
+form: 41 yes
+not a number: 41 yes | after stop 00
+server log: js_error: ./slow.js slow(): secret
+== everything arrives first
+before the script: <main><button id="n">0</button><button id="who">who</button><button id="open">open</button><p id="shell">loading none</p><section><p>USER 0 <b title="inner">INNER</b><time>1000.0</time></p></section><b title="one">&lt;/script&gt;&lt;b&gt;1&lt;/b&gt;</b><b title="two">TWO</b><b title="deep">DEEP</b><em>failed 0</em><table><tbody><tr><td><b title="row">ROW</b></td></tr></tbody></table><q>ready 0</q><input id="age" value="1"><input id="ok" type="checkbox"><output>1 no</output></main>
+mutations: 2, calls: 
+live: USER 1 INNER1000.0 | failed 1
+== the server stops half way
+made here: <main><button id="n">0</button><button id="who">who</button><button id="open">open</button><p id="shell">loaded local user</p><section><p>local user 0 <time>the real time</time></p></section><b title="one">local one</b><b title="two">local two</b><b title="deep">local deep</b><em>failed 0</em><table><tbody><tr><td><b title="row">local row</b></td></tr></tbody></table><q>ready 0</q><input id="age" value="1"><input id="ok" type="checkbox"><output>1 no</output></main>
+calls: bad,deep,logged js_error: ./slow.js slow(): bad,one,row,two,user

@@ -453,6 +453,7 @@ priv fn markup_check_show(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
 priv fn markup_check_suspense(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
     let seen: Vec<str> = []
     let fb_opt: Option<TExpr> = .None
+    let error_opt: Option<TExpr> = .None
     for attr in el.attrs {
         let key = markup_attr_key(attr.space, attr.name.text)
         if seen.contains(key) {
@@ -460,7 +461,13 @@ priv fn markup_check_suspense(env: Env, mut cx: Cx, el: syntax.Element) -> TMark
             continue
         }
         seen.push(move key)
-        if attr.space == .Plain && attr.name.text == "fallback" {
+        if attr.space == .Plain && attr.name.text == "error" {
+            if attr.value is .Expr { value } {
+                error_opt = .Some(check_as(env, mut cx, value, std_ty("ViewNode", [])))
+            } else {
+                cx.error("E_TYPE", attr.span, "Suspense 'error' expects ViewNode")
+            }
+        } else if attr.space == .Plain && attr.name.text == "fallback" {
             match attr.value {
                 .Expr { value } => fb_opt = .Some(check_as(env, mut cx, value, std_ty("ViewNode", []))),
                 .Flag | .Text { .. } => {
@@ -480,7 +487,7 @@ priv fn markup_check_suspense(env: Env, mut cx: Cx, el: syntax.Element) -> TMark
         }
     }
     let tchildren = markup_check_children(env, mut cx, el.children)
-    .Suspense { fallback: fb_te, children: tchildren }
+    .Suspense { fallback: fb_te, error: error_opt, children: tchildren }
 }
 
 priv fn markup_check_portal(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {

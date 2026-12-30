@@ -162,7 +162,18 @@ fn stmt(env: types.Env, mut g: Gen, s: types.TStmt) {
             match g.locals[local].kind {
                 .Signal => { let v = expr(env, mut g, value); g.line("const $name = $$.signal(${v.code});") }
                 .Derived => g.line("const $name = $$.derived(${view_thunk(env, mut g, value).code});"),
-                _ => g.line(if g.server { "const $name = $$.waiting();" } else { "const $name = $$.resource(${view_thunk(env, mut g, value).code});" }),
+                _ => {
+                    let load = view_thunk(env, mut g, value).code
+                    if g.server {
+                        g.line("const $name = $$.resourceOut($load);")
+                    } else if value.kind is .Call { args, .. } {
+                        // Reads what the call depends on without calling, for when the server has sent the result.
+                        let inputs = types.TExpr { kind: .Tuple { items: args.clone() }, ty: value.ty.clone(), span: value.span }
+                        g.line("const $name = $$.resource($load, ${view_thunk(env, mut g, inputs).code});")
+                    } else {
+                        g.line("const $name = $$.resource($load);")
+                    }
+                }
             }
         }
         .Effect { body } => {

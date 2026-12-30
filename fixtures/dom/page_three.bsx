@@ -1,0 +1,36 @@
+import { Clock } from "std/shared"
+extern module "./slow.js" { async fn slow(name: str) -> str }
+
+view Card(name: str) {
+    resource r = slow(name)
+    <b title={name}>{r.get() ?? "none"}</b>
+}
+view Stamp() needs { Clock } { <time>{Clock.now_ms()}</time> }
+
+export view Page() needs { Clock } {
+    signal who = "user"
+    resource user = slow(who)
+    signal n = 0
+    signal open = false
+    signal age = 1
+    signal ok = false
+    <main>
+        <button id="n" on:click={fn() { n = n + 1 }}>{n}</button>
+        <button id="who" on:click={fn() { who = "next" }}>who</button>
+        <button id="open" on:click={fn() { open = !open }}>open</button>
+        <p id="shell">{if user.is_loading() { "loading" } else { "loaded" }} {user.get() ?? "none"}</p>
+        <section><Suspense fallback={<i>wait user</i>}>
+            <p>{user.get() ?? "none"} {n} <Show when={user.get() == Some("USER")}><Card name="inner"/></Show><Stamp/></p>
+        </Suspense></section>
+        <Suspense fallback={<i>wait both</i>}>
+            <Card name="one"/><Card name="two"/>
+            <Suspense fallback={<i>wait deep</i>}><Card name="deep"/></Suspense>
+        </Suspense>
+        <Suspense fallback={<i>wait bad</i>} error={<em>failed {n}</em>}><Card name="bad"/></Suspense>
+        <table><tbody><Suspense fallback={<tr><td>wait row</td></tr>}><tr><td><Card name="row"/></td></tr></Suspense></tbody></table>
+        <Suspense fallback={<i>never seen</i>}><q>ready {n}</q></Suspense>
+        <Show when={open}><Portal target="#side"><u on:click={fn() { n = n + 10 }}>side {n}</u></Portal></Show>
+        <input id="age" bind:value={age}/><input id="ok" type="checkbox" bind:checked={ok}/>
+        <output>{age} {if ok { "yes" } else { "no" }}</output>
+    </main>
+}
