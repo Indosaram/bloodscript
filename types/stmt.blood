@@ -1,0 +1,6 @@
+namespace types
+
+/// Check a block in its own scope. The block's type is its tail's, Never when it cannot finish, otherwise unit.
+pub fn check_block(env: Env, mut cx: Cx, b: syntax.Block, expect: Option<Ty>) -> (TBlock, Ty) { (TBlock { stmts: [], tail: .None, span: b.span }, .Unit) }
+/// Check a block whose value must have type `want`.
+pub fn check_block_as(env: Env, mut cx: Cx, b: syntax.Block, want: Ty) -> TBlock { TBlock { stmts: [], tail: .None, span: b.span } }

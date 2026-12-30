@@ -1,0 +1,17 @@
+namespace types
+
+/// Replace type and effect parameters by name.
+pub fn subst(ty: Ty, types: Map<str, Ty>, effects: Map<str, Needs>) -> Ty { ty.clone() }
+pub fn subst_needs(needs: Needs, effects: Map<str, Needs>) -> Needs { needs.clone() }
+pub fn subst_sig(sig: FnTy, types: Map<str, Ty>, effects: Map<str, Needs>) -> FnTy { sig.clone() }
+/// Sorted, duplicate-free union.
+pub fn needs_union(a: Needs, b: Needs) -> Needs { a.clone() }
+/// The type as written in source, such as "List<i32>" or "Fn(i32) -> str needs { Db }". Unknowns print as "_".
+pub fn show_ty(ty: Ty) -> str { "" }
+/// Follow bindings at the top level only.
+pub fn Infer.head(i: Infer, ty: Ty) -> Ty { ty.clone() }
+/// Follow bindings everywhere.
+pub fn Infer.resolve(i: Infer, ty: Ty) -> Ty { ty.clone() }
+/// Make two types equal, or return false and leave bindings that were already made. Error and Never fit anything.
+/// Function needs are ignored here; `coerce` records them.
+pub fn Infer.unify(mut i: Infer, a: Ty, b: Ty) -> bool { true }

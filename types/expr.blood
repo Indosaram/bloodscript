@@ -1,0 +1,6 @@
+namespace types
+
+/// Check an expression. `expect` is only a hint for literals, closures, and generic calls; the result may differ.
+pub fn check_expr(env: Env, mut cx: Cx, e: syntax.Expr, expect: Option<Ty>) -> TExpr { TExpr.error(e.span) }
+/// Check an expression and fit it into `want`.
+pub fn check_as(env: Env, mut cx: Cx, e: syntax.Expr, want: Ty) -> TExpr { TExpr.error(e.span) }

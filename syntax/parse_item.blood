@@ -1,7 +1,16 @@
 namespace syntax
 
-pub fn parse(src: str, is_bsx: bool) -> ParseResult {
-    let p = Parser.new(src, is_bsx)
+pub fn parse(src: str, is_bsx: bool) -> ParseResult { parse_file(Parser.new(src, is_bsx)) }
+
+/// Like `parse`, but functions may omit their body.
+pub fn parse_declarations(src: str) -> ParseResult {
+    let p = Parser.new(src, false)
+    p.declarations = true
+    parse_file(move p)
+}
+
+priv fn parse_file(move from: Parser) -> ParseResult {
+    let p = from
     let imports: Vec<Import> = []
     let items: Vec<Item> = []
 
@@ -217,7 +226,7 @@ priv fn parse_item_fn(mut p: Parser, move attrs: Vec<Attribute>, require_body: b
         .None
     }
     let effects = parse_effects(mut p)
-    let body: Option<Block> = if require_body {
+    let body: Option<Block> = if require_body && !(p.declarations && !p.at_punct("{")) {
         .Some(parse_block(mut p))
     } else {
         .None

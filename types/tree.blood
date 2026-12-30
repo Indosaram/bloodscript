@@ -1,0 +1,117 @@
+/// Frozen contract: types and the typed tree every backend consumes. See docs/semantics.md.
+namespace types
+
+/// Services are "module#Name" keys, sorted and unique. `params` are `effect e` parameters; `vars` are unknowns
+/// left for the service checker to solve from `TypedDef.effect_uses`.
+@derive(Eq, Show) pub struct Needs { pub services: Vec<str>, pub params: Vec<str>, pub vars: Vec<u64> }
+@derive(Eq, Show) pub struct FnTy { pub is_async: bool, pub params: Vec<Ty>, pub ret: Ty, pub needs: Needs, pub fails: Option<Ty> }
+
+/// `Named` is a struct, enum, external type, or a trait used as a type. Built-in generic types live in module "std".
+/// An async call has type std Promise<T>; a `FnTy` with `is_async` still stores the unwrapped `ret`.
+@derive(Eq, Show) pub enum Ty {
+    Bool, I32, U32, I64, U64, F64, Str, Unit, Never,
+    Named { id: hir.DefId, args: Vec<Ty> },
+    Param { name: str }, Tuple { items: Vec<Ty> }, Fn { sig: Box<FnTy> }, Var { id: u64 }, Error,
+}
+
+@derive(Copy, Eq, Show) pub enum LocalKind { Param, Let, Var, Signal, Derived, Resource }
+@derive(Eq, Show) pub struct Local { pub name: str, pub ty: Ty, pub kind: LocalKind, pub span: syntax.Span }
+
+@derive(Eq, Show) pub struct TExpr { pub kind: TExprKind, pub ty: Ty, pub span: syntax.Span }
+@derive(Eq, Show) pub struct TField { pub name: str, pub value: TExpr }
+@derive(Eq, Show) pub struct TBlock { pub stmts: Vec<TStmt>, pub tail: Option<Box<TExpr>>, pub span: syntax.Span }
+@derive(Eq, Show) pub enum TStrPart { Text { value: str }, Show { value: TExpr } }
+@derive(Eq, Show) pub enum TCond { Expr { value: TExpr }, Let { pattern: TPattern, value: TExpr } }
+@derive(Eq, Show) pub struct TArm { pub pattern: TPattern, pub guard: Option<TExpr>, pub body: TExpr }
+@derive(Eq, Show) pub struct LayerUse { pub layer: hir.DefId, pub service: hir.DefId }
+
+/// How `e?` leaves: `Option` returns None, `Result` returns Err, `Fails` raises to the nearest try or caller.
+@derive(Copy, Eq, Show) pub enum Leave { Option, Result, Fails }
+
+/// What a call runs. `owner` is an impl; `service` and `owner` in `Bound` and `Dyn` are traits. A method's receiver is
+/// the first argument.
+@derive(Eq, Show) pub enum Callee {
+    Fn { id: hir.DefId, type_args: Vec<Ty> },
+    Method { owner: hir.DefId, name: str, type_args: Vec<Ty> },
+    Builtin { ty: str, name: str, type_args: Vec<Ty> },
+    Bound { owner: hir.DefId, name: str, self_ty: Ty, type_args: Vec<Ty> },
+    Dyn { owner: hir.DefId, name: str },
+    Service { service: hir.DefId, name: str, type_args: Vec<Ty> },
+    Extern { id: hir.DefId, name: str },
+    Value { callee: Box<TExpr> },
+}
+
+/// `Int.text` is decimal, possibly negative. `Bound` calls on types with automatic Eq, Show, or Key also use `Bound`.
+/// Struct and variant fields keep source order; tuple variants name them "0", "1". Omitted defaults are filled in.
+@derive(Eq, Show) pub enum TExprKind {
+    Bool { value: bool }, Int { text: str }, Float { text: str }, Str { value: str }, Unit,
+    Interp { parts: Vec<TStrPart> },
+    Local { id: u64 }, Const { id: hir.DefId }, FnRef { callee: Callee },
+    Tuple { items: Vec<TExpr> }, List { items: Vec<TExpr> },
+    Struct { id: hir.DefId, fields: Vec<TField>, base: Option<Box<TExpr>> },
+    Variant { id: hir.DefId, index: u64, name: str, fields: Vec<TField> },
+    Field { target: Box<TExpr>, name: str },
+    Index { target: Box<TExpr>, index: Box<TExpr> },
+    Call { callee: Callee, args: Vec<TExpr>, sig: Box<FnTy> },
+    Propagate { inner: Box<TExpr>, leave: Leave },
+    Coalesce { left: Box<TExpr>, right: Box<TExpr>, leave: Leave },
+    Not { inner: Box<TExpr> }, Neg { inner: Box<TExpr> }, Await { inner: Box<TExpr> },
+    Binary { op: syntax.BinOp, left: Box<TExpr>, right: Box<TExpr> },
+    If { cond: Box<TCond>, then: TBlock, otherwise: Option<Box<TExpr>> },
+    Match { subject: Box<TExpr>, arms: Vec<TArm> },
+    Closure { params: Vec<u64>, sig: Box<FnTy>, body: TBlock },
+    Provide { layers: Vec<LayerUse>, body: TBlock },
+    Try { body: TBlock, error: Ty, arms: Vec<TArm> },
+    Block { block: TBlock },
+    ToDyn { inner: Box<TExpr>, owner: hir.DefId },
+    Markup { node: Box<TMarkup> },
+    Error,
+}
+
+@derive(Eq, Show) pub struct TPattern { pub kind: TPatternKind, pub ty: Ty, pub span: syntax.Span }
+@derive(Eq, Show) pub struct TFieldPattern { pub name: str, pub pattern: TPattern }
+@derive(Eq, Show) pub enum TPatternKind {
+    Wild, Bind { local: u64 }, Literal { value: Box<TExpr> }, Tuple { items: Vec<TPattern> },
+    Variant { id: hir.DefId, index: u64, name: str, fields: Vec<TFieldPattern> },
+    Struct { id: hir.DefId, fields: Vec<TFieldPattern> },
+    Or { options: Vec<TPattern> }, Error,
+}
+
+@derive(Eq, Show) pub struct TStmt { pub kind: TStmtKind, pub span: syntax.Span }
+/// A `resource` value is the async expression itself; its local has type std Resource<T>.
+@derive(Eq, Show) pub enum TStmtKind {
+    Let { pattern: TPattern, value: TExpr, otherwise: Option<TBlock> },
+    Reactive { local: u64, value: TExpr },
+    Effect { body: TBlock },
+    Assign { target: TExpr, op: syntax.AssignOp, value: TExpr },
+    Return { value: Option<TExpr> }, Fail { value: TExpr }, Break, Continue,
+    For { pattern: TPattern, iter: TExpr, body: TBlock },
+    While { cond: TExpr, body: TBlock },
+    Expr { value: TExpr }, Error,
+}
+
+@derive(Eq, Show) pub struct TAttr { pub space: syntax.AttrSpace, pub name: str, pub value: TExpr, pub span: syntax.Span }
+/// `Dynamic` holds text, a number, a ViewNode, or an Option or List of ViewNode. `body` and `key` are closures.
+@derive(Eq, Show) pub enum TMarkup {
+    Text { value: str },
+    Dynamic { value: TExpr },
+    Element { tag: str, attrs: Vec<TAttr>, children: Vec<TMarkup>, span: syntax.Span },
+    View { id: hir.DefId, type_args: Vec<Ty>, props: Vec<TField>, span: syntax.Span },
+    For { each: TExpr, key: TExpr, body: TExpr },
+    Show { when: TExpr, fallback: Option<TExpr>, children: Vec<TMarkup> },
+    Suspense { fallback: TExpr, children: Vec<TMarkup> },
+    Portal { target: TExpr, children: Vec<TMarkup> },
+}
+
+/// A function value used where another function type is expected, or a call that needs services.
+@derive(Eq, Show) pub struct EffectUse { pub actual: Needs, pub allowed: Needs, pub span: syntax.Span }
+@derive(Eq, Show) pub struct TBody { pub name: str, pub params: Vec<u64>, pub sig: FnTy, pub locals: Vec<Local>, pub body: TBlock, pub effect_uses: Vec<EffectUse> }
+
+/// A fact the checker looked up: "sig" with "module#name", or "impls" with a trait or type name.
+@derive(Eq, Hash, Show) pub struct Question { pub kind: str, pub key: str }
+
+/// One checked definition. Impls and layers have one body per method; a const has one body that yields its value;
+/// structs, enums, traits, aliases, and externs have none.
+@derive(Eq, Show) pub struct TypedDef {
+    pub id: hir.DefId, pub bodies: Vec<TBody>, pub diags: Vec<syntax.Diag>, pub asked: Vec<Question>,
+}

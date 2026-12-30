@@ -1,0 +1,8 @@
+namespace types
+
+/// Check a pattern against the type it matches and declare its names in the innermost scope.
+pub fn check_pattern(env: Env, mut cx: Cx, p: syntax.Pattern, ty: Ty, mutable: bool) -> TPattern { TPattern { kind: .Error, ty: .Error, span: p.span } }
+/// Report E_MATCH_MISSING naming an uncovered case, and E_MATCH_UNREACHABLE for arms that can never run.
+pub fn check_coverage(env: Env, mut cx: Cx, ty: Ty, arms: Vec<TArm>, span: syntax.Span) { }
+/// Whether the pattern always matches.
+pub fn is_irrefutable(env: Env, mut cx: Cx, p: TPattern) -> bool { true }

@@ -1,0 +1,115 @@
+/// The checking context for one definition, and the frozen lookups shared by all checker files.
+namespace types
+
+/// `methods` maps a type parameter to its bounds. `FnInfo.owner` is the impl, trait, layer, or extern it belongs to.
+@derive(Eq, Show) pub struct Bound { pub param: str, pub traits: Vec<Ty> }
+@derive(Eq, Show) pub struct ParamInfo { pub name: str, pub ty: Ty, pub default: Option<syntax.Expr> }
+/// `generics` has type parameters only; `effects` has `effect` parameters. `has_self` means the first parameter is the receiver.
+@derive(Eq, Show) pub struct FnInfo {
+    pub owner: Option<hir.DefId>, pub id: hir.DefId, pub name: str, pub generics: Vec<str>, pub effects: Vec<str>, pub bounds: Vec<Bound>,
+    pub params: Vec<ParamInfo>, pub sig: FnTy, pub has_self: bool, pub trusted: bool,
+}
+@derive(Eq, Show) pub struct FieldInfo { pub name: str, pub ty: Ty, pub default: Option<syntax.Expr> }
+@derive(Eq, Show) pub struct StructInfo { pub id: hir.DefId, pub generics: Vec<str>, pub fields: Vec<FieldInfo>, pub builtin: bool }
+@derive(Copy, Eq, Show) pub enum VariantShape { Unit, Tuple, Record }
+@derive(Eq, Show) pub struct VariantInfo { pub name: str, pub shape: VariantShape, pub fields: Vec<FieldInfo> }
+@derive(Eq, Show) pub struct EnumInfo { pub id: hir.DefId, pub generics: Vec<str>, pub variants: Vec<VariantInfo> }
+@derive(Eq, Show) pub struct TraitInfo { pub id: hir.DefId, pub generics: Vec<str>, pub methods: Vec<FnInfo>, pub is_service: bool }
+/// `trait_ty` is None for an inherent impl. Method generics do not repeat the impl's `generics`.
+@derive(Eq, Show) pub struct ImplInfo { pub id: hir.DefId, pub generics: Vec<str>, pub bounds: Vec<Bound>, pub trait_ty: Option<Ty>, pub self_ty: Ty, pub methods: Vec<FnInfo> }
+@derive(Eq, Show) pub struct LayerInfo { pub id: hir.DefId, pub service: hir.DefId, pub methods: Vec<FnInfo> }
+@derive(Eq, Show) pub struct ViewInfo { pub id: hir.DefId, pub generics: Vec<str>, pub bounds: Vec<Bound>, pub params: Vec<ParamInfo>, pub render: Needs, pub client: Needs }
+
+/// What a name means at module level. `Module` never appears; a missing name is None from `Env.lookup`.
+@derive(Eq, Show) pub enum Meaning {
+    Fn { info: FnInfo }, Struct { info: StructInfo }, Enum { info: EnumInfo }, Trait { info: TraitInfo },
+    Alias { generics: Vec<str>, ty: Ty }, Const { id: hir.DefId, ty: Ty }, Layer { info: LayerInfo }, View { info: ViewInfo },
+    ExternFn { info: FnInfo }, ExternType { id: hir.DefId },
+}
+
+@derive(Copy, Eq, Show) pub enum LitKind { Any, Int, Float }
+/// Unification state. `binds[i]` is what Var i stands for; `lits[i]` restricts an unbound one to number types.
+pub struct Infer { pub binds: Vec<Option<Ty>>, pub lits: Vec<LitKind>, pub next_needs: u64 }
+
+/// One enclosing function or closure. `tries` collects the error type of each enclosing try body, innermost last.
+pub struct Frame { pub ret: Ty, pub fails: Option<Ty>, pub is_async: bool, pub needs: Needs, pub loops: u64, pub tries: Vec<Ty> }
+pub struct ScopeName { pub name: str, pub local: u64 }
+
+/// `view` is set while checking a view body; only there are signals, resources, effects, and markup allowed.
+pub struct Cx {
+    pub module: str, pub self_ty: Option<Ty>, pub generics: Vec<str>, pub effects: Vec<str>, pub bounds: Vec<Bound>,
+    pub infer: Infer, pub locals: Vec<Local>, pub scopes: Vec<Vec<ScopeName>>, pub frames: Vec<Frame>, pub view: bool,
+    pub diags: Vec<syntax.Diag>, pub asked: Vec<Question>, pub effect_uses: Vec<EffectUse>,
+}
+
+pub fn Cx.new(module: str) -> Cx {
+    Cx {
+        module: module.clone(), self_ty: .None, generics: [], effects: [], bounds: [],
+        infer: Infer { binds: [], lits: [], next_needs: 0 }, locals: [], scopes: [[]], frames: [], view: false,
+        diags: [], asked: [], effect_uses: [],
+    }
+}
+
+pub fn Cx.error(mut cx: Cx, code: str, span: syntax.Span, message: str) {
+    cx.diags.push(syntax.Diag { code: code.clone(), span, message: message.clone() })
+}
+
+pub fn Cx.ask(mut cx: Cx, kind: str, key: str) {
+    let q = Question { kind: kind.clone(), key: key.clone() }
+    if !cx.asked.contains(q) { cx.asked.push(move q) }
+}
+
+pub fn Cx.push_scope(mut cx: Cx) { cx.scopes.push([]) }
+pub fn Cx.pop_scope(mut cx: Cx) { let _ = cx.scopes.pop() ?? [] }
+
+/// Add a local to the innermost scope and return its id.
+pub fn Cx.declare(mut cx: Cx, name: syntax.Name, ty: Ty, kind: LocalKind) -> u64 {
+    let id = cx.locals.len()
+    cx.locals.push(Local { name: name.text.clone(), ty: ty.clone(), kind, span: name.span })
+    let last = cx.scopes.len() - 1
+    cx.scopes[last].push(ScopeName { name: name.text.clone(), local: id })
+    id
+}
+
+pub fn Cx.find_local(cx: Cx, name: str) -> Option<u64> {
+    let i = cx.scopes.len()
+    while i > 0 {
+        i -= 1
+        let j = cx.scopes[i].len()
+        while j > 0 {
+            j -= 1
+            if cx.scopes[i][j].name == name { return .Some(cx.scopes[i][j].local) }
+        }
+    }
+    .None
+}
+
+pub fn Cx.fresh(mut cx: Cx, lit: LitKind) -> Ty {
+    let id = cx.infer.binds.len()
+    cx.infer.binds.push(.None)
+    cx.infer.lits.push(lit)
+    .Var { id }
+}
+
+pub fn Cx.fresh_needs(mut cx: Cx) -> Needs {
+    let id = cx.infer.next_needs
+    cx.infer.next_needs += 1
+    Needs { services: [], params: [], vars: [id] }
+}
+
+pub fn Needs.none() -> Needs { Needs { services: [], params: [], vars: [] } }
+pub fn std_id(name: str) -> hir.DefId { hir.DefId { module: "std", name: name.clone() } }
+pub fn std_ty(name: str, move args: Vec<Ty>) -> Ty { .Named { id: std_id(name), args } }
+pub fn TExpr.error(span: syntax.Span) -> TExpr { TExpr { kind: .Error, ty: .Error, span } }
+
+test "t4_scopes_shadow_and_end" {
+    let cx = Cx.new("m.bs")
+    let sp = syntax.Span { start: 0, end: 1 }
+    let a = cx.declare(syntax.Name { text: "x", span: sp }, .I32, .Let)
+    cx.push_scope()
+    let b = cx.declare(syntax.Name { text: "x", span: sp }, .Str, .Let)
+    assert cx.find_local("x") == .Some(b)
+    cx.pop_scope()
+    assert cx.find_local("x") == .Some(a)
+    assert cx.find_local("y").is_none()
+}

@@ -1,0 +1,6 @@
+namespace types
+
+/// If, Match, Closure, Provide, Try, and Propagate expressions, given the whole expression.
+pub fn check_flow(env: Env, mut cx: Cx, e: syntax.Expr, expect: Option<Ty>) -> TExpr { TExpr.error(e.span) }
+/// `left ?? right` on Option, Result, or a failing call.
+pub fn check_coalesce(env: Env, mut cx: Cx, left: syntax.Expr, right: syntax.Expr, span: syntax.Span, expect: Option<Ty>) -> TExpr { TExpr.error(span) }

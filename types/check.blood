@@ -1,0 +1,4 @@
+namespace types
+
+/// Check one definition. Never fails: problems are in `diags`, and `asked` lists what the result depends on.
+pub fn check_def(env: Env, m: hir.Module, d: hir.Def) -> TypedDef { TypedDef { id: d.id.clone(), bodies: [], diags: [], asked: [] } }

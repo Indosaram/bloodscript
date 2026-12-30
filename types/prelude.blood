@@ -1,0 +1,229 @@
+/// Declarations of everything built in, written in BloodScript. Backends supply the behaviour.
+namespace types
+
+/// Names importable from a "std/..." module. All of them are defined in module "std".
+pub fn prelude_exports(source: str) -> Option<Vec<str>> {
+    let shared: Vec<str> = ["Clock", "Http", "HttpError", "Random", "Response"]
+    match source {
+        "std/web" => { shared.push("Dom"); shared.push("Event"); shared.push("UnsafeJs"); .Some(shared) }
+        "std/server" => { shared.push("Db"); shared.push("DbError"); shared.push("Fs"); shared.push("FsError"); shared.push("UnsafeJs"); .Some(shared) }
+        "std/shared" => .Some(shared),
+        _ => .None,
+    }
+}
+
+/// Names that need no import. Primitive type names are handled by the type resolver.
+pub fn prelude_names() -> Vec<str> {
+    ["Option", "Result", "List", "Map", "Set", "Bytes", "F64Array", "Promise", "Signal", "Derived", "Resource", "ViewNode",
+     "Range", "Eq", "Ord", "Show", "Key", "print", "panic", "assert", "assert_eq", "spawn"]
+}
+
+/// Structs marked @builtin have no literal and no fields. `Never` is the type of an expression that does not finish.
+pub fn prelude_source() -> str {
+    """
+export enum Option<T> { None, Some(T) }
+export enum Result<T, E> { Ok(T), Err(E) }
+@builtin export struct List<T> {}
+@builtin export struct Map<K, V> {}
+@builtin export struct Set<T> {}
+@builtin export struct Bytes {}
+@builtin export struct F64Array {}
+@builtin export struct Promise<T> {}
+@builtin export struct Signal<T> {}
+@builtin export struct Derived<T> {}
+@builtin export struct Resource<T> {}
+@builtin export struct ViewNode {}
+@builtin export struct Range<T> {}
+@builtin export struct Event {}
+
+export trait Eq { fn eq(self: Self, other: Self) -> bool }
+export trait Ord { fn cmp(self: Self, other: Self) -> i32 }
+export trait Show { fn show(self: Self) -> str }
+export trait Key { fn key(self: Self) -> str }
+
+export fn print(text: str)
+export fn panic(message: str) -> Never
+export fn assert(condition: bool)
+export fn assert_eq<T: Eq + Show>(actual: T, expected: T)
+export fn spawn<T>(task: Promise<T>)
+
+impl i32 {
+    fn to_u32(self: i32) -> u32
+    fn to_i64(self: i32) -> i64
+    fn to_u64(self: i32) -> u64
+    fn to_f64(self: i32) -> f64
+    fn wrapping_add(self: i32, other: i32) -> i32
+    fn wrapping_sub(self: i32, other: i32) -> i32
+    fn wrapping_mul(self: i32, other: i32) -> i32
+}
+impl u32 {
+    fn to_i32(self: u32) -> i32
+    fn to_i64(self: u32) -> i64
+    fn to_u64(self: u32) -> u64
+    fn to_f64(self: u32) -> f64
+    fn wrapping_add(self: u32, other: u32) -> u32
+    fn wrapping_sub(self: u32, other: u32) -> u32
+    fn wrapping_mul(self: u32, other: u32) -> u32
+}
+impl i64 {
+    fn to_i32(self: i64) -> i32
+    fn to_u32(self: i64) -> u32
+    fn to_u64(self: i64) -> u64
+    fn to_f64(self: i64) -> f64
+    fn wrapping_add(self: i64, other: i64) -> i64
+    fn wrapping_sub(self: i64, other: i64) -> i64
+    fn wrapping_mul(self: i64, other: i64) -> i64
+}
+impl u64 {
+    fn to_i32(self: u64) -> i32
+    fn to_u32(self: u64) -> u32
+    fn to_i64(self: u64) -> i64
+    fn to_f64(self: u64) -> f64
+    fn wrapping_add(self: u64, other: u64) -> u64
+    fn wrapping_sub(self: u64, other: u64) -> u64
+    fn wrapping_mul(self: u64, other: u64) -> u64
+}
+impl f64 {
+    fn to_i32(self: f64) -> i32
+    fn to_u32(self: f64) -> u32
+    fn to_i64(self: f64) -> i64
+    fn to_u64(self: f64) -> u64
+    fn abs(self: f64) -> f64
+    fn sqrt(self: f64) -> f64
+    fn floor(self: f64) -> f64
+    fn ceil(self: f64) -> f64
+    fn is_nan(self: f64) -> bool
+}
+impl str {
+    fn len(self: str) -> i32
+    fn slice(self: str, start: i32, end: i32) -> str
+    fn code_unit(self: str, at: i32) -> i32
+    fn contains(self: str, part: str) -> bool
+    fn starts_with(self: str, part: str) -> bool
+    fn ends_with(self: str, part: str) -> bool
+    fn index_of(self: str, part: str) -> Option<i32>
+    fn split(self: str, separator: str) -> List<str>
+    fn trim(self: str) -> str
+    fn join(self: str, parts: List<str>) -> str
+    fn to_lower(self: str) -> str
+    fn to_upper(self: str) -> str
+    fn replace(self: str, from: str, to: str) -> str
+    fn parse_i32(self: str) -> Option<i32>
+    fn parse_f64(self: str) -> Option<f64>
+}
+impl<T> Option<T> {
+    fn is_some(self: Option<T>) -> bool
+    fn is_none(self: Option<T>) -> bool
+    fn map<U, effect e>(self: Option<T>, f: Fn(T) -> U needs e) -> Option<U> needs e
+}
+impl<T, E> Result<T, E> {
+    fn is_ok(self: Result<T, E>) -> bool
+    fn is_err(self: Result<T, E>) -> bool
+    fn map<U, effect e>(self: Result<T, E>, f: Fn(T) -> U needs e) -> Result<U, E> needs e
+    fn map_err<U, effect e>(self: Result<T, E>, f: Fn(E) -> U needs e) -> Result<T, U> needs e
+}
+impl<T> List<T> {
+    fn new() -> List<T>
+    fn len(self: List<T>) -> i32
+    fn is_empty(self: List<T>) -> bool
+    fn get(self: List<T>, index: i32) -> Option<T>
+    fn push(self: List<T>, value: T)
+    fn pop(self: List<T>) -> Option<T>
+    fn insert(self: List<T>, index: i32, value: T)
+    fn remove(self: List<T>, index: i32) -> T
+    fn clear(self: List<T>)
+    fn copy(self: List<T>) -> List<T>
+    fn slice(self: List<T>, start: i32, end: i32) -> List<T>
+    fn concat(self: List<T>, other: List<T>) -> List<T>
+    fn reverse(self: List<T>) -> List<T>
+    fn map<U, effect e>(self: List<T>, f: Fn(T) -> U needs e) -> List<U> needs e
+    fn filter<effect e>(self: List<T>, f: Fn(T) -> bool needs e) -> List<T> needs e
+    fn find<effect e>(self: List<T>, f: Fn(T) -> bool needs e) -> Option<T> needs e
+    fn any<effect e>(self: List<T>, f: Fn(T) -> bool needs e) -> bool needs e
+    fn all<effect e>(self: List<T>, f: Fn(T) -> bool needs e) -> bool needs e
+    fn fold<U, effect e>(self: List<T>, start: U, f: Fn(U, T) -> U needs e) -> U needs e
+    fn sort_by<effect e>(self: List<T>, compare: Fn(T, T) -> i32 needs e) -> List<T> needs e
+}
+impl<K: Key, V> Map<K, V> {
+    fn new() -> Map<K, V>
+    fn len(self: Map<K, V>) -> i32
+    fn get(self: Map<K, V>, key: K) -> Option<V>
+    fn has(self: Map<K, V>, key: K) -> bool
+    fn set(self: Map<K, V>, key: K, value: V)
+    fn delete(self: Map<K, V>, key: K) -> bool
+    fn clear(self: Map<K, V>)
+    fn keys(self: Map<K, V>) -> List<K>
+    fn values(self: Map<K, V>) -> List<V>
+    fn entries(self: Map<K, V>) -> List<(K, V)>
+}
+impl<T: Key> Set<T> {
+    fn new() -> Set<T>
+    fn len(self: Set<T>) -> i32
+    fn has(self: Set<T>, value: T) -> bool
+    fn add(self: Set<T>, value: T) -> bool
+    fn delete(self: Set<T>, value: T) -> bool
+    fn clear(self: Set<T>)
+    fn values(self: Set<T>) -> List<T>
+}
+impl Bytes {
+    fn new(len: i32) -> Bytes
+    fn from_text(text: str) -> Bytes
+    fn len(self: Bytes) -> i32
+    fn to_text(self: Bytes) -> Option<str>
+}
+impl F64Array {
+    fn new(len: i32) -> F64Array
+    fn from_list(values: List<f64>) -> F64Array
+    fn len(self: F64Array) -> i32
+    fn to_list(self: F64Array) -> List<f64>
+}
+impl<T> Resource<T> {
+    fn get(self: Resource<T>) -> Option<T>
+    fn is_loading(self: Resource<T>) -> bool
+    fn refetch(self: Resource<T>)
+}
+impl Event {
+    fn value(self: Event) -> str
+    fn checked(self: Event) -> bool
+    fn key(self: Event) -> str
+    fn prevent_default(self: Event)
+    fn stop_propagation(self: Event)
+}
+
+export struct Response { status: i32, body: str }
+export enum HttpError { Network(str), Timeout }
+export enum DbError { Failed(str) }
+export enum FsError { NotFound, Failed(str) }
+
+export trait Clock {
+    fn now_ms() -> f64
+    async fn sleep_ms(ms: i32)
+}
+export trait Random { fn next_f64() -> f64 }
+export trait Http {
+    async fn get(url: str) -> Response fails HttpError
+    async fn post(url: str, body: str) -> Response fails HttpError
+}
+export trait Dom {
+    fn set_title(title: str)
+    fn focus(id: str)
+    fn location() -> str
+    fn navigate(url: str)
+}
+export trait Db {
+    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError
+    async fn execute(sql: str, args: List<str>) -> i32 fails DbError
+}
+export trait Fs {
+    async fn read_text(path: str) -> str fails FsError
+    async fn write_text(path: str, text: str) fails FsError
+}
+export trait UnsafeJs { fn eval(code: str) -> str }
+"""
+}
+
+test "t4_prelude_parses" {
+    let r = syntax.parse_declarations(prelude_source())
+    for d in r.diags { assert "$d" == "" }
+    assert r.file.items.len() > 40
+}

@@ -1,0 +1,5 @@
+namespace types
+
+/// Resolve every type in a finished body. Unknown number literals become i32 or f64; any other unknown is E_INFER once
+/// per local or expression. Integer literals outside their type report E_LITERAL_RANGE.
+pub fn finish_body(mut cx: Cx, move body: TBody) -> TBody { body }

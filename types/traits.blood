@@ -1,0 +1,14 @@
+namespace types
+
+/// How a method name resolves on a receiver type.
+@derive(Eq, Show) pub struct MethodMatch { pub callee: Callee, pub info: FnInfo, pub types: Map<str, Ty> }
+/// Whether `ty` implements the trait, through an impl, a bound, or automatic Eq, Show, Key, and primitive Ord. Records "impls".
+pub fn implements(env: Env, mut cx: Cx, ty: Ty, trait_id: hir.DefId) -> bool { true }
+/// Find `x.name()` for a receiver of type `ty`: inherent impls first, then traits, bounds, and trait objects.
+/// Two matching traits report E_AMBIGUOUS_METHOD at `span`.
+pub fn find_method(env: Env, mut cx: Cx, ty: Ty, name: str, span: syntax.Span) -> Option<MethodMatch> { .None }
+/// Find `T.name()`, a function in an inherent impl without a receiver.
+pub fn find_static(env: Env, mut cx: Cx, ty: Ty, name: str) -> Option<MethodMatch> { .None }
+/// Fit `e` into `want`, or report E_TYPE. Handles Never, a concrete value used as a trait type (ToDyn), and a function
+/// whose needs are allowed by the wanted type, which is recorded in cx.effect_uses.
+pub fn coerce(env: Env, mut cx: Cx, move e: TExpr, want: Ty) -> TExpr { e }

@@ -1,0 +1,9 @@
+namespace types
+
+/// Path, Call, Struct, and Field expressions.
+pub fn check_path(env: Env, mut cx: Cx, segments: Vec<syntax.Name>, span: syntax.Span, expect: Option<Ty>) -> TExpr { TExpr.error(span) }
+pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<syntax.Type>, args: Vec<syntax.Expr>, span: syntax.Span, expect: Option<Ty>) -> TExpr { TExpr.error(span) }
+pub fn check_struct(env: Env, mut cx: Cx, path: Vec<syntax.Name>, fields: Vec<syntax.FieldInit>, base: Option<Box<syntax.Expr>>, span: syntax.Span, expect: Option<Ty>) -> TExpr { TExpr.error(span) }
+pub fn check_field(env: Env, mut cx: Cx, target: syntax.Expr, name: syntax.Name, span: syntax.Span) -> TExpr { TExpr.error(span) }
+/// A literal default as a typed expression.
+pub fn check_default(env: Env, mut cx: Cx, value: syntax.Expr, want: Ty) -> TExpr { TExpr.error(value.span) }
