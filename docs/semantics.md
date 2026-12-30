@@ -1,0 +1,53 @@
+# BloodScript semantics
+
+Every backend (JavaScript, linear Wasm, WasmGC) must give the same result for the same program. Where they could differ, this file decides.
+
+## Values
+| Type | Meaning | JavaScript form |
+| --- | --- | --- |
+| `bool` | `true` or `false` | boolean |
+| `i32`, `u32` | 32-bit integers | number |
+| `i64`, `u64` | 64-bit integers | BigInt |
+| `f64` | IEEE 754 double | number |
+| `str` | well-formed Unicode text | string |
+| `()` | unit | `undefined` |
+| tuple, struct | immutable record | array, object with a fixed key order |
+| enum | one of its variants | object with a `tag` number first, then fields |
+| `List<T>`, `Map<K, V>`, `Set<T>` | mutable shared collections in insertion order | Array, runtime map and set |
+| `Bytes`, `F64Array` | mutable fixed-length buffers | `Uint8Array`, `Float64Array` |
+
+There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<T, E>` are ordinary enums.
+
+## Numbers
+- An integer literal takes the type its context expects, otherwise `i32`. A float literal is `f64`. A literal outside its type's range is a compile error.
+- `+ - *`, unary `-`, and conversions trap on integer overflow. `/` and `%` truncate toward zero and trap on a zero divisor and on `MIN / -1`. Shifts use the count modulo the width; `<<` discards high bits. `wrapping_add`, `wrapping_sub`, and `wrapping_mul` never trap.
+- `f64` never traps. NaN is not equal to itself and signed zero is preserved. Converting `f64` to an integer truncates and traps on NaN or out-of-range values.
+
+## Text
+- `len()` and positions count UTF-16 code units, the native unit of both JavaScript strings and `wasm:js-string`. Slicing through a surrogate pair traps. Text entering from JavaScript is made well-formed.
+- `<` on text compares code units. Interpolation needs `Show`.
+
+## Binding and mutation
+- `let` cannot be reassigned; `var` can. A `signal` is assigned with the same syntax and read by name. `derived` and `resource` are read-only.
+- Struct, tuple, and enum fields never change; build a new value with `Name { x: 1, ..old }`. Collections change through methods and `xs[i] = v`. An out-of-range index traps.
+- Collections are shared: two names may refer to one list. Changing a collection held in a signal does not notify; assign a new value to the signal.
+- Closures capture variables, not copies.
+
+## Equality and order
+- `==` needs `Eq` and compares structs, enums, tuples, and lists by content. Functions, signals, and external objects have no `Eq`. A type with only `Eq` fields gets `Eq` and `Show` automatically; `Ord` is written by hand except for numbers and `str`.
+- Map and set keys need `Key`: `bool`, integers, `str`, and structs, tuples, or enums made only of those.
+
+## Evaluation
+- Left to right, once each. `&&`, `||`, and `??` stop early. `a |> f` is `f(a)` and `a |> f(b)` is `f(a, b)`.
+- `e?` on `Option` returns `None` and on `Result` returns the error from the enclosing function, whose return type must match. Calling a function with `fails E` requires `?`, `??`, or `try`.
+- `match` must cover every case. An unreachable arm is an error.
+- A trap stops the current task and cannot be caught by `try`. It reports a code and source position.
+- `await` is allowed only in async functions and closures. An async call starts immediately; dropping it without `await` or `spawn(...)` is an error.
+
+## Generics and traits
+- Type parameters are invariant. Calls are specialized for Wasm and shared for JavaScript, with identical results.
+- A trait used as a type, `dyn`-free, is dynamic dispatch: `let x: Show = todo`. The impl must be in the module of the trait or of the type, so there is only ever one.
+- Function types compare parameters exactly, except that a function needing fewer services may be used where more are allowed.
+
+## Names
+The prelude provides `Option Some None Result Ok Err List Map Set Eq Ord Show Key print assert spawn`. Service modules come from `std/web` and `std/server`. A local name may shadow an outer local but not a parameter of the same function, an item, or an import.
