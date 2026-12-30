@@ -1,8 +1,8 @@
 counter: <div><p>1/2</p><button id="add">+</button><span class="badge">1 left<button>reset</button></span><output>&lt;1/2&gt;</output><i>small</i><section title="n1"><h2>n1</h2>inside 2</section></div>
 after add: <div><p>3/6</p><button id="add">+</button><span class="badge big">3 left<button>reset</button></span><output>&lt;3/6&gt;</output><b>big 3</b> text<section title="n3"><h2>n3</h2>inside 6</section></div>
 after reset: <div><p>0/0</p><button id="add">+</button><span class="badge">0 left<button>reset</button></span><output>&lt;0/0&gt;</output><i>small</i><section title="n0"><h2>n0</h2>inside 0</section></div>
-listeners: 2
-stopped: 0
+listeners: 1
+stopped: 1
 table: 1r1 2r2* 3r3 4r4 5r5 6r6 | R1 R2 R3 R4 R5 R6
 edit: 1 characterData 1r1 2r2* 3changed 4r4 5r5 6r6 | R1 R2 CHANGED R4 R5 R6
 same rows: true
@@ -10,11 +10,11 @@ swap: 4 1r1 5r5 3changed 4r4 2r2* 6r6 | R1 R5 CHANGED R4 R2 R6
 pick: 2 1r1* 5r5 3changed 4r4 2r2 6r6
 drop: 4r4 2r2 6r6 | R4 R2 R6
 front: 99new 4r4 2r2 6r6 | NEW R4 R2 R6
-table listeners: 9
-clear: || 5
+table listeners: 1
+clear: || 1
 form: <form><input id="name"><input id="age"><input id="ok" type="checkbox"><select id="pick"><option value="x">x</option><option value="y">y</option></select><textarea>Dear a, 1</textarea><p>a 1 0.5?</p><a id="link" href="/a?b=1&amp;c" aria-hidden="false">link</a><input id="key"><i></i><svg><circle r="1"></circle></svg><pre>a</pre><u>no</u><s>1</s><s>2</s></form>
 values: a,1,false,y,Dear a, 1
 typed: <form><input id="name"><input id="age"><input id="ok" type="checkbox"><select id="pick"><option value="x">x</option><option value="y">y</option></select><textarea>Dear 김&lt;b&gt;, 42</textarea><p>김&lt;b&gt; 42 0.5!</p><a id="link" href="/a?b=1&amp;c" aria-hidden="true" hidden="" title="n">link</a><input id="key"><i>K</i><svg><circle r="42"></circle><circle r="9"></circle></svg><pre>김&lt;b&gt;</pre><em>yes</em><s>1</s><s>2</s></form>
 values: 김<b>, 42 ,true,Dear 김<b>, 42,http://www.w3.org/2000/svg
-end: 0
+end: 1
 bad url: panic: refused URL  java?script:alert(1)

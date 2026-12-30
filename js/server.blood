@@ -20,6 +20,10 @@ fn server_block(env: types.Env, mut g: Gen, nodes: Vec<types.TMarkup>) -> str {
     view_flatten(nodes, mut items)
     let p = Page { text: "" }
     g.open()
+    if items.len() == 1 && items[0] is .View { .. } {
+        server_part(env, mut g, mut p, items[0])
+        return "((out) => {\n${g.close()}})"
+    }
     server_children(env, mut g, mut p, items, "")
     if items.is_empty() || items[items.len() - 1] is .Text { .. } { p.text.push("<!---->") }
     p.flush(mut g)

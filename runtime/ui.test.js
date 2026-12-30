@@ -2,6 +2,21 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as $ from "./ui.js";
 
+test("a click handler stops with its view", () => {
+  let click, clicked = 0;
+  globalThis.document = { addEventListener: (name, f) => { click = f; } };
+  const el = { textContent: "" }, button = {};
+  const stop = $.renderTo(el, () => () => $.on(button, "click", () => { clicked++; }, {}), {});
+  const event = { cancelBubble: false, composedPath: () => [button, el] };
+  click(event);
+  button.disabled = true;
+  click(event);
+  button.disabled = false;
+  stop();
+  click(event);
+  assert.equal(clicked, 1);
+});
+
 test("a diamond recomputes once, and only when something changed", () => {
   const a = $.signal(1);
   let bRuns = 0, dRuns = 0, shown = [];

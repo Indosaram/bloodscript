@@ -20,7 +20,8 @@ export default async function () {
   document.body.append(box);
   const ctx = $.browserServices();
 
-  // Listeners added and removed, to prove that nothing is left.
+  // Listeners added and removed. The first click handler adds the document's one, which stays.
+  // They are counted, to prove that nothing is left.
   let listeners = 0;
   const { addEventListener, removeEventListener } = EventTarget.prototype;
   EventTarget.prototype.addEventListener = function (...a) { listeners++; return addEventListener.apply(this, a); };

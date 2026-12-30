@@ -1,0 +1,12 @@
+{
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@babel/core": "7.28.4",
+    "babel-preset-solid": "1.9.9",
+    "playwright-core": "1.66.1",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "solid-js": "1.9.9"
+  }
+}

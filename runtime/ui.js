@@ -28,16 +28,15 @@ class Node {
     if (!depth) flush();
   }
 }
-export const adopt = (kid) => { if (owner) (owner.kids ??= []).push(kid); };
+export const adopt = (kid) => { if (owner) owner.kids ? owner.kids.push(kid) : (owner.kids = [kid]); };
 
 function link(source, node) {
-  const from = (node.from ??= []);
-  if (from.length && from[from.length - 1] === source) return;
-  const to = (source.to ??= []);
-  from.push(source);
-  (node.fromAt ??= []).push(to.length);
-  to.push(node);
-  (source.toAt ??= []).push(from.length - 1);
+  const { from, fromAt } = node, { to, toAt } = source;
+  const at = to ? to.length : 0, i = from ? from.length : 0;
+  if (i && from[i - 1] === source) return;
+  // [x] takes room for one; pushing to [] takes room for 17, and most lists here stay at one.
+  if (from) { from.push(source); fromAt.push(at); } else { node.from = [source]; node.fromAt = [at]; }
+  if (to) { to.push(node); toAt.push(i); } else { source.to = [node]; source.toAt = [i]; }
 }
 function clear(node) {
   if (node.kids) {
@@ -131,9 +130,11 @@ export function effect(fn) {
   if (!depth) flush();
 }
 function scope(f, free) {
-  const node = new Node();
+  const node = new Node(), o = owner, w = watcher;
   if (!free) adopt(node);
-  inside(node, null, () => f(node));
+  owner = node;
+  watcher = null;
+  try { f(node); } finally { owner = o; watcher = w; }
   return node;
 }
 // While hydrating, cursor is the next existing node to take over; otherwise it is undefined.
@@ -152,10 +153,10 @@ function parse(t) {
 export function open(t) {
   if (cursor !== undefined) {
     const tag = /^<([\w-]+)/.exec(t.html);
-    if (!cursor || (tag && tag[1] !== cursor.nodeName.toLowerCase())) throw new Error("expected " + (tag ? "<" + tag[1] + ">" : "a node") + ", found " + cursor?.nodeName);
+    if (!cursor || (tag && tag[1] !== cursor.nodeName.toLowerCase())) throw new Error("expected " + t.html);
     return cursor;
   }
-  const node = document.importNode(t.node ?? parse(t), true);
+  const node = (t.node ?? parse(t)).cloneNode(true);
   return t.single ? node : node.firstChild;
 }
 export function close(first, last, parent, before) {
@@ -203,20 +204,16 @@ export function show(el, start, when, yes, no) {
   insert(el, start, () => (on.get() ? yes : no ? untrack(no) : []));
 }
 
-function remove(row) {
-  dispose(row.scope);
+function nodes(row, f) {
   for (let n = row.first; n; ) {
     const next = n === row.last ? null : n.nextSibling;
-    n.remove();
+    f(n);
     n = next;
   }
 }
-function move(row, parent, before) {
-  for (let n = row.first; n; ) {
-    const next = n === row.last ? null : n.nextSibling;
-    parent.insertBefore(n, before);
-    n = next;
-  }
+function remove(row) {
+  dispose(row.scope);
+  nodes(row, (n) => n.remove());
 }
 // With live set, body takes the item as a signal and rows survive a new item with the same key.
 export function each(el, start, list, key, body, live) {
@@ -267,7 +264,7 @@ export function each(el, start, list, key, body, live) {
       for (let i = n - tail - 1; i >= head; i--) {
         const o = olds[i - head];
         const row = (next[i] = o < 0 ? create(keys[i], items[i], before) : old[o]);
-        if (o >= 0 && !stay.has(i - head)) move(row, at.parent, before);
+        if (o >= 0 && !stay.has(i - head)) { const to = before; nodes(row, (n) => at.parent.insertBefore(n, to)); }
         before = row.first;
       }
       rows = next;
@@ -324,15 +321,29 @@ export function attr(el, name, v) {
   else if (el.getAttribute(name) !== v) el.setAttribute(name, v);
 }
 export function prop(el, name, v) { if (el[name] !== v) el[name] = v; }
-export { checkUrl as url } from "./services.js";
 
 export function on(el, name, f, ctx) {
-  const listener = (e) => batch(() => {
+  const call = (e) => batch(() => {
     const r = f(ctx, e);
     if (r instanceof Promise) r.catch((e) => onTaskError(e));
   });
-  el.addEventListener(name, listener);
-  adopt(() => el.removeEventListener(name, listener));
+  if (name === "click") {
+    // Tables have thousands of these, so the document listens once for all.
+    if (!clicks) document.addEventListener("click", click);
+    clicks = true;
+    const by = owner;
+    el.$click = (e) => { if (by?.state !== GONE) call(e); };
+    return;
+  }
+  el.addEventListener(name, call);
+  adopt(() => el.removeEventListener(name, call));
+}
+let clicks = false;
+function click(e) {
+  for (const el of e.composedPath()) {
+    try { if (!el.disabled) el.$click?.(e); } catch (error) { reportError(error); }
+    if (e.cancelBubble) return;
+  }
 }
 // Show a view in an element. Returns a function that takes it away.
 export function renderTo(el, view, ctx, props = {}, done) {
@@ -359,7 +370,7 @@ export function hydrateIn(el, view, ctx, props, done) {
   cursor = el.firstChild;
   try {
     return renderTo(el, view, ctx, props, () => {
-      if (cursor) throw new Error("unexpected " + cursor.nodeName);
+      if (cursor) throw new Error("extra nodes");
       cursor = undefined;
       done();
     });

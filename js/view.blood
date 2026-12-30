@@ -82,6 +82,13 @@ fn view_block(env: types.Env, mut g: Gen, nodes: Vec<types.TMarkup>) -> str {
     if g.server { return server_block(env, mut g, nodes) }
     let items: Vec<types.TMarkup> = []
     view_flatten(nodes, mut items)
+    if items.len() == 1 && items[0] is .View { id, props, .. } {
+        // Its nodes stay for as long as it does, so it needs no marks around it.
+        g.open()
+        let call = view_call(env, mut g, id, props)
+        g.line("return $call(parent, before);")
+        return "((parent, before) => {\n${g.close()}})"
+    }
     let single = items.len() == 1 && items[0] is .Element { .. }
     // Neighbouring blocks must not melt together: text at the end would join the text of the next one.
     let ends_open = items.is_empty() || items[items.len() - 1] is .Text { .. }

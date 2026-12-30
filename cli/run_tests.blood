@@ -102,6 +102,28 @@ $$bs check --format json")?
     }
 }
 
+/// The gate itself is bench/gate.mjs and runs on the owner's Mac. These are its parts that do not depend on speed.
+test "t11_ten_thousand_rows_are_taken_over" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("rows", "cp $$root/bench/app.bsx . && $$bs build >/dev/null && cp $$root/bench/hydrate.js out/
+node -e 'import(\"./out/app.server.js\").then((m) => require(\"fs\").writeFileSync(\"out/ssr.html\", \"<!doctype html>\" + m.render().replace(/<script type=.module.*/, \"\")))'
+cd $$root && node scripts/dom.mjs out/test-cli/rows/out/hydrate.js out/test-cli/rows/out/ssr.html")?
+        assert got == "rows 10000\nmutations 0\nsame true\nerrors 0\nclick 1 1\n"
+    }
+}
+
+test "t11_edit_in_500_modules_checks_one_definition" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("many", "for i in $$(seq 1 499); do printf 'import { f%d } from \"./m%d.bs\"\\nexport fn f%d(n: i32) -> i32 { f%d(n) + 1 }\\n' $$((i-1)) $$((i-1)) $$i $$i > m$$i.bs; sed -i.bak \"s/{ f$$i(n)/{ f$$((i-1))(n)/\" m$$i.bs; done
+echo 'export fn f0(n: i32) -> i32 { n }' > m0.bs
+$$bs check m499.bs --target shared
+sed -i.bak 's/+ 1/+ 2/' m250.bs; $$bs check m499.bs --target shared --format json")?
+        assert got == "no mistakes in 500 definitions (0 unchanged)
+{\"diagnostics\":[],\"checked\":[\"m250.bs#f250\"],\"reused\":499,\"written\":[]}
+"
+    }
+}
+
 test "t10_embedded_runtime_is_current" {
     provide { std.sys.SystemFs } {
         for (name, text) in runtime_files() { assert text == std.sys.Fs.read_text("runtime/$name")? }

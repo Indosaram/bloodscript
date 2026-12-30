@@ -63,6 +63,7 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 ## Views
 - A view's body runs once. A `let` keeps the value from that moment; `signal`, `derived`, `resource`, and props read in markup, in `derived`, and in `effect` stay current.
 - Changes made in one event handler are shown together. Rendering goes from parents to children, then `effect` blocks run. One that keeps changing what it reads is stopped with a `reactive_cycle` trap.
+- One listener on the document serves every `on:click`, so JavaScript that stops a click before the document also stops these. Other events are listened to on the element.
 - `<For>` keeps the nodes of an item whose key stays. If its function is only markup, a new item with the same key updates just what differs; otherwise that row is made again. Two equal keys trap with `duplicate_key`.
 - `false` and `None` leave an attribute out; `aria-*`, `contenteditable`, `draggable`, and `spellcheck` write `true` or `false`. `bind:value` on a number ignores text that is not one.
 - `javascript:`, `data:`, and `vbscript:` URLs are refused, at compile time when written out (`E_URL`). Markup that a parser would rearrange is `E_HTML_NESTING`.

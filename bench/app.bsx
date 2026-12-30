@@ -1,0 +1,31 @@
+// The same table as react.jsx and solid.jsx: same markup, data, keys, and state.
+struct Item { id: i32, label: str, count: i32 }
+
+fn make(n: i32) -> List<Item> {
+    let first = ["red", "tall", "quiet", "plain", "odd", "clean", "small", "brown"]
+    let second = ["table", "chair", "house", "desk", "car", "pony", "cookie", "sandwich", "burger", "pizza", "mouse"]
+    let out: List<Item> = []
+    for i in 0..n { out.push(Item { id: i, label: "${first[i % 8]} ${second[i * 7 % 11]} ${i}", count: i % 100 }) }
+    out
+}
+
+view Row(item: Item) {
+    signal count = item.count
+    <tr><td>{item.id}</td><td>{item.label}</td><td class="count" on:click={fn() { count = count + 1 }}>{count}</td></tr>
+}
+
+export view App() {
+    signal items = make(10000)
+    signal query = ""
+    derived shown = if query == "" { items } else { items.filter(fn(i: Item) -> bool { i.label.contains(query) }) }
+    <main>
+        <button id="create" on:click={fn() { items = make(10000) }}>create</button>
+        <button id="clear" on:click={fn() { items = [] }}>clear</button>
+        <button id="replace" on:click={fn() {
+            items = items.map(fn(i: Item) -> Item { if i.id == 5000 { Item { label: "${i.label}!", ..i } } else { i } })
+        }}>replace</button>
+        <input id="filter" bind:value={query}/>
+        <p>{shown.len()} rows</p>
+        <table><tbody><For each={shown} key={fn(i: Item) -> i32 { i.id }}>{fn(i: Item) -> ViewNode { <Row item={i}/> }}</For></tbody></table>
+    </main>
+}

@@ -76,8 +76,8 @@ test "t8_views_in_a_browser" {
 
 test "t8_signal_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/ui.test.js"])?.contains("# pass 5\n")
-        assert run_program("bun", ["test", "runtime/ui.test.js"])?.contains(" 5 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/ui.test.js"])?.contains("# pass 6\n")
+        assert run_program("bun", ["test", "runtime/ui.test.js"])?.contains(" 6 pass")
     }
 }
 

@@ -7,3 +7,5 @@
 *.o
 *.obj
 out/
+node_modules/
+.solid.gen.js
