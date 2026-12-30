@@ -1,0 +1,6 @@
+namespace syntax
+
+pub fn parse(src: str, is_bsx: bool) -> ParseResult {
+    let p = Parser.new(src, is_bsx)
+    ParseResult { file: File { imports: [], items: [], comments: move p.comments }, diags: move p.diags }
+}

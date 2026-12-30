@@ -1,0 +1,9 @@
+namespace syntax
+
+/// Next code token at or after `at`. Skips whitespace, stores comments in `comments`, returns Eof at the end.
+/// A `"` returns StrStart covering only the quote. Unknown bytes return Error with a diagnostic.
+pub fn lex_code(src: str, at: u64, mut comments: Vec<Token>, mut diags: Vec<Diag>) -> Token { Token { kind: .Eof, text: "", span: Span { start: src.len(), end: src.len() }, newline_before: false } }
+/// Inside a string literal at `at`: StrText (decoded), InterpStart (`${`), StrEnd (`"`), or Error when unterminated.
+pub fn lex_str_part(src: str, at: u64, mut diags: Vec<Diag>) -> Token { Token { kind: .StrEnd, text: "", span: Span { start: at, end: at }, newline_before: false } }
+/// Markup child text from `at` up to `<`, `{`, `}` or the end, whitespace-normalized in `value`. May be empty.
+pub fn lex_markup_text(src: str, at: u64) -> Token { Token { kind: .MarkupText { value: "" }, text: "", span: Span { start: at, end: at }, newline_before: false } }

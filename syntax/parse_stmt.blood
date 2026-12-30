@@ -1,0 +1,4 @@
+namespace syntax
+
+/// A braced block including both braces.
+pub fn parse_block(mut p: Parser) -> Block { Block { stmts: [], tail: .None, span: p.tok.span } }

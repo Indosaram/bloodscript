@@ -1,0 +1,13 @@
+namespace syntax
+
+pub fn parse_type(mut p: Parser) -> Type { Type { kind: .Error, span: p.tok.span } }
+pub fn parse_path(mut p: Parser) -> Vec<Name> { [] }
+/// Optional `needs` and `fails` clauses.
+pub fn parse_effects(mut p: Parser) -> Effects { Effects { needs: .Empty, fails: .None } }
+/// The set after `needs`.
+pub fn parse_effect_set(mut p: Parser) -> EffectSet { .Empty }
+/// Optional `<...>`; empty when absent.
+pub fn parse_generics(mut p: Parser) -> Vec<GenericParam> { [] }
+/// Parenthesized parameters including both parentheses.
+pub fn parse_params(mut p: Parser) -> Vec<Param> { [] }
+pub fn parse_pattern(mut p: Parser) -> Pattern { Pattern { kind: .Error, span: p.tok.span } }

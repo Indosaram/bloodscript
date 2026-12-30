@@ -1,0 +1,98 @@
+/// Parser state shared by every parse_*.blood file. Tokens are lexed on demand.
+namespace syntax
+
+pub const MAX_DEPTH: u64 = 256
+
+pub struct Parser {
+    pub src: str,
+    pub is_bsx: bool,
+    pub tok: Token,
+    pub prev_end: u64,
+    pub diags: Vec<Diag>,
+    pub comments: Vec<Token>,
+    pub depth: u64,
+    pub no_struct: bool,
+}
+
+pub fn Parser.new(src: str, is_bsx: bool) -> Parser {
+    let comments: Vec<Token> = []
+    let diags: Vec<Diag> = []
+    let tok = lex_code(src, 0, mut comments, mut diags)
+    Parser { src: src.clone(), is_bsx, tok: move tok, prev_end: 0, diags: move diags, comments: move comments, depth: 0, no_struct: false }
+}
+
+/// Continue lexing code at byte `at`; used after string parts and markup text.
+pub fn Parser.seek(mut p: Parser, at: u64) {
+    let tok = lex_code(p.src, at, mut p.comments, mut p.diags)
+    p.tok = move tok
+}
+
+/// Move past the current token.
+pub fn Parser.bump(mut p: Parser) {
+    let end = p.tok.span.end
+    p.prev_end = end
+    p.seek(end)
+}
+
+/// The token after the current one. Does not change the parser.
+pub fn Parser.peek(p: Parser) -> Token {
+    let comments: Vec<Token> = []
+    let diags: Vec<Diag> = []
+    lex_code(p.src, p.tok.span.end, mut comments, mut diags)
+}
+
+pub fn Parser.at_punct(p: Parser, text: str) -> bool { p.tok.kind is .Punct && p.tok.text == text }
+pub fn Parser.at_word(p: Parser, text: str) -> bool { (p.tok.kind is .Keyword | .Ident) && p.tok.text == text }
+pub fn Parser.at_eof(p: Parser) -> bool { p.tok.kind is .Eof }
+
+pub fn Parser.eat_punct(mut p: Parser, text: str) -> bool {
+    if !p.at_punct(text) { return false }
+    p.bump()
+    true
+}
+
+pub fn Parser.eat_word(mut p: Parser, text: str) -> bool {
+    if !p.at_word(text) { return false }
+    p.bump()
+    true
+}
+
+pub fn Parser.error(mut p: Parser, code: str, span: Span, message: str) {
+    p.diags.push(Diag { code: code.clone(), span, message: message.clone() })
+}
+
+/// Consume `text`, or report E_EXPECTED at the current token and consume nothing.
+pub fn Parser.expect_punct(mut p: Parser, text: str) -> bool {
+    if p.eat_punct(text) { return true }
+    let span = p.tok.span
+    p.error("E_EXPECTED", span, "expected `$text`")
+    false
+}
+
+/// Consume a name of either case. On failure reports E_EXPECTED and returns an empty name.
+pub fn Parser.expect_name(mut p: Parser) -> Name {
+    let span = p.tok.span
+    if p.tok.kind is .Ident | .Upper {
+        let text = p.tok.text.clone()
+        p.bump()
+        return Name { text: move text, span }
+    }
+    p.error("E_EXPECTED", span, "expected a name")
+    Name { text: "", span }
+}
+
+pub fn Parser.span_from(p: Parser, start: u64) -> Span {
+    Span { start, end: if p.prev_end > start { p.prev_end } else { start } }
+}
+
+/// Returns false and reports E_TOO_DEEP when nesting is too deep. Pair a true result with `leave`.
+pub fn Parser.enter(mut p: Parser) -> bool {
+    if p.depth >= MAX_DEPTH {
+        let span = p.tok.span
+        p.error("E_TOO_DEEP", span, "nesting is too deep")
+        return false
+    }
+    p.depth += 1
+    true
+}
+pub fn Parser.leave(mut p: Parser) { p.depth -= 1 }

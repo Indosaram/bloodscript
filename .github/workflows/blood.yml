@@ -12,8 +12,8 @@ jobs:
       matrix:
         include: >-
           ${{ fromJSON(inputs.mode == 'build'
-          && '[{"os":"ubuntu-24.04-arm","name":"linux","asset":"linux-arm64","sha":"657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"},{"os":"macos-15","name":"macos","asset":"macos-arm64","sha":"67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"}]'
-          || '[{"os":"ubuntu-24.04-arm","name":"linux","asset":"linux-arm64","sha":"657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"}]') }}
+          && '[{"os":"ubuntu-24.04","name":"linux","asset":"linux-x86_64","sha":"6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"},{"os":"macos-15","name":"macos","asset":"macos-arm64","sha":"67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"}]'
+          || '[{"os":"ubuntu-24.04","name":"linux","asset":"linux-x86_64","sha":"6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:

@@ -1,0 +1,126 @@
+/// Frozen syntax contract shared by the lexer, parser and printer. See docs/grammar.md.
+namespace syntax
+
+@derive(Copy, Eq, Show) pub struct Span { pub start: u64, pub end: u64 }
+@derive(Eq, Show) pub struct Diag { pub code: str, pub span: Span, pub message: str }
+@derive(Eq, Show) pub struct Name { pub text: str, pub span: Span }
+
+@derive(Copy, Eq, Show) pub enum NumSuffix { None, I32, U32, I64, U64, F64 }
+
+/// A string literal is split into parts; an interpolation holds its own token range.
+@derive(Eq, Show) pub enum TokenKind {
+    Ident, Upper, Keyword,
+    Int { suffix: NumSuffix }, Float { suffix: NumSuffix },
+    StrStart, StrText { value: str }, InterpStart, InterpEnd, StrEnd,
+    Punct, MarkupText { value: str }, Comment, DocComment, Error, Eof,
+}
+
+/// `text` is the exact source slice. `newline_before` drives statement ends.
+@derive(Eq, Show) pub struct Token { pub kind: TokenKind, pub text: str, pub span: Span, pub newline_before: bool }
+
+@derive(Eq, Show) pub struct Type { pub kind: TypeKind, pub span: Span }
+@derive(Eq, Show) pub enum TypeKind {
+    Named { path: Vec<Name>, args: Vec<Type> },
+    Tuple { items: Vec<Type> },
+    Optional { inner: Box<Type> },
+    Fn { is_async: bool, params: Vec<Type>, ret: Box<Type>, effects: Box<Effects> },
+    Error,
+}
+@derive(Eq, Show) pub enum EffectSet { Empty, Names { names: Vec<Vec<Name>> }, Param { name: Name } }
+@derive(Eq, Show) pub struct Effects { pub needs: EffectSet, pub fails: Option<Type> }
+
+@derive(Copy, Eq, Show) pub enum BinOp {
+    Pipe, Coalesce, Or, And, Eq, Ne, Lt, Le, Gt, Ge, Range, RangeInclusive,
+    BitOr, BitXor, BitAnd, Shl, Shr, Add, Sub, Mul, Div, Rem,
+}
+@derive(Copy, Eq, Show) pub enum UnOp { Not, Neg, Await }
+@derive(Copy, Eq, Show) pub enum AssignOp { Set, Add, Sub, Mul, Div, Rem }
+
+@derive(Eq, Show) pub enum StrPart { Text { value: str }, Interp { expr: Expr } }
+@derive(Eq, Show) pub struct FieldInit { pub name: Name, pub value: Option<Expr> }
+@derive(Eq, Show) pub struct MatchArm { pub pattern: Pattern, pub guard: Option<Expr>, pub body: Expr, pub span: Span }
+@derive(Eq, Show) pub struct ClosureParam { pub name: Name, pub ty: Option<Type> }
+@derive(Eq, Show) pub enum Cond { Expr { value: Expr }, Let { pattern: Pattern, value: Expr } }
+
+@derive(Eq, Show) pub struct Expr { pub kind: ExprKind, pub span: Span }
+@derive(Eq, Show) pub enum ExprKind {
+    Int { text: str, suffix: NumSuffix }, Float { text: str, suffix: NumSuffix }, Bool { value: bool },
+    Str { parts: Vec<StrPart> }, Unit,
+    Path { segments: Vec<Name> },
+    Tuple { items: Vec<Expr> }, List { items: Vec<Expr> },
+    Struct { path: Vec<Name>, fields: Vec<FieldInit>, base: Option<Box<Expr>> },
+    Field { target: Box<Expr>, name: Name },
+    Index { target: Box<Expr>, index: Box<Expr> },
+    Call { callee: Box<Expr>, type_args: Vec<Type>, args: Vec<Expr> },
+    Propagate { inner: Box<Expr> },
+    Unary { op: UnOp, inner: Box<Expr> },
+    Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> },
+    If { cond: Box<Cond>, then: Block, otherwise: Option<Box<Expr>> },
+    Match { subject: Box<Expr>, arms: Vec<MatchArm> },
+    Closure { is_async: bool, params: Vec<ClosureParam>, ret: Option<Type>, effects: Box<Effects>, body: Block },
+    Provide { layers: Vec<Vec<Name>>, body: Block },
+    Try { body: Block, arms: Vec<MatchArm> },
+    Block { block: Block },
+    Markup { element: Box<Element> },
+    Error,
+}
+@derive(Eq, Show) pub struct Block { pub stmts: Vec<Stmt>, pub tail: Option<Box<Expr>>, pub span: Span }
+
+@derive(Eq, Show) pub struct Pattern { pub kind: PatternKind, pub span: Span }
+@derive(Eq, Show) pub struct FieldPattern { pub name: Name, pub pattern: Option<Pattern> }
+@derive(Eq, Show) pub enum PatternKind {
+    Wild, Bind { name: Name }, Literal { value: Box<Expr> }, Tuple { items: Vec<Pattern> },
+    Variant { path: Vec<Name>, args: Vec<Pattern> },
+    Record { path: Vec<Name>, fields: Vec<FieldPattern>, rest: bool },
+    Or { options: Vec<Pattern> }, Error,
+}
+
+@derive(Copy, Eq, Show) pub enum ReactiveKind { Signal, Derived, Resource }
+@derive(Eq, Show) pub struct Stmt { pub kind: StmtKind, pub span: Span }
+@derive(Eq, Show) pub enum StmtKind {
+    Let { mutable: bool, pattern: Pattern, ty: Option<Type>, value: Expr, otherwise: Option<Block> },
+    Reactive { kind: ReactiveKind, name: Name, ty: Option<Type>, value: Expr },
+    Effect { body: Block },
+    Assign { target: Expr, op: AssignOp, value: Expr },
+    Return { value: Option<Expr> }, Fail { value: Expr }, Break, Continue,
+    For { pattern: Pattern, iter: Expr, body: Block },
+    While { cond: Expr, body: Block },
+    Expr { value: Expr }, Error,
+}
+
+@derive(Copy, Eq, Show) pub enum AttrSpace { Plain, On, Bind, Class }
+@derive(Eq, Show) pub enum AttrValue { Flag, Text { value: str }, Expr { value: Expr } }
+@derive(Eq, Show) pub struct MarkupAttr { pub space: AttrSpace, pub name: Name, pub value: AttrValue, pub span: Span }
+@derive(Eq, Show) pub enum Child { Text { value: str, span: Span }, Expr { value: Expr }, Element { element: Element } }
+@derive(Eq, Show) pub struct Element { pub tag: Name, pub attrs: Vec<MarkupAttr>, pub children: Vec<Child>, pub self_closing: bool, pub span: Span }
+
+@derive(Eq, Show) pub struct AttrArg { pub name: Option<Name>, pub value: Expr }
+@derive(Eq, Show) pub struct Attribute { pub name: Name, pub args: Vec<AttrArg>, pub span: Span }
+@derive(Eq, Show) pub enum GenericParam { Type { name: Name, bounds: Vec<Type> }, Effect { name: Name } }
+@derive(Eq, Show) pub struct Param { pub name: Name, pub ty: Type, pub default: Option<Expr> }
+@derive(Eq, Show) pub struct FieldDef { pub name: Name, pub ty: Type, pub default: Option<Expr> }
+@derive(Eq, Show) pub enum VariantBody { Unit, Tuple { items: Vec<Type> }, Record { fields: Vec<FieldDef> } }
+@derive(Eq, Show) pub struct VariantDef { pub name: Name, pub body: VariantBody }
+@derive(Eq, Show) pub struct FnDecl {
+    pub attrs: Vec<Attribute>, pub is_async: bool, pub name: Name, pub generics: Vec<GenericParam>,
+    pub params: Vec<Param>, pub ret: Option<Type>, pub effects: Effects, pub body: Option<Block>, pub span: Span,
+}
+@derive(Eq, Show) pub enum ExternMember { Fn { decl: FnDecl }, Type { name: Name } }
+@derive(Eq, Show) pub enum ItemKind {
+    Fn { decl: FnDecl },
+    Struct { name: Name, generics: Vec<GenericParam>, fields: Vec<FieldDef> },
+    Enum { name: Name, generics: Vec<GenericParam>, variants: Vec<VariantDef> },
+    Trait { name: Name, generics: Vec<GenericParam>, methods: Vec<FnDecl> },
+    Impl { generics: Vec<GenericParam>, trait_ty: Option<Type>, self_ty: Type, methods: Vec<FnDecl> },
+    Alias { name: Name, generics: Vec<GenericParam>, ty: Type },
+    Const { name: Name, ty: Type, value: Expr },
+    Extern { source: str, members: Vec<ExternMember> },
+    Layer { name: Name, service: Vec<Name>, methods: Vec<FnDecl> },
+    View { name: Name, generics: Vec<GenericParam>, params: Vec<Param>, render: EffectSet, client: EffectSet, body: Block },
+    Test { title: str, params: Vec<Param>, is_property: bool, effects: Effects, body: Block },
+    Error,
+}
+@derive(Eq, Show) pub struct Item { pub attrs: Vec<Attribute>, pub exported: bool, pub docs: Vec<str>, pub kind: ItemKind, pub span: Span }
+@derive(Eq, Show) pub struct Import { pub names: Vec<Name>, pub source: str, pub span: Span }
+@derive(Eq, Show) pub struct File { pub imports: Vec<Import>, pub items: Vec<Item>, pub comments: Vec<Token> }
+@derive(Eq, Show) pub struct ParseResult { pub file: File, pub diags: Vec<Diag> }

@@ -1,0 +1,4 @@
+namespace syntax
+
+/// Canonical source text. Parsing the result gives the same tree apart from spans.
+pub fn print_file(file: File) -> str { "" }

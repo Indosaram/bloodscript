@@ -1,0 +1,22 @@
+namespace lsp
+
+test "t1_jsonrpc_parse" {
+    let msg: jsonrpc.Message = jsonrpc.parse_message("{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1}")?
+    match msg {
+        jsonrpc.Message.Request { request } => {
+            assert request.method == "initialize"
+            assert request.id == jsonrpc.Id.int(1)
+        },
+        _ => assert false,
+    }
+}
+
+test "t1_jsonrpc_malformed" {
+    let failed: bool = try {
+        let _ = jsonrpc.parse_message("{\"jsonrpc\":\"2.0\",\"method\":")?
+        false
+    } catch {
+        jsonrpc.Error { kind, .. } => kind is .ParseError,
+    }
+    assert failed
+}

@@ -1,0 +1,4 @@
+namespace syntax
+
+/// The current token is `<` followed directly by a letter. Leaves the parser on the next code token.
+pub fn parse_element(mut p: Parser) -> Element { Element { tag: Name { text: "", span: p.tok.span }, attrs: [], children: [], self_closing: true, span: p.tok.span } }

@@ -1,0 +1,5 @@
+namespace syntax
+
+pub fn parse_expr(mut p: Parser) -> Expr { Expr { kind: .Error, span: p.tok.span } }
+/// A string literal; the current token is StrStart.
+pub fn parse_string(mut p: Parser) -> Expr { Expr { kind: .Error, span: p.tok.span } }
