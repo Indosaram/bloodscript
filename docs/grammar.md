@@ -56,7 +56,7 @@ provide= "provide" name { "," name } block               try = "try" block "catc
 closure= [ "async" ] "fn" "(" [ IDENT [ ":" type ] { "," ... } ] ")" [ "->" type ] effects block
 pattern= "_" | literal | IDENT | variant [ "(" patterns ")" | "{" fields [ ".." ] "}" ] | "(" patterns ")" | pattern "|" pattern
 ```
-Struct literals are `Name { a: 1, b, ..base }`. They are not allowed directly in an `if`, `while`, `for`, or `match` header; use parentheses. `await e` is a prefix operator. `e?` propagates failure.
+Struct literals are `Name { a: 1, b, ..base }`. They are not allowed directly in an `if`, `while`, `for`, or `match` header; use parentheses. `await e` is a prefix operator. After `.` an integer names a tuple position: `t.0`, `t.0.1`. `e?` propagates failure.
 
 Precedence, loosest first; all are left-associative except where noted: `|>`, `??` (right), `||`, `&&`, `== !=` and `< <= > >=` (not chainable), `..` and `..=` (not chainable), `|`, `^`, `&`, `<< >>`, `+ -`, `* / %`, prefix `! - await`, postfix call, index, field, and `?`.
 Assignment operators: `= += -= *= /= %=`.

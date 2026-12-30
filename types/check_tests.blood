@@ -1,0 +1,540 @@
+namespace types
+
+/// Every mistake in one module, from its signatures and its bodies.
+priv fn check_test_diags(src: str) -> Vec<syntax.Diag> {
+    let r = syntax.parse(src, true)
+    let defs_diags: Vec<hir.ModuleDiag> = []
+    let defs = hir.module_defs("a.bsx", src, r.file, mut defs_diags)
+    let m = hir.Module { path: "a.bsx", source: src.clone(), file: r.file, imports: [], defs }
+    let env = Env.build(hir.Graph { modules: [m.clone()], externs: [], diags: [] })
+    let out = r.diags.clone()
+    for d in env.diags { out.push(d.diag.clone()) }
+    for d in m.defs { for x in check_def(env, m, d).diags { out.push(x.clone()) } }
+    out
+}
+
+priv fn check_test_codes(src: str) -> str {
+    let codes: Vec<str> = []
+    for d in check_test_diags(src) { codes.push("${d.code}: ${d.message}") }
+    std.text.join(codes, "; ")
+}
+
+test "t4_accepts_numbers" {
+    assert check_test_codes("""
+fn f(a: i64, b: f64) -> i64 { let c = 1
+ let d: u32 = 0xff
+ var e = 2.5
+ e += b
+ assert_eq(d, 255)
+ print("$${c} $${e}")
+ a + 1 }
+""") == ""
+}
+
+test "t4_accepts_structs" {
+    assert check_test_codes("""
+struct P { x: i32, y: i32 = 0 }
+impl P { fn new(x: i32) -> P { P { x } }
+ fn add(p: P, o: P) -> P { P { x: p.x + o.x, ..p } } }
+fn f() -> bool { P.new(1).add(P { x: 2, y: 3 }) == P { x: 3 } }
+""") == ""
+}
+
+test "t4_accepts_enums" {
+    assert check_test_codes("""
+enum Shape { Dot, Circle(f64), Box { w: f64, h: f64 } }
+fn area(s: Shape) -> f64 { match s { Dot => 0.0
+ Circle(r) => r * r
+ Box { w, h } => w * h } }
+fn f() -> f64 { area(Shape.Circle(2.0)) + area(Shape.Box { w: 1.0, h: 2.0 }) + area(Shape.Dot) }
+""") == ""
+}
+
+test "t4_accepts_nested_match" {
+    assert check_test_codes("""
+fn f(x: Option<Option<i32>>, y: (bool, bool)) -> i32 { let a = match x { None => 0
+ Some(None) => 1
+ Some(Some(n)) => n }
+ match y { (true, _) => a
+ (false, true) => 1
+ (false, false) => 2 } }
+""") == ""
+}
+
+test "t4_accepts_guards" {
+    assert check_test_codes("""
+fn f(n: i32) -> str { match n { 0 | 1 => "few"
+ k if k < 0 => "neg"
+ _ => "many" } }
+""") == ""
+}
+
+test "t4_accepts_generics" {
+    assert check_test_codes("""
+fn first<T>(xs: List<T>) -> Option<T> { xs.get(0) }
+fn f() -> i32 { let xs = [1, 2, 3]
+ first(xs.map(fn(x) { x * 2 })) ?? 0 }
+""") == ""
+}
+
+test "t4_accepts_generic_trait" {
+    assert check_test_codes("""
+trait Named { fn name(self: Self) -> str }
+struct Cat { }
+struct Wrap<T> { inner: T }
+impl Named for Cat { fn name(self: Cat) -> str { "cat" } }
+impl<T: Named> Named for Wrap<T> { fn name(self: Wrap<T>) -> str { self.inner.name() } }
+fn hi<T: Named>(x: T) -> str { x.name() }
+fn f() -> str { hi(Wrap { inner: Wrap { inner: Cat { } } }) }
+""") == ""
+}
+
+test "t4_accepts_dynamic" {
+    assert check_test_codes("""
+trait Named { fn name(self: Self) -> str }
+struct A { }
+struct B { }
+impl Named for A { fn name(self: A) -> str { "a" } }
+impl Named for B { fn name(self: B) -> str { "b" } }
+fn f() -> str { let xs: List<Named> = [A { }, B { }]
+ var out = ""
+ for x in xs { out = "$${out}$${x.name()}" }
+ out }
+""") == ""
+}
+
+test "t4_accepts_options" {
+    assert check_test_codes("""
+fn f(a: Option<i32>) -> Option<i32> { let x = a?
+ Some(x + 1) }
+fn g(a: Result<i32, str>) -> Result<bool, str> { Ok(a? > 1) }
+fn h(a: Option<i32>) -> i32 { if let Some(x) = a { x } else { 0 } }
+""") == ""
+}
+
+test "t4_accepts_let_else" {
+    assert check_test_codes("""
+fn f(a: Option<i32>) -> i32 { let Some(x) = a else { return 0 }
+ x }
+""") == ""
+}
+
+test "t4_accepts_fails" {
+    assert check_test_codes("""
+enum E { Bad }
+fn g(x: i32) -> i32 fails E { if x < 0 { fail E.Bad }
+ x }
+fn f() -> i32 fails E { g(1)? + g(2)? }
+fn h() -> i32 { g(1) ?? 0 }
+fn k() -> i32 { try { g(1)? } catch { Bad => 7 } }
+""") == ""
+}
+
+test "t4_accepts_async_fn" {
+    assert check_test_codes("""
+import { Http, HttpError } from "std/web"
+async fn load(u: str) -> str needs { Http } fails HttpError { let r = await Http.get(u)?
+ r.body }
+async fn safe() -> str needs { Http } { await load("a") ?? "none" }
+async fn g() needs { Http } { spawn(safe()) }
+""") == ""
+}
+
+test "t4_accepts_closures" {
+    assert check_test_codes("""
+fn twice(f: Fn(i32) -> i32, x: i32) -> i32 { f(f(x)) }
+fn f() -> i32 { let k = 3
+ twice(fn(x) { x + k }, 1) }
+""") == ""
+}
+
+test "t4_accepts_maps" {
+    assert check_test_codes("""
+fn f() -> i32 { let m: Map<str, i32> = Map.new()
+ m.set("a", 1)
+ var n = 0
+ for (k, v) in m.entries() { n += v + k.len() }
+ for i in 0..10 { if i == 3 { continue }
+ n += i }
+ while n > 100 { n = n - 1 }
+ n }
+""") == ""
+}
+
+test "t4_accepts_pipe" {
+    assert check_test_codes("""
+fn inc(x: i32) -> i32 { x + 1 }
+fn add(x: i32, y: i32) -> i32 { x + y }
+fn f() -> i32 { 1 |> inc |> add(2) }
+""") == ""
+}
+
+test "t4_accepts_consts" {
+    assert check_test_codes("""
+let LIMIT: i64 = 9_000_000_000
+let NAMES: List<str> = ["a"]
+fn f() -> i64 { LIMIT + 1 }
+""") == ""
+}
+
+test "t4_accepts_layer" {
+    assert check_test_codes("""
+import { Clock } from "std/web"
+provide Fake for Clock { fn now_ms() -> f64 { 1.0 }
+ async fn sleep_ms(ms: i32) { } }
+fn t() -> f64 needs { Clock } { Clock.now_ms() }
+fn f() -> f64 { provide Fake { t() } }
+""") == ""
+}
+
+test "t4_accepts_view" {
+    assert check_test_codes("""
+struct Todo { id: i32, title: str }
+view Row(todo: Todo, big: bool = false) { <li class:big={big}>{todo.title}</li> }
+view App(todos: List<Todo>) { signal text = ""
+ derived count = todos.len()
+ <div><input bind:value={text}/><button on:click={fn() { text = "" }}>go</button>{count}<For each={todos} key={fn(t) { t.id }}>{fn(t) { <Row todo={t}/> }}</For><Show when={count > 0} fallback={<b>none</b>}><i>some</i></Show></div> }
+""") == ""
+}
+
+test "t4_accepts_view_children" {
+    assert check_test_codes("""
+view Card(title: str, children: ViewNode) { <div><b>{title}</b>{children}</div> }
+view App() { <Card title="x">hello <i>there</i></Card> }
+""") == ""
+}
+
+test "t4_accepts_test_items" {
+    assert check_test_codes("""
+test "adds" { assert_eq(1 + 1, 2) }
+property "len" (xs: List<i32>) { assert(xs.len() >= 0) }
+""") == ""
+}
+
+test "t4_accepts_recursion" {
+    assert check_test_codes("""
+enum Tree { Leaf, Node { left: Tree, right: Tree } }
+fn size(t: Tree) -> i32 { match t { Leaf => 0
+ Node { left, right } => size(left) + 1 + size(right) } }
+""") == ""
+}
+
+test "t4_rejects_type_0" {
+    let found = check_test_diags("fn f() -> i32 { \"a\" }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_TYPE"
+}
+
+test "t4_rejects_unknown_name_1" {
+    let found = check_test_diags("fn f() -> i32 { nope }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_UNKNOWN_NAME"
+}
+
+test "t4_rejects_operator_2" {
+    let found = check_test_diags("fn f(x: i32, y: i64) -> i64 { x + y }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_OPERATOR"
+}
+
+test "t4_rejects_literal_range_3" {
+    let found = check_test_diags("fn f() -> i32 { 2147483648 }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_LITERAL_RANGE"
+}
+
+test "t4_rejects_infer_4" {
+    let found = check_test_diags("fn f() { let x = [] }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_INFER"
+}
+
+test "t4_rejects_match_missing_5" {
+    let found = check_test_diags("enum E { A, B }\nfn f(e: E) -> i32 { match e { A => 1 } }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_MATCH_MISSING"
+}
+
+test "t4_rejects_match_unreachable_6" {
+    let found = check_test_diags("fn f(b: bool) -> i32 { match b { true => 1\n _ => 2\n false => 3 } }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_MATCH_UNREACHABLE"
+}
+
+test "t4_rejects_let_refutable_7" {
+    let found = check_test_diags("fn f(x: Option<i32>) -> i32 { let Some(y) = x\n y }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_LET_REFUTABLE"
+}
+
+test "t4_rejects_assign_let_8" {
+    let found = check_test_diags("fn f() { let x = 1\n x = 2 }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_ASSIGN_LET"
+}
+
+test "t4_rejects_assign_field_9" {
+    let found = check_test_diags("struct P { x: i32 }\nfn f(p: P) { p.x = 1 }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_ASSIGN_FIELD"
+}
+
+test "t4_rejects_field_missing_10" {
+    let found = check_test_diags("struct P { x: i32 }\nfn f() -> P { P { } }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_FIELD_MISSING"
+}
+
+test "t4_rejects_needs_eq_11" {
+    let found = check_test_diags("fn f<T>(x: T) -> bool { x == x }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_NEEDS_EQ"
+}
+
+test "t4_rejects_bound_12" {
+    let found = check_test_diags("trait N { fn n(self: Self) -> str }\nfn g<T: N>(x: T) { }\nfn f() { g(1) }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_BOUND"
+}
+
+test "t4_rejects_unhandled_failure_13" {
+    let found = check_test_diags("enum E { Bad }\nfn g() -> i32 fails E { 1 }\nfn f() -> i32 { g() }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_UNHANDLED_FAILURE"
+}
+
+test "t4_rejects_fail_target_14" {
+    let found = check_test_diags("enum E { Bad }\nfn g() -> i32 fails E { 1 }\nfn f() -> i32 { g()? }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_FAIL_TARGET"
+}
+
+test "t4_rejects_async_failure_15" {
+    let found = check_test_diags("enum E { Bad }\nasync fn g() -> i32 fails E { 1 }\nasync fn f() fails E { let p = g()?\n spawn(p) }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_ASYNC_FAILURE"
+}
+
+test "t4_rejects_promise_dropped_16" {
+    let found = check_test_diags("async fn g() { }\nfn f() { g() }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_PROMISE_DROPPED"
+}
+
+test "t4_rejects_await_17" {
+    let found = check_test_diags("async fn g() { }\nfn f() { await g() }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_AWAIT"
+}
+
+test "t4_rejects_loop_18" {
+    let found = check_test_diags("fn f() { break }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_LOOP"
+}
+
+test "t4_rejects_unreachable_19" {
+    let found = check_test_diags("fn f() -> i32 { return 1\n 2 }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_UNREACHABLE"
+}
+
+test "t4_rejects_shadow_param_20" {
+    let found = check_test_diags("fn f(x: i32) { let x = 2 }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_SHADOW_PARAM"
+}
+
+test "t4_rejects_bind_derived_21" {
+    let found = check_test_diags("view V() { derived d = \"a\"\n <input bind:value={d}/> }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_BIND_DERIVED"
+}
+
+test "t4_rejects_prop_missing_22" {
+    let found = check_test_diags("view R(a: i32) { <i>{a}</i> }\nview V() { <R/> }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_PROP_MISSING"
+}
+
+test "t4_rejects_prop_unknown_23" {
+    let found = check_test_diags("view R(a: i32) { <i>{a}</i> }\nview V() { <R a={1} b={2}/> }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_PROP_UNKNOWN"
+}
+
+test "t4_rejects_type_24" {
+    let found = check_test_diags("view R(a: i32) { <i>{a}</i> }\nview V() { <R a=\"x\"/> }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_TYPE"
+}
+
+test "t4_rejects_key_missing_25" {
+    let found = check_test_diags("view V(xs: List<i32>) { <For each={xs}>{fn(x) { <i>{x}</i> }}</For> }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_KEY_MISSING"
+}
+
+test "t4_rejects_key_type_26" {
+    let found = check_test_diags("view V(xs: List<f64>) { <For each={xs} key={fn(x) { x }}>{fn(x) { <i>{x}</i> }}</For> }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_KEY_TYPE"
+}
+
+test "t4_rejects_key_constant_27" {
+    let found = check_test_diags("view V(xs: List<i32>) { <For each={xs} key={fn(x) { 1 }}>{fn(x) { <i>{x}</i> }}</For> }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_KEY_CONSTANT"
+}
+
+test "t4_rejects_reactive_outside_view_28" {
+    let found = check_test_diags("fn f() { signal x = 1 }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_REACTIVE_OUTSIDE_VIEW"
+}
+
+test "t4_rejects_assign_derived_29" {
+    let found = check_test_diags("view V() { derived d = 1\n effect { d = 2 }\n <i/> }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_ASSIGN_DERIVED"
+}
+
+test "t4_rejects_infinite_type_30" {
+    let found = check_test_diags("struct P { p: P }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_INFINITE_TYPE"
+}
+
+test "t4_rejects_needs_show_31" {
+    let found = check_test_diags("struct P { x: Fn() -> () }\nfn f(a: P) { print(\"$${a}\") }\n")
+    assert found.len() == 1
+    assert found[0].code == "E_NEEDS_SHOW"
+}
+
+test "t4_accepts_tuple_field" {
+    assert check_test_codes("""
+fn f(t: (i32, str)) -> str { let n = ((t, 1), 2)
+ n.0.0.1 }
+""") == ""
+}
+
+test "t4_accepts_extern_mod" {
+    assert check_test_codes("""
+extern module "m" { @trusted_extern fn raw(x: i32) -> i32
+ type Handle }
+fn f() -> i32 { raw(1) }
+""") == ""
+}
+
+test "t4_accepts_bounds_later" {
+    assert check_test_codes("""
+fn same<T: Eq>(a: T, b: T) -> bool { a == b }
+fn f() -> bool { let xs = List.new()
+ let r = same(xs, List.new())
+ xs.push(1)
+ r }
+""") == ""
+}
+
+test "t4_accepts_literal_from_use" {
+    assert check_test_codes("""
+fn f(a: i64) -> i64 { let x = 5
+ x + a }
+""") == ""
+}
+
+test "t4_accepts_effect_poly" {
+    assert check_test_codes("""
+import { Random } from "std/web"
+fn each<effect e>(xs: List<i32>, f: Fn(i32) -> () needs e) needs e { for x in xs { f(x) } }
+fn g() needs { Random } { each([1], fn(x) { print("$${Random.next_f64()}") }) }
+""") == ""
+}
+
+test "t4_accepts_async_closure" {
+    assert check_test_codes("""
+async fn a() -> i32 { 1 }
+async fn f() -> i32 { let g = async fn(x: i32) { await a() + x }
+ await g(2) }
+""") == ""
+}
+
+test "t4_accepts_resource_view" {
+    assert check_test_codes("""
+async fn load() -> i32 { 1 }
+view V() { resource r = load()
+ <Suspense fallback={<i>wait</i>}>{r.get() ?? 0}</Suspense> }
+""") == ""
+}
+
+test "t4_accepts_static_generic" {
+    assert check_test_codes("""
+struct Box2<T> { v: T }
+impl<T> Box2<T> { fn of(v: T) -> Box2<T> { Box2 { v } }
+ fn get(b: Box2<T>) -> T { b.v } }
+fn f() -> str { Box2.of("a").get() }
+""") == ""
+}
+
+test "t4_accepts_early" {
+    assert check_test_codes("""
+fn f(n: i32) -> i32 { if n > 0 { return 1 } else { return 2 } }
+fn g() -> i32 { panic("x") }
+""") == ""
+}
+
+test "t4_accepts_alias" {
+    assert check_test_codes("""
+type Pair<T> = (T, T)
+fn f(p: Pair<i32>) -> i32 { let (a, b) = p
+ a + b }
+""") == ""
+}
+
+test "t4_rejects_blanket_impls" {
+    assert check_test_codes("trait N { fn n(self: Self) -> str }\nimpl<T> N for T { fn n(self: T) -> str { \"\" } }\n").starts_with("E_IMPL_BLANKET")
+}
+
+test "t4_rejects_more_infer_0" {
+    assert check_test_codes("fn f() { let g = fn(x) { x.foo() } }\n").starts_with("E_INFER")
+}
+
+test "t4_rejects_more_arg_count_1" {
+    assert check_test_codes("fn f() -> i32 { f(1) }\n").starts_with("E_ARG_COUNT")
+}
+
+test "t4_rejects_more_type_2" {
+    assert check_test_codes("fn f() { let x = 1.5\n x() }\n").starts_with("E_TYPE")
+}
+
+test "t4_rejects_more_type_3" {
+    assert check_test_codes("fn f(a: Option<i32>) -> i32 { a? }\n").starts_with("E_TYPE")
+}
+
+test "t4_rejects_more_operator_4" {
+    assert check_test_codes("fn f() { let x: u32 = -1 }\n").starts_with("E_OPERATOR")
+}
+
+test "t4_rejects_more_bound_5" {
+    assert check_test_codes("fn f() { let m: Map<f64, i32> = Map.new() }\n").starts_with("E_BOUND")
+}
+
+test "t4_rejects_more_impl_missing_6" {
+    assert check_test_codes("trait N { fn n(self: Self) -> str }\nstruct A { }\nimpl N for A { }\n").starts_with("E_IMPL_MISSING")
+}
+
+test "t4_rejects_more_type_7" {
+    assert check_test_codes("fn f(b: bool) -> i32 { if b { 1 } else { \"a\" } }\n").starts_with("E_TYPE")
+}
+
+test "t4_rejects_more_type_8" {
+    assert check_test_codes("fn f(b: bool) -> i32 { if b { 1 } }\n").starts_with("E_TYPE")
+}
+
+test "t4_rejects_more_promise_dropped_9" {
+    assert check_test_codes("async fn g() { }\nfn f() { let p = g() }\n").starts_with("E_PROMISE_DROPPED")
+}
+
+test "t4_rejects_more_operator_10" {
+    assert check_test_codes("fn f() { let g = fn() { 1 }\n g() == g }\n").starts_with("E_OPERATOR")
+}

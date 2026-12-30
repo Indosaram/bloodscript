@@ -163,20 +163,35 @@ pub fn Store.get(mut s: Store, key: Key) -> Option<Entry> needs { std.sys.Fs } {
     try {
         store_get_inner(s.path, key)?
     } catch {
-        _ => .None
+        e => {
+            s.warning = .Some("cache read failed: ${bsqlite.error_text(e)}")
+            .None
+        }
     }
 }
 
-/// Store `entry`, replacing an older one. Returns false when it could not be saved.
+/// Store `entry`, replacing an older one. Returns false and sets `warning` when it could not be saved.
 pub fn Store.put(mut s: Store, key: Key, entry: Entry) -> bool needs { std.sys.Fs } {
     try {
         let lock = std.sys.Fs.lock_path("${s.path}.lock")?
         defer std.sys.Fs.Lock.release(move lock)
-        store_put_inner(s.path, key, entry)?
-        true
+        let problem = store_try_put(s.path, key, entry)
+        let saved = problem.is_none()
+        if !saved { s.warning = move problem }
+        saved
     } catch {
-        _ => false
+        e => {
+            s.warning = .Some("cache is locked: $e")
+            false
+        }
     }
 }
 
-pub fn Store.close(move s: Store) needs { std.sys.Fs } { }
+priv fn store_try_put(path: str, key: Key, entry: Entry) -> Option<str> needs { std.sys.Fs } {
+    try {
+        store_put_inner(path, key, entry)?
+        .None
+    } catch {
+        e => .Some("cache write failed: ${bsqlite.error_text(e)}")
+    }
+}

@@ -1,0 +1,68 @@
+namespace types
+
+/// Lower one module written as source.
+priv fn env_test_build(src: str) -> Env {
+    let r = syntax.parse(src, true)
+    for d in r.diags { assert "$d" == "" }
+    let diags: Vec<hir.ModuleDiag> = []
+    let defs = hir.module_defs("a.bsx", src, r.file, mut diags)
+    Env.build(hir.Graph { modules: [hir.Module { path: "a.bsx", source: src.clone(), file: r.file, imports: [], defs }], externs: [], diags: [] })
+}
+
+priv fn env_test_codes(src: str) -> str {
+    let codes: Vec<str> = []
+    for d in env_test_build(src).diags { codes.push(d.diag.code.clone()) }
+    std.text.join(codes, " ")
+}
+
+test "t4_env_prelude_has_no_errors" {
+    for d in env_test_build("").diags { assert "$d" == "" }
+    let cx = Cx.new("a.bsx")
+    assert env_test_build("").lookup(mut cx, "Option") is .Some(.Enum { info }) && info.variants.len() == 2
+    assert env_test_build("").lookup(mut cx, "Dom").is_none()
+}
+
+test "t4_env_order_does_not_matter" {
+    let env = env_test_build("fn f(t: Pair<i32>) -> Todo { t.0 }\ntype Pair<T> = (Todo, T)\nstruct Todo { id: i32 }\n")
+    assert env.diags.is_empty()
+    let cx = Cx.new("a.bsx")
+    assert env.lookup(mut cx, "f") is .Some(.Fn { info }) && show_ty(info.params[0].ty) == "(Todo, i32)"
+    assert cx.asked.contains(Question { kind: "sig", key: "a.bsx#Pair" })
+    assert cx.asked.contains(Question { kind: "sig", key: "a.bsx#Todo" })
+}
+
+test "t4_env_missing_names_are_asked" {
+    let env = env_test_build("")
+    let cx = Cx.new("a.bsx")
+    assert env.lookup(mut cx, "nope").is_none()
+    assert cx.asked.contains(Question { kind: "sig", key: "a.bsx#nope" })
+}
+
+test "t4_env_type_mistakes" {
+    assert env_test_codes("fn f(x: Nope) { }\n") == "E_UNKNOWN_TYPE"
+    assert env_test_codes("fn f(x: List) { }\n") == "E_TYPE_ARGS"
+    assert env_test_codes("fn f(x: i32<str>) { }\n") == "E_TYPE_ARGS"
+    assert env_test_codes("fn f() needs { Show } { }\n") == "E_UNKNOWN_SERVICE"
+    assert env_test_codes("fn f<T: List<i32>>(x: T) { }\n") == "E_NOT_TRAIT"
+    assert env_test_codes("type A = List<B>\ntype B = A\ntype C = A\n") == "E_ALIAS_CYCLE E_ALIAS_CYCLE"
+}
+
+test "t4_env_std_imports" {
+    assert env_test_codes("import { Clock } from \"std/web\"\nfn f() needs { Clock } { }\n") == ""
+    assert env_test_codes("import { Db } from \"std/web\"\n") == "E_IMPORT_NAME"
+    assert env_test_codes("import { Db } from \"std/nope\"\n") == "E_IMPORT_MISSING"
+    assert env_test_codes("import { Clock } from \"std/web\"\nfn f(c: Clock) { }\n") == "E_SERVICE_TYPE"
+}
+
+test "t4_env_methods_and_externs" {
+    let env = env_test_build("struct P { x: i32 }\nimpl P { fn new() -> P { P { x: 1 } } fn get(p: P) -> i32 { p.x } }\nextern module \"m\" { @trusted_extern\n fn raw(x: i32) -> i32\n type Handle }\n")
+    for d in env.diags { assert "$d" == "" }
+    let own: Vec<str> = []
+    for i in env.impls {
+        if i.id.module == "a.bsx" { for m in i.methods { own.push("${m.name}:${m.has_self}") } }
+    }
+    assert std.text.join(own, " ") == "new:false get:true"
+    let cx = Cx.new("a.bsx")
+    assert env.lookup(mut cx, "raw") is .Some(.ExternFn { info }) && info.trusted
+    assert cx.asked.contains(Question { kind: "sig", key: "a.bsx#extern m" })
+}

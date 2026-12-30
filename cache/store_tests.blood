@@ -29,7 +29,6 @@ test "t3_store_round_trip" {
         assert s.put(key, entry)
         let got = s.get(key)
         assert got == .Some(entry)
-        Store.close(move s)
     }
 }
 
@@ -51,7 +50,6 @@ test "t3_store_replacement" {
         assert s.put(key, first)
         assert s.put(key, second)
         assert s.get(key) == .Some(second)
-        Store.close(move s)
     }
 }
 
@@ -79,7 +77,6 @@ test "t3_store_key_fields_separate_entries" {
             let expected = Entry { reads: [], value: "val-$i" }
             assert s.get(keys[i]) == .Some(expected)
         }
-        Store.close(move s)
     }
 }
 
@@ -93,12 +90,10 @@ test "t3_store_reopen_persists" {
         let s1 = Store.open("/cache/reopen.db")?
         assert s1.warning.is_none()
         assert s1.put(key, entry)
-        Store.close(move s1)
 
         let s2 = Store.open("/cache/reopen.db")?
         assert s2.warning.is_none()
         assert s2.get(key) == .Some(entry)
-        Store.close(move s2)
     }
 }
 
@@ -112,7 +107,6 @@ test "t3_store_garbage_file_replaced_with_warning" {
         let entry = Entry { reads: [], value: "recovered" }
         assert s.put(key, entry)
         assert s.get(key) == .Some(entry)
-        Store.close(move s)
     }
 }
 
@@ -134,7 +128,6 @@ test "t3_store_schema_mismatch_replaced_with_warning" {
         let entry = Entry { reads: [], value: "fresh" }
         assert s.put(key, entry)
         assert s.get(key) == .Some(entry)
-        Store.close(move s)
     }
 }
 
@@ -165,7 +158,6 @@ test "t3_store_special_characters" {
         }
         assert s.put(key, entry)
         assert s.get(key) == .Some(entry)
-        Store.close(move s)
     }
 }
 
@@ -178,6 +170,5 @@ test "t3_store_parent_dirs_and_miss" {
         let empty_entry = Entry { reads: [], value: "" }
         assert s.put(key, empty_entry)
         assert s.get(key) == .Some(empty_entry)
-        Store.close(move s)
     }
 }

@@ -1,17 +1,337 @@
 namespace types
 
-/// Replace type and effect parameters by name.
-pub fn subst(ty: Ty, types: Map<str, Ty>, effects: Map<str, Needs>) -> Ty { ty.clone() }
-pub fn subst_needs(needs: Needs, effects: Map<str, Needs>) -> Needs { needs.clone() }
-pub fn subst_sig(sig: FnTy, types: Map<str, Ty>, effects: Map<str, Needs>) -> FnTy { sig.clone() }
+priv fn infer_push_unique_str(mut out: Vec<str>, item: str) {
+    if !out.contains(item) {
+        out.push(item.clone())
+    }
+}
+
+priv fn infer_push_unique_u64(mut out: Vec<u64>, item: u64) {
+    if !out.contains(item) {
+        out.push(item)
+    }
+}
+
+priv fn infer_service_label(key: str) -> str {
+    let idx = key.find("#") catch { NotFound => return key.clone() }
+    if idx + 1 < key.len() {
+        key[idx + 1..key.len()].clone()
+    } else {
+        key.clone()
+    }
+}
+
+priv fn infer_lit_accepts(lit: LitKind, ty: Ty) -> bool {
+    match lit {
+        .Any => true,
+        .Int => ty is .I32 | .U32 | .I64 | .U64,
+        .Float => ty is .F64,
+    }
+}
+
+priv fn infer_lit_merge(a: LitKind, b: LitKind) -> Option<LitKind> {
+    match (a, b) {
+        (.Any, x) => .Some(x),
+        (x, .Any) => .Some(x),
+        (.Int, .Int) => .Some(.Int),
+        (.Float, .Float) => .Some(.Float),
+        _ => .None,
+    }
+}
+
+priv fn infer_occurs(i: Infer, id: u64, ty: Ty, depth: u64) -> bool {
+    if depth > 256 { return false }
+    let cur = i.head(ty)
+    match cur {
+        .Var { id: other } => other == id,
+        .Named { id: _, args } => {
+            for arg in args {
+                if infer_occurs(i, id, arg, depth + 1) { return true }
+            }
+            false
+        }
+        .Tuple { items } => {
+            for item in items {
+                if infer_occurs(i, id, item, depth + 1) { return true }
+            }
+            false
+        }
+        .Fn { sig } => {
+            for p in sig.view().params {
+                if infer_occurs(i, id, p, depth + 1) { return true }
+            }
+            if infer_occurs(i, id, sig.view().ret, depth + 1) { return true }
+            if sig.view().fails is .Some(f) {
+                if infer_occurs(i, id, f, depth + 1) { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn infer_show_needs(needs: Needs) -> str {
+    let parts: Vec<str> = []
+    for s in needs.services {
+        parts.push(infer_service_label(s))
+    }
+    for p in needs.params {
+        parts.push(p.clone())
+    }
+    if parts.is_empty() { return "" }
+    " needs { ${std.text.join(parts, ", ")} }"
+}
+
 /// Sorted, duplicate-free union.
-pub fn needs_union(a: Needs, b: Needs) -> Needs { a.clone() }
+pub fn needs_union(a: Needs, b: Needs) -> Needs {
+    let services: Vec<str> = []
+    for s in a.services { infer_push_unique_str(mut services, s) }
+    for s in b.services { infer_push_unique_str(mut services, s) }
+    services.sort()
+
+    let params: Vec<str> = []
+    for p in a.params { infer_push_unique_str(mut params, p) }
+    for p in b.params { infer_push_unique_str(mut params, p) }
+    params.sort()
+
+    let vars: Vec<u64> = []
+    for v in a.vars { infer_push_unique_u64(mut vars, v) }
+    for v in b.vars { infer_push_unique_u64(mut vars, v) }
+    vars.sort()
+
+    Needs { services, params, vars }
+}
+
+/// Replace effect parameters by name.
+pub fn subst_needs(needs: Needs, effects: Map<str, Needs>) -> Needs {
+    let acc = Needs { services: needs.services.clone(), params: [], vars: needs.vars.clone() }
+    for p in needs.params {
+        match effects.lookup(p) {
+            .Some(rep) => {
+                acc = needs_union(acc, rep)
+            }
+            .None => {
+                let single = Needs { services: [], params: [p.clone()], vars: [] }
+                acc = needs_union(acc, single)
+            }
+        }
+    }
+    needs_union(acc, Needs.none())
+}
+
+/// Replace type and effect parameters by name in a function signature.
+pub fn subst_sig(sig: FnTy, types: Map<str, Ty>, effects: Map<str, Needs>) -> FnTy {
+    let params: Vec<Ty> = []
+    for p in sig.params {
+        params.push(subst(p, types, effects))
+    }
+    let ret = subst(sig.ret, types, effects)
+    let needs = subst_needs(sig.needs, effects)
+    let fails: Option<Ty> = match sig.fails {
+        .Some(f) => .Some(subst(f, types, effects)),
+        .None => .None,
+    }
+    FnTy { is_async: sig.is_async, params, ret, needs, fails }
+}
+
+/// Replace type and effect parameters by name.
+pub fn subst(ty: Ty, types: Map<str, Ty>, effects: Map<str, Needs>) -> Ty {
+    match ty {
+        .Param { name } => match types.lookup(name) {
+            .Some(rep) => rep,
+            .None => ty.clone(),
+        },
+        .Named { id, args } => {
+            let new_args: Vec<Ty> = []
+            for arg in args {
+                new_args.push(subst(arg, types, effects))
+            }
+            .Named { id: id.clone(), args: new_args }
+        }
+        .Tuple { items } => {
+            let new_items: Vec<Ty> = []
+            for item in items {
+                new_items.push(subst(item, types, effects))
+            }
+            .Tuple { items: new_items }
+        }
+        .Fn { sig } => .Fn { sig: Box.new(subst_sig(sig.view(), types, effects)) },
+        _ => ty.clone(),
+    }
+}
+
 /// The type as written in source, such as "List<i32>" or "Fn(i32) -> str needs { Db }". Unknowns print as "_".
-pub fn show_ty(ty: Ty) -> str { "" }
+pub fn show_ty(ty: Ty) -> str {
+    match ty {
+        .Bool => "bool",
+        .I32 => "i32",
+        .U32 => "u32",
+        .I64 => "i64",
+        .U64 => "u64",
+        .F64 => "f64",
+        .Str => "str",
+        .Unit => "()",
+        .Never => "Never",
+        .Param { name } => name.clone(),
+        .Named { id, args } => {
+            if args.is_empty() {
+                id.name.clone()
+            } else {
+                let parts: Vec<str> = []
+                for arg in args { parts.push(show_ty(arg)) }
+                "${id.name}<${std.text.join(parts, ", ")}>"
+            }
+        }
+        .Tuple { items } => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(show_ty(item)) }
+            "(${std.text.join(parts, ", ")})"
+        }
+        .Fn { sig } => {
+            let prefix = if sig.view().is_async { "async Fn(" } else { "Fn(" }
+            let params: Vec<str> = []
+            for p in sig.view().params { params.push(show_ty(p)) }
+            let out = "${prefix}${std.text.join(params, ", ")}) -> ${show_ty(sig.view().ret)}"
+            out.push(infer_show_needs(sig.view().needs))
+            if sig.view().fails is .Some(f) {
+                out.push(" fails ${show_ty(f)}")
+            }
+            out
+        }
+        .Var { id: _ } => "_",
+        .Error => "_",
+    }
+}
+
 /// Follow bindings at the top level only.
-pub fn Infer.head(i: Infer, ty: Ty) -> Ty { ty.clone() }
+pub fn Infer.head(i: Infer, ty: Ty) -> Ty {
+    loop (cur: Ty = ty.clone(), steps: u64 = 0) {
+        if steps > 256 { break cur }
+        match cur {
+            .Var { id } => {
+                if id >= i.binds.len() { break cur }
+                match i.binds[id] {
+                    .Some(next) => continue(next.clone(), steps + 1),
+                    .None => break cur,
+                }
+            }
+            _ => break cur,
+        }
+    }
+}
+
 /// Follow bindings everywhere.
-pub fn Infer.resolve(i: Infer, ty: Ty) -> Ty { ty.clone() }
+pub fn Infer.resolve(i: Infer, ty: Ty) -> Ty {
+    let cur = i.head(ty)
+    match cur {
+        .Named { id, args } => {
+            let new_args: Vec<Ty> = []
+            for arg in args {
+                new_args.push(i.resolve(arg))
+            }
+            .Named { id: id.clone(), args: new_args }
+        }
+        .Tuple { items } => {
+            let new_items: Vec<Ty> = []
+            for item in items {
+                new_items.push(i.resolve(item))
+            }
+            .Tuple { items: new_items }
+        }
+        .Fn { sig } => {
+            let new_params: Vec<Ty> = []
+            for p in sig.view().params {
+                new_params.push(i.resolve(p))
+            }
+            let new_ret = i.resolve(sig.view().ret)
+            let new_fails: Option<Ty> = match sig.view().fails {
+                .Some(f) => .Some(i.resolve(f)),
+                .None => .None,
+            }
+            .Fn {
+                sig: Box.new(FnTy {
+                    is_async: sig.view().is_async,
+                    params: new_params,
+                    ret: new_ret,
+                    needs: sig.view().needs.clone(),
+                    fails: new_fails,
+                }),
+            }
+        }
+        _ => cur,
+    }
+}
+
 /// Make two types equal, or return false and leave bindings that were already made. Error and Never fit anything.
 /// Function needs are ignored here; `coerce` records them.
-pub fn Infer.unify(mut i: Infer, a: Ty, b: Ty) -> bool { true }
+pub fn Infer.unify(mut i: Infer, a: Ty, b: Ty) -> bool {
+    let left = i.head(a)
+    let right = i.head(b)
+    match (left, right) {
+        (.Error, _) => true,
+        (_, .Error) => true,
+        (.Never, _) => true,
+        (_, .Never) => true,
+        (.Var { id: id_a }, .Var { id: id_b }) => {
+            if id_a == id_b { return true }
+            if id_a >= i.binds.len() || id_b >= i.binds.len() { return false }
+            if id_a >= i.lits.len() || id_b >= i.lits.len() { return false }
+            let .Some(merged) = infer_lit_merge(i.lits[id_a], i.lits[id_b]) else { return false }
+            i.lits[id_b] = merged
+            i.binds[id_a] = .Some(.Var { id: id_b })
+            true
+        }
+        (.Var { id }, other) => {
+            if id >= i.binds.len() || id >= i.lits.len() { return false }
+            if !infer_lit_accepts(i.lits[id], other) { return false }
+            if infer_occurs(i, id, other, 0) { return false }
+            i.binds[id] = .Some(other.clone())
+            true
+        }
+        (other, .Var { id }) => {
+            if id >= i.binds.len() || id >= i.lits.len() { return false }
+            if !infer_lit_accepts(i.lits[id], other) { return false }
+            if infer_occurs(i, id, other, 0) { return false }
+            i.binds[id] = .Some(other.clone())
+            true
+        }
+        (.Bool, .Bool) => true,
+        (.I32, .I32) => true,
+        (.U32, .U32) => true,
+        (.I64, .I64) => true,
+        (.U64, .U64) => true,
+        (.F64, .F64) => true,
+        (.Str, .Str) => true,
+        (.Unit, .Unit) => true,
+        (.Param { name: na }, .Param { name: nb }) => na == nb,
+        (.Named { id: ida, args: args_a }, .Named { id: idb, args: args_b }) => {
+            if ida.module != idb.module || ida.name != idb.name { return false }
+            if args_a.len() != args_b.len() { return false }
+            for idx in 0..args_a.len() {
+                if !i.unify(args_a[idx], args_b[idx]) { return false }
+            }
+            true
+        }
+        (.Tuple { items: items_a }, .Tuple { items: items_b }) => {
+            if items_a.len() != items_b.len() { return false }
+            for idx in 0..items_a.len() {
+                if !i.unify(items_a[idx], items_b[idx]) { return false }
+            }
+            true
+        }
+        (.Fn { sig: sa }, .Fn { sig: sb }) => {
+            if sa.view().is_async != sb.view().is_async { return false }
+            if sa.view().params.len() != sb.view().params.len() { return false }
+            for idx in 0..sa.view().params.len() {
+                if !i.unify(sa.view().params[idx], sb.view().params[idx]) { return false }
+            }
+            if !i.unify(sa.view().ret, sb.view().ret) { return false }
+            match (sa.view().fails, sb.view().fails) {
+                (.Some(fa), .Some(fb)) => i.unify(fa, fb),
+                (.None, .None) => true,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}

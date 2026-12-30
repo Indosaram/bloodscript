@@ -1,3 +1,624 @@
+/// Elements, views, and the built-in components.
 namespace types
 
-pub fn check_markup(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup { .Text { value: "" } }
+pub fn check_markup(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
+    if markup_is_upper(el.tag.text) {
+        match el.tag.text {
+            "For" => markup_check_for(env, mut cx, el),
+            "Show" => markup_check_show(env, mut cx, el),
+            "Suspense" => markup_check_suspense(env, mut cx, el),
+            "Portal" => markup_check_portal(env, mut cx, el),
+            _ => markup_check_view(env, mut cx, el),
+        }
+    } else {
+        markup_check_element(env, mut cx, el)
+    }
+}
+
+priv fn markup_is_upper(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let b = s.byte(0)
+    b >= 65 && b <= 90
+}
+
+priv fn markup_attr_key(space: syntax.AttrSpace, name: str) -> str {
+    match space {
+        .Plain => "plain:$name",
+        .On => "on:$name",
+        .Bind => "bind:$name",
+        .Class => "class:$name",
+    }
+}
+
+priv fn markup_is_view_node(infer: Infer, ty: Ty) -> bool {
+    let h = infer.head(ty)
+    match h {
+        .Error | .Never | .Var { .. } => true,
+        .Named { id, .. } => id.module == "std" && id.name == "ViewNode",
+        _ => false,
+    }
+}
+
+priv fn markup_is_plain_attr_scalar(ty: Ty) -> bool {
+    match ty {
+        .Str | .Bool | .I32 | .U32 | .I64 | .U64 | .F64 | .Error | .Never | .Var { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn markup_is_plain_attr_ty(infer: Infer, ty: Ty) -> bool {
+    let h = infer.head(ty)
+    if markup_is_plain_attr_scalar(h) { return true }
+    match h {
+        .Named { id, args } => {
+            if id.module == "std" && id.name == "Option" && args.len() == 1 {
+                markup_is_plain_attr_scalar(infer.head(args[0].clone()))
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+priv fn markup_is_child_ty(infer: Infer, ty: Ty) -> bool {
+    let h = infer.head(ty)
+    match h {
+        .Str | .I32 | .U32 | .I64 | .U64 | .F64 | .Error | .Never | .Var { .. } => true,
+        .Named { id, args } => {
+            if id.module != "std" { return false }
+            if id.name == "ViewNode" { return true }
+            if (id.name == "Option" || id.name == "List") && args.len() == 1 {
+                return markup_is_view_node(infer, args[0].clone())
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn markup_unwrap_signal_ty(infer: Infer, ty: Ty) -> Ty {
+    let h = infer.head(ty)
+    match h {
+        .Named { id, args } => {
+            if id.module == "std" && id.name == "Signal" && args.len() == 1 {
+                infer.head(args[0].clone())
+            } else {
+                h.clone()
+            }
+        }
+        _ => h.clone(),
+    }
+}
+
+priv fn markup_is_literal_expr(e: syntax.Expr) -> bool {
+    match e.kind {
+        .Int { .. } | .Float { .. } | .Bool { .. } | .Unit => true,
+        .Str { parts } => {
+            for p in parts {
+                if p is .Interp { .. } { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn markup_check_children(env: Env, mut cx: Cx, children: Vec<syntax.Child>) -> Vec<TMarkup> {
+    let out: Vec<TMarkup> = []
+    for ch in children {
+        match ch {
+            .Text { value, .. } => out.push(.Text { value: value.clone() }),
+            .Element { element } => out.push(check_markup(env, mut cx, element)),
+            .Expr { value } => {
+                let te = check_expr(env, mut cx, value, .None)
+                if !markup_is_child_ty(cx.infer, te.ty) {
+                    let shown = show_ty(cx.infer.resolve(te.ty))
+                    cx.error("E_CHILD_TYPE", te.span, "invalid child expression of type $shown")
+                }
+                out.push(.Dynamic { value: te })
+            }
+        }
+    }
+    out
+}
+
+priv fn markup_check_event_attr(env: Env, mut cx: Cx, attr: syntax.MarkupAttr) -> TExpr {
+    match attr.value {
+        .Expr { value } => {
+            let te = check_expr(env, mut cx, value, .None)
+            let h = cx.infer.head(te.ty)
+            match h {
+                .Error | .Never => te,
+                .Fn { sig } => {
+                    let ok_params = if sig.view().params.len() == 0 {
+                        true
+                    } else if sig.view().params.len() == 1 {
+                        cx.infer.unify(sig.view().params[0].clone(), std_ty("Event", []))
+                    } else {
+                        false
+                    }
+                    let ok_ret = cx.infer.unify(sig.view().ret.clone(), .Unit)
+                    let ok_fails = sig.view().fails.is_none()
+                    if !ok_params || !ok_ret || !ok_fails {
+                        let shown = show_ty(cx.infer.resolve(te.ty))
+                        cx.error("E_EVENT_HANDLER", te.span, "event handler must be a non-failing function taking () or Event and returning (), got $shown")
+                    }
+                    te
+                }
+                _ => {
+                    let shown = show_ty(cx.infer.resolve(te.ty))
+                    cx.error("E_EVENT_HANDLER", te.span, "event handler must be a function, got $shown")
+                    te
+                }
+            }
+        }
+        .Flag | .Text { .. } => {
+            cx.error("E_EVENT_HANDLER", attr.span, "event handler 'on:${attr.name.text}' requires a function expression")
+            TExpr.error(attr.span)
+        }
+    }
+}
+
+priv fn markup_check_bind_attr(env: Env, mut cx: Cx, attr: syntax.MarkupAttr) -> TExpr {
+    let is_value = attr.name.text == "value"
+    let is_checked = attr.name.text == "checked"
+    if !is_value && !is_checked {
+        cx.error("E_BIND_TARGET", attr.name.span, "unsupported bind attribute 'bind:${attr.name.text}'")
+        return TExpr.error(attr.span)
+    }
+    match attr.value {
+        .Expr { value } => {
+            let te = check_expr(env, mut cx, value, .None)
+            match value.kind {
+                .Path { segments } => {
+                    if segments.len() == 1 {
+                        let found = cx.find_local(segments[0].text)
+                        if found is .Some(local_id) {
+                            if local_id < cx.locals.len() {
+                                let loc_kind = cx.locals[local_id].kind
+                                let loc_ty = cx.locals[local_id].ty.clone()
+                                let loc_name = cx.locals[local_id].name.clone()
+                                if loc_kind == .Derived {
+                                    cx.error("E_BIND_DERIVED", value.span, "cannot bind to derived '$loc_name'")
+                                    return te
+                                }
+                                if loc_kind != .Signal {
+                                    cx.error("E_BIND_TARGET", value.span, "bind target '$loc_name' must be a signal")
+                                    return te
+                                }
+                                let inner = markup_unwrap_signal_ty(cx.infer, loc_ty)
+                                if inner is .Error | .Never | .Var { .. } {
+                                    return te
+                                }
+                                if is_value {
+                                    if !(inner is .Str | .F64 | .I32) {
+                                        let shown = show_ty(cx.infer.resolve(inner))
+                                        cx.error("E_BIND_TARGET", value.span, "bind:value requires a Signal of str, f64, or i32, got $shown")
+                                    }
+                                } else if !(inner is .Bool) {
+                                    let shown = show_ty(cx.infer.resolve(inner))
+                                    cx.error("E_BIND_TARGET", value.span, "bind:checked requires a Signal of bool, got $shown")
+                                }
+                                return te
+                            }
+                        }
+                    }
+                    cx.error("E_BIND_TARGET", value.span, "bind target must be a signal local")
+                    te
+                }
+                _ => {
+                    cx.error("E_BIND_TARGET", value.span, "bind target must be a signal local")
+                    te
+                }
+            }
+        }
+        .Flag | .Text { .. } => {
+            cx.error("E_BIND_TARGET", attr.span, "bind:${attr.name.text} requires a signal local")
+            TExpr.error(attr.span)
+        }
+    }
+}
+
+priv fn markup_check_element(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
+    let seen: Vec<str> = []
+    let tattrs: Vec<TAttr> = []
+    for attr in el.attrs {
+        let key = markup_attr_key(attr.space, attr.name.text)
+        if seen.contains(key) {
+            cx.error("E_ATTR_DUPLICATE", attr.span, "duplicate attribute '${attr.name.text}'")
+            continue
+        }
+        seen.push(move key)
+        let val = match attr.space {
+            .Plain => {
+                if attr.name.text.starts_with("on") {
+                    cx.error("E_ATTR_EVENT", attr.name.span, "event attribute '${attr.name.text}' must use 'on:'")
+                }
+                match attr.value {
+                    .Flag => TExpr { kind: .Bool { value: true }, ty: .Bool, span: attr.span },
+                    .Text { value } => TExpr { kind: .Str { value: value.clone() }, ty: .Str, span: attr.span },
+                    .Expr { value } => {
+                        let te = check_expr(env, mut cx, value, .None)
+                        if !markup_is_plain_attr_ty(cx.infer, te.ty) {
+                            let shown = show_ty(cx.infer.resolve(te.ty))
+                            cx.error("E_TYPE", te.span, "attribute '${attr.name.text}' has invalid type $shown")
+                        }
+                        te
+                    }
+                }
+            }
+            .On => markup_check_event_attr(env, mut cx, attr),
+            .Bind => markup_check_bind_attr(env, mut cx, attr),
+            .Class => {
+                match attr.value {
+                    .Flag => TExpr { kind: .Bool { value: true }, ty: .Bool, span: attr.span },
+                    .Expr { value } => check_as(env, mut cx, value, .Bool),
+                    .Text { .. } => {
+                        cx.error("E_TYPE", attr.span, "class:${attr.name.text} expects bool, got str")
+                        TExpr.error(attr.span)
+                    }
+                }
+            }
+        }
+        tattrs.push(TAttr { space: attr.space, name: attr.name.text.clone(), value: val, span: attr.span })
+    }
+    let tchildren = markup_check_children(env, mut cx, el.children)
+    .Element { tag: el.tag.text.clone(), attrs: tattrs, children: tchildren, span: el.span }
+}
+
+priv fn markup_fn_ty(mut cx: Cx, param: Ty, ret: Ty) -> Ty {
+    let needs = cx.fresh_needs()
+    .Fn { sig: Box.new(FnTy { is_async: false, params: [param.clone()], ret: ret.clone(), needs, fails: .None }) }
+}
+
+priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
+    let seen: Vec<str> = []
+    let elem_ty = cx.fresh(.Any)
+    let each_opt: Option<TExpr> = .None
+    let key_expr_opt: Option<syntax.Expr> = .None
+    let key_span = el.tag.span
+    for attr in el.attrs {
+        let key = markup_attr_key(attr.space, attr.name.text)
+        if seen.contains(key) {
+            cx.error("E_ATTR_DUPLICATE", attr.span, "duplicate attribute '${attr.name.text}'")
+            continue
+        }
+        seen.push(move key)
+        if attr.space == .Plain && attr.name.text == "each" {
+            match attr.value {
+                .Expr { value } => {
+                    let want = std_ty("List", [elem_ty.clone()])
+                    each_opt = .Some(check_as(env, mut cx, value, want))
+                }
+                .Flag | .Text { .. } => {
+                    cx.error("E_TYPE", attr.span, "For 'each' expects a List expression")
+                    each_opt = .Some(TExpr.error(attr.span))
+                }
+            }
+        } else if attr.space == .Plain && attr.name.text == "key" {
+            match attr.value {
+                .Expr { value } => {
+                    key_expr_opt = .Some(value.clone())
+                    key_span = value.span
+                }
+                .Flag | .Text { .. } => {
+                    cx.error("E_KEY_TYPE", attr.span, "For 'key' expects a function expression")
+                    key_span = attr.span
+                }
+            }
+        } else {
+            cx.error("E_PROP_UNKNOWN", attr.name.span, "unknown prop '${attr.name.text}' on For")
+        }
+    }
+    let each_te = match each_opt {
+        .Some(te) => te.clone(),
+        .None => {
+            cx.error("E_PROP_MISSING", el.tag.span, "missing required prop 'each' on For")
+            TExpr.error(el.tag.span)
+        }
+    }
+    let key_te = match key_expr_opt {
+        .Some(kexpr) => {
+            if kexpr.kind is .Closure { body, .. } {
+                if body.stmts.is_empty() {
+                    if body.tail is .Some(tail) {
+                        if markup_is_literal_expr(tail.view()) {
+                            cx.error("E_KEY_CONSTANT", tail.view().span, "For key must depend on the item, not a constant literal")
+                        }
+                    }
+                }
+            }
+            let key_ty = cx.fresh(.Any)
+            let key_want = markup_fn_ty(mut cx, elem_ty, key_ty)
+            let kte = check_expr(env, mut cx, kexpr, .Some(key_want))
+            let kh = cx.infer.head(kte.ty)
+            match kh {
+                .Error | .Never => kte,
+                .Fn { sig } => {
+                    if sig.view().params.len() != 1 || !cx.infer.unify(sig.view().params[0].clone(), elem_ty) {
+                        let shown = show_ty(cx.infer.resolve(kte.ty))
+                        cx.error("E_KEY_TYPE", kte.span, "For key must take one item parameter, got $shown")
+                    } else {
+                        let ret_ty = cx.infer.head(sig.view().ret.clone())
+                        if !(ret_ty is .Error | .Never | .Var { .. }) {
+                            if !implements(env, mut cx, ret_ty, std_id("Key")) {
+                                let shown = show_ty(cx.infer.resolve(ret_ty))
+                                cx.error("E_KEY_TYPE", kte.span, "For key type $shown does not implement Key")
+                            }
+                        }
+                    }
+                    kte
+                }
+                _ => {
+                    let shown = show_ty(cx.infer.resolve(kte.ty))
+                    cx.error("E_KEY_TYPE", kte.span, "For key must be a function, got $shown")
+                    kte
+                }
+            }
+        }
+        .None => {
+            if !seen.contains("plain:key") {
+                cx.error("E_KEY_MISSING", el.tag.span, "missing required prop 'key' on For")
+            }
+            TExpr.error(key_span)
+        }
+    }
+    let body_te = if el.children.len() == 1 {
+        match el.children[0] {
+            .Expr { value } => {
+                let body_want = markup_fn_ty(mut cx, elem_ty, std_ty("ViewNode", []))
+                let bte = check_expr(env, mut cx, value, .Some(body_want))
+                let bh = cx.infer.head(bte.ty)
+                match bh {
+                    .Error | .Never => bte,
+                    .Fn { sig } => {
+                        let ok_param = sig.view().params.len() == 1 && cx.infer.unify(sig.view().params[0].clone(), elem_ty)
+                        let ok_ret = cx.infer.unify(sig.view().ret.clone(), std_ty("ViewNode", []))
+                        if !ok_param || !ok_ret {
+                            let shown = show_ty(cx.infer.resolve(bte.ty))
+                            cx.error("E_CHILD_TYPE", bte.span, "For body must be a function returning ViewNode, got $shown")
+                        }
+                        bte
+                    }
+                    _ => {
+                        let shown = show_ty(cx.infer.resolve(bte.ty))
+                        cx.error("E_CHILD_TYPE", bte.span, "For body must be a function returning ViewNode, got $shown")
+                        bte
+                    }
+                }
+            }
+            .Text { span, .. } => {
+                cx.error("E_CHILD_TYPE", span, "For requires a single child closure expression")
+                TExpr.error(span)
+            }
+            .Element { element } => {
+                cx.error("E_CHILD_TYPE", element.span, "For requires a single child closure expression")
+                TExpr.error(element.span)
+            }
+        }
+    } else {
+        cx.error("E_CHILD_TYPE", el.span, "For requires exactly one child closure expression")
+        TExpr.error(el.span)
+    }
+    .For { each: each_te, key: key_te, body: body_te }
+}
+
+priv fn markup_check_show(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
+    let seen: Vec<str> = []
+    let when_opt: Option<TExpr> = .None
+    let fb_opt: Option<TExpr> = .None
+    for attr in el.attrs {
+        let key = markup_attr_key(attr.space, attr.name.text)
+        if seen.contains(key) {
+            cx.error("E_ATTR_DUPLICATE", attr.span, "duplicate attribute '${attr.name.text}'")
+            continue
+        }
+        seen.push(move key)
+        if attr.space == .Plain && attr.name.text == "when" {
+            match attr.value {
+                .Flag => when_opt = .Some(TExpr { kind: .Bool { value: true }, ty: .Bool, span: attr.span }),
+                .Expr { value } => when_opt = .Some(check_as(env, mut cx, value, .Bool)),
+                .Text { .. } => {
+                    cx.error("E_TYPE", attr.span, "Show 'when' expects bool, got str")
+                    when_opt = .Some(TExpr.error(attr.span))
+                }
+            }
+        } else if attr.space == .Plain && attr.name.text == "fallback" {
+            match attr.value {
+                .Expr { value } => fb_opt = .Some(check_as(env, mut cx, value, std_ty("ViewNode", []))),
+                .Flag | .Text { .. } => {
+                    cx.error("E_TYPE", attr.span, "Show 'fallback' expects ViewNode")
+                    fb_opt = .Some(TExpr.error(attr.span))
+                }
+            }
+        } else {
+            cx.error("E_PROP_UNKNOWN", attr.name.span, "unknown prop '${attr.name.text}' on Show")
+        }
+    }
+    let when_te = match when_opt {
+        .Some(te) => te.clone(),
+        .None => {
+            cx.error("E_PROP_MISSING", el.tag.span, "missing required prop 'when' on Show")
+            TExpr.error(el.tag.span)
+        }
+    }
+    let tchildren = markup_check_children(env, mut cx, el.children)
+    .Show { when: when_te, fallback: fb_opt, children: tchildren }
+}
+
+priv fn markup_check_suspense(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
+    let seen: Vec<str> = []
+    let fb_opt: Option<TExpr> = .None
+    for attr in el.attrs {
+        let key = markup_attr_key(attr.space, attr.name.text)
+        if seen.contains(key) {
+            cx.error("E_ATTR_DUPLICATE", attr.span, "duplicate attribute '${attr.name.text}'")
+            continue
+        }
+        seen.push(move key)
+        if attr.space == .Plain && attr.name.text == "fallback" {
+            match attr.value {
+                .Expr { value } => fb_opt = .Some(check_as(env, mut cx, value, std_ty("ViewNode", []))),
+                .Flag | .Text { .. } => {
+                    cx.error("E_TYPE", attr.span, "Suspense 'fallback' expects ViewNode")
+                    fb_opt = .Some(TExpr.error(attr.span))
+                }
+            }
+        } else {
+            cx.error("E_PROP_UNKNOWN", attr.name.span, "unknown prop '${attr.name.text}' on Suspense")
+        }
+    }
+    let fb_te = match fb_opt {
+        .Some(te) => te.clone(),
+        .None => {
+            cx.error("E_PROP_MISSING", el.tag.span, "missing required prop 'fallback' on Suspense")
+            TExpr.error(el.tag.span)
+        }
+    }
+    let tchildren = markup_check_children(env, mut cx, el.children)
+    .Suspense { fallback: fb_te, children: tchildren }
+}
+
+priv fn markup_check_portal(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
+    let seen: Vec<str> = []
+    let target_opt: Option<TExpr> = .None
+    for attr in el.attrs {
+        let key = markup_attr_key(attr.space, attr.name.text)
+        if seen.contains(key) {
+            cx.error("E_ATTR_DUPLICATE", attr.span, "duplicate attribute '${attr.name.text}'")
+            continue
+        }
+        seen.push(move key)
+        if attr.space == .Plain && attr.name.text == "target" {
+            match attr.value {
+                .Text { value } => target_opt = .Some(TExpr { kind: .Str { value: value.clone() }, ty: .Str, span: attr.span }),
+                .Expr { value } => target_opt = .Some(check_as(env, mut cx, value, .Str)),
+                .Flag => {
+                    cx.error("E_TYPE", attr.span, "Portal 'target' expects str, got bool")
+                    target_opt = .Some(TExpr.error(attr.span))
+                }
+            }
+        } else {
+            cx.error("E_PROP_UNKNOWN", attr.name.span, "unknown prop '${attr.name.text}' on Portal")
+        }
+    }
+    let target_te = match target_opt {
+        .Some(te) => te.clone(),
+        .None => {
+            cx.error("E_PROP_MISSING", el.tag.span, "missing required prop 'target' on Portal")
+            TExpr.error(el.tag.span)
+        }
+    }
+    let tchildren = markup_check_children(env, mut cx, el.children)
+    .Portal { target: target_te, children: tchildren }
+}
+
+priv fn markup_find_param(params: Vec<ParamInfo>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < params.len() {
+        if params[i].name == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn markup_check_view(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
+    let meaning = env.lookup(mut cx, el.tag.text)
+    let .Some(.View { info }) = meaning else {
+        cx.error("E_UNKNOWN_VIEW", el.tag.span, "unknown view '${el.tag.text}'")
+        return .Element { tag: el.tag.text.clone(), attrs: [], children: [], span: el.span }
+    }
+    let type_args: Vec<Ty> = []
+    let subst_map: Map<str, Ty> = Map.new()
+    for g in info.generics {
+        let v = cx.fresh(.Any)
+        type_args.push(v.clone())
+        subst_map.insert(g.clone(), v)
+    }
+    let eff_map: Map<str, Needs> = Map.new()
+    let allowed = if cx.frames.len() > 0 {
+        cx.frames[cx.frames.len() - 1].needs.clone()
+    } else {
+        Needs.none()
+    }
+    let actual = subst_needs(info.render, eff_map)
+    cx.effect_uses.push(EffectUse { actual, allowed, span: el.tag.span })
+
+    let seen: Vec<str> = []
+    let provided: Map<str, TExpr> = Map.new()
+    for attr in el.attrs {
+        let key = markup_attr_key(attr.space, attr.name.text)
+        if seen.contains(key) {
+            cx.error("E_ATTR_DUPLICATE", attr.span, "duplicate attribute '${attr.name.text}'")
+            continue
+        }
+        seen.push(move key)
+        if attr.space != .Plain {
+            cx.error("E_PROP_UNKNOWN", attr.name.span, "unknown prop '${attr.name.text}' on view '${el.tag.text}'")
+            continue
+        }
+        let pidx = markup_find_param(info.params, attr.name.text)
+        let .Some(idx) = pidx else {
+            cx.error("E_PROP_UNKNOWN", attr.name.span, "unknown prop '${attr.name.text}' on view '${el.tag.text}'")
+            continue
+        }
+        if idx < info.params.len() {
+            let want = subst(info.params[idx].ty.clone(), subst_map, eff_map)
+            let val = match attr.value {
+                .Flag => coerce(env, mut cx, TExpr { kind: .Bool { value: true }, ty: .Bool, span: attr.span }, want),
+                .Text { value } => coerce(env, mut cx, TExpr { kind: .Str { value: value.clone() }, ty: .Str, span: attr.span }, want),
+                .Expr { value } => check_as(env, mut cx, value, want),
+            }
+            provided.insert(attr.name.text.clone(), val)
+        }
+    }
+
+    if el.children.len() > 0 {
+        let cidx = markup_find_param(info.params, "children")
+        match cidx {
+            .Some(idx) => {
+                let tchildren = markup_check_children(env, mut cx, el.children)
+                if provided.contains("children") {
+                    cx.error("E_ATTR_DUPLICATE", el.span, "duplicate prop 'children' on view '${el.tag.text}'")
+                } else if idx < info.params.len() {
+                    let want = subst(info.params[idx].ty.clone(), subst_map, eff_map)
+                    // A lone `{value}` child is passed as it is, so a view can take a function or a list as its children.
+                    let lone: Option<TExpr> = if tchildren.len() == 1 && tchildren[0] is .Dynamic { value } {
+                        Option.Some(value.clone())
+                    } else {
+                        Option<TExpr>.None
+                    }
+                    let child = lone ?? TExpr { kind: .Markup { node: Box.new(TMarkup.Fragment { children: tchildren }) }, ty: std_ty("ViewNode", []), span: el.span }
+                    let coerced = coerce(env, mut cx, move child, want)
+                    provided.insert("children", coerced)
+                }
+            }
+            .None => {
+                cx.error("E_PROP_CHILDREN", el.span, "view '${el.tag.text}' does not accept children")
+            }
+        }
+    }
+
+    let props: Vec<TField> = []
+    for p in info.params {
+        let found: Option<TExpr> = if provided.get_view(p.name) is .Some(v) { Option.Some(v.to_owned()) } else { Option<TExpr>.None }
+        match found {
+            .Some(val) => props.push(TField { name: p.name.clone(), value: val.clone() }),
+            .None => {
+                match p.default {
+                    .Some(def_expr) => {
+                        let want = subst(p.ty, subst_map, eff_map)
+                        let val = check_default(env, mut cx, def_expr, want)
+                        props.push(TField { name: p.name.clone(), value: val })
+                    }
+                    .None => {
+                        cx.error("E_PROP_MISSING", el.tag.span, "missing required prop '${p.name}' on view '${el.tag.text}'")
+                        props.push(TField { name: p.name.clone(), value: TExpr.error(el.tag.span) })
+                    }
+                }
+            }
+        }
+    }
+    .View { id: info.id.clone(), type_args, props, span: el.span }
+}

@@ -94,6 +94,8 @@ namespace types
 /// `Dynamic` holds text, a number, a ViewNode, or an Option or List of ViewNode. `body` and `key` are closures.
 @derive(Eq, Show) pub enum TMarkup {
     Text { value: str },
+    /// Several nodes passed to a view as its children.
+    Fragment { children: Vec<TMarkup> },
     Dynamic { value: TExpr },
     Element { tag: str, attrs: Vec<TAttr>, children: Vec<TMarkup>, span: syntax.Span },
     View { id: hir.DefId, type_args: Vec<Ty>, props: Vec<TField>, span: syntax.Span },

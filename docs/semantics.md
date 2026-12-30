@@ -45,14 +45,14 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - `await` is allowed only in async functions and closures. An async call starts immediately; dropping it without `await` or `spawn(...)` is an error.
 
 - Parameter and field defaults are literals, `None`, `()`, or `[]`.
-- `?` on a call to an async function that `fails` must be directly under `await` or `spawn`, where the failure appears.
+- `?` on a call to an async function that `fails` must be directly under `await`, where the failure appears. `spawn` takes only calls that cannot fail.
 - Inside `try`, `?` and `fail` go to its `catch`, whose arms must cover the one error type raised in the body.
 
 ## Generics and traits
 - In a trait, `Self` is the implementing type. A trait with a method whose first parameter is `Self` is an ordinary trait. A trait without one is a service: it can appear in `needs` and is called as `Db.query(...)`.
 - In `impl T`, a function whose first parameter has type `T` is called as `x.f()`; any other is called as `T.f()`.
 - Type parameters are invariant. Calls are specialized for Wasm and shared for JavaScript, with identical results.
-- A trait used as a type, `dyn`-free, is dynamic dispatch: `let x: Show = todo`. The impl must be in the module of the trait or of the type, so there is only ever one.
+- A trait used as a type, `dyn`-free, is dynamic dispatch: `let x: Show = todo`. The impl must be in the module of the trait or of the type, so there is only ever one, and it names a type: `impl<T> Show for T` is an error.
 - Function types compare parameters exactly, except that a function needing fewer services may be used where more are allowed.
 
 ## Names

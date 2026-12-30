@@ -6,5 +6,6 @@ Package {
         Dep { name: "cache", caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
         Dep { name: "hir", caps: [.Fs] },
         Dep { name: "syntax" },
+        Dep { name: "types", caps: [.Fs] },
     ]
 }

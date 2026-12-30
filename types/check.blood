@@ -1,4 +1,380 @@
+/// Checks whole definitions. Signatures come from Env, which has already reported mistakes in them.
 namespace types
 
 /// Check one definition. Never fails: problems are in `diags`, and `asked` lists what the result depends on.
-pub fn check_def(env: Env, m: hir.Module, d: hir.Def) -> TypedDef { TypedDef { id: d.id.clone(), bodies: [], diags: [], asked: [] } }
+pub fn check_def(env: Env, m: hir.Module, d: hir.Def) -> TypedDef {
+    let cx = Cx.new(m.path)
+    let bodies: Vec<TBody> = []
+    if d.item < m.file.items.len() {
+        env.ask_deps(mut cx, def_key(d.id))
+        check_item(env, mut cx, m, d, m.file.items[d.item], mut bodies)
+    }
+    TypedDef { id: d.id.clone(), bodies, diags: check_order(cx.diags), asked: cx.asked }
+}
+
+/// Sorted by position, without repeats.
+priv fn check_order(diags: Vec<syntax.Diag>) -> Vec<syntax.Diag> {
+    let rest: Vec<syntax.Diag> = []
+    for d in diags { if !rest.contains(d) { rest.push(d.clone()) } }
+    let out: Vec<syntax.Diag> = []
+    while !rest.is_empty() {
+        let first: u64 = 0
+        for i in 1..rest.len() { if rest[i].span.start < rest[first].span.start { first = i } }
+        out.push(rest[first].clone())
+        let left: Vec<syntax.Diag> = []
+        for i in 0..rest.len() { if i != first { left.push(rest[i].clone()) } }
+        rest = move left
+    }
+    out
+}
+
+priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax.Item, mut bodies: Vec<TBody>) {
+    match item.kind {
+        .Fn { decl } => {
+            let .Some(.Fn { info }) = env.get(mut cx, d.id) else { return }
+            if d.exported { check_private_sig(mut cx, m, info.sig, decl.name.span) }
+            if check_fn(env, mut cx, info, decl) is .Some(b) { bodies.push(b.clone()) }
+        }
+        .Test { title, params, is_property, effects, body } => {
+            let tys: Vec<Ty> = []
+            for p in params {
+                let t = env.lower(mut cx, p.ty)
+                if is_property && !check_can_generate(t) {
+                    cx.error("E_PROPERTY_TYPE", p.ty.span, "no random values can be made for `${show_ty(t)}`")
+                }
+                tys.push(move t)
+            }
+            let fails: Option<Ty> = if effects.fails is .Some(f) { Option.Some(env.lower(mut cx, f)) } else { Option<Ty>.None }
+            let sig = FnTy { is_async: true, params: tys, ret: .Unit, needs: env.lower_needs(mut cx, effects.needs), fails }
+            bodies.push(check_body(env, mut cx, title, params, sig, body))
+        }
+        .View { params, body, .. } => {
+            let .Some(.View { info }) = env.get(mut cx, d.id) else { return }
+            cx.generics = info.generics.clone()
+            cx.bounds = info.bounds.clone()
+            let tys: Vec<Ty> = []
+            for p in info.params { tys.push(p.ty.clone()) }
+            let sig = FnTy { is_async: false, params: tys, ret: std_ty("ViewNode", []), needs: info.render.clone(), fails: .None }
+            if d.exported { check_private_sig(mut cx, m, sig, item.span) }
+            check_defaults(env, mut cx, info.params)
+            cx.view = true
+            bodies.push(check_body(env, mut cx, "render", params, sig, body))
+        }
+        .Const { name, value, .. } => {
+            let .Some(.Const { ty, .. }) = env.get(mut cx, d.id) else { return }
+            if d.exported { check_private(mut cx, m, ty, name.span) }
+            let e = check_as(env, mut cx, value, ty)
+            if !check_is_const(e) { cx.error("E_CONST", value.span, "a constant can only be made of literals") }
+            let sig = FnTy { is_async: false, params: [], ret: ty.clone(), needs: Needs.none(), fails: .None }
+            bodies.push(check_finish(env, mut cx, name.text, [], sig, TBlock { stmts: [], tail: .Some(Box.new(e)), span: value.span }))
+        }
+        .Impl { trait_ty, self_ty, methods, .. } => {
+            let at = if trait_ty is .Some(t) { t.span } else { self_ty.span }
+            for info in env.impls {
+                if info.id != d.id { continue }
+                cx.generics = info.generics.clone()
+                cx.bounds = info.bounds.clone()
+                cx.self_ty = .Some(info.self_ty.clone())
+                check_method_names(mut cx, methods)
+                if info.self_ty is .Param { name } {
+                    cx.error("E_IMPL_BLANKET", self_ty.span, "implement it for a named type; `$name` would cover every type")
+                }
+                if info.trait_ty is .Some(of) { check_impl_of(env, mut cx, m, info, of, methods, at) }
+                if info.trait_ty.is_none() && !check_owns(m, info.self_ty) {
+                    cx.error("E_IMPL_ORPHAN", at, "methods can only be added in the module that defines the type")
+                }
+                check_methods(env, mut cx, info.methods, methods, mut bodies)
+                return
+            }
+        }
+        .Layer { service, methods, .. } => {
+            let .Some(.Layer { info }) = env.get(mut cx, d.id) else { return }
+            check_method_names(mut cx, methods)
+            if env.get(mut cx, info.service) is .Some(.Trait { info: of }) && !service.is_empty() {
+                check_conforms(mut cx, of.methods, info.methods, methods, Map.new(), service[0].span)
+            }
+            check_methods(env, mut cx, info.methods, methods, mut bodies)
+        }
+        .Struct { fields, .. } => {
+            let .Some(.Struct { info }) = env.get(mut cx, d.id) else { return }
+            cx.generics = info.generics.clone()
+            check_field_list(env, mut cx, m, d.exported, fields, info.fields)
+            for i in 0..std.num.min(fields.len(), info.fields.len()) {
+                let seen: Vec<hir.DefId> = []
+                if check_contains(env, mut cx, info.fields[i].ty, d.id, mut seen) {
+                    cx.error("E_INFINITE_TYPE", fields[i].name.span, "`${d.id.name}` would contain itself forever; use Option or List")
+                }
+            }
+        }
+        .Enum { variants, .. } => {
+            let .Some(.Enum { info }) = env.get(mut cx, d.id) else { return }
+            cx.generics = info.generics.clone()
+            let names: Vec<syntax.Name> = []
+            for v in variants { names.push(v.name.clone()) }
+            check_unique(mut cx, names)
+            for i in 0..std.num.min(variants.len(), info.variants.len()) {
+                if variants[i].body is .Record { fields } {
+                    check_field_list(env, mut cx, m, d.exported, fields, info.variants[i].fields)
+                } else if d.exported {
+                    for f in info.variants[i].fields { check_private(mut cx, m, f.ty, variants[i].name.span) }
+                }
+            }
+        }
+        .Trait { methods, .. } => {
+            let .Some(.Trait { info }) = env.get(mut cx, d.id) else { return }
+            check_method_names(mut cx, methods)
+            if d.exported {
+                for i in 0..std.num.min(methods.len(), info.methods.len()) { check_private_sig(mut cx, m, info.methods[i].sig, methods[i].name.span) }
+            }
+        }
+        .Alias { name, .. } => {
+            let .Some(.Alias { ty, .. }) = env.get(mut cx, d.id) else { return }
+            if d.exported { check_private(mut cx, m, ty, name.span) }
+        }
+        .Extern { members, .. } => {
+            let names: Vec<syntax.Name> = []
+            for x in members {
+                match x {
+                    .Fn { decl } => { names.push(decl.name.clone()); check_param_names(mut cx, decl.params) }
+                    .Type { name } => names.push(name.clone()),
+                }
+            }
+            check_unique(mut cx, names)
+        }
+        .Error => {}
+    }
+}
+
+priv fn check_unique(mut cx: Cx, names: Vec<syntax.Name>) {
+    let seen: Vec<str> = []
+    for n in names {
+        if seen.contains(n.text) { cx.error("E_DUPLICATE_MEMBER", n.span, "`${n.text}` is already declared here") }
+        seen.push(n.text.clone())
+    }
+}
+
+priv fn check_param_names(mut cx: Cx, params: Vec<syntax.Param>) {
+    let names: Vec<syntax.Name> = []
+    for p in params { names.push(p.name.clone()) }
+    check_unique(mut cx, names)
+}
+
+priv fn check_method_names(mut cx: Cx, methods: Vec<syntax.FnDecl>) {
+    let names: Vec<syntax.Name> = []
+    for m in methods { names.push(m.name.clone()); if m.body.is_none() { check_param_names(mut cx, m.params) } }
+    check_unique(mut cx, names)
+}
+
+priv fn check_field_list(env: Env, mut cx: Cx, m: hir.Module, exported: bool, decls: Vec<syntax.FieldDef>, infos: Vec<FieldInfo>) {
+    let names: Vec<syntax.Name> = []
+    for f in decls { names.push(f.name.clone()) }
+    check_unique(mut cx, names)
+    for i in 0..std.num.min(decls.len(), infos.len()) {
+        if exported { check_private(mut cx, m, infos[i].ty, decls[i].name.span) }
+        if infos[i].default is .Some(v) { check_declared_default(env, mut cx, v, infos[i].ty) }
+    }
+}
+
+priv fn check_declared_default(env: Env, mut cx: Cx, value: syntax.Expr, want: Ty) {
+    if is_default(value) {
+        let _ = check_as(env, mut cx, value, want)
+    } else {
+        cx.error("E_DEFAULT", value.span, "a default must be a literal, `None`, `()`, or `[]`")
+    }
+}
+
+priv fn check_defaults(env: Env, mut cx: Cx, params: Vec<ParamInfo>) {
+    for p in params { if p.default is .Some(v) { check_declared_default(env, mut cx, v, p.ty) } }
+}
+
+/// Check a function whose surrounding generics, bounds, and Self are already in `cx`.
+priv fn check_fn(env: Env, mut cx: Cx, info: FnInfo, decl: syntax.FnDecl) -> Option<TBody> {
+    let .Some(body) = decl.body else { return .None }
+    let generics = cx.generics.clone()
+    let effects = cx.effects.clone()
+    let bounds = cx.bounds.clone()
+    for g in info.generics { cx.generics.push(g.clone()) }
+    for e in info.effects { cx.effects.push(e.clone()) }
+    for b in info.bounds { cx.bounds.push(b.clone()) }
+    check_defaults(env, mut cx, info.params)
+    let out = check_body(env, mut cx, info.name, decl.params, info.sig, body)
+    cx.generics = move generics
+    cx.effects = move effects
+    cx.bounds = move bounds
+    .Some(out)
+}
+
+priv fn check_methods(env: Env, mut cx: Cx, infos: Vec<FnInfo>, decls: Vec<syntax.FnDecl>, mut bodies: Vec<TBody>) {
+    for i in 0..std.num.min(infos.len(), decls.len()) {
+        if check_fn(env, mut cx, infos[i], decls[i]) is .Some(b) { bodies.push(b.clone()) }
+    }
+}
+
+priv fn check_body(env: Env, mut cx: Cx, name: str, params: Vec<syntax.Param>, sig: FnTy, body: syntax.Block) -> TBody {
+    check_param_names(mut cx, params)
+    cx.push_scope()
+    let ids: Vec<u64> = []
+    for i in 0..std.num.min(params.len(), sig.params.len()) { ids.push(cx.declare(params[i].name, sig.params[i], .Param)) }
+    cx.frames.push(Frame { ret: sig.ret.clone(), fails: sig.fails.clone(), is_async: sig.is_async, needs: sig.needs.clone(), loops: 0, tries: [] })
+    let block = check_block_as(env, mut cx, body, sig.ret)
+    let _ = cx.frames.pop() ?? Frame { ret: .Unit, fails: .None, is_async: false, needs: Needs.none(), loops: 0, tries: [] }
+    cx.pop_scope()
+    check_finish(env, mut cx, name, ids, sig, move block)
+}
+
+/// Resolve the finished body and clear what belongs to it, so the next method starts fresh.
+priv fn check_finish(env: Env, mut cx: Cx, name: str, params: Vec<u64>, sig: FnTy, move body: TBlock) -> TBody {
+    let raw = TBody { name: name.clone(), params: params.clone(), sig: sig.clone(), locals: cx.locals.clone(), body, effect_uses: cx.effect_uses.clone() }
+    let out = finish_body(env, mut cx, move raw)
+    cx.locals = []
+    cx.read = []
+    cx.scopes = [[]]
+    cx.frames = []
+    cx.effect_uses = []
+    cx.infer = Infer.new()
+    out
+}
+
+priv fn check_is_const(e: TExpr) -> bool {
+    match e.kind {
+        .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } | .Unit | .Error => true,
+        .Neg { inner } => inner.view().kind is .Int { .. } | .Float { .. },
+        .Tuple { items } | .List { items } => {
+            for i in items { if !check_is_const(i) { return false } }
+            true
+        }
+        .Struct { fields, base, .. } => {
+            for f in fields { if !check_is_const(f.value) { return false } }
+            base.is_none()
+        }
+        .Variant { fields, .. } => {
+            for f in fields { if !check_is_const(f.value) { return false } }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn check_can_generate(ty: Ty) -> bool {
+    match ty {
+        .Bool | .I32 | .U32 | .I64 | .U64 | .F64 | .Str | .Unit | .Error => true,
+        .Tuple { items } => {
+            for i in items { if !check_can_generate(i) { return false } }
+            true
+        }
+        .Named { id, args } => id.module == "std" && (id.name == "List" || id.name == "Option") && args.len() == 1 && check_can_generate(args[0]),
+        _ => false,
+    }
+}
+
+priv fn check_private_sig(mut cx: Cx, m: hir.Module, sig: FnTy, span: syntax.Span) {
+    for p in sig.params { check_private(mut cx, m, p, span) }
+    check_private(mut cx, m, sig.ret, span)
+    if sig.fails is .Some(f) { check_private(mut cx, m, f, span) }
+}
+
+priv fn check_private(mut cx: Cx, m: hir.Module, ty: Ty, span: syntax.Span) {
+    match ty {
+        .Named { id, args } => {
+            for d in m.defs {
+                if d.id != id { continue }
+                cx.ask("sig", def_key(id))
+                if !d.exported { cx.error("E_PRIVATE_TYPE", span, "`${id.name}` is not exported, so exported items cannot use it") }
+            }
+            for a in args { check_private(mut cx, m, a, span) }
+        }
+        .Tuple { items } => { for i in items { check_private(mut cx, m, i, span) } }
+        .Fn { sig } => check_private_sig(mut cx, m, sig.view(), span),
+        _ => {}
+    }
+}
+
+/// Whether a value of type `ty` always holds a value of the struct `root`.
+priv fn check_contains(env: Env, mut cx: Cx, ty: Ty, root: hir.DefId, mut seen: Vec<hir.DefId>) -> bool {
+    match ty {
+        .Tuple { items } => {
+            for i in items { if check_contains(env, mut cx, i, root, mut seen) { return true } }
+            false
+        }
+        .Named { id, .. } => {
+            if id == root { return true }
+            if id.module == "std" || seen.contains(id) { return false }
+            seen.push(id.clone())
+            if env.get(mut cx, id) is .Some(.Struct { info }) {
+                for f in info.fields { if check_contains(env, mut cx, f.ty, root, mut seen) { return true } }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn check_owns(m: hir.Module, ty: Ty) -> bool {
+    if ty == .Error { return true }
+    ty is .Named { id, .. } && id.module == m.path
+}
+
+/// Replace an impl's type parameters with unknowns, so two impls can be compared.
+priv fn check_open(mut cx: Cx, generics: Vec<str>) -> Map<str, Ty> {
+    let out: Map<str, Ty> = Map.new()
+    for g in generics { out.insert(g.clone(), cx.fresh(.Any)) }
+    out
+}
+
+priv fn check_impl_of(env: Env, mut cx: Cx, m: hir.Module, info: ImplInfo, of: Ty, decls: Vec<syntax.FnDecl>, at: syntax.Span) {
+    let .Named { id, args } = of else { return }
+    if id.module != m.path && !check_owns(m, info.self_ty) {
+        cx.error("E_IMPL_ORPHAN", at, "write this impl in the module of `${id.name}` or of the type")
+    }
+    cx.ask("impls", id.name)
+    for other in env.impls {
+        if other.id == info.id { break }
+        if other.trait_ty is .Some(o) && o is .Named { id: other_id, .. } && other_id == id {
+            let mine = check_open(mut cx, info.generics)
+            let theirs = check_open(mut cx, other.generics)
+            let a: Vec<Ty> = [subst(info.self_ty, mine, Map.new()), subst(of, mine, Map.new())]
+            let b: Vec<Ty> = [subst(other.self_ty, theirs, Map.new()), subst(o, theirs, Map.new())]
+            if info.self_ty != .Error && cx.infer.unify(Ty.Tuple { items: a }, Ty.Tuple { items: b }) {
+                cx.error("E_IMPL_OVERLAP", at, "`${id.name}` is already implemented for this type")
+            }
+        }
+    }
+    let .Some(.Trait { info: t }) = env.get(mut cx, id) else { return }
+    let types: Map<str, Ty> = Map.new()
+    types.insert("Self", info.self_ty.clone())
+    for i in 0..std.num.min(t.generics.len(), args.len()) { types.insert(t.generics[i].clone(), args[i].clone()) }
+    check_conforms(mut cx, t.methods, info.methods, decls, types, at)
+}
+
+/// Compare the methods written with the methods required. `types` replaces the trait's own parameters.
+priv fn check_conforms(mut cx: Cx, wanted: Vec<FnInfo>, found: Vec<FnInfo>, decls: Vec<syntax.FnDecl>, types: Map<str, Ty>, at: syntax.Span) {
+    for w in wanted {
+        let present = false
+        for i in 0..std.num.min(found.len(), decls.len()) {
+            if found[i].name != w.name { continue }
+            present = true
+            if !check_same_sig(w, found[i], types) {
+                cx.error("E_IMPL_SIGNATURE", decls[i].name.span, "`${w.name}` must be `${show_ty(Ty.Fn { sig: Box.new(subst_sig(w.sig, types, Map.new())) })}`")
+            }
+        }
+        if !present { cx.error("E_IMPL_MISSING", at, "missing `${w.name}`") }
+    }
+    for d in decls {
+        let known = false
+        for w in wanted { if w.name == d.name.text { known = true } }
+        if !known { cx.error("E_IMPL_EXTRA", d.name.span, "`${d.name.text}` is not part of it") }
+    }
+}
+
+priv fn check_same_sig(want: FnInfo, have: FnInfo, types: Map<str, Ty>) -> bool {
+    if want.generics.len() != have.generics.len() || want.effects.len() != have.effects.len() { return false }
+    // Method parameters may be named differently.
+    let all = types.clone()
+    for i in 0..want.generics.len() { all.insert(want.generics[i].clone(), Ty.Param { name: have.generics[i].clone() }) }
+    let effects: Map<str, Needs> = Map.new()
+    for i in 0..want.effects.len() { effects.insert(want.effects[i].clone(), Needs { services: [], params: [have.effects[i].clone()], vars: [] }) }
+    let w = subst_sig(want.sig, all, effects)
+    for s in have.sig.needs.services { if !w.needs.services.contains(s) { return false } }
+    for p in have.sig.needs.params { if !w.needs.params.contains(p) { return false } }
+    w.is_async == have.sig.is_async && w.params == have.sig.params && w.ret == have.sig.ret && w.fails == have.sig.fails
+}

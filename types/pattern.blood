@@ -1,8 +1,764 @@
+/// Patterns, matched against the type of the value they take apart.
 namespace types
 
 /// Check a pattern against the type it matches and declare its names in the innermost scope.
-pub fn check_pattern(env: Env, mut cx: Cx, p: syntax.Pattern, ty: Ty, mutable: bool) -> TPattern { TPattern { kind: .Error, ty: .Error, span: p.span } }
-/// Report E_MATCH_MISSING naming an uncovered case, and E_MATCH_UNREACHABLE for arms that can never run.
-pub fn check_coverage(env: Env, mut cx: Cx, ty: Ty, arms: Vec<TArm>, span: syntax.Span) { }
-/// Whether the pattern always matches.
-pub fn is_irrefutable(env: Env, mut cx: Cx, p: TPattern) -> bool { true }
+pub fn check_pattern(env: Env, mut cx: Cx, p: syntax.Pattern, ty: Ty, mutable: bool) -> TPattern {
+    let resolved = cx.infer.resolve(ty)
+    if resolved == .Error {
+        return pattern_bind_error_tree(mut cx, p, mutable)
+    }
+    let kind_kind = pattern_kind_tag(p.kind)
+    match kind_kind {
+        0 => TPattern { kind: .Wild, ty: resolved, span: p.span },
+        1 => {
+            let name = pattern_extract_bind_name(p.kind)
+            let local_kind = if mutable { LocalKind.Var } else { LocalKind.Let }
+            let id = cx.declare(name, resolved, local_kind)
+            TPattern { kind: .Bind { local: id }, ty: resolved, span: p.span }
+        },
+        2 => pattern_check_literal(env, mut cx, p, resolved),
+        3 => pattern_check_tuple(env, mut cx, p, resolved, mutable),
+        4 => pattern_check_variant(env, mut cx, p, resolved, mutable),
+        5 => pattern_check_record(env, mut cx, p, resolved, mutable),
+        6 => pattern_check_or(env, mut cx, p, resolved, mutable),
+        _ => TPattern { kind: .Error, ty: .Error, span: p.span },
+    }
+}
+
+struct PatBinding {
+    name: str,
+    ty: Ty,
+    local: u64,
+    span: syntax.Span,
+}
+
+priv fn pattern_kind_tag(kind: syntax.PatternKind) -> u64 {
+    match kind {
+        .Wild => 0,
+        .Bind { .. } => 1,
+        .Literal { .. } => 2,
+        .Tuple { .. } => 3,
+        .Variant { .. } => 4,
+        .Record { .. } => 5,
+        .Or { .. } => 6,
+        .Error => 7,
+    }
+}
+
+priv fn pattern_extract_bind_name(kind: syntax.PatternKind) -> syntax.Name {
+    match kind {
+        .Bind { name } => name.clone(),
+        _ => syntax.Name { text: "_", span: syntax.Span { start: 0, end: 0 } },
+    }
+}
+
+priv fn pattern_bind_error_tree(mut cx: Cx, p: syntax.Pattern, mutable: bool) -> TPattern {
+    match p.kind {
+        .Bind { name } => {
+            let local_kind = if mutable { LocalKind.Var } else { LocalKind.Let }
+            let id = cx.declare(name, .Error, local_kind)
+            TPattern { kind: .Bind { local: id }, ty: .Error, span: p.span }
+        },
+        .Tuple { items } => {
+            let out: Vec<TPattern> = []
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(pattern_bind_error_tree(mut cx, items[i].clone(), mutable))
+                i += 1
+            }
+            TPattern { kind: .Tuple { items: out }, ty: .Error, span: p.span }
+        },
+        .Variant { args, .. } => {
+            let i: u64 = 0
+            while i < args.len() {
+                let _ = pattern_bind_error_tree(mut cx, args[i].clone(), mutable)
+                i += 1
+            }
+            TPattern { kind: .Error, ty: .Error, span: p.span }
+        },
+        .Record { fields, .. } => {
+            let i: u64 = 0
+            while i < fields.len() {
+                let f = fields[i].clone()
+                match f.pattern {
+                    .Some(sub) => {
+                        let _ = pattern_bind_error_tree(mut cx, sub, mutable)
+                    },
+                    .None => {
+                        let local_kind = if mutable { LocalKind.Var } else { LocalKind.Let }
+                        let _ = cx.declare(f.name, .Error, local_kind)
+                    },
+                }
+                i += 1
+            }
+            TPattern { kind: .Error, ty: .Error, span: p.span }
+        },
+        .Or { options } => {
+            let out: Vec<TPattern> = []
+            let i: u64 = 0
+            while i < options.len() {
+                out.push(pattern_bind_error_tree(mut cx, options[i].clone(), mutable))
+                i += 1
+            }
+            TPattern { kind: .Or { options: out }, ty: .Error, span: p.span }
+        },
+        _ => TPattern { kind: .Error, ty: .Error, span: p.span },
+    }
+}
+
+priv fn pattern_check_literal(env: Env, mut cx: Cx, p: syntax.Pattern, ty: Ty) -> TPattern {
+    let val_expr = match p.kind {
+        .Literal { value } => value.view().clone(),
+        _ => return TPattern { kind: .Error, ty: .Error, span: p.span },
+    }
+    let lit_span = val_expr.span
+    match val_expr.kind {
+        .Float { .. } => {
+            cx.error("E_PATTERN_FLOAT", lit_span, "floating-point literals are not allowed in patterns")
+            return TPattern { kind: .Error, ty: .Error, span: p.span }
+        },
+        .Unary { op, inner } => {
+            if op == .Neg {
+                match inner.view().kind {
+                    .Float { .. } => {
+                        cx.error("E_PATTERN_FLOAT", lit_span, "floating-point literals are not allowed in patterns")
+                        return TPattern { kind: .Error, ty: .Error, span: p.span }
+                    },
+                    .Int { text, .. } => {
+                        let is_signed = pattern_is_signed_int_ty(ty) || pattern_is_var_ty(cx, ty)
+                        if !is_signed && ty != .Error {
+                            cx.error("E_PATTERN_TYPE", lit_span, "negative integer literal cannot match type '${show_ty(ty)}'")
+                            return TPattern { kind: .Error, ty: .Error, span: p.span }
+                        }
+                        let neg_text = if text.starts_with("-") { text.clone() } else { "-${text}" }
+                        let tex = TExpr { kind: .Int { text: neg_text }, ty: ty.clone(), span: lit_span }
+                        return TPattern { kind: .Literal { value: Box.new(tex) }, ty: ty.clone(), span: p.span }
+                    },
+                    _ => {
+                        cx.error("E_PATTERN_TYPE", lit_span, "invalid literal pattern of type '${show_ty(ty)}'")
+                        return TPattern { kind: .Error, ty: .Error, span: p.span }
+                    },
+                }
+            }
+            cx.error("E_PATTERN_TYPE", lit_span, "invalid literal pattern of type '${show_ty(ty)}'")
+            return TPattern { kind: .Error, ty: .Error, span: p.span }
+        },
+        .Bool { value } => {
+            let ok = ty == .Bool || pattern_is_var_ty(cx, ty)
+            if !ok {
+                cx.error("E_PATTERN_TYPE", lit_span, "expected '${show_ty(ty)}', found bool literal pattern")
+                return TPattern { kind: .Error, ty: .Error, span: p.span }
+            }
+            let _ = cx.infer.unify(ty, .Bool)
+            let tex = TExpr { kind: .Bool { value }, ty: .Bool, span: lit_span }
+            return TPattern { kind: .Literal { value: Box.new(tex) }, ty: .Bool, span: p.span }
+        },
+        .Int { text, .. } => {
+            let ok = pattern_is_int_ty(ty) || pattern_is_var_ty(cx, ty)
+            if !ok {
+                cx.error("E_PATTERN_TYPE", lit_span, "expected '${show_ty(ty)}', found integer literal pattern")
+                return TPattern { kind: .Error, ty: .Error, span: p.span }
+            }
+            let target_ty = if pattern_is_var_ty(cx, ty) {
+                let _ = cx.infer.unify(ty, .I32)
+                Ty.I32
+            } else {
+                ty.clone()
+            }
+            let tex = TExpr { kind: .Int { text: text.clone() }, ty: target_ty.clone(), span: lit_span }
+            return TPattern { kind: .Literal { value: Box.new(tex) }, ty: target_ty, span: p.span }
+        },
+        .Str { parts } => {
+            let ok = ty == .Str || pattern_is_var_ty(cx, ty)
+            if !ok {
+                cx.error("E_PATTERN_TYPE", lit_span, "expected '${show_ty(ty)}', found str literal pattern")
+                return TPattern { kind: .Error, ty: .Error, span: p.span }
+            }
+            let _ = cx.infer.unify(ty, .Str)
+            let s = pattern_extract_str(parts)
+            let tex = TExpr { kind: .Str { value: s }, ty: .Str, span: lit_span }
+            return TPattern { kind: .Literal { value: Box.new(tex) }, ty: .Str, span: p.span }
+        },
+        .Unit => {
+            let ok = ty == .Unit || pattern_is_var_ty(cx, ty)
+            if !ok {
+                cx.error("E_PATTERN_TYPE", lit_span, "expected '${show_ty(ty)}', found unit pattern")
+                return TPattern { kind: .Error, ty: .Error, span: p.span }
+            }
+            let _ = cx.infer.unify(ty, .Unit)
+            let tex = TExpr { kind: .Unit, ty: .Unit, span: lit_span }
+            return TPattern { kind: .Literal { value: Box.new(tex) }, ty: .Unit, span: p.span }
+        },
+        _ => {
+            cx.error("E_PATTERN_TYPE", lit_span, "expected '${show_ty(ty)}', found literal pattern")
+            return TPattern { kind: .Error, ty: .Error, span: p.span }
+        },
+    }
+}
+
+priv fn pattern_extract_str(parts: Vec<syntax.StrPart>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < parts.len() {
+        match parts[i].clone() {
+            .Text { value } => out.push(value),
+            .Interp { .. } => {},
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn pattern_is_int_ty(ty: Ty) -> bool {
+    ty == .I32 || ty == .U32 || ty == .I64 || ty == .U64
+}
+
+priv fn pattern_is_signed_int_ty(ty: Ty) -> bool {
+    ty == .I32 || ty == .I64
+}
+
+priv fn pattern_is_var_ty(cx: Cx, ty: Ty) -> bool {
+    match cx.infer.head(ty) {
+        .Var { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn pattern_check_tuple(env: Env, mut cx: Cx, p: syntax.Pattern, ty: Ty, mutable: bool) -> TPattern {
+    let items = match p.kind {
+        .Tuple { items } => items.clone(),
+        _ => return TPattern { kind: .Error, ty: .Error, span: p.span },
+    }
+    let head = cx.infer.head(ty)
+    match head {
+        .Tuple { items: elem_tys } => {
+            if elem_tys.len() != items.len() {
+                cx.error("E_PATTERN_TYPE", p.span, "tuple pattern has ${items.len()} elements, expected ${elem_tys.len()} for '${show_ty(ty)}'")
+                let out: Vec<TPattern> = []
+                let i: u64 = 0
+                while i < items.len() {
+                    out.push(pattern_bind_error_tree(mut cx, items[i].clone(), mutable))
+                    i += 1
+                }
+                return TPattern { kind: .Tuple { items: out }, ty: .Error, span: p.span }
+            }
+            let out: Vec<TPattern> = []
+            let out_tys: Vec<Ty> = []
+            let i: u64 = 0
+            while i < items.len() {
+                let elem_ty = elem_tys[i].clone()
+                let tp = check_pattern(env, mut cx, items[i].clone(), elem_ty, mutable)
+                out_tys.push(tp.ty.clone())
+                out.push(tp)
+                i += 1
+            }
+            TPattern { kind: .Tuple { items: out }, ty: .Tuple { items: out_tys }, span: p.span }
+        },
+        .Var { .. } => {
+            let fresh_tys: Vec<Ty> = []
+            let i: u64 = 0
+            while i < items.len() {
+                fresh_tys.push(cx.fresh(.Any))
+                i += 1
+            }
+            let tup_ty = Ty.Tuple { items: fresh_tys.clone() }
+            let _ = cx.infer.unify(ty, tup_ty)
+            let out: Vec<TPattern> = []
+            let j: u64 = 0
+            while j < items.len() {
+                let et = fresh_tys[j].clone()
+                out.push(check_pattern(env, mut cx, items[j].clone(), et, mutable))
+                j += 1
+            }
+            TPattern { kind: .Tuple { items: out }, ty: tup_ty, span: p.span }
+        },
+        _ => {
+            cx.error("E_PATTERN_TYPE", p.span, "expected tuple type, found '${show_ty(ty)}'")
+            let out: Vec<TPattern> = []
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(pattern_bind_error_tree(mut cx, items[i].clone(), mutable))
+                i += 1
+            }
+            TPattern { kind: .Error, ty: .Error, span: p.span }
+        },
+    }
+}
+
+priv fn pattern_check_variant(env: Env, mut cx: Cx, p: syntax.Pattern, ty: Ty, mutable: bool) -> TPattern {
+    let (path, args) = match p.kind {
+        .Variant { path, args } => (path.clone(), args.clone()),
+        _ => return TPattern { kind: .Error, ty: .Error, span: p.span },
+    }
+    let resolved_info = pattern_resolve_variant(env, mut cx, path, ty, p.span)
+    match resolved_info {
+        .None => {
+            let i: u64 = 0
+            while i < args.len() {
+                let _ = pattern_bind_error_tree(mut cx, args[i].clone(), mutable)
+                i += 1
+            }
+            TPattern { kind: .Error, ty: .Error, span: p.span }
+        },
+        .Some(vinfo) => {
+            let expected_arity = vinfo.field_tys.len()
+            if expected_arity != args.len() {
+                cx.error("E_PATTERN_FIELDS", p.span, "variant '${vinfo.name}' expects ${expected_arity} fields, got ${args.len()}")
+            }
+            let out_fields: Vec<TFieldPattern> = []
+            let i: u64 = 0
+            while i < args.len() {
+                let fty = if i < vinfo.field_tys.len() { vinfo.field_tys[i].clone() } else { Ty.Error }
+                let fname = if i < vinfo.field_names.len() { vinfo.field_names[i].clone() } else { "${i}" }
+                let sub = check_pattern(env, mut cx, args[i].clone(), fty, mutable)
+                out_fields.push(TFieldPattern { name: fname, pattern: sub })
+                i += 1
+            }
+            TPattern {
+                kind: .Variant { id: vinfo.enum_id, index: vinfo.index, name: vinfo.name, fields: out_fields },
+                ty: vinfo.enum_ty,
+                span: p.span,
+            }
+        },
+    }
+}
+
+struct ResolvedVariant {
+    enum_id: hir.DefId,
+    enum_ty: Ty,
+    index: u64,
+    name: str,
+    field_names: Vec<str>,
+    field_tys: Vec<Ty>,
+}
+
+priv fn pattern_resolve_variant(env: Env, mut cx: Cx, path: Vec<syntax.Name>, ty: Ty, span: syntax.Span) -> Option<ResolvedVariant> {
+    if path.len() == 0 {
+        cx.error("E_PATTERN_TYPE", span, "empty variant path")
+        return .None
+    }
+    let last_name = path[path.len() - 1].clone()
+    let head = cx.infer.head(ty)
+    if path.len() == 1 {
+        match head {
+            .Named { id, args } => {
+                let meaning_opt = env.get(mut cx, id)
+                match meaning_opt {
+                    .Some(.Enum { info }) => {
+                        return pattern_match_enum_variant(info, id, args, last_name.text, span)
+                    },
+                    _ => {},
+                }
+            },
+            .Var { .. } => {
+                let lookup_opt = env.lookup(mut cx, last_name.text)
+                match lookup_opt {
+                    .Some(.Enum { info }) => {
+                        let fresh_args: Vec<Ty> = []
+                        let i: u64 = 0
+                        while i < info.generics.len() {
+                            fresh_args.push(cx.fresh(.Any))
+                            i += 1
+                        }
+                        let enum_ty = Ty.Named { id: info.id.clone(), args: fresh_args.clone() }
+                        let _ = cx.infer.unify(ty, enum_ty)
+                        return pattern_match_enum_variant(info, info.id, fresh_args, last_name.text, span)
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+        cx.error("E_PATTERN_TYPE", last_name.span, "expected enum type, found '${show_ty(ty)}'")
+        return .None
+    }
+
+    let enum_name = path[path.len() - 2].clone()
+    let lookup_opt = env.lookup(mut cx, enum_name.text)
+    match lookup_opt {
+        .Some(.Enum { info }) => {
+            let args: Vec<Ty> = []
+            match head {
+                .Named { id, args: existing } => {
+                    if id == info.id {
+                        args = existing
+                    } else {
+                        let i: u64 = 0
+                        while i < info.generics.len() {
+                            args.push(cx.fresh(.Any))
+                            i += 1
+                        }
+                        let enum_ty = Ty.Named { id: info.id.clone(), args: args.clone() }
+                        let _ = cx.infer.unify(ty, enum_ty)
+                    }
+                },
+                .Var { .. } => {
+                    let i: u64 = 0
+                    while i < info.generics.len() {
+                        args.push(cx.fresh(.Any))
+                        i += 1
+                    }
+                    let enum_ty = Ty.Named { id: info.id.clone(), args: args.clone() }
+                    let _ = cx.infer.unify(ty, enum_ty)
+                },
+                _ => {
+                    cx.error("E_PATTERN_TYPE", span, "expected '${info.id.name}', found '${show_ty(ty)}'")
+                    return .None
+                },
+            }
+            pattern_match_enum_variant(info, info.id, args, last_name.text, span)
+        },
+        _ => {
+            cx.error("E_PATTERN_TYPE", span, "unknown enum '${enum_name.text}'")
+            .None
+        },
+    }
+}
+
+priv fn pattern_match_enum_variant(info: EnumInfo, enum_id: hir.DefId, args: Vec<Ty>, variant_name: str, span: syntax.Span) -> Option<ResolvedVariant> {
+    let type_map: Map<str, Ty> = Map.new()
+    let g: u64 = 0
+    while g < info.generics.len() && g < args.len() {
+        type_map.insert(info.generics[g].clone(), args[g].clone())
+        g += 1
+    }
+    let empty_effects: Map<str, Needs> = Map.new()
+    let i: u64 = 0
+    while i < info.variants.len() {
+        let v = info.variants[i].clone()
+        if v.name == variant_name {
+            let fnames: Vec<str> = []
+            let ftys: Vec<Ty> = []
+            let j: u64 = 0
+            while j < v.fields.len() {
+                let f = v.fields[j].clone()
+                let fname = match v.shape {
+                    .Tuple => "${j}",
+                    _ => f.name,
+                }
+                fnames.push(fname)
+                ftys.push(subst(f.ty, type_map, empty_effects))
+                j += 1
+            }
+            return .Some(ResolvedVariant {
+                enum_id: enum_id.clone(),
+                enum_ty: Ty.Named { id: enum_id.clone(), args: args.clone() },
+                index: i,
+                name: v.name,
+                field_names: fnames,
+                field_tys: ftys,
+            })
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn pattern_check_record(env: Env, mut cx: Cx, p: syntax.Pattern, ty: Ty, mutable: bool) -> TPattern {
+    let (path, fields, rest) = match p.kind {
+        .Record { path, fields, rest } => (path.clone(), fields.clone(), rest),
+        _ => return TPattern { kind: .Error, ty: .Error, span: p.span },
+    }
+    let head = cx.infer.head(ty)
+    let is_variant = (head is .Named { id, .. } && env.get(mut cx, id) is .Some(.Enum { .. }))
+        || (path.len() == 2 && env.lookup(mut cx, path[0].text) is .Some(.Enum { .. }))
+    if is_variant { return pattern_check_variant_record(env, mut cx, path, fields, rest, ty, p.span, mutable) }
+    let struct_info_opt: Option<(StructInfo, Vec<Ty>)> = match head {
+        .Named { id, args } => {
+            match env.get(mut cx, id) {
+                .Some(.Struct { info }) => Option.Some((info, args)),
+                _ => Option.None,
+            }
+        },
+        .Var { .. } => {
+            if path.len() > 0 {
+                let sname = path[path.len() - 1].clone()
+                match env.lookup(mut cx, sname.text) {
+                    .Some(.Struct { info }) => {
+                        let fresh_args: Vec<Ty> = []
+                        let i: u64 = 0
+                        while i < info.generics.len() {
+                            fresh_args.push(cx.fresh(.Any))
+                            i += 1
+                        }
+                        let st_ty = Ty.Named { id: info.id.clone(), args: fresh_args.clone() }
+                        let _ = cx.infer.unify(ty, st_ty)
+                        Option.Some((info, fresh_args))
+                    },
+                    _ => Option.None,
+                }
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+    match struct_info_opt {
+        .None => {
+            cx.error("E_PATTERN_TYPE", p.span, "expected struct type, found '${show_ty(ty)}'")
+            let i: u64 = 0
+            while i < fields.len() {
+                let f = fields[i].clone()
+                match f.pattern {
+                    .Some(sub) => { let _ = pattern_bind_error_tree(mut cx, sub, mutable) },
+                    .None => {
+                        let lk = if mutable { LocalKind.Var } else { LocalKind.Let }
+                        let _ = cx.declare(f.name, .Error, lk)
+                    },
+                }
+                i += 1
+            }
+            TPattern { kind: .Error, ty: .Error, span: p.span }
+        },
+        .Some((info, args)) => {
+            let type_map: Map<str, Ty> = Map.new()
+            let g: u64 = 0
+            while g < info.generics.len() && g < args.len() {
+                type_map.insert(info.generics[g].clone(), args[g].clone())
+                g += 1
+            }
+            let empty_effects: Map<str, Needs> = Map.new()
+            if !rest && fields.len() != info.fields.len() {
+                cx.error("E_PATTERN_FIELDS", p.span, "struct '${info.id.name}' has ${info.fields.len()} fields, pattern has ${fields.len()} (use '..' to ignore remaining fields)")
+            }
+            let seen_names: Vec<str> = []
+            let out_fields: Vec<TFieldPattern> = []
+            let i: u64 = 0
+            while i < fields.len() {
+                let f = fields[i].clone()
+                if seen_names.contains(f.name.text.clone()) {
+                    cx.error("E_PATTERN_DUPLICATE", f.name.span, "duplicate field '${f.name.text}' in struct pattern")
+                }
+                seen_names.push(f.name.text.clone())
+                let fty_opt = pattern_find_field_ty(info.fields.view_of(), f.name.text, type_map, empty_effects)
+                match fty_opt {
+                    .None => {
+                        cx.error("E_PATTERN_FIELDS", f.name.span, "unknown field '${f.name.text}' on struct '${info.id.name}'")
+                        match f.pattern {
+                            .Some(sub) => {
+                                let tp = check_pattern(env, mut cx, sub, .Error, mutable)
+                                out_fields.push(TFieldPattern { name: f.name.text, pattern: tp })
+                            },
+                            .None => {
+                                let lk = if mutable { LocalKind.Var } else { LocalKind.Let }
+                                let id = cx.declare(f.name, .Error, lk)
+                                out_fields.push(TFieldPattern {
+                                    name: f.name.text.clone(),
+                                    pattern: TPattern { kind: .Bind { local: id }, ty: .Error, span: f.name.span },
+                                })
+                            },
+                        }
+                    },
+                    .Some(fty) => {
+                        match f.pattern {
+                            .Some(sub) => {
+                                let tp = check_pattern(env, mut cx, sub, fty, mutable)
+                                out_fields.push(TFieldPattern { name: f.name.text, pattern: tp })
+                            },
+                            .None => {
+                                let lk = if mutable { LocalKind.Var } else { LocalKind.Let }
+                                let id = cx.declare(f.name, fty, lk)
+                                out_fields.push(TFieldPattern {
+                                    name: f.name.text.clone(),
+                                    pattern: TPattern { kind: .Bind { local: id }, ty: fty, span: f.name.span },
+                                })
+                            },
+                        }
+                    },
+                }
+                i += 1
+            }
+            TPattern {
+                kind: .Struct { id: info.id.clone(), fields: out_fields },
+                ty: Ty.Named { id: info.id, args },
+                span: p.span,
+            }
+        },
+    }
+}
+
+/// `Name { a, b: pattern, .. }` on an enum variant with named fields.
+priv fn pattern_check_variant_record(
+    env: Env, mut cx: Cx, path: Vec<syntax.Name>, fields: Vec<syntax.FieldPattern>, rest: bool, ty: Ty, span: syntax.Span, mutable: bool,
+) -> TPattern {
+    let v = pattern_resolve_variant(env, mut cx, path, ty, span)
+    let out: Vec<TFieldPattern> = []
+    let seen: Vec<str> = []
+    for f in fields {
+        let want = Ty.Error
+        if v is .Some(info) {
+            let known = false
+            for i in 0..info.field_names.len() {
+                if info.field_names[i] == f.name.text { known = true; want = info.field_tys[i].clone() }
+            }
+            if !known { cx.error("E_PATTERN_FIELDS", f.name.span, "`${info.name}` has no field `${f.name.text}`") }
+        }
+        if seen.contains(f.name.text) { cx.error("E_PATTERN_DUPLICATE", f.name.span, "`${f.name.text}` is already matched") }
+        seen.push(f.name.text.clone())
+        let sub = f.pattern ?? syntax.Pattern { kind: .Bind { name: f.name.clone() }, span: f.name.span }
+        out.push(TFieldPattern { name: f.name.text.clone(), pattern: check_pattern(env, mut cx, sub, want, mutable) })
+    }
+    let .Some(info) = v else { return TPattern { kind: .Error, ty: .Error, span } }
+    if !rest {
+        for n in info.field_names {
+            if !seen.contains(n) { cx.error("E_PATTERN_FIELDS", span, "`$n` of `${info.name}` is not matched; add it or `..`") }
+        }
+    }
+    TPattern { kind: .Variant { id: info.enum_id, index: info.index, name: info.name, fields: out }, ty: info.enum_ty, span }
+}
+
+priv fn pattern_find_field_ty(fields: [FieldInfo], name: str, type_map: Map<str, Ty>, effects_map: Map<str, Needs>) -> Option<Ty> {
+    let i: u64 = 0
+    while i < fields.len() {
+        if fields[i].name == name {
+            return .Some(subst(fields[i].ty.clone(), type_map, effects_map))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn pattern_check_or(env: Env, mut cx: Cx, p: syntax.Pattern, ty: Ty, mutable: bool) -> TPattern {
+    let options = match p.kind {
+        .Or { options } => options.clone(),
+        _ => return TPattern { kind: .Error, ty: .Error, span: p.span },
+    }
+    if options.len() == 0 {
+        return TPattern { kind: .Error, ty: .Error, span: p.span }
+    }
+    let locals_before = cx.locals.len()
+    let opt_trees: Vec<TPattern> = []
+    let opt_bindings: Vec<Vec<PatBinding>> = []
+    let i: u64 = 0
+    while i < options.len() {
+        let start_idx = cx.locals.len()
+        cx.push_scope()
+        let tp = check_pattern(env, mut cx, options[i].clone(), ty, mutable)
+        cx.pop_scope()
+        let binds: Vec<PatBinding> = []
+        let k = start_idx
+        while k < cx.locals.len() {
+            let loc = cx.locals[k].clone()
+            binds.push(PatBinding { name: loc.name, ty: loc.ty, local: k, span: loc.span })
+            k += 1
+        }
+        opt_bindings.push(binds)
+        opt_trees.push(tp)
+        i += 1
+    }
+
+    let first_binds = if opt_bindings.len() > 0 { opt_bindings[0].clone() } else { [] }
+    let consistent = true
+    let j: u64 = 1
+    while j < opt_bindings.len() {
+        let cur = opt_bindings[j].clone()
+        if cur.len() != first_binds.len() {
+            consistent = false
+        } else {
+            let a: u64 = 0
+            while a < first_binds.len() {
+                let fb = first_binds[a].clone()
+                let found_opt = pattern_find_binding(cur.view_of(), fb.name)
+                match found_opt {
+                    .None => { consistent = false },
+                    .Some(cb) => {
+                        if !cx.infer.unify(fb.ty, cb.ty) {
+                            consistent = false
+                        }
+                    },
+                }
+                a += 1
+            }
+        }
+        j += 1
+    }
+
+    if !consistent {
+        cx.error("E_PATTERN_OR", p.span, "or-pattern alternatives must bind the same names with the same types")
+        let out_err: Vec<TPattern> = []
+        let m: u64 = 0
+        while m < opt_trees.len() {
+            let t = opt_trees[m].clone()
+            t.kind = .Error
+            t.ty = .Error
+            out_err.push(t)
+            m += 1
+        }
+        return TPattern { kind: .Or { options: out_err }, ty: .Error, span: p.span }
+    }
+
+    // Declare canonical locals in the innermost scope and rewrite all options to share them.
+    let local_remap: Map<u64, u64> = Map.new()
+    let declared_names: Vec<str> = []
+    let local_kind = if mutable { LocalKind.Var } else { LocalKind.Let }
+    let b: u64 = 0
+    while b < first_binds.len() {
+        let fb = first_binds[b].clone()
+        if declared_names.contains(fb.name.clone()) {
+            cx.error("E_PATTERN_DUPLICATE", fb.span, "duplicate binding '${fb.name}' in pattern")
+        } else {
+            declared_names.push(fb.name.clone())
+        }
+        let resolved_ty = cx.infer.resolve(fb.ty)
+        let canonical_id = cx.declare(syntax.Name { text: fb.name.clone(), span: fb.span }, resolved_ty, local_kind)
+        local_remap.insert(fb.local, canonical_id)
+        let o: u64 = 1
+        while o < opt_bindings.len() {
+            let cur_opt = opt_bindings[o].clone()
+            match pattern_find_binding(cur_opt.view_of(), fb.name) {
+                .Some(cb) => { local_remap.insert(cb.local, canonical_id) },
+                .None => {},
+            }
+            o += 1
+        }
+        b += 1
+    }
+    let _ = locals_before
+    let final_opts: Vec<TPattern> = []
+    let r: u64 = 0
+    while r < opt_trees.len() {
+        final_opts.push(pattern_remap_locals(opt_trees[r].clone(), local_remap))
+        r += 1
+    }
+    let out_ty = if final_opts.len() > 0 { final_opts[0].ty.clone() } else { ty }
+    TPattern { kind: .Or { options: final_opts }, ty: out_ty, span: p.span }
+}
+
+priv fn pattern_find_binding(binds: [PatBinding], name: str) -> Option<PatBinding> {
+    let i: u64 = 0
+    while i < binds.len() {
+        if binds[i].name == name {
+            return .Some(binds[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn pattern_remap_locals(p: TPattern, remap: Map<u64, u64>) -> TPattern {
+    match p.kind {
+        .Bind { local } => {
+            let new_id = remap.lookup(local) ?? local
+            TPattern { kind: .Bind { local: new_id }, ty: p.ty.clone(), span: p.span }
+        },
+        .Tuple { items } => {
+            let out: Vec<TPattern> = []
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(pattern_remap_locals(items[i].clone(), remap))
+                i += 1
+            }
+            TPattern { kind: .Tuple { items: out }, ty: p.ty.clone(), span: p.span }
+        },
+        .Or { options } => {
+            let out: Vec<TPattern> = []
+            let i: u64 = 0
+            while i < options.len() {
+                out.push(pattern_remap_locals(options[i].clone(), remap))
+                i += 1
+            }
+            TPattern { kind: .Or { options: out }, ty: p.ty.clone(), span: p.span }
+        },
+        _ => p.clone(),
+    }
+}

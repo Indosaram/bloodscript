@@ -1,6 +1,651 @@
 namespace types
 
+/// Report a failure nobody takes. `?`, `??`, and `await` check their operand with `check_operand`, which skips this.
+pub fn check_handled(mut cx: Cx, e: TExpr) {
+    if e.kind is .Propagate { inner, .. } {
+        if flow_is_async_failing(inner.view()) {
+            cx.error("E_ASYNC_FAILURE", e.span, "the failure of an async call appears when it is awaited; write `await` before the call")
+        }
+        return
+    }
+    if flow_failing_err(e) is .Some(err_ty) {
+        let resolved = cx.infer.resolve(err_ty)
+        if resolved != .Error {
+            cx.error("E_UNHANDLED_FAILURE", e.span, "unhandled failure of type `${show_ty(resolved)}`; handle it with `?`, `??`, or `try`")
+        }
+    }
+}
+
+/// A failing async call that has not been awaited.
+priv fn flow_is_async_failing(e: TExpr) -> bool {
+    e.kind is .Call { sig, .. } && sig.view().is_async && sig.view().fails.is_some()
+}
+
 /// If, Match, Closure, Provide, Try, and Propagate expressions, given the whole expression.
-pub fn check_flow(env: Env, mut cx: Cx, e: syntax.Expr, expect: Option<Ty>) -> TExpr { TExpr.error(e.span) }
+pub fn check_flow(env: Env, mut cx: Cx, e: syntax.Expr, expect: Option<Ty>) -> TExpr {
+    match e.kind {
+        .If { cond, then, otherwise } => flow_check_if(env, mut cx, cond, then, otherwise, e.span, expect),
+        .Match { subject, arms } => flow_check_match(env, mut cx, subject, arms, e.span, expect),
+        .Closure { is_async, params, ret, effects, body } => flow_check_closure(env, mut cx, is_async, params, ret, effects, body, e.span, expect),
+        .Provide { layers, body } => flow_check_provide(env, mut cx, layers, body, e.span, expect),
+        .Try { body, arms } => flow_check_try(env, mut cx, body, arms, e.span, expect),
+        .Propagate { inner } => flow_check_propagate(env, mut cx, inner, e.span),
+        _ => TExpr.error(e.span),
+    }
+}
+
 /// `left ?? right` on Option, Result, or a failing call.
-pub fn check_coalesce(env: Env, mut cx: Cx, left: syntax.Expr, right: syntax.Expr, span: syntax.Span, expect: Option<Ty>) -> TExpr { TExpr.error(span) }
+pub fn check_coalesce(env: Env, mut cx: Cx, left: syntax.Expr, right: syntax.Expr, span: syntax.Span, expect: Option<Ty>) -> TExpr {
+    let l = check_operand(env, mut cx, left, .None)
+    if flow_is_async_failing(l) {
+        cx.error("E_ASYNC_FAILURE", l.span, "the failure of an async call appears when it is awaited; write `await` before the call")
+        let _ = check_expr(env, mut cx, right, expect)
+        return TExpr.error(span)
+    }
+    if flow_failing_err(l) is .Some(_) {
+        let inner_ty = l.ty.clone()
+        let inner_head = cx.infer.head(inner_ty)
+        if inner_head == .Error {
+            let _ = check_expr(env, mut cx, right, expect)
+            return TExpr.error(span)
+        }
+        let r_expect = flow_branch_expect(cx.infer, inner_ty, expect)
+        let r = check_expr(env, mut cx, right, r_expect)
+        let (r2, res_ty) = flow_join_expr(env, mut cx, inner_ty, move r)
+        return TExpr {
+            kind: .Coalesce { left: Box.new(move l), right: Box.new(move r2), leave: .Fails },
+            ty: res_ty,
+            span,
+        }
+    }
+
+    let l_head = cx.infer.head(l.ty)
+    if l_head == .Error {
+        let _ = check_expr(env, mut cx, right, expect)
+        return TExpr.error(span)
+    }
+
+    if flow_option_inner(l_head) is .Some(inner_ty) {
+        let r_expect = flow_branch_expect(cx.infer, inner_ty, expect)
+        let r = check_expr(env, mut cx, right, r_expect)
+        let (r2, res_ty) = flow_join_expr(env, mut cx, inner_ty, move r)
+        return TExpr {
+            kind: .Coalesce { left: Box.new(move l), right: Box.new(move r2), leave: .Option },
+            ty: res_ty,
+            span,
+        }
+    }
+
+    if flow_result_parts(l_head) is .Some((ok_ty, _)) {
+        let r_expect = flow_branch_expect(cx.infer, ok_ty, expect)
+        let r = check_expr(env, mut cx, right, r_expect)
+        let (r2, res_ty) = flow_join_expr(env, mut cx, ok_ty, move r)
+        return TExpr {
+            kind: .Coalesce { left: Box.new(move l), right: Box.new(move r2), leave: .Result },
+            ty: res_ty,
+            span,
+        }
+    }
+
+    let resolved = cx.infer.resolve(l.ty)
+    cx.error("E_TYPE", l.span, "cannot apply '??' to ${show_ty(resolved)}; expected Option, Result, or a failing call")
+    let _ = check_expr(env, mut cx, right, expect)
+    TExpr.error(span)
+}
+
+priv fn flow_failing_err(e: TExpr) -> Option<Ty> {
+    match e.kind {
+        .Call { sig, .. } => sig.view().fails.clone(),
+        .Await { inner } => match inner.view().kind {
+            .Call { sig, .. } => sig.view().fails.clone(),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn flow_option_inner(ty: Ty) -> Option<Ty> {
+    match ty {
+        .Named { id, args } => {
+            if id == std_id("Option") && args.len() == 1 {
+                .Some(args[0].clone())
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn flow_result_parts(ty: Ty) -> Option<(Ty, Ty)> {
+    match ty {
+        .Named { id, args } => {
+            if id == std_id("Result") && args.len() == 2 {
+                .Some((args[0].clone(), args[1].clone()))
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn flow_branch_expect(infer: Infer, first: Ty, fallback: Option<Ty>) -> Option<Ty> {
+    let head = infer.head(first)
+    if head == .Never || head == .Error {
+        fallback.clone()
+    } else {
+        .Some(first.clone())
+    }
+}
+
+/// What the next arm should be: the type of the arms so far, or what the whole match is used as.
+priv fn flow_arm_expect(infer: Infer, joined: Option<Ty>, expect: Option<Ty>) -> Option<Ty> {
+    if joined is .Some(j) { return flow_branch_expect(infer, j, expect) }
+    expect.clone()
+}
+
+priv fn flow_join_expr(env: Env, mut cx: Cx, first: Ty, move second: TExpr) -> (TExpr, Ty) {
+    let a = cx.infer.head(first)
+    let b = cx.infer.head(second.ty)
+    if a == .Never {
+        let ty = second.ty.clone()
+        return (move second, ty)
+    }
+    if b == .Never {
+        return (move second, first.clone())
+    }
+    if a == .Error || b == .Error {
+        return (move second, Ty.Error)
+    }
+    let coerced = coerce(env, mut cx, move second, first)
+    (move coerced, first.clone())
+}
+
+priv fn flow_check_if(
+    env: Env,
+    mut cx: Cx,
+    cond: Box<syntax.Cond>,
+    then: syntax.Block,
+    otherwise: Option<Box<syntax.Expr>>,
+    span: syntax.Span,
+    expect: Option<Ty>,
+) -> TExpr {
+    match cond.view() {
+        .Expr { value } => {
+            let cond_e = check_as(env, mut cx, value, .Bool)
+            let tcond = TCond.Expr { value: move cond_e }
+            match otherwise {
+                .Some(else_expr) => {
+                    let (t_then, then_ty) = check_block(env, mut cx, then, expect)
+                    let else_expect = flow_branch_expect(cx.infer, then_ty, expect)
+                    let t_else = check_expr(env, mut cx, else_expr.view(), else_expect)
+                    let (t_else2, res_ty) = flow_join_expr(env, mut cx, then_ty, move t_else)
+                    TExpr {
+                        kind: .If { cond: Box.new(move tcond), then: move t_then, otherwise: .Some(Box.new(move t_else2)) },
+                        ty: res_ty,
+                        span,
+                    }
+                }
+                .None => {
+                    let t_then = check_block_as(env, mut cx, then, .Unit)
+                    TExpr {
+                        kind: .If { cond: Box.new(move tcond), then: move t_then, otherwise: .None },
+                        ty: .Unit,
+                        span,
+                    }
+                }
+            }
+        }
+        .Let { pattern, value } => {
+            let val_e = check_expr(env, mut cx, value, .None)
+            cx.push_scope()
+            let tpat = check_pattern(env, mut cx, pattern, val_e.ty, false)
+            let tcond = TCond.Let { pattern: move tpat, value: move val_e }
+            match otherwise {
+                .Some(else_expr) => {
+                    let (t_then, then_ty) = check_block(env, mut cx, then, expect)
+                    cx.pop_scope()
+                    let else_expect = flow_branch_expect(cx.infer, then_ty, expect)
+                    let t_else = check_expr(env, mut cx, else_expr.view(), else_expect)
+                    let (t_else2, res_ty) = flow_join_expr(env, mut cx, then_ty, move t_else)
+                    TExpr {
+                        kind: .If { cond: Box.new(move tcond), then: move t_then, otherwise: .Some(Box.new(move t_else2)) },
+                        ty: res_ty,
+                        span,
+                    }
+                }
+                .None => {
+                    let t_then = check_block_as(env, mut cx, then, .Unit)
+                    cx.pop_scope()
+                    TExpr {
+                        kind: .If { cond: Box.new(move tcond), then: move t_then, otherwise: .None },
+                        ty: .Unit,
+                        span,
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn flow_check_arms(
+    env: Env,
+    mut cx: Cx,
+    subj_ty: Ty,
+    arms: Vec<syntax.MatchArm>,
+    initial_joined: Option<Ty>,
+    expect: Option<Ty>,
+) -> (Vec<TArm>, Ty) {
+    let joined = initial_joined.clone()
+    let tarms: Vec<TArm> = []
+    for i in 0..arms.len() {
+        let arm = arms[i]
+        cx.push_scope()
+        let tpat = check_pattern(env, mut cx, arm.pattern, subj_ty, false)
+        let tguard: Option<TExpr> = match arm.guard {
+            .Some(g) => .Some(check_as(env, mut cx, g, .Bool)),
+            .None => .None,
+        }
+        let arm_expect = flow_arm_expect(cx.infer, joined, expect)
+        let tbody = check_expr(env, mut cx, arm.body, arm_expect)
+        cx.pop_scope()
+
+        let b_head = cx.infer.head(tbody.ty)
+        if b_head == .Never {
+            tarms.push(TArm { pattern: move tpat, guard: move tguard, body: move tbody })
+        } else if b_head == .Error {
+            joined = .Some(.Error)
+            tarms.push(TArm { pattern: move tpat, guard: move tguard, body: move tbody })
+        } else {
+            match joined {
+                .None => {
+                    joined = .Some(tbody.ty.clone())
+                    tarms.push(TArm { pattern: move tpat, guard: move tguard, body: move tbody })
+                }
+                .Some(j) => {
+                    let j_head = cx.infer.head(j)
+                    if j_head == .Error {
+                        tarms.push(TArm { pattern: move tpat, guard: move tguard, body: move tbody })
+                    } else {
+                        let coerced = coerce(env, mut cx, move tbody, j)
+                        tarms.push(TArm { pattern: move tpat, guard: move tguard, body: move coerced })
+                    }
+                }
+            }
+        }
+    }
+    let res_ty = if joined is .Some(t) { t.clone() } else { Ty.Never }
+    (move tarms, res_ty)
+}
+
+priv fn flow_check_match(
+    env: Env,
+    mut cx: Cx,
+    subject: Box<syntax.Expr>,
+    arms: Vec<syntax.MatchArm>,
+    span: syntax.Span,
+    expect: Option<Ty>,
+) -> TExpr {
+    let subj = check_expr(env, mut cx, subject.view(), .None)
+    let subj_ty = subj.ty.clone()
+    let (tarms, res_ty) = flow_check_arms(env, mut cx, subj_ty, arms, .None, expect)
+    if cx.infer.head(subj_ty) != .Error {
+        check_coverage(env, mut cx, subj_ty, tarms, span)
+    }
+    TExpr {
+        kind: .Match { subject: Box.new(move subj), arms: move tarms },
+        ty: res_ty,
+        span,
+    }
+}
+
+priv fn flow_pop_frame(mut cx: Cx) {
+    if cx.frames.len() > 0 {
+        let _ = cx.frames.pop() ?? Frame {
+            ret: .Error,
+            fails: .None,
+            is_async: false,
+            needs: Needs.none(),
+            loops: 0,
+            tries: [],
+        }
+    }
+}
+
+priv fn flow_check_closure(
+    env: Env,
+    mut cx: Cx,
+    is_async: bool,
+    params: Vec<syntax.ClosureParam>,
+    ret: Option<syntax.Type>,
+    effects: Box<syntax.Effects>,
+    body: syntax.Block,
+    span: syntax.Span,
+    expect: Option<Ty>,
+) -> TExpr {
+    let exp_fn: Option<FnTy> = match expect {
+        .Some(et) => match cx.infer.head(et) {
+            .Fn { sig } => Option.Some(sig.view().to_owned()),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+
+    cx.push_scope()
+    let param_ids: Vec<u64> = []
+    let param_tys: Vec<Ty> = []
+    for i in 0..params.len() {
+        let p = params[i]
+        let p_ty = match p.ty {
+            .Some(ann) => env.lower(mut cx, ann),
+            .None => match exp_fn {
+                .Some(ef) => {
+                    if i < ef.params.len() {
+                        ef.params[i].clone()
+                    } else {
+                        cx.fresh(.Any)
+                    }
+                }
+                .None => cx.fresh(.Any),
+            },
+        }
+        let id = cx.declare(p.name, p_ty, .Param)
+        param_ids.push(id)
+        param_tys.push(p_ty)
+    }
+
+    let ret_ty = match ret {
+        .Some(ann) => env.lower(mut cx, ann),
+        .None => match exp_fn {
+            .Some(ef) => ef.ret.clone(),
+            .None => cx.fresh(.Any),
+        },
+    }
+
+    let needs = match effects.view().needs {
+        .Empty => cx.fresh_needs(),
+        _ => env.lower_needs(mut cx, effects.view().needs),
+    }
+
+    let fails_ty: Option<Ty> = match effects.view().fails {
+        .Some(f) => .Some(env.lower(mut cx, f)),
+        .None => match exp_fn {
+            .Some(ef) => ef.fails.clone(),
+            .None => .None,
+        },
+    }
+
+    cx.frames.push(Frame {
+        ret: ret_ty.clone(),
+        fails: fails_ty.clone(),
+        is_async,
+        needs: needs.clone(),
+        loops: 0,
+        tries: [],
+    })
+
+    let (tbody, body_ty) = check_block(env, mut cx, body, .Some(ret_ty.clone()))
+    flow_pop_frame(mut cx)
+    cx.pop_scope()
+
+    let b_head = cx.infer.head(body_ty)
+    let r_head = cx.infer.head(ret_ty)
+    if b_head != .Never && b_head != .Error && r_head != .Error {
+        if !cx.infer.unify(body_ty, ret_ty) {
+            let got = show_ty(cx.infer.resolve(body_ty))
+            let want = show_ty(cx.infer.resolve(ret_ty))
+            cx.error("E_TYPE", tbody.span, "closure body has type $got, expected $want")
+        }
+    }
+
+    let sig = FnTy { is_async, params: param_tys, ret: ret_ty, needs, fails: fails_ty }
+    let ty = Ty.Fn { sig: Box.new(sig.clone()) }
+    TExpr {
+        kind: .Closure { params: param_ids, sig: Box.new(sig), body: move tbody },
+        ty,
+        span,
+    }
+}
+
+priv fn flow_check_provide(
+    env: Env,
+    mut cx: Cx,
+    layers: Vec<Vec<syntax.Name>>,
+    body: syntax.Block,
+    span: syntax.Span,
+    expect: Option<Ty>,
+) -> TExpr {
+    let layer_uses: Vec<LayerUse> = []
+    let provided_services: Vec<str> = []
+
+    for i in 0..layers.len() {
+        let path = layers[i]
+        if path.len() == 0 {
+            continue
+        }
+        if path.len() == 1 {
+            let nm = path[0]
+            match env.lookup(mut cx, nm.text) {
+                .Some(.Layer { info }) => {
+                    layer_uses.push(LayerUse { layer: info.id.clone(), service: info.service.clone() })
+                    let key = "${info.service.module}#${info.service.name}"
+                    if !provided_services.contains(key) {
+                        provided_services.push(key)
+                    }
+                }
+                _ => {
+                    cx.error("E_UNKNOWN_LAYER", nm.span, "unknown layer '${nm.text}'")
+                }
+            }
+        } else {
+            let last_idx = path.len() - 1
+            let sp = syntax.Span { start: path[0].span.start, end: path[last_idx].span.end }
+            cx.error("E_UNKNOWN_LAYER", sp, "unknown layer '${path[last_idx].text}'")
+        }
+    }
+
+    if cx.frames.len() > 0 {
+        let last = cx.frames.len() - 1
+        let old_needs = cx.frames[last].needs.clone()
+        let extra = Needs { services: provided_services, params: [], vars: [] }
+        cx.frames[last].needs = needs_union(old_needs, extra)
+        let (tbody, body_ty) = check_block(env, mut cx, body, expect)
+        if cx.frames.len() > last {
+            cx.frames[last].needs = old_needs
+        }
+        return TExpr {
+            kind: .Provide { layers: move layer_uses, body: move tbody },
+            ty: body_ty,
+            span,
+        }
+    }
+
+    let (tbody, body_ty) = check_block(env, mut cx, body, expect)
+    TExpr {
+        kind: .Provide { layers: move layer_uses, body: move tbody },
+        ty: body_ty,
+        span,
+    }
+}
+
+priv fn flow_check_try(
+    env: Env,
+    mut cx: Cx,
+    body: syntax.Block,
+    arms: Vec<syntax.MatchArm>,
+    span: syntax.Span,
+    expect: Option<Ty>,
+) -> TExpr {
+    let err_var = cx.fresh(.Any)
+    let err_var_id: u64 = match err_var {
+        .Var { id } => id,
+        _ => 0,
+    }
+
+    let pushed = cx.frames.len() > 0
+    if pushed {
+        let last = cx.frames.len() - 1
+        cx.frames[last].tries.push(err_var.clone())
+    }
+
+    let (tbody, body_ty) = check_block(env, mut cx, body, expect)
+
+    if pushed && cx.frames.len() > 0 {
+        let last = cx.frames.len() - 1
+        if cx.frames[last].tries.len() > 0 {
+            let _ = cx.frames[last].tries.pop() ?? Ty.Error
+        }
+    }
+
+    let err_head = cx.infer.head(err_var)
+    let raised = match err_head {
+        .Var { id } => id != err_var_id,
+        _ => true,
+    }
+
+    let err_ty = if raised {
+        cx.infer.resolve(err_var)
+    } else {
+        cx.error("E_TRY_NOTHING", tbody.span, "try body does not raise any failure")
+        Ty.Error
+    }
+
+    let b_head = cx.infer.head(body_ty)
+    let init_joined: Option<Ty> = if b_head == .Never { .None } else { .Some(body_ty) }
+    let (tarms, res_ty) = flow_check_arms(env, mut cx, err_ty, arms, init_joined, expect)
+
+    if err_ty != .Error {
+        check_coverage(env, mut cx, err_ty, tarms, span)
+    }
+
+    TExpr {
+        kind: .Try { body: move tbody, error: err_ty, arms: move tarms },
+        ty: res_ty,
+        span,
+    }
+}
+
+priv fn flow_check_propagate(env: Env, mut cx: Cx, inner: Box<syntax.Expr>, span: syntax.Span) -> TExpr {
+    let inner_e = check_operand(env, mut cx, inner.view(), .None)
+
+    if flow_failing_err(inner_e) is .Some(err_ty) {
+        let res_ty = inner_e.ty.clone()
+        if cx.frames.len() == 0 {
+            let resolved = cx.infer.resolve(err_ty)
+            if resolved != .Error {
+                cx.error("E_FAIL_TARGET", span, "cannot propagate failure of type ${show_ty(resolved)} outside a function or try")
+            }
+        } else {
+            let last = cx.frames.len() - 1
+            let target: Option<Ty> = if cx.frames[last].tries.len() > 0 {
+                let t_last = cx.frames[last].tries.len() - 1
+                .Some(cx.frames[last].tries[t_last].clone())
+            } else {
+                cx.frames[last].fails.clone()
+            }
+            match target {
+                .Some(want_err) => {
+                    if !cx.infer.unify(err_ty, want_err) {
+                        let got_head = cx.infer.head(err_ty)
+                        let want_head = cx.infer.head(want_err)
+                        if got_head != .Error && want_head != .Error {
+                            let got = show_ty(cx.infer.resolve(err_ty))
+                            let want = show_ty(cx.infer.resolve(want_err))
+                            cx.error("E_TYPE", span, "failure of type $got does not match expected failure type $want")
+                        }
+                    }
+                }
+                .None => {
+                    let resolved = cx.infer.resolve(err_ty)
+                    if resolved != .Error {
+                        cx.error("E_FAIL_TARGET", span, "cannot propagate failure of type ${show_ty(resolved)} in a function without 'fails' or enclosing 'try'")
+                    }
+                }
+            }
+        }
+        return TExpr {
+            kind: .Propagate { inner: Box.new(move inner_e), leave: .Fails },
+            ty: res_ty,
+            span,
+        }
+    }
+
+    let head = cx.infer.head(inner_e.ty)
+    if head == .Error {
+        return TExpr.error(span)
+    }
+
+    if flow_option_inner(head) is .Some(ok_ty) {
+        if cx.frames.len() == 0 {
+            cx.error("E_TYPE", span, "cannot apply '?' to Option outside a function")
+        } else {
+            let last = cx.frames.len() - 1
+            let ret_ty = cx.infer.head(cx.frames[last].ret.clone())
+            if ret_ty != .Error {
+                match ret_ty {
+                    .Var { .. } => {
+                        let fresh_inner = cx.fresh(.Any)
+                        let _ = cx.infer.unify(ret_ty, std_ty("Option", [fresh_inner]))
+                    }
+                    _ => {
+                        if flow_option_inner(ret_ty).is_none() {
+                            let got = show_ty(cx.infer.resolve(ret_ty))
+                            cx.error("E_TYPE", span, "'?' on Option requires enclosing function to return Option, found $got")
+                        }
+                    }
+                }
+            }
+        }
+        return TExpr {
+            kind: .Propagate { inner: Box.new(move inner_e), leave: .Option },
+            ty: ok_ty,
+            span,
+        }
+    }
+
+    if flow_result_parts(head) is .Some((ok_ty, err_ty)) {
+        if cx.frames.len() == 0 {
+            cx.error("E_TYPE", span, "cannot apply '?' to Result outside a function")
+        } else {
+            let last = cx.frames.len() - 1
+            let ret_ty = cx.infer.head(cx.frames[last].ret.clone())
+            if ret_ty != .Error {
+                match ret_ty {
+                    .Var { .. } => {
+                        let fresh_ok = cx.fresh(.Any)
+                        let _ = cx.infer.unify(ret_ty, std_ty("Result", [fresh_ok, err_ty.clone()]))
+                    }
+                    _ => {
+                        match flow_result_parts(ret_ty) {
+                            .Some((_, want_err)) => {
+                                if !cx.infer.unify(err_ty, want_err) {
+                                    let got_head = cx.infer.head(err_ty)
+                                    let want_head = cx.infer.head(want_err)
+                                    if got_head != .Error && want_head != .Error {
+                                        let got = show_ty(cx.infer.resolve(err_ty))
+                                        let want = show_ty(cx.infer.resolve(want_err))
+                                        cx.error("E_TYPE", span, "Result error type $got does not match function return error type $want")
+                                    }
+                                }
+                            }
+                            .None => {
+                                let got = show_ty(cx.infer.resolve(ret_ty))
+                                cx.error("E_TYPE", span, "'?' on Result requires enclosing function to return Result, found $got")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return TExpr {
+            kind: .Propagate { inner: Box.new(move inner_e), leave: .Result },
+            ty: ok_ty,
+            span,
+        }
+    }
+
+    let resolved = cx.infer.resolve(inner_e.ty)
+    cx.error("E_TYPE", span, "cannot apply '?' to ${show_ty(resolved)}; expected Option, Result, or a failing call")
+    TExpr.error(span)
+}

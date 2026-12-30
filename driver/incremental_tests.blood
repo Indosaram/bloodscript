@@ -15,7 +15,6 @@ priv fn incremental_round(project: str, callee: str) -> str needs { std.sys.Fs }
         }
         "ok"
     })
-    cache.Store.close(move store)
     let ran: Vec<str> = []
     for c in done { if !c.reused { ran.push(c.id.name.clone()) } }
     std.text.join(ran, " ")

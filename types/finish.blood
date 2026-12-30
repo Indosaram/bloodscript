@@ -1,5 +1,318 @@
+/// Settles every unknown type once a body has been checked.
 namespace types
+
+struct Finish { reported: Vec<u64> }
 
 /// Resolve every type in a finished body. Unknown number literals become i32 or f64; any other unknown is E_INFER once
 /// per local or expression. Integer literals outside their type report E_LITERAL_RANGE.
-pub fn finish_body(mut cx: Cx, move body: TBody) -> TBody { body }
+pub fn finish_body(env: Env, mut cx: Cx, move body: TBody) -> TBody {
+    for i in 0..cx.infer.binds.len() {
+        if cx.infer.binds[i].is_some() { continue }
+        if cx.infer.lits[i] == .Int { cx.infer.binds[i] = .Some(.I32) }
+        if cx.infer.lits[i] == .Float { cx.infer.binds[i] = .Some(.F64) }
+    }
+    // Checking one can leave more behind when it meets another unknown; those get E_INFER below.
+    let pending = cx.infer.pending.clone()
+    for p in pending {
+        let ty = cx.infer.resolve(p.ty)
+        if ty is .Var { .. } { continue }
+        if !implements(env, mut cx, ty, p.trait_id) {
+            cx.error("E_BOUND", p.span, "`${show_ty(ty)}` does not implement `${p.trait_id.name}`")
+        }
+    }
+    for i in 0..cx.locals.len() {
+        let l = cx.locals[i].clone()
+        if l.kind is .Let | .Var && !cx.read.contains(i) && cx.infer.head(l.ty) is .Named { id, .. } && id == std_id("Promise") {
+            cx.error("E_PROMISE_DROPPED", l.span, "`${l.name}` is never awaited; use await or spawn")
+        }
+    }
+    let f = Finish { reported: [] }
+    let locals: Vec<Local> = []
+    for l in body.locals {
+        let ty = finish_ty(mut cx, mut f, l.ty, l.span)
+        locals.push(Local { name: l.name.clone(), ty, kind: l.kind, span: l.span })
+    }
+    TBody {
+        name: body.name.clone(), params: body.params.clone(), sig: body.sig.clone(), locals,
+        body: finish_block(mut cx, mut f, body.body), effect_uses: body.effect_uses.clone(),
+    }
+}
+
+priv fn finish_ty(mut cx: Cx, mut f: Finish, ty: Ty, span: syntax.Span) -> Ty {
+    let t = cx.infer.resolve(ty)
+    let open: Vec<u64> = []
+    finish_vars(t, mut open)
+    if open.is_empty() { return t }
+    let is_new = false
+    for v in open {
+        if !f.reported.contains(v) { is_new = true; f.reported.push(v) }
+    }
+    if is_new { cx.error("E_INFER", span, "cannot tell the type here; it is `${show_ty(t)}` so far") }
+    .Error
+}
+
+priv fn finish_tys(mut cx: Cx, mut f: Finish, tys: Vec<Ty>, span: syntax.Span) -> Vec<Ty> {
+    let out: Vec<Ty> = []
+    for t in tys { out.push(finish_ty(mut cx, mut f, t, span)) }
+    out
+}
+
+priv fn finish_vars(ty: Ty, mut out: Vec<u64>) {
+    match ty {
+        .Var { id } => out.push(id),
+        .Named { args, .. } => { for a in args { finish_vars(a, mut out) } }
+        .Tuple { items } => { for i in items { finish_vars(i, mut out) } }
+        .Fn { sig } => {
+            for p in sig.view().params { finish_vars(p, mut out) }
+            finish_vars(sig.view().ret, mut out)
+            if sig.view().fails is .Some(x) { finish_vars(x, mut out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn finish_sig(mut cx: Cx, mut f: Finish, sig: FnTy, span: syntax.Span) -> FnTy {
+    let fails: Option<Ty> = if sig.fails is .Some(x) { Option.Some(finish_ty(mut cx, mut f, x, span)) } else { Option<Ty>.None }
+    FnTy {
+        is_async: sig.is_async, params: finish_tys(mut cx, mut f, sig.params, span), ret: finish_ty(mut cx, mut f, sig.ret, span),
+        needs: sig.needs.clone(), fails,
+    }
+}
+
+/// Whether `text`, a decimal integer, is a value of `ty`.
+priv fn finish_in_range(text: str, ty: Ty) -> bool {
+    let negative = text.starts_with("-")
+    let digits = if negative { text[1..text.len()].clone() } else { text.clone() }
+    let start: u64 = 0
+    while start + 1 < digits.len() && digits.byte(start) == 48 { start += 1 }
+    let n = digits[start..digits.len()].clone()
+    let limit = match ty {
+        .I32 => if negative { "2147483648" } else { "2147483647" },
+        .U32 => if negative { "0" } else { "4294967295" },
+        .I64 => if negative { "9223372036854775808" } else { "9223372036854775807" },
+        .U64 => if negative { "0" } else { "18446744073709551615" },
+        _ => return true,
+    }
+    n.len() < limit.len() || (n.len() == limit.len() && n <= limit)
+}
+
+priv fn finish_int(mut cx: Cx, text: str, ty: Ty, span: syntax.Span) -> TExprKind {
+    if !finish_in_range(text, ty) { cx.error("E_LITERAL_RANGE", span, "`$text` does not fit in `${show_ty(ty)}`") }
+    .Int { text: text.clone() }
+}
+
+priv fn finish_block(mut cx: Cx, mut f: Finish, b: TBlock) -> TBlock {
+    let stmts: Vec<TStmt> = []
+    for s in b.stmts { stmts.push(finish_stmt(mut cx, mut f, s)) }
+    TBlock { stmts, tail: finish_opt_box(mut cx, mut f, b.tail), span: b.span }
+}
+
+priv fn finish_opt_box(mut cx: Cx, mut f: Finish, e: Option<Box<TExpr>>) -> Option<Box<TExpr>> {
+    if e is .Some(x) { return .Some(finish_box(mut cx, mut f, x)) }
+    .None
+}
+
+priv fn finish_opt(mut cx: Cx, mut f: Finish, e: Option<TExpr>) -> Option<TExpr> {
+    if e is .Some(x) { return .Some(finish_expr(mut cx, mut f, x)) }
+    .None
+}
+
+priv fn finish_box(mut cx: Cx, mut f: Finish, e: Box<TExpr>) -> Box<TExpr> { Box.new(finish_expr(mut cx, mut f, e.view())) }
+
+priv fn finish_exprs(mut cx: Cx, mut f: Finish, es: Vec<TExpr>) -> Vec<TExpr> {
+    let out: Vec<TExpr> = []
+    for e in es { out.push(finish_expr(mut cx, mut f, e)) }
+    out
+}
+
+priv fn finish_fields(mut cx: Cx, mut f: Finish, fields: Vec<TField>) -> Vec<TField> {
+    let out: Vec<TField> = []
+    for x in fields { out.push(TField { name: x.name.clone(), value: finish_expr(mut cx, mut f, x.value) }) }
+    out
+}
+
+priv fn finish_arms(mut cx: Cx, mut f: Finish, arms: Vec<TArm>) -> Vec<TArm> {
+    let out: Vec<TArm> = []
+    for a in arms {
+        let pattern = finish_pattern(mut cx, mut f, a.pattern)
+        let guard = finish_opt(mut cx, mut f, a.guard)
+        out.push(TArm { pattern, guard, body: finish_expr(mut cx, mut f, a.body) })
+    }
+    out
+}
+
+priv fn finish_stmt(mut cx: Cx, mut f: Finish, s: TStmt) -> TStmt {
+    let kind: TStmtKind = match s.kind {
+        .Let { pattern, value, otherwise } => {
+            let v = finish_expr(mut cx, mut f, value)
+            let other: Option<TBlock> = if otherwise is .Some(b) { Option.Some(finish_block(mut cx, mut f, b)) } else { Option<TBlock>.None }
+            TStmtKind.Let { pattern: finish_pattern(mut cx, mut f, pattern), value: v, otherwise: other }
+        }
+        .Reactive { local, value } => TStmtKind.Reactive { local, value: finish_expr(mut cx, mut f, value) },
+        .Effect { body } => TStmtKind.Effect { body: finish_block(mut cx, mut f, body) },
+        .Assign { target, op, value } => TStmtKind.Assign { target: finish_expr(mut cx, mut f, target), op, value: finish_expr(mut cx, mut f, value) },
+        .Return { value } => TStmtKind.Return { value: finish_opt(mut cx, mut f, value) },
+        .Fail { value } => TStmtKind.Fail { value: finish_expr(mut cx, mut f, value) },
+        .For { pattern, iter, body } => {
+            let p = finish_pattern(mut cx, mut f, pattern)
+            TStmtKind.For { pattern: p, iter: finish_expr(mut cx, mut f, iter), body: finish_block(mut cx, mut f, body) }
+        }
+        .While { cond, body } => TStmtKind.While { cond: finish_expr(mut cx, mut f, cond), body: finish_block(mut cx, mut f, body) },
+        .Expr { value } => TStmtKind.Expr { value: finish_expr(mut cx, mut f, value) },
+        .Break => TStmtKind.Break,
+        .Continue => TStmtKind.Continue,
+        .Error => TStmtKind.Error,
+    }
+    TStmt { kind, span: s.span }
+}
+
+priv fn finish_pattern(mut cx: Cx, mut f: Finish, p: TPattern) -> TPattern {
+    let kind: TPatternKind = match p.kind {
+        .Wild => TPatternKind.Wild,
+        .Error => TPatternKind.Error,
+        .Bind { local } => TPatternKind.Bind { local },
+        .Literal { value } => TPatternKind.Literal { value: finish_box(mut cx, mut f, value) },
+        .Tuple { items } => TPatternKind.Tuple { items: finish_patterns(mut cx, mut f, items) },
+        .Or { options } => TPatternKind.Or { options: finish_patterns(mut cx, mut f, options) },
+        .Variant { id, index, name, fields } => TPatternKind.Variant { id: id.clone(), index, name: name.clone(), fields: finish_field_patterns(mut cx, mut f, fields) },
+        .Struct { id, fields } => TPatternKind.Struct { id: id.clone(), fields: finish_field_patterns(mut cx, mut f, fields) },
+    }
+    TPattern { kind, ty: finish_ty(mut cx, mut f, p.ty, p.span), span: p.span }
+}
+
+priv fn finish_patterns(mut cx: Cx, mut f: Finish, ps: Vec<TPattern>) -> Vec<TPattern> {
+    let out: Vec<TPattern> = []
+    for p in ps { out.push(finish_pattern(mut cx, mut f, p)) }
+    out
+}
+
+priv fn finish_field_patterns(mut cx: Cx, mut f: Finish, ps: Vec<TFieldPattern>) -> Vec<TFieldPattern> {
+    let out: Vec<TFieldPattern> = []
+    for p in ps { out.push(TFieldPattern { name: p.name.clone(), pattern: finish_pattern(mut cx, mut f, p.pattern) }) }
+    out
+}
+
+priv fn finish_callee(mut cx: Cx, mut f: Finish, c: Callee, span: syntax.Span) -> Callee {
+    match c {
+        .Fn { id, type_args } => .Fn { id: id.clone(), type_args: finish_tys(mut cx, mut f, type_args, span) },
+        .Method { owner, name, type_args } => .Method { owner: owner.clone(), name: name.clone(), type_args: finish_tys(mut cx, mut f, type_args, span) },
+        .Builtin { ty, name, type_args } => .Builtin { ty: ty.clone(), name: name.clone(), type_args: finish_tys(mut cx, mut f, type_args, span) },
+        .Bound { owner, name, self_ty, type_args } => {
+            let me = finish_ty(mut cx, mut f, self_ty, span)
+            .Bound { owner: owner.clone(), name: name.clone(), self_ty: me, type_args: finish_tys(mut cx, mut f, type_args, span) }
+        }
+        .Service { service, name, type_args } => .Service { service: service.clone(), name: name.clone(), type_args: finish_tys(mut cx, mut f, type_args, span) },
+        .Dyn { .. } | .Extern { .. } => c.clone(),
+        .Value { callee } => .Value { callee: finish_box(mut cx, mut f, callee) },
+    }
+}
+
+priv fn finish_expr(mut cx: Cx, mut f: Finish, e: TExpr) -> TExpr {
+    let ty = finish_ty(mut cx, mut f, e.ty, e.span)
+    let kind: TExprKind = match e.kind {
+        .Bool { .. } | .Float { .. } | .Str { .. } | .Unit | .Local { .. } | .Const { .. } | .Error => e.kind.clone(),
+        .Int { text } => if ty == .F64 { TExprKind.Float { text: text.clone() } } else { finish_int(mut cx, text, ty, e.span) },
+        .Interp { parts } => {
+            let out: Vec<TStrPart> = []
+            for p in parts {
+                match p {
+                    .Text { .. } => out.push(p.clone()),
+                    .Show { value } => out.push(TStrPart.Show { value: finish_expr(mut cx, mut f, value) }),
+                }
+            }
+            TExprKind.Interp { parts: out }
+        }
+        .FnRef { callee } => TExprKind.FnRef { callee: finish_callee(mut cx, mut f, callee, e.span) },
+        .Tuple { items } => TExprKind.Tuple { items: finish_exprs(mut cx, mut f, items) },
+        .List { items } => TExprKind.List { items: finish_exprs(mut cx, mut f, items) },
+        .Struct { id, fields, base } => {
+            let done = finish_fields(mut cx, mut f, fields)
+            TExprKind.Struct { id: id.clone(), fields: done, base: finish_opt_box(mut cx, mut f, base) }
+        }
+        .Variant { id, index, name, fields } => TExprKind.Variant { id: id.clone(), index, name: name.clone(), fields: finish_fields(mut cx, mut f, fields) },
+        .Field { target, name } => TExprKind.Field { target: finish_box(mut cx, mut f, target), name: name.clone() },
+        .Index { target, index } => TExprKind.Index { target: finish_box(mut cx, mut f, target), index: finish_box(mut cx, mut f, index) },
+        .Call { callee, args, sig } => {
+            let c = finish_callee(mut cx, mut f, callee, e.span)
+            let done = finish_exprs(mut cx, mut f, args)
+            TExprKind.Call { callee: c, args: done, sig: Box.new(finish_sig(mut cx, mut f, sig.view(), e.span)) }
+        }
+        .Propagate { inner, leave } => TExprKind.Propagate { inner: finish_box(mut cx, mut f, inner), leave },
+        .Coalesce { left, right, leave } => TExprKind.Coalesce { left: finish_box(mut cx, mut f, left), right: finish_box(mut cx, mut f, right), leave },
+        .Not { inner } => TExprKind.Not { inner: finish_box(mut cx, mut f, inner) },
+        .Neg { inner } => {
+            if inner.view().kind is .Int { text } && ty != .F64 && !text.starts_with("-") {
+                finish_int(mut cx, "-$text", ty, e.span)
+            } else {
+                TExprKind.Neg { inner: finish_box(mut cx, mut f, inner) }
+            }
+        }
+        .Await { inner } => TExprKind.Await { inner: finish_box(mut cx, mut f, inner) },
+        .Binary { op, left, right } => TExprKind.Binary { op, left: finish_box(mut cx, mut f, left), right: finish_box(mut cx, mut f, right) },
+        .If { cond, then, otherwise } => {
+            let c: TCond = match cond.view() {
+                .Expr { value } => TCond.Expr { value: finish_expr(mut cx, mut f, value) },
+                .Let { pattern, value } => TCond.Let { pattern: finish_pattern(mut cx, mut f, pattern), value: finish_expr(mut cx, mut f, value) },
+            }
+            let t = finish_block(mut cx, mut f, then)
+            TExprKind.If { cond: Box.new(c), then: t, otherwise: finish_opt_box(mut cx, mut f, otherwise) }
+        }
+        .Match { subject, arms } => TExprKind.Match { subject: finish_box(mut cx, mut f, subject), arms: finish_arms(mut cx, mut f, arms) },
+        .Closure { params, sig, body } => {
+            let s = finish_sig(mut cx, mut f, sig.view(), e.span)
+            TExprKind.Closure { params: params.clone(), sig: Box.new(s), body: finish_block(mut cx, mut f, body) }
+        }
+        .Provide { layers, body } => TExprKind.Provide { layers: layers.clone(), body: finish_block(mut cx, mut f, body) },
+        .Try { body, error, arms } => {
+            let b = finish_block(mut cx, mut f, body)
+            let err = finish_ty(mut cx, mut f, error, e.span)
+            TExprKind.Try { body: b, error: err, arms: finish_arms(mut cx, mut f, arms) }
+        }
+        .Block { block } => TExprKind.Block { block: finish_block(mut cx, mut f, block) },
+        .ToDyn { inner, owner } => TExprKind.ToDyn { inner: finish_box(mut cx, mut f, inner), owner: owner.clone() },
+        .Markup { node } => TExprKind.Markup { node: Box.new(finish_markup(mut cx, mut f, node.view())) },
+    }
+    TExpr { kind, ty, span: e.span }
+}
+
+priv fn finish_nodes(mut cx: Cx, mut f: Finish, nodes: Vec<TMarkup>) -> Vec<TMarkup> {
+    let out: Vec<TMarkup> = []
+    for n in nodes { out.push(finish_markup(mut cx, mut f, n)) }
+    out
+}
+
+priv fn finish_markup(mut cx: Cx, mut f: Finish, n: TMarkup) -> TMarkup {
+    match n {
+        .Text { .. } => n.clone(),
+        .Fragment { children } => .Fragment { children: finish_nodes(mut cx, mut f, children) },
+        .Dynamic { value } => .Dynamic { value: finish_expr(mut cx, mut f, value) },
+        .Element { tag, attrs, children, span } => {
+            let out: Vec<TAttr> = []
+            for a in attrs { out.push(TAttr { space: a.space, name: a.name.clone(), value: finish_expr(mut cx, mut f, a.value), span: a.span }) }
+            .Element { tag: tag.clone(), attrs: out, children: finish_nodes(mut cx, mut f, children), span }
+        }
+        .View { id, type_args, props, span } => {
+            let args = finish_tys(mut cx, mut f, type_args, span)
+            .View { id: id.clone(), type_args: args, props: finish_fields(mut cx, mut f, props), span }
+        }
+        .For { each, key, body } => {
+            let items = finish_expr(mut cx, mut f, each)
+            let k = finish_expr(mut cx, mut f, key)
+            .For { each: items, key: k, body: finish_expr(mut cx, mut f, body) }
+        }
+        .Show { when, fallback, children } => {
+            let w = finish_expr(mut cx, mut f, when)
+            let other = finish_opt(mut cx, mut f, fallback)
+            .Show { when: w, fallback: other, children: finish_nodes(mut cx, mut f, children) }
+        }
+        .Suspense { fallback, children } => .Suspense { fallback: finish_expr(mut cx, mut f, fallback), children: finish_nodes(mut cx, mut f, children) },
+        .Portal { target, children } => .Portal { target: finish_expr(mut cx, mut f, target), children: finish_nodes(mut cx, mut f, children) },
+    }
+}
+
+test "t4_literal_ranges" {
+    assert finish_in_range("2147483647", .I32) && !finish_in_range("2147483648", .I32)
+    assert finish_in_range("-2147483648", .I32) && !finish_in_range("-2147483649", .I32)
+    assert finish_in_range("18446744073709551615", .U64) && !finish_in_range("18446744073709551616", .U64)
+    assert !finish_in_range("-1", .U32) && finish_in_range("-0", .U32) && finish_in_range("0007", .I32)
+}

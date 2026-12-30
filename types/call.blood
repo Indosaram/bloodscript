@@ -1,9 +1,748 @@
 namespace types
 
 /// Path, Call, Struct, and Field expressions.
-pub fn check_path(env: Env, mut cx: Cx, segments: Vec<syntax.Name>, span: syntax.Span, expect: Option<Ty>) -> TExpr { TExpr.error(span) }
-pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<syntax.Type>, args: Vec<syntax.Expr>, span: syntax.Span, expect: Option<Ty>) -> TExpr { TExpr.error(span) }
-pub fn check_struct(env: Env, mut cx: Cx, path: Vec<syntax.Name>, fields: Vec<syntax.FieldInit>, base: Option<Box<syntax.Expr>>, span: syntax.Span, expect: Option<Ty>) -> TExpr { TExpr.error(span) }
-pub fn check_field(env: Env, mut cx: Cx, target: syntax.Expr, name: syntax.Name, span: syntax.Span) -> TExpr { TExpr.error(span) }
-/// A literal default as a typed expression.
-pub fn check_default(env: Env, mut cx: Cx, value: syntax.Expr, want: Ty) -> TExpr { TExpr.error(value.span) }
+pub fn check_path(env: Env, mut cx: Cx, segments: Vec<syntax.Name>, span: syntax.Span, expect: Option<Ty>) -> TExpr {
+    if segments.len() == 0 {
+        return TExpr.error(span)
+    }
+    if segments.len() == 1 {
+        let name = segments[0].text.clone()
+        let name_span = segments[0].span
+        if cx.find_local(name) is .Some(id) {
+            if id < cx.locals.len() {
+                let loc = cx.locals[id].clone()
+                let ty = call_local_read_ty(loc.kind, loc.ty)
+                if !cx.read.contains(id) { cx.read.push(id) }
+                return TExpr { kind: .Local { id }, ty, span }
+            }
+        }
+        if env.lookup(mut cx, name) is .Some(meaning) {
+            return call_meaning_value(mut cx, meaning, span)
+        }
+        if call_find_bare_variant(env, mut cx, name, expect) is .Some(found) {
+            return call_unit_variant_expr(mut cx, found.0, found.1, found.2, span)
+        }
+        cx.error("E_UNKNOWN_NAME", name_span, "unknown name `$name`")
+        return TExpr.error(span)
+    }
+    if segments.len() == 2 {
+        let enum_name = segments[0].text.clone()
+        let var_name = segments[1].text.clone()
+        if env.lookup(mut cx, enum_name) is .Some(meaning) {
+            if meaning is .Enum { info } {
+                if call_find_variant(info.variants, var_name) is .Some(pair) {
+                    return call_unit_variant_expr(mut cx, info, pair.0, pair.1, span)
+                }
+                cx.error("E_UNKNOWN_NAME", segments[1].span, "unknown variant `$var_name` on `${info.id.name}`")
+                return TExpr.error(span)
+            }
+        }
+        cx.error("E_UNKNOWN_NAME", segments[0].span, "unknown name `$enum_name`")
+        return TExpr.error(span)
+    }
+    cx.error("E_UNKNOWN_NAME", span, "unknown path")
+    TExpr.error(span)
+}
+
+pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<syntax.Type>, args: Vec<syntax.Expr>, span: syntax.Span, expect: Option<Ty>) -> TExpr {
+    match callee.kind {
+        .Path { segments } => {
+            if segments.len() == 0 {
+                return TExpr.error(span)
+            }
+            if segments.len() == 1 {
+                let name = segments[0].text.clone()
+                let name_span = segments[0].span
+                if cx.find_local(name) is .Some(id) {
+                    if id < cx.locals.len() {
+                        let loc = cx.locals[id].clone()
+                        let ty = call_local_read_ty(loc.kind, loc.ty)
+                        let fn_expr = TExpr { kind: .Local { id }, ty, span: callee.span }
+                        return call_invoke_value(env, mut cx, move fn_expr, type_args, args, span)
+                    }
+                }
+                if env.lookup(mut cx, name) is .Some(meaning) {
+                    match meaning {
+                        .Fn { info } => {
+                            let c = Callee.Fn { id: info.id.clone(), type_args: [] }
+                            return call_invoke_fn(env, mut cx, c, info, Map.new(), type_args, .None, args, span, .None)
+                        }
+                        .ExternFn { info } => {
+                            let c = Callee.Extern { id: info.id.clone(), name: info.name.clone() }
+                            return call_invoke_fn(env, mut cx, c, info, Map.new(), type_args, .None, args, span, .None)
+                        }
+                        .Const { id, ty } => {
+                            let fn_expr = TExpr { kind: .Const { id }, ty, span: callee.span }
+                            return call_invoke_value(env, mut cx, move fn_expr, type_args, args, span)
+                        }
+                        _ => {}
+                    }
+                }
+                if call_find_bare_variant(env, mut cx, name, expect) is .Some(found) {
+                    return call_invoke_variant(env, mut cx, found.0, found.1, found.2, type_args, args, span)
+                }
+                cx.error("E_UNKNOWN_NAME", name_span, "unknown name `$name`")
+                return TExpr.error(span)
+            }
+            if segments.len() == 2 {
+                let lhs = segments[0].text.clone()
+                let rhs = segments[1].text.clone()
+                let lhs_span = segments[0].span
+                let rhs_span = segments[1].span
+                if env.lookup(mut cx, lhs) is .Some(meaning) {
+                    match meaning {
+                        .Enum { info } => {
+                            if call_find_variant(info.variants, rhs) is .Some(pair) {
+                                return call_invoke_variant(env, mut cx, info, pair.0, pair.1, type_args, args, span)
+                            }
+                            let self_ty = call_fresh_named(mut cx, info.id, info.generics)
+                            if find_static(env, mut cx, self_ty, rhs) is .Some(m) {
+                                return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .None, args, span, .None)
+                            }
+                            cx.error("E_UNKNOWN_NAME", rhs_span, "no variant or static method `$rhs` on `$lhs`")
+                            return TExpr.error(span)
+                        }
+                        .Trait { info } => {
+                            if !info.is_service {
+                                cx.error("E_TYPE", lhs_span, "trait `${info.id.name}` is not a service")
+                                return TExpr.error(span)
+                            }
+                            if call_find_method_info(info.methods, rhs) is .Some(minfo) {
+                                let svc_key = "${info.id.module}#${info.id.name}"
+                                let c = Callee.Service { service: info.id.clone(), name: rhs, type_args: [] }
+                                return call_invoke_fn(env, mut cx, c, minfo, Map.new(), type_args, .None, args, span, .Some(svc_key))
+                            }
+                            cx.error("E_UNKNOWN_NAME", rhs_span, "no method `$rhs` on service `${info.id.name}`")
+                            return TExpr.error(span)
+                        }
+                        .Struct { info } => {
+                            let self_ty = call_fresh_named(mut cx, info.id, info.generics)
+                            if find_static(env, mut cx, self_ty, rhs) is .Some(m) {
+                                return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .None, args, span, .None)
+                            }
+                            cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`")
+                            return TExpr.error(span)
+                        }
+                        .ExternType { id } => {
+                            let self_ty = Ty.Named { id, args: [] }
+                            if find_static(env, mut cx, self_ty, rhs) is .Some(m) {
+                                return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .None, args, span, .None)
+                            }
+                            cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`")
+                            return TExpr.error(span)
+                        }
+                        .Alias { generics, ty } => {
+                            let tmap: Map<str, Ty> = Map.new()
+                            for g in generics {
+                                tmap.insert(g.clone(), cx.fresh(.Any))
+                            }
+                            let self_ty = subst(ty, tmap, Map.new())
+                            if find_static(env, mut cx, self_ty, rhs) is .Some(m) {
+                                return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .None, args, span, .None)
+                            }
+                            cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`")
+                            return TExpr.error(span)
+                        }
+                        _ => {}
+                    }
+                }
+                if call_prim_ty(lhs) is .Some(prim_ty) {
+                    if find_static(env, mut cx, prim_ty, rhs) is .Some(m) {
+                        return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .None, args, span, .None)
+                    }
+                    cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`")
+                    return TExpr.error(span)
+                }
+                cx.error("E_UNKNOWN_NAME", lhs_span, "unknown name `$lhs`")
+                return TExpr.error(span)
+            }
+            cx.error("E_UNKNOWN_NAME", callee.span, "unknown call target")
+            TExpr.error(span)
+        }
+        .Field { target, name } => {
+            let recv = check_expr(env, mut cx, target.view().clone(), .None)
+            let recv_ty = cx.infer.head(recv.ty)
+            if recv_ty == .Error {
+                return TExpr.error(span)
+            }
+            if find_method(env, mut cx, recv_ty, name.text, name.span) is .Some(m) {
+                return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .Some(recv), args, span, .None)
+            }
+            if call_lookup_field_ty(env, mut cx, recv_ty, name.text) is .Some(fty) {
+                let field_expr = TExpr { kind: .Field { target: Box.new(move recv), name: name.text.clone() }, ty: fty, span: callee.span }
+                return call_invoke_value(env, mut cx, move field_expr, type_args, args, span)
+            }
+            cx.error("E_UNKNOWN_NAME", name.span, "no method or field `${name.text}` on `${show_ty(recv_ty)}`")
+            TExpr.error(span)
+        }
+        _ => {
+            let fn_expr = check_expr(env, mut cx, callee, .None)
+            call_invoke_value(env, mut cx, move fn_expr, type_args, args, span)
+        }
+    }
+}
+
+pub fn check_struct(env: Env, mut cx: Cx, path: Vec<syntax.Name>, fields: Vec<syntax.FieldInit>, base: Option<Box<syntax.Expr>>, span: syntax.Span, expect: Option<Ty>) -> TExpr {
+    if path.len() == 0 {
+        return TExpr.error(span)
+    }
+    if path.len() == 1 {
+        let name = path[0].text.clone()
+        let name_span = path[0].span
+        if env.lookup(mut cx, name) is .Some(meaning) {
+            if meaning is .Struct { info } {
+                if info.builtin {
+                    cx.error("E_NO_LITERAL", span, "cannot construct builtin struct `${info.id.name}` with a literal")
+                    return TExpr.error(span)
+                }
+                return call_check_record_fields(env, mut cx, info.id, info.generics, info.fields, fields, base, span, expect, .None)
+            }
+        }
+        if call_find_bare_variant(env, mut cx, name, expect) is .Some(found) {
+            let einfo = found.0
+            let idx = found.1
+            let vinfo = found.2
+            if vinfo.shape == .Record {
+                return call_check_record_fields(env, mut cx, einfo.id, einfo.generics, vinfo.fields, fields, base, span, expect, .Some((idx, vinfo.name)))
+            }
+            cx.error("E_TYPE", name_span, "variant `${vinfo.name}` is not a record variant")
+            return TExpr.error(span)
+        }
+        cx.error("E_UNKNOWN_NAME", name_span, "unknown struct `$name`")
+        return TExpr.error(span)
+    }
+    if path.len() == 2 {
+        let enum_name = path[0].text.clone()
+        let var_name = path[1].text.clone()
+        if env.lookup(mut cx, enum_name) is .Some(meaning) {
+            if meaning is .Enum { info } {
+                if call_find_variant(info.variants, var_name) is .Some(pair) {
+                    let vinfo = pair.1
+                    if vinfo.shape == .Record {
+                        return call_check_record_fields(env, mut cx, info.id, info.generics, vinfo.fields, fields, base, span, expect, .Some((pair.0, vinfo.name)))
+                    }
+                    cx.error("E_TYPE", path[1].span, "variant `${vinfo.name}` is not a record variant")
+                    return TExpr.error(span)
+                }
+                cx.error("E_UNKNOWN_NAME", path[1].span, "unknown variant `$var_name` on `${info.id.name}`")
+                return TExpr.error(span)
+            }
+        }
+        cx.error("E_UNKNOWN_NAME", path[0].span, "unknown enum `$enum_name`")
+        return TExpr.error(span)
+    }
+    cx.error("E_UNKNOWN_NAME", span, "unknown struct path")
+    TExpr.error(span)
+}
+
+pub fn check_field(env: Env, mut cx: Cx, target: syntax.Expr, name: syntax.Name, span: syntax.Span) -> TExpr {
+    let t = check_expr(env, mut cx, target, .None)
+    let ty = cx.infer.head(t.ty)
+    if ty == .Error {
+        return TExpr.error(span)
+    }
+    if call_lookup_field_ty(env, mut cx, ty, name.text) is .Some(fty) {
+        return TExpr { kind: .Field { target: Box.new(move t), name: name.text.clone() }, ty: fty, span }
+    }
+    cx.error("E_FIELD_UNKNOWN", name.span, "no field `${name.text}` on `${show_ty(ty)}`")
+    TExpr.error(span)
+}
+
+/// A default value filled in at a use site. Mistakes in it are reported where it is declared.
+pub fn check_default(env: Env, mut cx: Cx, value: syntax.Expr, want: Ty) -> TExpr {
+    if !is_default(value) { return TExpr.error(value.span) }
+    let diags = cx.diags.clone()
+    let e = check_as(env, mut cx, value, want)
+    cx.diags = move diags
+    e
+}
+
+/// Defaults mean the same in every module: literals, `None`, `()`, and `[]`.
+pub fn is_default(e: syntax.Expr) -> bool {
+    match e.kind {
+        .Bool { .. } | .Int { .. } | .Float { .. } | .Unit => true,
+        .Str { parts } => {
+            for p in parts { if p is .Interp { .. } { return false } }
+            true
+        }
+        .List { items } => items.is_empty(),
+        .Path { segments } => segments.len() == 1 && segments[0].text == "None",
+        .Unary { op, inner } => op == .Neg && (inner.view().kind is .Int { .. } | .Float { .. }),
+        _ => false,
+    }
+}
+
+priv fn call_local_read_ty(kind: LocalKind, ty: Ty) -> Ty {
+    match kind {
+        .Signal => call_unwrap_std_one(ty, "Signal")
+        .Derived => call_unwrap_std_one(ty, "Derived")
+        .Resource => ty
+        _ => ty
+    }
+}
+
+priv fn call_unwrap_std_one(ty: Ty, name: str) -> Ty {
+    if ty is .Named { id, args } {
+        if id.module == "std" && id.name == name && args.len() == 1 {
+            return args[0].clone()
+        }
+    }
+    ty.clone()
+}
+
+priv fn call_meaning_value(mut cx: Cx, meaning: Meaning, span: syntax.Span) -> TExpr {
+    match meaning {
+        .Const { id, ty } => TExpr { kind: .Const { id: id.clone() }, ty: ty.clone(), span }
+        .Fn { info } => {
+            let tmap: Map<str, Ty> = Map.new()
+            let targs: Vec<Ty> = []
+            for g in info.generics {
+                let v = cx.fresh(.Any)
+                tmap.insert(g.clone(), v.clone())
+                targs.push(move v)
+            }
+            let emap: Map<str, Needs> = Map.new()
+            for e in info.effects {
+                emap.insert(e.clone(), cx.fresh_needs())
+            }
+            let sig = subst_sig(info.sig, tmap, emap)
+            TExpr { kind: .FnRef { callee: .Fn { id: info.id.clone(), type_args: targs } }, ty: .Fn { sig: Box.new(move sig) }, span }
+        }
+        .ExternFn { info } => {
+            let tmap: Map<str, Ty> = Map.new()
+            for g in info.generics {
+                tmap.insert(g.clone(), cx.fresh(.Any))
+            }
+            let emap: Map<str, Needs> = Map.new()
+            for e in info.effects {
+                emap.insert(e.clone(), cx.fresh_needs())
+            }
+            let sig = subst_sig(info.sig, tmap, emap)
+            TExpr { kind: .FnRef { callee: .Extern { id: info.id.clone(), name: info.name.clone() } }, ty: .Fn { sig: Box.new(move sig) }, span }
+        }
+        _ => {
+            cx.error("E_UNKNOWN_NAME", span, "not a value")
+            TExpr.error(span)
+        }
+    }
+}
+
+priv fn call_find_variant(variants: Vec<VariantInfo>, name: str) -> Option<(u64, VariantInfo)> {
+    let i: u64 = 0
+    while i < variants.len() {
+        if variants[i].name == name {
+            return .Some((i, variants[i].clone()))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn call_find_bare_variant(env: Env, mut cx: Cx, name: str, expect: Option<Ty>) -> Option<(EnumInfo, u64, VariantInfo)> {
+    if name == "None" || name == "Some" {
+        if env.get(mut cx, std_id("Option")) is .Some(m) {
+            if m is .Enum { info } {
+                if call_find_variant(info.variants, name) is .Some(pair) {
+                    return .Some((info, pair.0, pair.1))
+                }
+            }
+        }
+    }
+    if name == "Ok" || name == "Err" {
+        if env.get(mut cx, std_id("Result")) is .Some(m) {
+            if m is .Enum { info } {
+                if call_find_variant(info.variants, name) is .Some(pair) {
+                    return .Some((info, pair.0, pair.1))
+                }
+            }
+        }
+    }
+    if expect is .Some(exp_ty) {
+        let head = cx.infer.head(exp_ty)
+        if head is .Named { id, args: _ } {
+            if env.get(mut cx, id) is .Some(m) {
+                if m is .Enum { info } {
+                    if call_find_variant(info.variants, name) is .Some(pair) {
+                        return .Some((info, pair.0, pair.1))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn call_unit_variant_expr(mut cx: Cx, info: EnumInfo, idx: u64, vinfo: VariantInfo, span: syntax.Span) -> TExpr {
+    let enum_ty = call_fresh_named(mut cx, info.id, info.generics)
+    if vinfo.shape == .Unit {
+        return TExpr { kind: .Variant { id: info.id.clone(), index: idx, name: vinfo.name.clone(), fields: [] }, ty: enum_ty, span }
+    }
+    cx.error("E_ARG_COUNT", span, "variant `${vinfo.name}` requires arguments")
+    TExpr.error(span)
+}
+
+priv fn call_fresh_named(mut cx: Cx, id: hir.DefId, generics: Vec<str>) -> Ty {
+    let args: Vec<Ty> = []
+    for _ in generics {
+        args.push(cx.fresh(.Any))
+    }
+    .Named { id: id.clone(), args }
+}
+
+priv fn call_find_method_info(methods: Vec<FnInfo>, name: str) -> Option<FnInfo> {
+    for m in methods {
+        if m.name == name {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+priv fn call_prim_ty(name: str) -> Option<Ty> {
+    match name {
+        "bool" => .Some(.Bool)
+        "i32" => .Some(.I32)
+        "u32" => .Some(.U32)
+        "i64" => .Some(.I64)
+        "u64" => .Some(.U64)
+        "f64" => .Some(.F64)
+        "str" => .Some(.Str)
+        _ => .None
+    }
+}
+
+priv fn call_frame_needs(cx: Cx) -> Needs {
+    if cx.frames.len() > 0 {
+        return cx.frames[cx.frames.len() - 1].needs.clone()
+    }
+    Needs.none()
+}
+
+priv fn call_parse_index(s: str) -> Option<u64> {
+    if s.len() == 0 {
+        return .None
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        acc = acc * 10 + (b - 48).to_u64()
+        i += 1
+    }
+    .Some(acc)
+}
+
+priv fn call_lookup_field_ty(env: Env, mut cx: Cx, ty: Ty, name: str) -> Option<Ty> {
+    match ty {
+        .Tuple { items } => {
+            if call_parse_index(name) is .Some(idx) {
+                if idx < items.len() {
+                    return .Some(items[idx].clone())
+                }
+            }
+            .None
+        }
+        .Named { id, args } => {
+            if env.get(mut cx, id) is .Some(m) {
+                if m is .Struct { info } {
+                    for f in info.fields {
+                        if f.name == name {
+                            let tmap: Map<str, Ty> = Map.new()
+                            let i: u64 = 0
+                            while i < info.generics.len() && i < args.len() {
+                                tmap.insert(info.generics[i].clone(), args[i].clone())
+                                i += 1
+                            }
+                            return .Some(subst(f.ty, tmap, Map.new()))
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn call_invoke_variant(env: Env, mut cx: Cx, info: EnumInfo, idx: u64, vinfo: VariantInfo, type_args: Vec<syntax.Type>, args: Vec<syntax.Expr>, span: syntax.Span) -> TExpr {
+    if vinfo.shape == .Record {
+        cx.error("E_TYPE", span, "record variant `${vinfo.name}` must be constructed with `{ ... }`")
+        return TExpr.error(span)
+    }
+    let tmap: Map<str, Ty> = Map.new()
+    let targs: Vec<Ty> = []
+    if type_args.len() > 0 {
+        if type_args.len() != info.generics.len() {
+            cx.error("E_TYPE_ARGS", span, "expected ${info.generics.len()} type arguments, got ${type_args.len()}")
+        }
+        let i: u64 = 0
+        while i < info.generics.len() {
+            let ty = if i < type_args.len() { env.lower(mut cx, type_args[i].clone()) } else { cx.fresh(.Any) }
+            tmap.insert(info.generics[i].clone(), ty.clone())
+            targs.push(move ty)
+            i += 1
+        }
+    } else {
+        for g in info.generics {
+            let ty = cx.fresh(.Any)
+            tmap.insert(g.clone(), ty.clone())
+            targs.push(move ty)
+        }
+    }
+    let enum_ty = Ty.Named { id: info.id.clone(), args: targs }
+    if args.len() != vinfo.fields.len() {
+        cx.error("E_ARG_COUNT", span, "expected ${vinfo.fields.len()} arguments for `${vinfo.name}`, got ${args.len()}")
+    }
+    let tfields: Vec<TField> = []
+    let i: u64 = 0
+    while i < vinfo.fields.len() {
+        let fty = subst(vinfo.fields[i].ty.clone(), tmap, Map.new())
+        let val = if i < args.len() {
+            let a = check_expr(env, mut cx, args[i].clone(), .Some(fty.clone()))
+            coerce(env, mut cx, move a, fty)
+        } else {
+            TExpr.error(span)
+        }
+        tfields.push(TField { name: "$i", value: move val })
+        i += 1
+    }
+    TExpr { kind: .Variant { id: info.id.clone(), index: idx, name: vinfo.name.clone(), fields: tfields }, ty: enum_ty, span }
+}
+
+priv fn call_invoke_value(env: Env, mut cx: Cx, move fn_expr: TExpr, type_args: Vec<syntax.Type>, args: Vec<syntax.Expr>, span: syntax.Span) -> TExpr {
+    let fn_ty = cx.infer.head(fn_expr.ty)
+    if fn_ty == .Error {
+        return TExpr.error(span)
+    }
+    if fn_ty is .Fn { sig } {
+        if type_args.len() > 0 {
+            cx.error("E_TYPE_ARGS", span, "cannot pass type arguments to a function value")
+        }
+        let s: FnTy = sig.view().to_owned()
+        if args.len() != s.params.len() {
+            cx.error("E_ARG_COUNT", span, "expected ${s.params.len()} arguments, got ${args.len()}")
+        }
+        let targs: Vec<TExpr> = []
+        let i: u64 = 0
+        while i < s.params.len() {
+            let pty = s.params[i].clone()
+            let val = if i < args.len() {
+                let a = check_expr(env, mut cx, args[i].clone(), .Some(pty.clone()))
+                coerce(env, mut cx, move a, pty)
+            } else {
+                TExpr.error(span)
+            }
+            targs.push(move val)
+            i += 1
+        }
+        let allowed = call_frame_needs(cx)
+        cx.effect_uses.push(EffectUse { actual: s.needs.clone(), allowed, span })
+        let res_ty = if s.is_async { std_ty("Promise", [s.ret.clone()]) } else { s.ret.clone() }
+        return TExpr { kind: .Call { callee: .Value { callee: Box.new(move fn_expr) }, args: targs, sig: Box.new(move s) }, ty: res_ty, span }
+    }
+    cx.error("E_TYPE", fn_expr.span, "cannot call value of type `${show_ty(fn_ty)}`")
+    TExpr.error(span)
+}
+
+priv fn call_invoke_fn(
+    env: Env,
+    mut cx: Cx,
+    callee: Callee,
+    info: FnInfo,
+    initial_types: Map<str, Ty>,
+    type_args: Vec<syntax.Type>,
+    recv: Option<TExpr>,
+    args: Vec<syntax.Expr>,
+    span: syntax.Span,
+    extra_service: Option<str>,
+) -> TExpr {
+    let tmap = initial_types.clone()
+    let resolved_targs: Vec<Ty> = []
+    if type_args.len() > 0 {
+        if type_args.len() != info.generics.len() {
+            cx.error("E_TYPE_ARGS", span, "expected ${info.generics.len()} type arguments, got ${type_args.len()}")
+        }
+        let i: u64 = 0
+        while i < info.generics.len() {
+            let ty = if i < type_args.len() { env.lower(mut cx, type_args[i].clone()) } else { cx.fresh(.Any) }
+            tmap.insert(info.generics[i].clone(), ty.clone())
+            resolved_targs.push(move ty)
+            i += 1
+        }
+    } else {
+        for g in info.generics {
+            let ty = cx.fresh(.Any)
+            tmap.insert(g.clone(), ty.clone())
+            resolved_targs.push(move ty)
+        }
+    }
+    let emap: Map<str, Needs> = Map.new()
+    for e in info.effects {
+        emap.insert(e.clone(), cx.fresh_needs())
+    }
+    let sig = subst_sig(info.sig, tmap, emap)
+    let param_offset: u64 = if recv.is_some() && info.has_self { 1 } else { 0 }
+    let targs: Vec<TExpr> = []
+    if recv is .Some(r) {
+        targs.push(r.clone())
+    }
+    let expected_count: u64 = if info.params.len() >= param_offset { info.params.len() - param_offset } else { 0 }
+    if args.len() > expected_count {
+        cx.error("E_ARG_COUNT", span, "expected at most $expected_count arguments, got ${args.len()}")
+    }
+    let i: u64 = 0
+    while i < expected_count {
+        let pi = i + param_offset
+        let pty = if pi < sig.params.len() { sig.params[pi].clone() } else { Ty.Error }
+        if i < args.len() {
+            let a = check_expr(env, mut cx, args[i].clone(), .Some(pty.clone()))
+            let ca = coerce(env, mut cx, move a, pty)
+            targs.push(move ca)
+        } else {
+            if pi < info.params.len() {
+                if info.params[pi].default is .Some(def_expr) {
+                    let da = check_default(env, mut cx, def_expr, pty)
+                    targs.push(move da)
+                } else {
+                    cx.error("E_ARG_COUNT", span, "expected $expected_count arguments, got ${args.len()}")
+                    break
+                }
+            } else {
+                cx.error("E_ARG_COUNT", span, "expected $expected_count arguments, got ${args.len()}")
+                break
+            }
+        }
+        i += 1
+    }
+    for b in info.bounds {
+        let param_ty = tmap.get(b.param) ?? Ty.Param { name: b.param.clone() }
+        let resolved = cx.infer.resolve(param_ty)
+        if resolved != .Error {
+            for tr in b.traits {
+                let tr_sub = subst(tr, tmap, emap)
+                if tr_sub is .Named { id: trait_id, args: _ } {
+                    if !implements(env, mut cx, resolved, trait_id) {
+                        cx.error("E_BOUND", span, "`${show_ty(resolved)}` does not implement `${trait_id.name}`")
+                    }
+                }
+            }
+        }
+    }
+    let actual = sig.needs.clone()
+    if extra_service is .Some(svc_key) {
+        actual = needs_union(actual, Needs { services: [svc_key.clone()], params: [], vars: [] })
+    }
+    if info.trusted {
+        actual = needs_union(actual, Needs { services: ["std#UnsafeJs"], params: [], vars: [] })
+    }
+    let allowed = call_frame_needs(cx)
+    cx.effect_uses.push(EffectUse { actual, allowed, span })
+    let final_callee = call_attach_type_args(callee, resolved_targs)
+    let res_ty = if sig.is_async { std_ty("Promise", [sig.ret.clone()]) } else { sig.ret.clone() }
+    TExpr { kind: .Call { callee: final_callee, args: targs, sig: Box.new(move sig) }, ty: res_ty, span }
+}
+
+priv fn call_join(first: Vec<Ty>, extra: Vec<Ty>) -> Vec<Ty> {
+    let out = first.clone()
+    for t in extra { out.push(t.clone()) }
+    out
+}
+
+priv fn call_attach_type_args(callee: Callee, extra: Vec<Ty>) -> Callee {
+    match callee {
+        .Fn { id, type_args } => .Fn { id: id.clone(), type_args: call_join(type_args, extra) },
+        .Method { owner, name, type_args } => .Method { owner: owner.clone(), name: name.clone(), type_args: call_join(type_args, extra) },
+        .Builtin { ty, name, type_args } => .Builtin { ty: ty.clone(), name: name.clone(), type_args: call_join(type_args, extra) },
+        .Bound { owner, name, self_ty, type_args } => .Bound { owner: owner.clone(), name: name.clone(), self_ty: self_ty.clone(), type_args: call_join(type_args, extra) },
+        .Service { service, name, type_args } => .Service { service: service.clone(), name: name.clone(), type_args: call_join(type_args, extra) },
+        _ => callee.clone(),
+    }
+}
+
+priv fn call_find_field_def(fields: Vec<FieldInfo>, name: str) -> Option<FieldInfo> {
+    for f in fields {
+        if f.name == name {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+priv fn call_check_record_fields(
+    env: Env,
+    mut cx: Cx,
+    def_id: hir.DefId,
+    generics: Vec<str>,
+    def_fields: Vec<FieldInfo>,
+    fields: Vec<syntax.FieldInit>,
+    base: Option<Box<syntax.Expr>>,
+    span: syntax.Span,
+    expect: Option<Ty>,
+    variant: Option<(u64, str)>,
+) -> TExpr {
+    let tmap: Map<str, Ty> = Map.new()
+    let targs: Vec<Ty> = []
+    for g in generics {
+        let v = cx.fresh(.Any)
+        tmap.insert(g.clone(), v.clone())
+        targs.push(move v)
+    }
+    let result_ty = Ty.Named { id: def_id.clone(), args: targs }
+    if expect is .Some(exp_ty) {
+        let head = cx.infer.head(exp_ty)
+        if head is .Named { id: eid, args: _ } {
+            if eid == def_id {
+                let _ = cx.infer.unify(result_ty, head)
+            }
+        }
+    }
+    let tbase: Option<Box<TExpr>> = match base {
+        .Some(b) => {
+            let be = check_as(env, mut cx, b.view().clone(), result_ty)
+            .Some(Box.new(move be))
+        }
+        .None => .None
+    }
+    let seen: Vec<str> = []
+    let tfields: Vec<TField> = []
+    for fi in fields {
+        if seen.contains(fi.name.text) {
+            cx.error("E_FIELD_DUPLICATE", fi.name.span, "duplicate field `${fi.name.text}`")
+            continue
+        }
+        seen.push(fi.name.text.clone())
+        if call_find_field_def(def_fields, fi.name.text) is .Some(fdef) {
+            let fty = subst(fdef.ty, tmap, Map.new())
+            let val = match fi.value {
+                .Some(v) => check_as(env, mut cx, v, fty)
+                .None => {
+                    let p = check_path(env, mut cx, [fi.name.clone()], fi.name.span, .Some(fty.clone()))
+                    coerce(env, mut cx, move p, fty)
+                }
+            }
+            tfields.push(TField { name: fi.name.text.clone(), value: move val })
+        } else {
+            cx.error("E_FIELD_UNKNOWN", fi.name.span, "unknown field `${fi.name.text}` on `${show_ty(result_ty)}`")
+        }
+    }
+    if tbase.is_none() {
+        for fdef in def_fields {
+            if !seen.contains(fdef.name) {
+                if fdef.default is .Some(def_expr) {
+                    let fty = subst(fdef.ty, tmap, Map.new())
+                    let val = check_default(env, mut cx, def_expr, fty)
+                    tfields.push(TField { name: fdef.name.clone(), value: move val })
+                } else {
+                    cx.error("E_FIELD_MISSING", span, "missing field `${fdef.name}` in `${show_ty(result_ty)}`")
+                }
+            }
+        }
+    }
+    if variant is .Some(v) {
+        return TExpr { kind: .Variant { id: def_id.clone(), index: v.0, name: v.1.clone(), fields: tfields }, ty: result_ty, span }
+    }
+    TExpr { kind: .Struct { id: def_id.clone(), fields: tfields, base: tbase }, ty: result_ty, span }
+}

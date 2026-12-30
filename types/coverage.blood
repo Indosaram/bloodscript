@@ -1,0 +1,214 @@
+/// Which values a set of patterns covers, by specialising a matrix of patterns one constructor at a time.
+namespace types
+
+@derive(Eq, Show) enum CoverKind { Bool, Variant { id: hir.DefId }, Single, Literal }
+@derive(Eq, Show) struct CoverCtor { kind: CoverKind, label: str, arity: u64 }
+@derive(Eq, Show) enum Cover { Any, Ctor { ctor: CoverCtor, args: Vec<Cover> } }
+
+/// Work left before giving up and accepting the match.
+@derive(Copy) struct CoverBudget { steps: u64 }
+
+/// Report E_MATCH_MISSING naming an uncovered case, and E_MATCH_UNREACHABLE for arms that can never run.
+pub fn check_coverage(env: Env, mut cx: Cx, ty: Ty, arms: Vec<TArm>, span: syntax.Span) {
+    if cx.infer.resolve(ty) == .Error { return }
+    let budget = CoverBudget { steps: 20000 }
+    let rows: Vec<Vec<Cover>> = []
+    for arm in arms {
+        if arm.pattern.kind is .Error { return }
+        let options = coverage_expand(env, mut cx, arm.pattern)
+        let useful = false
+        for o in options {
+            let row: Vec<Cover> = [o.clone()]
+            if coverage_useful(env, mut cx, rows, row, mut budget).is_some() { useful = true }
+        }
+        if budget.steps == 0 { return }
+        if !useful { cx.error("E_MATCH_UNREACHABLE", arm.pattern.span, "this case is already covered by the ones above") }
+        if arm.guard.is_none() {
+            for o in options { rows.push([o.clone()]) }
+        }
+    }
+    let any: Vec<Cover> = [Cover.Any]
+    if coverage_useful(env, mut cx, rows, any, mut budget) is .Some(example) {
+        if budget.steps > 0 && !example.is_empty() {
+            cx.error("E_MATCH_MISSING", span, "match does not cover `${coverage_show(example[0])}`")
+        }
+    }
+}
+
+/// Whether the pattern always matches.
+pub fn is_irrefutable(env: Env, mut cx: Cx, p: TPattern) -> bool {
+    let budget = CoverBudget { steps: 20000 }
+    let rows: Vec<Vec<Cover>> = []
+    for o in coverage_expand(env, mut cx, p) { rows.push([o.clone()]) }
+    let any: Vec<Cover> = [Cover.Any]
+    coverage_useful(env, mut cx, rows, any, mut budget).is_none()
+}
+
+/// The or-free patterns `p` stands for.
+priv fn coverage_expand(env: Env, mut cx: Cx, p: TPattern) -> Vec<Cover> {
+    match p.kind {
+        .Wild | .Bind { .. } | .Error => [Cover.Any],
+        .Literal { value } => {
+            let ctor = match value.view().kind {
+                .Bool { value: b } => CoverCtor { kind: .Bool, label: "$b", arity: 0 },
+                .Int { text } => CoverCtor { kind: .Literal, label: text.clone(), arity: 0 },
+                .Str { value: s } => CoverCtor { kind: .Literal, label: "\"$s\"", arity: 0 },
+                _ => return [Cover.Any],
+            }
+            [Cover.Ctor { ctor, args: [] }]
+        }
+        .Tuple { items } => coverage_product(env, mut cx, CoverCtor { kind: .Single, label: "", arity: items.len() }, items)
+        .Variant { id, index, name, fields } => {
+            let names: Vec<str> = []
+            if env.get(mut cx, id) is .Some(.Enum { info }) && index < info.variants.len() {
+                for f in info.variants[index].fields { names.push(f.name.clone()) }
+            }
+            let ctor = CoverCtor { kind: .Variant { id: id.clone() }, label: name.clone(), arity: names.len() }
+            coverage_product(env, mut cx, ctor, coverage_align(names, fields))
+        }
+        .Struct { id, fields } => {
+            let names: Vec<str> = []
+            if env.get(mut cx, id) is .Some(.Struct { info }) {
+                for f in info.fields { names.push(f.name.clone()) }
+            }
+            let ctor = CoverCtor { kind: .Single, label: id.name.clone(), arity: names.len() }
+            coverage_product(env, mut cx, ctor, coverage_align(names, fields))
+        }
+        .Or { options } => {
+            let out: Vec<Cover> = []
+            for o in options {
+                for c in coverage_expand(env, mut cx, o) { out.push(c.clone()) }
+            }
+            out
+        }
+    }
+}
+
+/// Field patterns in declaration order, with a wildcard for each field left out.
+priv fn coverage_align(names: Vec<str>, fields: Vec<TFieldPattern>) -> Vec<TPattern> {
+    let out: Vec<TPattern> = []
+    for n in names {
+        let found: TPattern = TPattern { kind: .Wild, ty: .Error, span: syntax.Span { start: 0, end: 0 } }
+        for f in fields { if f.name == n { found = f.pattern.clone() } }
+        out.push(move found)
+    }
+    out
+}
+
+/// Every combination of the arguments' alternatives.
+priv fn coverage_product(env: Env, mut cx: Cx, ctor: CoverCtor, args: Vec<TPattern>) -> Vec<Cover> {
+    let combos: Vec<Vec<Cover>> = [[]]
+    for a in args {
+        let next: Vec<Vec<Cover>> = []
+        let options = coverage_expand(env, mut cx, a)
+        for c in combos {
+            for o in options {
+                let one = c.clone()
+                one.push(o.clone())
+                next.push(move one)
+            }
+        }
+        combos = move next
+    }
+    let out: Vec<Cover> = []
+    for c in combos { out.push(Cover.Ctor { ctor: ctor.clone(), args: c.clone() }) }
+    out
+}
+
+priv fn coverage_anys(n: u64) -> Vec<Cover> {
+    let out: Vec<Cover> = []
+    for _ in 0..n { out.push(Cover.Any) }
+    out
+}
+
+/// The row after its first pattern is known to be `ctor`, or None when it cannot match it.
+priv fn coverage_specialize(row: Vec<Cover>, ctor: CoverCtor) -> Option<Vec<Cover>> {
+    if row.is_empty() { return .None }
+    let out: Vec<Cover> = match row[0] {
+        .Any => coverage_anys(ctor.arity),
+        .Ctor { ctor: c, args } => {
+            if c != ctor { return .None }
+            args.clone()
+        }
+    }
+    for i in 1..row.len() { out.push(row[i].clone()) }
+    .Some(out)
+}
+
+/// All constructors of the type `ctor` belongs to, or None when there are too many to list.
+priv fn coverage_siblings(env: Env, mut cx: Cx, ctor: CoverCtor) -> Option<Vec<CoverCtor>> {
+    match ctor.kind {
+        .Literal => .None,
+        .Single => .Some([ctor.clone()]),
+        .Bool => .Some([CoverCtor { kind: .Bool, label: "true", arity: 0 }, CoverCtor { kind: .Bool, label: "false", arity: 0 }]),
+        .Variant { id } => {
+            let out: Vec<CoverCtor> = []
+            if env.get(mut cx, id) is .Some(.Enum { info }) {
+                for v in info.variants {
+                    out.push(CoverCtor { kind: .Variant { id: id.clone() }, label: v.name.clone(), arity: v.fields.len() })
+                }
+            }
+            .Some(out)
+        }
+    }
+}
+
+/// An example matched by `row` and by none of `rows`.
+priv fn coverage_useful(env: Env, mut cx: Cx, rows: Vec<Vec<Cover>>, row: Vec<Cover>, mut budget: CoverBudget) -> Option<Vec<Cover>> {
+    if budget.steps == 0 { return .None }
+    budget.steps -= 1
+    if row.is_empty() {
+        if rows.is_empty() { return .Some([]) }
+        return .None
+    }
+    if row[0] is .Ctor { ctor, .. } { return coverage_try(env, mut cx, rows, row, ctor, mut budget) }
+    let heads: Vec<CoverCtor> = []
+    for r in rows {
+        if !r.is_empty() && r[0] is .Ctor { ctor, .. } && !heads.contains(ctor) { heads.push(ctor.clone()) }
+    }
+    let head = Cover.Any
+    if !heads.is_empty() {
+        if coverage_siblings(env, mut cx, heads[0]) is .Some(all) {
+            let absent: Vec<CoverCtor> = []
+            for c in all { if !heads.contains(c) { absent.push(c.clone()) } }
+            if absent.is_empty() {
+                for c in all {
+                    let found = coverage_try(env, mut cx, rows, row, c, mut budget)
+                    if found.is_some() { return found }
+                }
+                return .None
+            }
+            head = Cover.Ctor { ctor: absent[0].clone(), args: coverage_anys(absent[0].arity) }
+        }
+    }
+    let rest: Vec<Vec<Cover>> = []
+    for r in rows { if !r.is_empty() && r[0] is .Any { rest.push(r[1..r.len()].to_vec()) } }
+    let .Some(tail) = coverage_useful(env, mut cx, rest, row[1..row.len()].to_vec(), mut budget) else { return .None }
+    let out: Vec<Cover> = [move head]
+    for t in tail { out.push(t.clone()) }
+    .Some(out)
+}
+
+priv fn coverage_try(env: Env, mut cx: Cx, rows: Vec<Vec<Cover>>, row: Vec<Cover>, ctor: CoverCtor, mut budget: CoverBudget) -> Option<Vec<Cover>> {
+    let narrowed: Vec<Vec<Cover>> = []
+    for r in rows { if coverage_specialize(r, ctor) is .Some(n) { narrowed.push(n.clone()) } }
+    let .Some(wanted) = coverage_specialize(row, ctor) else { return .None }
+    let .Some(found) = coverage_useful(env, mut cx, narrowed, wanted, mut budget) else { return .None }
+    let n = std.num.min(ctor.arity, found.len())
+    let out: Vec<Cover> = [Cover.Ctor { ctor: ctor.clone(), args: found[0..n].to_vec() }]
+    for i in n..found.len() { out.push(found[i].clone()) }
+    .Some(out)
+}
+
+priv fn coverage_show(c: Cover) -> str {
+    match c {
+        .Any => "_",
+        .Ctor { ctor, args } => {
+            if ctor.kind is .Single && ctor.label != "" { return "${ctor.label} { .. }" }
+            if args.is_empty() { return if ctor.kind is .Single { "()" } else { ctor.label.clone() } }
+            let parts: Vec<str> = []
+            for a in args { parts.push(coverage_show(a)) }
+            "${ctor.label}(${std.text.join(parts, ", ")})"
+        }
+    }
+}

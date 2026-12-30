@@ -1,6 +1,266 @@
+/// Literals and operators, and the dispatch to the other expression checkers.
 namespace types
 
-/// Check an expression. `expect` is only a hint for literals, closures, and generic calls; the result may differ.
-pub fn check_expr(env: Env, mut cx: Cx, e: syntax.Expr, expect: Option<Ty>) -> TExpr { TExpr.error(e.span) }
 /// Check an expression and fit it into `want`.
-pub fn check_as(env: Env, mut cx: Cx, e: syntax.Expr, want: Ty) -> TExpr { TExpr.error(e.span) }
+pub fn check_as(env: Env, mut cx: Cx, e: syntax.Expr, want: Ty) -> TExpr {
+    let found = check_expr(env, mut cx, e, .Some(want.clone()))
+    coerce(env, mut cx, move found, want)
+}
+
+/// Check an expression. `expect` is only a hint for literals, closures, and generic calls; the result may differ.
+pub fn check_expr(env: Env, mut cx: Cx, e: syntax.Expr, expect: Option<Ty>) -> TExpr {
+    let found = check_operand(env, mut cx, e, expect)
+    check_handled(mut cx, found)
+    found
+}
+
+/// `check_expr` for the operand of `?`, `??`, and `await`, which may still fail.
+pub fn check_operand(env: Env, mut cx: Cx, e: syntax.Expr, expect: Option<Ty>) -> TExpr {
+    let span = e.span
+    cx.at = span
+    match e.kind {
+        .Bool { value } => expr_new(.Bool { value }, .Bool, span),
+        .Unit => expr_new(.Unit, .Unit, span),
+        .Int { text, suffix } => {
+            let ty: Ty = match suffix {
+                .I32 => Ty.I32, .U32 => Ty.U32, .I64 => Ty.I64, .U64 => Ty.U64, .F64 => Ty.F64,
+                .None => expr_int_type(mut cx, expect),
+            }
+            expr_new(.Int { text: int_digits(text) }, ty, span)
+        }
+        .Float { text, .. } => expr_new(.Float { text: float_digits(text) }, .F64, span),
+        .Str { parts } => expr_str(env, mut cx, parts, span),
+        .Tuple { items } => {
+            let hints: Vec<Ty> = if expr_hint(cx, expect) is .Tuple { items: h } { h.clone() } else { [] }
+            let out: Vec<TExpr> = []
+            let tys: Vec<Ty> = []
+            for i in 0..items.len() {
+                let hint: Option<Ty> = if i < hints.len() { Option.Some(hints[i].clone()) } else { Option<Ty>.None }
+                let t = check_expr(env, mut cx, items[i], hint)
+                tys.push(t.ty.clone())
+                out.push(move t)
+            }
+            expr_new(.Tuple { items: out }, .Tuple { items: tys }, span)
+        }
+        .List { items } => {
+            let elem = cx.fresh(.Any)
+            if expr_hint(cx, expect) is .Named { id, args } && id == std_id("List") && args.len() == 1 { elem = args[0].clone() }
+            let out: Vec<TExpr> = []
+            for i in items { out.push(check_as(env, mut cx, i, elem)) }
+            expr_new(.List { items: out }, std_ty("List", [elem]), span)
+        }
+        .Path { segments } => check_path(env, mut cx, segments, span, expect),
+        .Struct { path, fields, base } => check_struct(env, mut cx, path, fields, base, span, expect),
+        .Field { target, name } => check_field(env, mut cx, target.view(), name, span),
+        .Index { target, index } => expr_index(env, mut cx, target.view(), index.view(), span),
+        .Call { callee, type_args, args } => check_call(env, mut cx, callee.view(), type_args, args, span, expect),
+        .Unary { op, inner } => expr_unary(env, mut cx, op, inner.view(), span, expect),
+        .Binary { op, left, right } => expr_binary(env, mut cx, op, left.view(), right.view(), span, expect),
+        .If { .. } | .Match { .. } | .Closure { .. } | .Provide { .. } | .Try { .. } | .Propagate { .. } => check_flow(env, mut cx, e, expect),
+        .Block { block } => {
+            let (b, ty) = check_block(env, mut cx, block, expect)
+            expr_new(.Block { block: b }, ty, span)
+        }
+        .Markup { element } => {
+            if !cx.view { cx.error("E_MARKUP_OUTSIDE_VIEW", span, "markup can only be written inside a view") }
+            let node = check_markup(env, mut cx, element.view())
+            expr_new(.Markup { node: Box.new(node) }, std_ty("ViewNode", []), span)
+        }
+        .Error => TExpr.error(span),
+    }
+}
+
+priv fn expr_new(move kind: TExprKind, move ty: Ty, span: syntax.Span) -> TExpr { TExpr { kind, ty, span } }
+
+priv fn expr_hint(cx: Cx, expect: Option<Ty>) -> Ty {
+    if expect is .Some(t) { return cx.infer.head(t) }
+    .Error
+}
+
+priv fn expr_int_type(mut cx: Cx, expect: Option<Ty>) -> Ty {
+    match expr_hint(cx, expect) {
+        .I32 => .I32, .U32 => .U32, .I64 => .I64, .U64 => .U64,
+        _ => cx.fresh(.Int),
+    }
+}
+
+/// A float literal without separators or suffix.
+pub fn float_digits(text: str) -> str { text.replace("_", "").replace("f64", "") }
+
+/// The decimal form of an integer literal of any length, without separators or suffix.
+pub fn int_digits(text: str) -> str {
+    let t = text.replace("_", "")
+    for s in ["i32", "u32", "i64", "u64"] {
+        if t.ends_with(s) { t = t[0..t.len() - s.len()].clone() }
+    }
+    let base: u32 = if t.starts_with("0x") { 16 } else if t.starts_with("0b") { 2 } else { 10 }
+    if base == 10 {
+        // `f64` is a suffix only here: it is also three hexadecimal digits.
+        return t.replace("f64", "")
+    }
+    // Decimal digits, least significant first.
+    let digits: Vec<u32> = [0]
+    for i in 2..t.len() {
+        let b = t.byte(i).to_u32()
+        let carry: u32 = if b >= 97 { b - 87 } else if b >= 65 { b - 55 } else if b >= 48 { b - 48 } else { 0 }
+        for d in 0..digits.len() {
+            let v = digits[d] * base + carry
+            digits[d] = v % 10
+            carry = v / 10
+        }
+        while carry > 0 { digits.push(carry % 10); carry = carry / 10 }
+    }
+    let out = ""
+    let i = digits.len()
+    while i > 0 { i -= 1; out.push("${digits[i]}") }
+    out
+}
+
+priv fn expr_str(env: Env, mut cx: Cx, parts: Vec<syntax.StrPart>, span: syntax.Span) -> TExpr {
+    let out: Vec<TStrPart> = []
+    let plain = ""
+    let has_values = false
+    for p in parts {
+        match p {
+            .Text { value } => { plain.push(value); out.push(TStrPart.Text { value: value.clone() }) }
+            .Interp { expr } => {
+                has_values = true
+                let v = check_expr(env, mut cx, expr, .None)
+                if !implements(env, mut cx, v.ty, std_id("Show")) {
+                    cx.error("E_NEEDS_SHOW", expr.span, "`${show_ty(cx.infer.resolve(v.ty))}` cannot be turned into text; implement Show")
+                }
+                out.push(TStrPart.Show { value: v })
+            }
+        }
+    }
+    if has_values { expr_new(.Interp { parts: out }, .Str, span) } else { expr_new(.Str { value: plain }, .Str, span) }
+}
+
+priv fn expr_index(env: Env, mut cx: Cx, target: syntax.Expr, index: syntax.Expr, span: syntax.Span) -> TExpr {
+    let t = check_expr(env, mut cx, target, .None)
+    let i = check_as(env, mut cx, index, .I32)
+    let head = cx.infer.head(t.ty)
+    if head == .Error { return TExpr.error(span) }
+    let elem: Option<Ty> = if head is .Named { id, args } && id.module == "std" {
+        match id.name {
+            "List" => if args.len() == 1 { Option.Some(args[0].clone()) } else { Option<Ty>.None },
+            "Bytes" => Option.Some(Ty.U32),
+            "F64Array" => Option.Some(Ty.F64),
+            _ => Option<Ty>.None,
+        }
+    } else {
+        Option<Ty>.None
+    }
+    let .Some(ty) = elem else {
+        cx.error("E_OPERATOR", span, "`${show_ty(cx.infer.resolve(head))}` cannot be indexed")
+        return TExpr.error(span)
+    }
+    expr_new(.Index { target: Box.new(t), index: Box.new(i) }, ty, span)
+}
+
+/// Whether `ty` is a number, counting an unresolved number literal. `f64` counts when `floats` is set.
+pub fn is_number(cx: Cx, ty: Ty, floats: bool) -> bool {
+    match cx.infer.head(ty) {
+        .I32 | .U32 | .I64 | .U64 => true,
+        .F64 => floats,
+        .Var { id } => id < cx.infer.lits.len() && (cx.infer.lits[id] == .Int || (floats && cx.infer.lits[id] == .Float)),
+        _ => false,
+    }
+}
+
+priv fn expr_unary(env: Env, mut cx: Cx, op: syntax.UnOp, inner: syntax.Expr, span: syntax.Span, expect: Option<Ty>) -> TExpr {
+    match op {
+        .Not => {
+            let v = check_as(env, mut cx, inner, .Bool)
+            expr_new(.Not { inner: Box.new(v) }, .Bool, span)
+        }
+        .Neg => {
+            let v = check_expr(env, mut cx, inner, expect)
+            let head = cx.infer.head(v.ty)
+            if head == .Error { return TExpr.error(span) }
+            if !is_number(cx, head, true) || head is .U32 | .U64 {
+                cx.error("E_OPERATOR", span, "`${show_ty(head)}` cannot be negated")
+                return TExpr.error(span)
+            }
+            expr_new(.Neg { inner: Box.new(v) }, head, span)
+        }
+        .Await => {
+            let v = check_operand(env, mut cx, inner, .None)
+            let n = cx.frames.len()
+            if n == 0 || !cx.frames[n - 1].is_async { cx.error("E_AWAIT", span, "`await` is only allowed in an async function") }
+            let head = cx.infer.head(v.ty)
+            if head == .Error { return TExpr.error(span) }
+            if head is .Named { id, args } && id == std_id("Promise") && args.len() == 1 {
+                return expr_new(.Await { inner: Box.new(v) }, args[0].clone(), span)
+            }
+            cx.error("E_AWAIT", span, "`${show_ty(cx.infer.resolve(head))}` is not something to wait for")
+            TExpr.error(span)
+        }
+    }
+}
+
+priv fn expr_binary(env: Env, mut cx: Cx, op: syntax.BinOp, left: syntax.Expr, right: syntax.Expr, span: syntax.Span, expect: Option<Ty>) -> TExpr {
+    match op {
+        .Coalesce => return check_coalesce(env, mut cx, left, right, span, expect),
+        .Pipe => {
+            // `a |> f(b)` is `f(a, b)` and `a |> f` is `f(a)`.
+            if right.kind is .Call { callee, type_args, args } {
+                let all: Vec<syntax.Expr> = [left.clone()]
+                for a in args { all.push(a.clone()) }
+                return check_call(env, mut cx, callee.view(), type_args, all, span, expect)
+            }
+            return check_call(env, mut cx, right, [], [left.clone()], span, expect)
+        }
+        .And | .Or => {
+            let l = check_as(env, mut cx, left, .Bool)
+            let r = check_as(env, mut cx, right, .Bool)
+            return expr_new(.Binary { op, left: Box.new(l), right: Box.new(r) }, .Bool, span)
+        }
+        _ => {}
+    }
+    let is_compare = op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+    let hint: Option<Ty> = if is_compare || op is .Range | .RangeInclusive { Option<Ty>.None } else { expect.clone() }
+    let l = check_expr(env, mut cx, left, hint)
+    let r = check_expr(env, mut cx, right, .Some(l.ty.clone()))
+    let ty = cx.infer.head(l.ty)
+    if ty == .Error || cx.infer.head(r.ty) == .Error {
+        return if is_compare { expr_new(.Error, .Bool, span) } else { TExpr.error(span) }
+    }
+    if !cx.infer.unify(l.ty, r.ty) {
+        cx.error("E_OPERATOR", span, "both sides must have the same type, found `${show_ty(cx.infer.resolve(l.ty))}` and `${show_ty(cx.infer.resolve(r.ty))}`")
+        return if is_compare { expr_new(.Error, .Bool, span) } else { TExpr.error(span) }
+    }
+    let shown = show_ty(cx.infer.resolve(ty))
+    let result: Ty = match op {
+        .Eq | .Ne => {
+            if !implements(env, mut cx, ty, std_id("Eq")) { cx.error("E_NEEDS_EQ", span, "`$shown` cannot be compared; implement Eq") }
+            Ty.Bool
+        }
+        .Lt | .Le | .Gt | .Ge => {
+            if !implements(env, mut cx, ty, std_id("Ord")) { cx.error("E_OPERATOR", span, "`$shown` has no order; implement Ord") }
+            Ty.Bool
+        }
+        .Range | .RangeInclusive => {
+            if !is_number(cx, ty, false) { cx.error("E_OPERATOR", span, "ranges need integers, found `$shown`") }
+            std_ty("Range", [ty.clone()])
+        }
+        _ => {
+            let floats = op is .Add | .Sub | .Mul | .Div | .Rem
+            if !is_number(cx, ty, floats) {
+                let more = if ty == .Str && op == .Add { "; join text with interpolation instead" } else { "" }
+                cx.error("E_OPERATOR", span, "this operator does not work on `$shown`$more")
+                return TExpr.error(span)
+            }
+            ty.clone()
+        }
+    }
+    expr_new(.Binary { op, left: Box.new(l), right: Box.new(r) }, result, span)
+}
+
+test "t4_integer_literals_become_decimal" {
+    assert int_digits("1_000i64") == "1000"
+    assert int_digits("0xff") == "255"
+    assert int_digits("0xf64") == "3940"
+    assert int_digits("0b1010u32") == "10"
+    assert int_digits("0xffff_ffff_ffff_ffff") == "18446744073709551615"
+}

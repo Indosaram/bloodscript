@@ -1,0 +1,138 @@
+namespace types
+
+test "t4_unify_int_and_float_lits" {
+    let cx = Cx.new("m.bs")
+    let iv = cx.fresh(.Int)
+    assert cx.infer.unify(iv, .F64) == false
+    assert cx.infer.unify(iv, .I64) == true
+    assert cx.infer.resolve(iv) == .I64
+
+    let fv = cx.fresh(.Float)
+    assert cx.infer.unify(fv, .I32) == false
+    assert cx.infer.unify(fv, .F64) == true
+    assert cx.infer.resolve(fv) == .F64
+}
+
+test "t4_unify_vars_keep_stricter_kind" {
+    let cx = Cx.new("m.bs")
+    let a = cx.fresh(.Any)
+    let b = cx.fresh(.Int)
+    assert cx.infer.unify(a, b) == true
+    assert cx.infer.unify(a, .F64) == false
+    assert cx.infer.unify(a, .U32) == true
+    assert cx.infer.resolve(a) == .U32
+    assert cx.infer.resolve(b) == .U32
+
+    let c = cx.fresh(.Int)
+    let d = cx.fresh(.Float)
+    assert cx.infer.unify(c, d) == false
+}
+
+test "t4_unify_occurs_check" {
+    let cx = Cx.new("m.bs")
+    let v = cx.fresh(.Any)
+    let wrapped = std_ty("List", [v.clone()])
+    assert cx.infer.unify(v, wrapped) == false
+}
+
+test "t4_unify_fn_and_named" {
+    let cx = Cx.new("m.bs")
+    let v = cx.fresh(.Any)
+    let f1: Ty = .Fn {
+        sig: Box.new(FnTy {
+            is_async: false,
+            params: [.I32],
+            ret: v.clone(),
+            needs: Needs { services: ["std#Db"], params: [], vars: [] },
+            fails: .None,
+        }),
+    }
+    let f2: Ty = .Fn {
+        sig: Box.new(FnTy {
+            is_async: false,
+            params: [.I32],
+            ret: .Str,
+            needs: Needs.none(),
+            fails: .None,
+        }),
+    }
+    let f3: Ty = .Fn {
+        sig: Box.new(FnTy {
+            is_async: true,
+            params: [.I32],
+            ret: .Str,
+            needs: Needs.none(),
+            fails: .None,
+        }),
+    }
+    assert cx.infer.unify(f1, f2) == true
+    assert cx.infer.resolve(v) == .Str
+    assert cx.infer.unify(f2, f3) == false
+
+    let opt_i = std_ty("Option", [.I32])
+    let opt_s = std_ty("Option", [.Str])
+    let list_i = std_ty("List", [.I32])
+    assert cx.infer.unify(opt_i, opt_s) == false
+    assert cx.infer.unify(opt_i, list_i) == false
+}
+
+test "t4_unify_error_and_never" {
+    let cx = Cx.new("m.bs")
+    assert cx.infer.unify(.Error, .I32) == true
+    assert cx.infer.unify(.Str, .Error) == true
+    assert cx.infer.unify(.Never, .Bool) == true
+    assert cx.infer.unify(.U64, .Never) == true
+}
+
+test "t4_show_ty_formats" {
+    assert show_ty(.I32) == "i32"
+    assert show_ty(.Unit) == "()"
+    assert show_ty(.Var { id: 0 }) == "_"
+    assert show_ty(std_ty("Option", [.I32])) == "Option<i32>"
+    let other: Ty = .Named { id: hir.DefId { module: "app/todo.bs", name: "Todo" }, args: [] }
+    assert show_ty(other) == "Todo"
+    assert show_ty(.Tuple { items: [.I32, .Str] }) == "(i32, str)"
+    let fn_ty: Ty = .Fn {
+        sig: Box.new(FnTy {
+            is_async: false,
+            params: [.I32],
+            ret: .Str,
+            needs: Needs { services: ["std#Db"], params: [], vars: [] },
+            fails: .None,
+        }),
+    }
+    assert show_ty(fn_ty) == "Fn(i32) -> str needs { Db }"
+}
+
+test "t4_needs_union_and_subst" {
+    let a = Needs { services: ["std#Http", "std#Db"], params: ["e"], vars: [2, 1] }
+    let b = Needs { services: ["std#Db", "std#Clock"], params: ["e", "f"], vars: [1, 3] }
+    let u = needs_union(a, b)
+    assert u.services == ["std#Clock", "std#Db", "std#Http"]
+    assert u.params == ["e", "f"]
+    assert u.vars == [1, 2, 3]
+
+    let tmap: Map<str, Ty> = Map.new()
+    tmap.insert("T", .I32)
+    let emap: Map<str, Needs> = Map.new()
+    emap.insert("e", Needs { services: ["std#Db"], params: [], vars: [] })
+
+    let fn_ty: Ty = .Fn {
+        sig: Box.new(FnTy {
+            is_async: false,
+            params: [.Param { name: "T" }],
+            ret: std_ty("Option", [.Param { name: "T" }]),
+            needs: Needs { services: [], params: ["e"], vars: [] },
+            fails: .None,
+        }),
+    }
+    assert show_ty(subst(fn_ty, tmap, emap)) == "Fn(i32) -> Option<i32> needs { Db }"
+}
+
+test "t4_head_and_resolve_out_of_bounds" {
+    let cx = Cx.new("m.bs")
+    let bad: Ty = .Var { id: 99 }
+    assert cx.infer.head(bad) == bad
+    assert cx.infer.resolve(bad) == bad
+    assert cx.infer.unify(bad, .I32) == false
+}

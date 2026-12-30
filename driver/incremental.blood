@@ -14,11 +14,14 @@ pub fn Facts.new(g: hir.Graph) -> Facts {
             sigs.insert(key.clone(), d.sig_hash.clone())
             bodies.insert(key.clone(), d.body_hash.clone())
             if d.kind is .Impl {
-                // "impl Show for Todo" is a candidate for "Show"; "impl Todo" is one for "Todo".
+                // "impl Show for Todo" matters to whoever looks at "Show" or at the methods of "Todo".
                 let words = d.id.name.split(" ")
-                let subject = words[1].clone()
-                let old = impls.get(subject) ?? ""
-                impls.insert(move subject, hir.hash_parts([old, key, d.sig_hash.clone()]))
+                let subjects: Vec<str> = [words[1].split("<")[0].clone()]
+                if words.len() > 3 { subjects.push(words[3].split("<")[0].clone()) }
+                for s in subjects {
+                    let old = impls.get(s) ?? ""
+                    impls.insert(s.clone(), hir.hash_parts([old, key.clone(), d.sig_hash.clone()]))
+                }
             }
         }
     }

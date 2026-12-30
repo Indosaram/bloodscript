@@ -1,0 +1,56 @@
+/// Type checks a project, reusing stored results.
+namespace driver
+
+/// Every mistake found in the project. `reused` counts definitions answered from the cache.
+pub struct CheckResult { pub diags: Vec<hir.ModuleDiag>, pub checked: Vec<hir.DefId>, pub reused: u64 }
+
+pub fn check_types(g: hir.Graph, mut store: cache.Store, project: str, compiler: str) -> CheckResult needs { std.sys.Fs } {
+    let env = types.Env.build(g)
+    let facts = Facts.new(g)
+    let done = check_all(g, facts, mut store, project, compiler, "any", |m, d, rec| {
+        let t = types.check_def(env, m, d)
+        for q in t.asked { rec.note(q.kind, q.key, facts.answer(q.kind, q.key)) }
+        check_encode(t.diags, d.start)
+    })
+    let starts: Map<str, u64> = Map.new()
+    for m in g.modules { for d in m.defs { starts.insert(types.def_key(d.id), d.start) } }
+    let out = CheckResult { diags: g.diags.clone(), checked: [], reused: 0 }
+    for d in env.diags { out.diags.push(d.clone()) }
+    for c in done {
+        for d in check_decode(c.value, starts.get(types.def_key(c.id)) ?? 0) {
+            out.diags.push(hir.ModuleDiag { module: c.id.module.clone(), diag: d.clone() })
+        }
+        if c.reused { out.reused += 1 } else { out.checked.push(c.id.clone()) }
+    }
+    out
+}
+
+/// One line per mistake, with positions relative to the definition so that moving it keeps the entry valid.
+priv fn check_encode(diags: Vec<syntax.Diag>, start: u64) -> str {
+    let lines: Vec<str> = []
+    for d in diags {
+        let message = d.message.replace("%", "%25").replace("\n", "%0A")
+        lines.push("${d.code} ${d.span.start - start} ${d.span.end - start} $message")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn check_decode(text: str, start: u64) -> Vec<syntax.Diag> {
+    let out: Vec<syntax.Diag> = []
+    if text.is_empty() { return out }
+    for line in text.split("\n") {
+        let parts = line.split(" ")
+        let from = check_number(parts[1])
+        let to = check_number(parts[2])
+        let head = parts[0].len() + parts[1].len() + parts[2].len() + 3
+        let message = line[head..line.len()].clone().replace("%0A", "\n").replace("%25", "%")
+        out.push(syntax.Diag { code: parts[0].clone(), span: syntax.Span { start: start + from, end: start + to }, message })
+    }
+    out
+}
+
+priv fn check_number(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { n = n * 10 + (text.byte(i) - 48).to_u64() }
+    n
+}

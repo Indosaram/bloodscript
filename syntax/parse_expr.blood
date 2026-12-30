@@ -362,9 +362,22 @@ priv fn parse_expr_postfix(mut p: Parser) -> Expr {
         }
         let prev_start = p.tok.span.start
         if p.eat_punct(".") {
-            let name = p.expect_name()
-            let span = Span { start: expr.span.start, end: name.span.end }
-            expr = Expr { kind: .Field { target: Box.new(expr), name }, span }
+            // `t.0` is an integer token and `t.0.1` a single float token.
+            let names: Vec<Name> = []
+            if p.tok.kind is .Int { suffix: .None } | .Float { suffix: .None } {
+                let start = p.tok.span.start
+                for part in p.tok.text.split(".") {
+                    names.push(Name { text: part.clone(), span: Span { start, end: start + part.len() } })
+                    start += part.len() + 1
+                }
+                p.bump()
+            } else {
+                names.push(p.expect_name())
+            }
+            for name in names {
+                let span = Span { start: expr.span.start, end: name.span.end }
+                expr = Expr { kind: .Field { target: Box.new(expr), name: name.clone() }, span }
+            }
         } else if p.at_punct("[") && !p.tok.newline_before {
             p.bump()
             let saved_no_struct = p.no_struct
@@ -510,14 +523,15 @@ priv fn parse_expr_primary(mut p: Parser) -> Expr {
         return Expr { span: Span { start, end }, kind: .Markup { element: Box.new(elem) } }
     }
     if p.tok.kind is .Ident | .Upper {
+        // `Type.member` is one path; `value.field` is a field access, handled as a postfix.
+        let is_type = p.tok.kind is .Upper
         let segments: Vec<Name> = [p.expect_name()]
-        let guard: u64 = 0
-        while guard < 100000 {
-            guard += 1
-            if !p.eat_punct(".") { break }
+        let last_is_type = is_type
+        if is_type && p.eat_punct(".") {
+            last_is_type = p.tok.kind is .Upper
             segments.push(p.expect_name())
         }
-        if p.at_punct("{") && !p.no_struct && !p.tok.newline_before {
+        if last_is_type && p.at_punct("{") && !p.no_struct && !p.tok.newline_before {
             return parse_expr_struct_literal(mut p, start, move segments)
         }
         let end = segments[segments.len() - 1].span.end

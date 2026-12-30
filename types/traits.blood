@@ -2,13 +2,539 @@ namespace types
 
 /// How a method name resolves on a receiver type.
 @derive(Eq, Show) pub struct MethodMatch { pub callee: Callee, pub info: FnInfo, pub types: Map<str, Ty> }
+
+struct ImplMatch {
+    types: Map<str, Ty>,
+    type_args: Vec<Ty>,
+    infer: Infer,
+}
+
+struct MethodCandidate {
+    result: MethodMatch,
+    infer: Infer,
+}
+
+priv fn traits_bare_type_name(ty: Ty) -> str {
+    match ty {
+        .Bool => "bool",
+        .I32 => "i32",
+        .U32 => "u32",
+        .I64 => "i64",
+        .U64 => "u64",
+        .F64 => "f64",
+        .Str => "str",
+        .Unit => "()",
+        .Never => "Never",
+        .Named { id, .. } => id.name.clone(),
+        .Param { name } => name.clone(),
+        .Tuple { .. } => "tuple",
+        .Fn { .. } => "Fn",
+        .Var { .. } => "_",
+        .Error => "",
+    }
+}
+
+priv fn traits_has_def_id(list: Vec<hir.DefId>, target: hir.DefId) -> bool {
+    for item in list {
+        if item == target { return true }
+    }
+    false
+}
+
+priv fn traits_lit_kind(cx: Cx, id: u64) -> LitKind {
+    if id < cx.infer.lits.len() { cx.infer.lits[id] } else { LitKind.Any }
+}
+
+priv fn traits_find_fn_in_list(methods: Vec<FnInfo>, name: str, want_self: bool) -> Option<FnInfo> {
+    for m in methods {
+        if m.name == name && m.has_self == want_self {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+priv fn traits_lookup_trait_method(env: Env, mut cx: Cx, trait_id: hir.DefId, name: str) -> Option<(FnInfo, Vec<str>)> {
+    if env.get(mut cx, trait_id) is .Some(.Trait { info }) {
+        if traits_find_fn_in_list(info.methods, name, true) is .Some(m) {
+            return .Some((m, info.generics))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn traits_zip_generics(generics: Vec<str>, args: Vec<Ty>) -> Map<str, Ty> {
+    let out: Map<str, Ty> = Map.new()
+    for i in 0..std.num.min(generics.len(), args.len()) { out.insert(generics[i].clone(), args[i].clone()) }
+    out
+}
+
+priv fn traits_try_match_impl(
+    env: Env,
+    mut cx: Cx,
+    imp: ImplInfo,
+    recv_ty: Ty,
+    depth: u64,
+    mut visited: Vec<hir.DefId>,
+) -> Option<ImplMatch> {
+    if depth >= 64 { return .None }
+    let saved = cx.infer.snapshot()
+    let subst_map: Map<str, Ty> = Map.new()
+    for g in imp.generics {
+        let fresh_var = cx.fresh(.Any)
+        subst_map.insert(g.clone(), move fresh_var)
+    }
+    let empty_eff: Map<str, Needs> = Map.new()
+    let self_ty = subst(imp.self_ty, subst_map, empty_eff)
+    if !cx.infer.unify(self_ty, recv_ty) {
+        cx.infer = saved
+        return .None
+    }
+    for b in imp.bounds {
+        let param_ty = subst(Ty.Param { name: b.param.clone() }, subst_map, empty_eff)
+        let resolved_param = cx.infer.resolve(param_ty)
+        for tr in b.traits {
+            let tr_sub = subst(tr, subst_map, empty_eff)
+            if tr_sub is .Named { id: tr_id, .. } {
+                if !traits_implements_rec(env, mut cx, resolved_param, tr_id, depth + 1, mut visited) {
+                    cx.infer = saved
+                    return .None
+                }
+            }
+        }
+    }
+    let resolved_types: Map<str, Ty> = Map.new()
+    let type_args: Vec<Ty> = []
+    for g in imp.generics {
+        let rv = cx.infer.resolve(subst(Ty.Param { name: g.clone() }, subst_map, empty_eff))
+        type_args.push(rv.clone())
+        resolved_types.insert(g.clone(), move rv)
+    }
+    let matched_infer = cx.infer.snapshot()
+    cx.infer = saved
+    .Some(ImplMatch { types: resolved_types, type_args, infer: matched_infer })
+}
+
+priv fn traits_auto_implements(
+    env: Env,
+    mut cx: Cx,
+    ty: Ty,
+    trait_id: hir.DefId,
+    depth: u64,
+    mut visited: Vec<hir.DefId>,
+) -> bool {
+    if depth >= 64 { return false }
+    if trait_id.module != "std" { return false }
+    let tname = trait_id.name.clone()
+    if tname != "Eq" && tname != "Show" && tname != "Key" && tname != "Ord" {
+        return false
+    }
+    if tname == "Ord" {
+        return match ty {
+            .Error | .Never | .I32 | .U32 | .I64 | .U64 | .F64 | .Str => true,
+            _ => false,
+        }
+    }
+    if tname == "Key" {
+        return match ty {
+            .Error | .Never | .Bool | .I32 | .U32 | .I64 | .U64 | .Str => true,
+            .Tuple { items } => {
+                for it in items {
+                    if !traits_implements_rec(env, mut cx, it, trait_id, depth + 1, mut visited) {
+                        return false
+                    }
+                }
+                true
+            },
+            .Named { id, args } => {
+                if id.module == "std" {
+                    if id.name == "Option" || id.name == "Result" {
+                        for a in args {
+                            if !traits_implements_rec(env, mut cx, a, trait_id, depth + 1, mut visited) {
+                                return false
+                            }
+                        }
+                        return true
+                    }
+                    if id.name == "List" || id.name == "Map" || id.name == "Set"
+                        || id.name == "Bytes" || id.name == "F64Array" || id.name == "Range"
+                        || id.name == "Signal" || id.name == "Derived" || id.name == "Resource"
+                        || id.name == "ViewNode" || id.name == "Promise" || id.name == "Event" {
+                        return false
+                    }
+                }
+                traits_auto_struct_or_enum(env, mut cx, id, args, trait_id, true, depth, mut visited)
+            },
+            _ => false,
+        }
+    }
+    // Eq and Show
+    match ty {
+        .Error | .Never | .Bool | .I32 | .U32 | .I64 | .U64 | .F64 | .Str | .Unit => true,
+        .Fn { .. } | .Param { .. } | .Var { .. } => false,
+        .Tuple { items } => {
+            for it in items {
+                if !traits_implements_rec(env, mut cx, it, trait_id, depth + 1, mut visited) {
+                    return false
+                }
+            }
+            true
+        },
+        .Named { id, args } => {
+            if id.module == "std" {
+                if id.name == "Signal" || id.name == "Derived" || id.name == "Resource"
+                    || id.name == "ViewNode" || id.name == "Promise" || id.name == "Event" {
+                    return false
+                }
+                if id.name == "List" || id.name == "Map" || id.name == "Set"
+                    || id.name == "Option" || id.name == "Result" {
+                    for a in args {
+                        if !traits_implements_rec(env, mut cx, a, trait_id, depth + 1, mut visited) {
+                            return false
+                        }
+                    }
+                    return true
+                }
+            }
+            traits_auto_struct_or_enum(env, mut cx, id, args, trait_id, false, depth, mut visited)
+        },
+    }
+}
+
+priv fn traits_auto_struct_or_enum(
+    env: Env,
+    mut cx: Cx,
+    id: hir.DefId,
+    args: Vec<Ty>,
+    trait_id: hir.DefId,
+    reject_builtin: bool,
+    depth: u64,
+    mut visited: Vec<hir.DefId>,
+) -> bool {
+    if traits_has_def_id(visited, id) { return true }
+    let meaning = env.get(mut cx, id)
+    let empty_eff: Map<str, Needs> = Map.new()
+    match meaning {
+        .Some(.Struct { info }) => {
+            if reject_builtin && info.builtin { return false }
+            visited.push(id.clone())
+            let smap = traits_zip_generics(info.generics, args)
+            let ok = for f in info.fields {
+                let fty = subst(f.ty, smap, empty_eff)
+                if !traits_implements_rec(env, mut cx, fty, trait_id, depth + 1, mut visited) {
+                    break false
+                }
+            } else { true }
+            let _ = visited.pop() ?? id
+            ok
+        },
+        .Some(.Enum { info }) => {
+            visited.push(id.clone())
+            let smap = traits_zip_generics(info.generics, args)
+            let ok = true
+            for v in info.variants {
+                for f in v.fields {
+                    let fty = subst(f.ty, smap, empty_eff)
+                    if !traits_implements_rec(env, mut cx, fty, trait_id, depth + 1, mut visited) {
+                        ok = false
+                        break
+                    }
+                }
+                if !ok { break }
+            }
+            let _ = visited.pop() ?? id
+            ok
+        },
+        .Some(.Alias { generics, ty: alias_ty }) => {
+            visited.push(id.clone())
+            let smap = traits_zip_generics(generics, args)
+            let expanded = subst(alias_ty, smap, empty_eff)
+            let ok = traits_implements_rec(env, mut cx, expanded, trait_id, depth + 1, mut visited)
+            let _ = visited.pop() ?? id
+            ok
+        },
+        _ => false,
+    }
+}
+
+priv fn traits_implements_rec(
+    env: Env,
+    mut cx: Cx,
+    ty: Ty,
+    trait_id: hir.DefId,
+    depth: u64,
+    mut visited: Vec<hir.DefId>,
+) -> bool {
+    cx.ask("impls", trait_id.name)
+    if depth >= 64 { return false }
+    let rty = cx.infer.resolve(ty)
+    match rty {
+        .Error | .Never => return true,
+        .Var { .. } => {
+            // Decided once the body is checked and the type is known.
+            cx.infer.pending.push(Pending { ty: rty.clone(), trait_id: trait_id.clone(), span: cx.at })
+            return true
+        }
+        .Named { id, .. } => { if id == trait_id { return true } }
+        .Param { name } => {
+            for b in cx.bounds {
+                if b.param == name {
+                    for tr in b.traits {
+                        if tr is .Named { id, .. } {
+                            if id == trait_id { return true }
+                        }
+                    }
+                }
+            }
+        },
+        _ => {}
+    }
+    for imp in env.impls {
+        if imp.trait_ty is .Some(.Named { id, .. }) {
+            if id == trait_id {
+                if traits_try_match_impl(env, mut cx, imp, rty, depth, mut visited) is .Some(im) {
+                    cx.infer = im.infer
+                    env.ask_deps(mut cx, def_key(imp.id))
+                    return true
+                }
+            }
+        }
+    }
+    traits_auto_implements(env, mut cx, rty, trait_id, depth, mut visited)
+}
+
+priv fn traits_impl_callee(imp: ImplInfo, name: str, move type_args: Vec<Ty>) -> Callee {
+    if imp.id.module == "std" {
+        .Builtin { ty: traits_bare_type_name(imp.self_ty), name: name.clone(), type_args }
+    } else {
+        .Method { owner: imp.id.clone(), name: name.clone(), type_args }
+    }
+}
+
+priv fn traits_auto_method_trait(name: str) -> Option<hir.DefId> {
+    match name {
+        "eq" => .Some(std_id("Eq")),
+        "show" => .Some(std_id("Show")),
+        "key" => .Some(std_id("Key")),
+        "cmp" => .Some(std_id("Ord")),
+        _ => .None,
+    }
+}
+
+priv fn traits_record_fn_effects(mut cx: Cx, actual: Ty, expected: Ty, span: syntax.Span, depth: u64) {
+    if depth >= 64 { return }
+    match (actual, expected) {
+        (.Fn { sig: a }, .Fn { sig: b }) => {
+            cx.effect_uses.push(EffectUse { actual: a.view().needs.clone(), allowed: b.view().needs.clone(), span })
+        },
+        (.Named { args: aa, .. }, .Named { args: bb, .. }) => {
+            let i: u64 = 0
+            while i < aa.len() && i < bb.len() {
+                traits_record_fn_effects(mut cx, aa[i], bb[i], span, depth + 1)
+                i += 1
+            }
+        },
+        (.Tuple { items: aa }, .Tuple { items: bb }) => {
+            let i: u64 = 0
+            while i < aa.len() && i < bb.len() {
+                traits_record_fn_effects(mut cx, aa[i], bb[i], span, depth + 1)
+                i += 1
+            }
+        },
+        _ => {}
+    }
+}
+
 /// Whether `ty` implements the trait, through an impl, a bound, or automatic Eq, Show, Key, and primitive Ord. Records "impls".
-pub fn implements(env: Env, mut cx: Cx, ty: Ty, trait_id: hir.DefId) -> bool { true }
+pub fn implements(env: Env, mut cx: Cx, ty: Ty, trait_id: hir.DefId) -> bool {
+    let visited: Vec<hir.DefId> = []
+    traits_implements_rec(env, mut cx, ty, trait_id, 0, mut visited)
+}
+
 /// Find `x.name()` for a receiver of type `ty`: inherent impls first, then traits, bounds, and trait objects.
 /// Two matching traits report E_AMBIGUOUS_METHOD at `span`.
-pub fn find_method(env: Env, mut cx: Cx, ty: Ty, name: str, span: syntax.Span) -> Option<MethodMatch> { .None }
+pub fn find_method(env: Env, mut cx: Cx, ty: Ty, name: str, span: syntax.Span) -> Option<MethodMatch> {
+    let rty = cx.infer.resolve(ty)
+    if rty is .Error { return .None }
+    let bare = traits_bare_type_name(rty)
+    if !bare.is_empty() { cx.ask("impls", bare) }
+
+    // 1. Trait-typed value (dynamic dispatch)
+    if rty is .Named { id, args } {
+        if env.get(mut cx, id) is .Some(.Trait { info }) {
+            if traits_find_fn_in_list(info.methods, name, true) is .Some(m) {
+                let types = traits_zip_generics(info.generics, args)
+                return .Some(MethodMatch {
+                    callee: .Dyn { owner: id.clone(), name: name.clone() },
+                    info: m.clone(),
+                    types,
+                })
+            }
+            return .None
+        }
+    }
+
+    // 2. Type parameter bounds
+    if rty is .Param { name: pname } {
+        let matches: Vec<MethodMatch> = []
+        let seen_traits: Vec<hir.DefId> = []
+        for b in cx.bounds {
+            if b.param == pname {
+                for tr in b.traits {
+                    if tr is .Named { id: tr_id, args: tr_args } {
+                        if !traits_has_def_id(seen_traits, tr_id) {
+                            cx.ask("impls", tr_id.name.clone())
+                            if traits_lookup_trait_method(env, mut cx, tr_id.clone(), name) is .Some((m, tr_gens)) {
+                                seen_traits.push(tr_id.clone())
+                                let types = traits_zip_generics(tr_gens, tr_args)
+                                matches.push(MethodMatch {
+                                    callee: .Bound { owner: tr_id.clone(), name: name.clone(), self_ty: rty.clone(), type_args: tr_args.clone() },
+                                    info: m.clone(),
+                                    types,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if matches.len() == 1 {
+            return .Some(matches[0].clone())
+        }
+        if matches.len() > 1 {
+            cx.error("E_AMBIGUOUS_METHOD", span, "ambiguous method '${name}' on ${show_ty(rty)}")
+            return .None
+        }
+        return .None
+    }
+
+    // 3. Inherent impls first
+    let visited: Vec<hir.DefId> = []
+    for imp in env.impls {
+        if imp.trait_ty.is_none() {
+            if traits_find_fn_in_list(imp.methods, name, true) is .Some(m) {
+                if traits_try_match_impl(env, mut cx, imp, rty, 0, mut visited) is .Some(im) {
+                    cx.infer = im.infer
+                    env.ask_deps(mut cx, def_key(imp.id))
+                    let callee = traits_impl_callee(imp, name, move im.type_args)
+                    return .Some(MethodMatch { callee, info: m.clone(), types: im.types })
+                }
+            }
+        }
+    }
+
+    // 4. Trait impls
+    let candidates: Vec<MethodCandidate> = []
+    let found_traits: Vec<hir.DefId> = []
+    for imp in env.impls {
+        if imp.trait_ty is .Some(.Named { id: tr_id, .. }) {
+            if traits_find_fn_in_list(imp.methods, name, true) is .Some(m) {
+                cx.ask("impls", tr_id.name)
+                if traits_try_match_impl(env, mut cx, imp, rty, 0, mut visited) is .Some(im) {
+                    env.ask_deps(mut cx, def_key(imp.id))
+                    if !traits_has_def_id(found_traits, tr_id) {
+                        found_traits.push(tr_id.clone())
+                    }
+                    let callee = traits_impl_callee(imp, name, move im.type_args)
+                    candidates.push(MethodCandidate {
+                        result: MethodMatch { callee, info: m.clone(), types: im.types },
+                        infer: im.infer,
+                    })
+                }
+            }
+        }
+    }
+
+    // 5. Automatic Eq, Show, Key, and primitive Ord on concrete types (explicit user impl wins)
+    if traits_auto_method_trait(name) is .Some(auto_tr) {
+        if !traits_has_def_id(found_traits, auto_tr) {
+            cx.ask("impls", auto_tr.name)
+            let auto_visited: Vec<hir.DefId> = []
+            if traits_auto_implements(env, mut cx, rty, auto_tr, 0, mut auto_visited) {
+                if traits_lookup_trait_method(env, mut cx, auto_tr, name) is .Some((m, _)) {
+                    let snap = cx.infer.snapshot()
+                    candidates.push(MethodCandidate {
+                        result: MethodMatch {
+                            callee: .Bound { owner: auto_tr, name: name.clone(), self_ty: rty.clone(), type_args: [] },
+                            info: m.clone(),
+                            types: Map.new(),
+                        },
+                        infer: snap,
+                    })
+                }
+            }
+        }
+    }
+
+    if candidates.len() == 0 { return .None }
+    if candidates.len() == 1 {
+        cx.infer = candidates[0].infer.snapshot()
+        return .Some(candidates[0].result.clone())
+    }
+    cx.error("E_AMBIGUOUS_METHOD", span, "ambiguous method '${name}' on ${show_ty(rty)}")
+    .None
+}
+
 /// Find `T.name()`, a function in an inherent impl without a receiver.
-pub fn find_static(env: Env, mut cx: Cx, ty: Ty, name: str) -> Option<MethodMatch> { .None }
+pub fn find_static(env: Env, mut cx: Cx, ty: Ty, name: str) -> Option<MethodMatch> {
+    let rty = cx.infer.resolve(ty)
+    if rty is .Error { return .None }
+    let bare = traits_bare_type_name(rty)
+    if !bare.is_empty() { cx.ask("impls", bare) }
+    let visited: Vec<hir.DefId> = []
+    for imp in env.impls {
+        if imp.trait_ty.is_none() {
+            if traits_find_fn_in_list(imp.methods, name, false) is .Some(m) {
+                if traits_try_match_impl(env, mut cx, imp, rty, 0, mut visited) is .Some(im) {
+                    cx.infer = im.infer
+                    env.ask_deps(mut cx, def_key(imp.id))
+                    let callee = traits_impl_callee(imp, name, move im.type_args)
+                    return .Some(MethodMatch { callee, info: m.clone(), types: im.types })
+                }
+            }
+        }
+    }
+    .None
+}
+
 /// Fit `e` into `want`, or report E_TYPE. Handles Never, a concrete value used as a trait type (ToDyn), and a function
 /// whose needs are allowed by the wanted type, which is recorded in cx.effect_uses.
-pub fn coerce(env: Env, mut cx: Cx, move e: TExpr, want: Ty) -> TExpr { e }
+pub fn coerce(env: Env, mut cx: Cx, move e: TExpr, want: Ty) -> TExpr {
+    let actual = cx.infer.resolve(e.ty)
+    let expected = cx.infer.resolve(want)
+    if actual is .Error { return e }
+    if expected is .Error { return e }
+    if actual is .Never { return e }
+
+    // Concrete value coerced to a trait type (dynamic dispatch)
+    if expected is .Named { id: trait_id, .. } {
+        if env.get(mut cx, trait_id) is .Some(.Trait { info }) {
+            if !info.is_service {
+                let already_same = match actual {
+                    .Named { id: act_id, .. } => act_id == trait_id,
+                    _ => false,
+                }
+                if !already_same {
+                    if implements(env, mut cx, actual, trait_id) {
+                        let sp = e.span
+                        return TExpr { kind: .ToDyn { inner: Box.new(move e), owner: trait_id.clone() }, ty: expected.clone(), span: sp }
+                    }
+                    let sp = e.span
+                    cx.error("E_TYPE", sp, "expected ${show_ty(expected)}, found ${show_ty(actual)}")
+                    return TExpr { kind: e.kind, ty: .Error, span: sp }
+                }
+            }
+        }
+    }
+
+    let snap = cx.infer.snapshot()
+    if cx.infer.unify(actual, expected) {
+        traits_record_fn_effects(mut cx, cx.infer.resolve(actual), cx.infer.resolve(expected), e.span, 0)
+        return e
+    }
+    cx.infer = snap
+    let sp = e.span
+    cx.error("E_TYPE", sp, "expected ${show_ty(expected)}, found ${show_ty(actual)}")
+    TExpr { kind: e.kind, ty: .Error, span: sp }
+}

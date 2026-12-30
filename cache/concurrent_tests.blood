@@ -8,7 +8,6 @@ test "t3_concurrent_writers_lose_nothing" {
         let saved = std.tasks.for_n_bounded(16, 8, |i| {
             let s = Store.open(path) ?? Store { path: "", warning: .None }
             let ok = s.put(concurrent_key(i), Entry { reads: [], value: "v$i" })
-            Store.close(move s)
             ok
         })
         let s = Store.open(path)?
@@ -17,7 +16,6 @@ test "t3_concurrent_writers_lose_nothing" {
             assert saved[i]
             assert s.get(concurrent_key(i)) == .Some(Entry { reads: [], value: "v$i" })
         }
-        Store.close(move s)
     }
 }
 

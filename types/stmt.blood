@@ -1,6 +1,553 @@
+/// Statements and blocks.
 namespace types
 
 /// Check a block in its own scope. The block's type is its tail's, Never when it cannot finish, otherwise unit.
-pub fn check_block(env: Env, mut cx: Cx, b: syntax.Block, expect: Option<Ty>) -> (TBlock, Ty) { (TBlock { stmts: [], tail: .None, span: b.span }, .Unit) }
+pub fn check_block(env: Env, mut cx: Cx, b: syntax.Block, expect: Option<Ty>) -> (TBlock, Ty) {
+    stmt_check_block_inner(env, mut cx, b, expect, false)
+}
+
 /// Check a block whose value must have type `want`.
-pub fn check_block_as(env: Env, mut cx: Cx, b: syntax.Block, want: Ty) -> TBlock { TBlock { stmts: [], tail: .None, span: b.span } }
+pub fn check_block_as(env: Env, mut cx: Cx, b: syntax.Block, want: Ty) -> TBlock {
+    let res = stmt_check_block_inner(env, mut cx, b, .Some(want.clone()), true)
+    res.0
+}
+
+priv fn stmt_check_block_inner(env: Env, mut cx: Cx, b: syntax.Block, expect: Option<Ty>, coerce_tail: bool) -> (TBlock, Ty) {
+    cx.push_scope()
+    let t_stmts: Vec<TStmt> = []
+    let diverged = false
+    let reported_unreachable = false
+
+    for s in b.stmts {
+        if diverged && !reported_unreachable {
+            cx.error("E_UNREACHABLE", s.span, "unreachable statement")
+            reported_unreachable = true
+        }
+        let res = stmt_check_stmt(env, mut cx, s)
+        let ts = res.0
+        let stmt_diverges = res.1
+        t_stmts.push(move ts)
+        if stmt_diverges {
+            diverged = true
+        }
+    }
+
+    match b.tail {
+        .Some(tail_expr) => {
+            if diverged && !reported_unreachable {
+                cx.error("E_UNREACHABLE", tail_expr.view().span, "unreachable expression")
+                reported_unreachable = true
+            }
+            let tt = if coerce_tail {
+                match expect {
+                    .Some(want) => {
+                        let found = check_expr(env, mut cx, tail_expr.view(), .Some(want.clone()))
+                        if cx.infer.head(want) == .Unit && stmt_unwrap_std1(cx, found.ty, "Promise").is_some() {
+                            stmt_check_dropped_promise(mut cx, found.ty, found.span)
+                            found
+                        } else {
+                            coerce(env, mut cx, move found, want)
+                        }
+                    }
+                    .None => check_expr(env, mut cx, tail_expr.view(), .None),
+                }
+            } else {
+                check_expr(env, mut cx, tail_expr.view(), expect)
+            }
+            let block_ty = if diverged { Ty.Never } else { tt.ty.clone() }
+            cx.pop_scope()
+            (TBlock { stmts: t_stmts, tail: .Some(Box.new(move tt)), span: b.span }, block_ty)
+        },
+        .None => {
+            let block_ty = if diverged { Ty.Never } else { Ty.Unit }
+            if coerce_tail && !diverged {
+                if expect is .Some(want) {
+                    if !stmt_is_error(cx, want) {
+                        let unit_expr = TExpr { kind: .Unit, ty: .Unit, span: b.span }
+                        let _ = coerce(env, mut cx, move unit_expr, want)
+                    }
+                }
+            }
+            cx.pop_scope()
+            (TBlock { stmts: t_stmts, tail: .None, span: b.span }, block_ty)
+        },
+    }
+}
+
+priv fn stmt_check_stmt(env: Env, mut cx: Cx, s: syntax.Stmt) -> (TStmt, bool) {
+    match s.kind {
+        .Let { mutable, pattern, ty, value, otherwise } => {
+            stmt_check_let(env, mut cx, mutable, pattern, ty, value, otherwise, s.span)
+        },
+        .Reactive { kind, name, ty, value } => {
+            stmt_check_reactive(env, mut cx, kind, name, ty, value, s.span)
+        },
+        .Effect { body } => {
+            stmt_check_effect(env, mut cx, body, s.span)
+        },
+        .Assign { target, op, value } => {
+            stmt_check_assign(env, mut cx, target, op, value, s.span)
+        },
+        .Return { value } => {
+            stmt_check_return(env, mut cx, value, s.span)
+        },
+        .Fail { value } => {
+            stmt_check_fail(env, mut cx, value, s.span)
+        },
+        .Break => {
+            if !stmt_in_loop(cx) {
+                cx.error("E_LOOP", s.span, "break is only allowed inside a loop")
+            }
+            (TStmt { kind: .Break, span: s.span }, true)
+        },
+        .Continue => {
+            if !stmt_in_loop(cx) {
+                cx.error("E_LOOP", s.span, "continue is only allowed inside a loop")
+            }
+            (TStmt { kind: .Continue, span: s.span }, true)
+        },
+        .For { pattern, iter, body } => {
+            stmt_check_for(env, mut cx, pattern, iter, body, s.span)
+        },
+        .While { cond, body } => {
+            stmt_check_while(env, mut cx, cond, body, s.span)
+        },
+        .Expr { value } => {
+            let tv = check_expr(env, mut cx, value, .None)
+            stmt_check_dropped_promise(mut cx, tv.ty, tv.span)
+            let diverges = stmt_is_never(cx, tv.ty)
+            (TStmt { kind: .Expr { value: tv }, span: s.span }, diverges)
+        },
+        .Error => (TStmt { kind: .Error, span: s.span }, false),
+    }
+}
+
+priv fn stmt_check_let(env: Env, mut cx: Cx, mutable: bool, pattern: syntax.Pattern, ty: Option<syntax.Type>, value: syntax.Expr, otherwise: Option<syntax.Block>, span: syntax.Span) -> (TStmt, bool) {
+    let val = TExpr.error(value.span)
+    let pat_ty: Ty = .Error
+    match ty {
+        .Some(ann) => {
+            let ann_ty = env.lower(mut cx, ann)
+            val = check_as(env, mut cx, value, ann_ty)
+            pat_ty = ann_ty
+        },
+        .None => {
+            val = check_expr(env, mut cx, value, .None)
+            pat_ty = val.ty.clone()
+        },
+    }
+    let diverges = stmt_is_never(cx, val.ty)
+    let t_else: Option<TBlock> = .None
+    if otherwise is .Some(else_blk) {
+        let res = check_block(env, mut cx, else_blk, .Some(.Never))
+        let tb = res.0
+        let else_ty = res.1
+        if !stmt_is_never(cx, else_ty) && !stmt_is_error(cx, else_ty) {
+            let shown = show_ty(cx.infer.resolve(else_ty))
+            cx.error("E_ELSE_CONTINUES", else_blk.span, "else block of let must diverge, found $shown")
+        }
+        t_else = .Some(tb)
+    }
+    stmt_check_shadow_pat(mut cx, pattern)
+    let t_pat = check_pattern(env, mut cx, pattern, pat_ty, mutable)
+    if otherwise.is_none() && t_pat.kind != .Error && !stmt_is_error(cx, pat_ty) {
+        if !is_irrefutable(env, mut cx, t_pat) {
+            cx.error("E_LET_REFUTABLE", pattern.span, "refutable pattern in let binding requires an else block")
+        }
+    }
+    (TStmt { kind: .Let { pattern: t_pat, value: val, otherwise: t_else }, span }, diverges)
+}
+
+priv fn stmt_check_reactive(env: Env, mut cx: Cx, kind: syntax.ReactiveKind, name: syntax.Name, ty: Option<syntax.Type>, value: syntax.Expr, span: syntax.Span) -> (TStmt, bool) {
+    if !cx.view || cx.frames.len() != 1 {
+        cx.error("E_REACTIVE_OUTSIDE_VIEW", span, "reactive declarations are only allowed in a view body")
+    }
+    match kind {
+        .Signal => stmt_check_signal_or_derived(env, mut cx, .Signal, name, ty, value, span),
+        .Derived => stmt_check_signal_or_derived(env, mut cx, .Derived, name, ty, value, span),
+        .Resource => stmt_check_resource(env, mut cx, name, ty, value, span),
+    }
+}
+
+priv fn stmt_check_signal_or_derived(env: Env, mut cx: Cx, local_kind: LocalKind, name: syntax.Name, ty: Option<syntax.Type>, value: syntax.Expr, span: syntax.Span) -> (TStmt, bool) {
+    let val = TExpr.error(value.span)
+    let local_ty: Ty = .Error
+    match ty {
+        .Some(ann) => {
+            let ann_ty = env.lower(mut cx, ann)
+            val = check_as(env, mut cx, value, ann_ty)
+            local_ty = ann_ty
+        },
+        .None => {
+            val = check_expr(env, mut cx, value, .None)
+            local_ty = val.ty.clone()
+        },
+    }
+    let diverges = stmt_is_never(cx, val.ty)
+    stmt_check_shadow_name(mut cx, name)
+    let local = cx.declare(name, local_ty, local_kind)
+    (TStmt { kind: .Reactive { local, value: val }, span }, diverges)
+}
+
+priv fn stmt_check_resource(env: Env, mut cx: Cx, name: syntax.Name, ty: Option<syntax.Type>, value: syntax.Expr, span: syntax.Span) -> (TStmt, bool) {
+    let val = TExpr.error(value.span)
+    let local_ty: Ty = .Error
+    match ty {
+        .Some(ann) => {
+            let ann_ty = env.lower(mut cx, ann)
+            if stmt_is_error(cx, ann_ty) {
+                val = check_expr(env, mut cx, value, .None)
+                local_ty = .Error
+            } else {
+                match stmt_unwrap_std1(cx, ann_ty, "Resource") {
+                    .Some(inner) => {
+                        let pargs: Vec<Ty> = [inner]
+                        let want_val = std_ty("Promise", move pargs)
+                        val = check_as(env, mut cx, value, want_val)
+                        local_ty = ann_ty
+                    },
+                    .None => {
+                        let pargs: Vec<Ty> = [ann_ty.clone()]
+                        let want_val = std_ty("Promise", move pargs)
+                        val = check_as(env, mut cx, value, want_val)
+                        let rargs: Vec<Ty> = [ann_ty]
+                        local_ty = std_ty("Resource", move rargs)
+                    },
+                }
+            }
+        },
+        .None => {
+            val = check_expr(env, mut cx, value, .None)
+            let vh = cx.infer.head(val.ty)
+            if vh == .Error {
+                local_ty = .Error
+            } else if vh == .Never {
+                let rargs: Vec<Ty> = [.Never]
+                local_ty = std_ty("Resource", move rargs)
+            } else {
+                match stmt_unwrap_std1(cx, val.ty, "Promise") {
+                    .Some(inner) => {
+                        let rargs: Vec<Ty> = [inner]
+                        local_ty = std_ty("Resource", move rargs)
+                    },
+                    .None => {
+                        let shown = show_ty(cx.infer.resolve(val.ty))
+                        cx.error("E_TYPE", val.span, "resource value must have type Promise<T>, found $shown")
+                        local_ty = .Error
+                    },
+                }
+            }
+        },
+    }
+    let diverges = stmt_is_never(cx, val.ty)
+    stmt_check_shadow_name(mut cx, name)
+    let local = cx.declare(name, local_ty, .Resource)
+    (TStmt { kind: .Reactive { local, value: val }, span }, diverges)
+}
+
+priv fn stmt_check_effect(env: Env, mut cx: Cx, body: syntax.Block, span: syntax.Span) -> (TStmt, bool) {
+    if !cx.view || cx.frames.len() != 1 {
+        cx.error("E_REACTIVE_OUTSIDE_VIEW", span, "effect is only allowed in a view body")
+    }
+    let client_needs = cx.fresh_needs()
+    cx.frames.push(Frame { ret: .Unit, fails: .None, is_async: false, needs: client_needs, loops: 0, tries: [] })
+    let tb = check_block_as(env, mut cx, body, .Unit)
+    stmt_pop_frame(mut cx)
+    (TStmt { kind: .Effect { body: tb }, span }, false)
+}
+
+priv fn stmt_check_assign(env: Env, mut cx: Cx, target: syntax.Expr, op: syntax.AssignOp, value: syntax.Expr, span: syntax.Span) -> (TStmt, bool) {
+    let t_target = check_expr(env, mut cx, target, .None)
+    let target_ty = stmt_check_assign_target(mut cx, t_target)
+    let t_val = if stmt_is_error(cx, target_ty) {
+        check_expr(env, mut cx, value, .None)
+    } else {
+        stmt_check_assign_op(mut cx, op, target_ty, span)
+        check_as(env, mut cx, value, target_ty)
+    }
+    let diverges = stmt_is_never(cx, t_target.ty) || stmt_is_never(cx, t_val.ty)
+    (TStmt { kind: .Assign { target: t_target, op, value: t_val }, span }, diverges)
+}
+
+priv fn stmt_check_assign_target(mut cx: Cx, target: TExpr) -> Ty {
+    if stmt_is_error(cx, target.ty) { return .Error }
+    match target.kind {
+        .Error => .Error,
+        .Local { id } => {
+            if id >= cx.locals.len() { return .Error }
+            match cx.locals[id].kind {
+                .Var | .Signal => target.ty.clone(),
+                .Let | .Param => {
+                    let name = cx.locals[id].name.clone()
+                    cx.error("E_ASSIGN_LET", target.span, "cannot assign to immutable binding '$name'")
+                    .Error
+                },
+                .Derived | .Resource => {
+                    let name = cx.locals[id].name.clone()
+                    cx.error("E_ASSIGN_DERIVED", target.span, "cannot assign to read-only binding '$name'")
+                    .Error
+                },
+            }
+        },
+        .Field { .. } => {
+            cx.error("E_ASSIGN_FIELD", target.span, "cannot assign to a field")
+            .Error
+        },
+        .Index { target: base, .. } => {
+            if stmt_is_error(cx, base.view().ty.clone()) { return .Error }
+            if stmt_is_mutable_indexable(cx, base.view().ty.clone()) {
+                target.ty.clone()
+            } else {
+                let shown = show_ty(cx.infer.resolve(base.view().ty.clone()))
+                cx.error("E_ASSIGN_TARGET", target.span, "cannot assign to index of $shown")
+                .Error
+            }
+        },
+        _ => {
+            cx.error("E_ASSIGN_TARGET", target.span, "invalid assignment target")
+            .Error
+        },
+    }
+}
+
+priv fn stmt_check_assign_op(mut cx: Cx, op: syntax.AssignOp, ty: Ty, span: syntax.Span) {
+    let head = cx.infer.head(ty)
+    if head == .Error || head == .Never { return }
+    match op {
+        .Set => {},
+        .Add => {
+            if head != .Str && !stmt_is_numeric(cx, ty) {
+                let shown = show_ty(cx.infer.resolve(ty))
+                cx.error("E_TYPE", span, "cannot use += on $shown")
+            }
+        },
+        .Sub | .Mul | .Div | .Rem => {
+            if !stmt_is_numeric(cx, ty) {
+                let shown = show_ty(cx.infer.resolve(ty))
+                cx.error("E_TYPE", span, "compound assignment requires a numeric type, found $shown")
+            }
+        },
+    }
+}
+
+priv fn stmt_check_return(env: Env, mut cx: Cx, value: Option<syntax.Expr>, span: syntax.Span) -> (TStmt, bool) {
+    if cx.frames.len() == 0 {
+        let tv: Option<TExpr> = match value {
+            .Some(v) => .Some(check_expr(env, mut cx, v, .None)),
+            .None => .None,
+        }
+        return (TStmt { kind: .Return { value: tv }, span }, true)
+    }
+    let ret_ty = cx.frames[cx.frames.len() - 1].ret.clone()
+    match value {
+        .Some(v) => {
+            let tv = check_as(env, mut cx, v, ret_ty)
+            (TStmt { kind: .Return { value: .Some(tv) }, span }, true)
+        },
+        .None => {
+            if !stmt_is_error(cx, ret_ty) {
+                let unit_expr = TExpr { kind: .Unit, ty: .Unit, span }
+                let _ = coerce(env, mut cx, move unit_expr, ret_ty)
+            }
+            (TStmt { kind: .Return { value: .None }, span }, true)
+        },
+    }
+}
+
+priv fn stmt_check_fail(env: Env, mut cx: Cx, value: syntax.Expr, span: syntax.Span) -> (TStmt, bool) {
+    match stmt_fail_target(cx) {
+        .Some(target_ty) => {
+            let tv = check_as(env, mut cx, value, target_ty)
+            (TStmt { kind: .Fail { value: tv }, span }, true)
+        },
+        .None => {
+            cx.error("E_FAIL_TARGET", span, "fail is only allowed in a function with fails or inside try")
+            let tv = check_expr(env, mut cx, value, .None)
+            (TStmt { kind: .Fail { value: tv }, span }, true)
+        },
+    }
+}
+
+priv fn stmt_check_for(env: Env, mut cx: Cx, pattern: syntax.Pattern, iter: syntax.Expr, body: syntax.Block, span: syntax.Span) -> (TStmt, bool) {
+    let t_iter = check_expr(env, mut cx, iter, .None)
+    let diverges = stmt_is_never(cx, t_iter.ty)
+    let elem_ty = stmt_iter_elem(mut cx, t_iter.ty, t_iter.span)
+    cx.push_scope()
+    stmt_check_shadow_pat(mut cx, pattern)
+    let t_pat = check_pattern(env, mut cx, pattern, elem_ty, false)
+    if t_pat.kind != .Error && !stmt_is_error(cx, elem_ty) {
+        if !is_irrefutable(env, mut cx, t_pat) {
+            cx.error("E_LET_REFUTABLE", pattern.span, "for loop pattern must be irrefutable")
+        }
+    }
+    let has_frame = stmt_enter_loop(mut cx)
+    let res = check_block(env, mut cx, body, .None)
+    let t_body = res.0
+    if t_body.tail is .Some(tail_expr) {
+        stmt_check_dropped_promise(mut cx, tail_expr.view().ty.clone(), tail_expr.view().span)
+    }
+    if has_frame { stmt_leave_loop(mut cx) }
+    cx.pop_scope()
+    (TStmt { kind: .For { pattern: t_pat, iter: t_iter, body: t_body }, span }, diverges)
+}
+
+priv fn stmt_check_while(env: Env, mut cx: Cx, cond: syntax.Expr, body: syntax.Block, span: syntax.Span) -> (TStmt, bool) {
+    let t_cond = check_as(env, mut cx, cond, .Bool)
+    let diverges = stmt_is_never(cx, t_cond.ty)
+    let has_frame = stmt_enter_loop(mut cx)
+    let res = check_block(env, mut cx, body, .None)
+    let t_body = res.0
+    if t_body.tail is .Some(tail_expr) {
+        stmt_check_dropped_promise(mut cx, tail_expr.view().ty.clone(), tail_expr.view().span)
+    }
+    if has_frame { stmt_leave_loop(mut cx) }
+    (TStmt { kind: .While { cond: t_cond, body: t_body }, span }, diverges)
+}
+
+priv fn stmt_iter_elem(mut cx: Cx, iter_ty: Ty, span: syntax.Span) -> Ty {
+    let head = cx.infer.head(iter_ty)
+    match head {
+        .Error => .Error,
+        .Never => .Error,
+        .Named { id, args } => {
+            if id.module == "std" {
+                if (id.name == "List" || id.name == "Range" || id.name == "Set") && args.len() == 1 {
+                    return args[0].clone()
+                }
+                if id.name == "Map" && args.len() == 2 {
+                    return .Tuple { items: [args[0].clone(), args[1].clone()] }
+                }
+            }
+            let shown = show_ty(cx.infer.resolve(iter_ty))
+            cx.error("E_NOT_ITERABLE", span, "cannot iterate over $shown")
+            .Error
+        },
+        _ => {
+            let shown = show_ty(cx.infer.resolve(iter_ty))
+            cx.error("E_NOT_ITERABLE", span, "cannot iterate over $shown")
+            .Error
+        },
+    }
+}
+
+priv fn stmt_check_dropped_promise(mut cx: Cx, ty: Ty, span: syntax.Span) {
+    if stmt_unwrap_std1(cx, ty, "Promise").is_some() {
+        let shown = show_ty(cx.infer.resolve(ty))
+        cx.error("E_PROMISE_DROPPED", span, "unused $shown; use await or spawn")
+    }
+}
+
+priv fn stmt_check_shadow_name(mut cx: Cx, name: syntax.Name) {
+    if name.text == "_" { return }
+    if cx.find_local(name.text) is .Some(id) {
+        if id < cx.locals.len() && cx.locals[id].kind == .Param {
+            cx.error("E_SHADOW_PARAM", name.span, "cannot shadow parameter '${name.text}'")
+        }
+    }
+}
+
+priv fn stmt_check_shadow_pat(mut cx: Cx, p: syntax.Pattern) {
+    match p.kind {
+        .Bind { name } => stmt_check_shadow_name(mut cx, name),
+        .Tuple { items } => {
+            for item in items { stmt_check_shadow_pat(mut cx, item) }
+        },
+        .Variant { args, .. } => {
+            for arg in args { stmt_check_shadow_pat(mut cx, arg) }
+        },
+        .Record { fields, .. } => {
+            for f in fields {
+                match f.pattern {
+                    .Some(sub) => stmt_check_shadow_pat(mut cx, sub),
+                    .None => stmt_check_shadow_name(mut cx, f.name),
+                }
+            }
+        },
+        .Or { options } => {
+            if options.len() > 0 {
+                stmt_check_shadow_pat(mut cx, options[0])
+            }
+        },
+        .Wild | .Literal { .. } | .Error => {},
+    }
+}
+
+priv fn stmt_fail_target(cx: Cx) -> Option<Ty> {
+    if cx.frames.len() == 0 { return .None }
+    let frame = cx.frames[cx.frames.len() - 1]
+    if frame.tries.len() > 0 {
+        return .Some(frame.tries[frame.tries.len() - 1].clone())
+    }
+    frame.fails.clone()
+}
+
+priv fn stmt_in_loop(cx: Cx) -> bool {
+    cx.frames.len() > 0 && cx.frames[cx.frames.len() - 1].loops > 0
+}
+
+priv fn stmt_enter_loop(mut cx: Cx) -> bool {
+    if cx.frames.len() == 0 { return false }
+    let fi = cx.frames.len() - 1
+    cx.frames[fi].loops += 1
+    true
+}
+
+priv fn stmt_leave_loop(mut cx: Cx) {
+    if cx.frames.len() == 0 { return }
+    let fi = cx.frames.len() - 1
+    if cx.frames[fi].loops > 0 {
+        cx.frames[fi].loops -= 1
+    }
+}
+
+priv fn stmt_pop_frame(mut cx: Cx) {
+    let _ = cx.frames.pop() ?? Frame { ret: .Unit, fails: .None, is_async: false, needs: Needs.none(), loops: 0, tries: [] }
+}
+
+priv fn stmt_is_error(cx: Cx, ty: Ty) -> bool {
+    cx.infer.head(ty) == .Error
+}
+
+priv fn stmt_is_never(cx: Cx, ty: Ty) -> bool {
+    cx.infer.head(ty) == .Never
+}
+
+priv fn stmt_is_numeric(cx: Cx, ty: Ty) -> bool {
+    match cx.infer.head(ty) {
+        .I32 | .U32 | .I64 | .U64 | .F64 => true,
+        .Var { id } => {
+            if id < cx.infer.lits.len() {
+                cx.infer.lits[id] == .Int || cx.infer.lits[id] == .Float || cx.infer.lits[id] == .Any
+            } else {
+                true
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn stmt_is_mutable_indexable(cx: Cx, ty: Ty) -> bool {
+    match cx.infer.head(ty) {
+        .Named { id, args } => {
+            if id.module != "std" { return false }
+            if id.name == "List" && args.len() == 1 { return true }
+            if id.name == "Bytes" && args.len() == 0 { return true }
+            if id.name == "F64Array" && args.len() == 0 { return true }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn stmt_unwrap_std1(cx: Cx, ty: Ty, name: str) -> Option<Ty> {
+    match cx.infer.head(ty) {
+        .Named { id, args } => {
+            if id.module == "std" && id.name == name && args.len() == 1 {
+                .Some(args[0].clone())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}

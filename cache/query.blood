@@ -22,6 +22,6 @@ test "t3_reads_decide_reuse" {
     r.note("name", "a.bs#g", "missing")
     assert r.reads.len() == 2
     let e = Entry { reads: r.reads.clone(), value: "ok" }
-    assert e.still_valid() { (kind: str, key: str) -> str => if kind == "sig" { "1" } else { "missing" } }
-    assert !e.still_valid() { (kind: str, key: str) -> str => if kind == "sig" { "1" } else { "2" } }
+    assert e.still_valid() { (kind: str, _key: str) -> str => if kind == "sig" { "1" } else { "missing" } }
+    assert !e.still_valid() { (kind: str, _key: str) -> str => if kind == "sig" { "1" } else { "2" } }
 }
