@@ -302,6 +302,46 @@ describe("index, setIndex, and Range dictionaries", () => {
     assert.equal(index(floats, 0), 3.5);
   });
 
+  it("handles u32 and BigInt i64/u64 indexes and keeps convert traps scoped to Bytes", () => {
+    const list = [10, 20, 30];
+    assert.equal(index(list, 1n), 20);
+    assert.equal(index(list, 2n), 30);
+    setIndex(list, 1n, 999);
+    assert.equal(index(list, 1), 999);
+    assert.throws(
+      () => index(list, -1n),
+      (err) => err instanceof Trap && err.code === "index",
+    );
+    assert.throws(
+      () => index(list, 3n),
+      (err) => err instanceof Trap && err.code === "index",
+    );
+    assert.throws(
+      () => setIndex(list, 3n, 0),
+      (err) => err instanceof Trap && err.code === "index",
+    );
+
+    const bytes = Bytes_new(2);
+    setIndex(bytes, 0n, 255);
+    assert.equal(index(bytes, 0n), 255);
+    assert.throws(
+      () => setIndex(bytes, 1n, 256),
+      (err) => err instanceof Trap && err.code === "convert",
+    );
+    assert.throws(
+      () => setIndex(bytes, 1n, 0xffffffff),
+      (err) => err instanceof Trap && err.code === "convert",
+    );
+
+    const floats = F64Array_new(2);
+    setIndex(floats, 1n, 300.5);
+    assert.equal(index(floats, 1n), 300.5);
+    assert.throws(
+      () => setIndex(floats, 2n, 1.0),
+      (err) => err instanceof Trap && err.code === "index",
+    );
+  });
+
   it("compares and formats ranges", () => {
     const r1 = { start: 1, end: 3, inclusive: false };
     const r2 = { start: 1, end: 3, inclusive: true };

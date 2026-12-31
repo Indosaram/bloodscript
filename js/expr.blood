@@ -67,7 +67,9 @@ fn expr(env: types.Env, mut g: Gen, e: types.TExpr) -> Val {
         }
         .Index { target, index } => {
             let parts = operands(env, mut g, [target.view().to_owned(), index.view().to_owned()])
-            gen_val("${gen_mark(e.span)}$$.index(${expr_codes(parts)})")
+            let xs = g.keep(parts[0])
+            let i = g.keep(parts[1])
+            gen_val(expr_index_get(xs, i, e.span))
         }
         .Call { callee, args, .. } => {
             let t = "$$t${g.temps + 1}"
@@ -272,6 +274,14 @@ priv fn expr_shift_mask(right: types.TExpr) -> Option<str> {
     }
     let masked = if neg { (64 - rem) & 63 } else { rem }
     .Some("${masked}n")
+}
+
+fn gen_is_bytes(ty: types.Ty) -> bool {
+    ty is .Named { id, .. } && id.module == "std" && id.name == "Bytes"
+}
+
+fn expr_index_get(xs: str, i: str, span: syntax.Span) -> str {
+    "($i >= 0 && $i < $xs.length ? $xs[$i] : ${gen_mark(span)}$$.trap(\"index\"))"
 }
 
 /// Arithmetic on two values of a number type, or joining text for `+=`.
