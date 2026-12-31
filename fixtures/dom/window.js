@@ -228,5 +228,237 @@ export default async function () {
   cleanBox.remove();
   check("100 rounds zero leaked listeners and observers", listeners === 0 && observers === 0, `listeners=${listeners}, observers=${observers}`);
 
+  // 7. Defect 1: overflow-x:auto wrapper (must NOT mount all 1000 rows), nested scrollers, wrapper becoming scrollable later.
+  const oxHost = document.createElement("div");
+  document.body.append(oxHost);
+  stop = $.renderTo(oxHost, browserMod.OverflowXTable, ctx, { rows: makeItems(1000) });
+  const oxCount = oxHost.querySelectorAll("tr.ox-row").length;
+  check("overflow-x wrapper stays windowed", oxCount > 0 && oxCount < 100, "count=" + oxCount);
+  await new Promise((resolve) => {
+    const onScroll = () => { window.removeEventListener("scroll", onScroll); resolve(); };
+    window.addEventListener("scroll", onScroll);
+    window.scrollTo(0, 300 * 32);
+  });
+  check("overflow-x wrapper updates on window scroll", oxHost.querySelector('tr.ox-row[data-id="300"]') !== null);
+  stop();
+  oxHost.remove();
+  window.scrollTo(0, 0);
+
+  // Nested scrollers: outer clips inner, scrolling either updates rows
+  const outer = document.createElement("div");
+  outer.style.cssText = "height:240px;overflow-y:auto";
+  const pad = document.createElement("div");
+  pad.style.cssText = "height:200px";
+  const inner = document.createElement("div");
+  inner.style.cssText = "height:600px;overflow-y:auto";
+  outer.append(pad, inner);
+  document.body.append(outer);
+  stop = $.renderTo(inner, browserMod.UlList, ctx, { rows: makeItems(500) });
+  const nestedInitial = inner.querySelectorAll("li[data-id]").length;
+  // Visible intersection is only 40px (240 - 200), so much fewer rows than a 600px unclipped inner
+  check("nested scrollers intersect visible area", nestedInitial > 0 && nestedInitial < 25, "len=" + nestedInitial);
+  // Scroll outer down 200px so inner fills outer (240px)
+  await scrollToAndWait(outer, 200);
+  const nestedAfterOuter = inner.querySelectorAll("li[data-id]").length;
+  check("nested scrollers react to outer scroll", nestedAfterOuter > nestedInitial, nestedInitial + "->" + nestedAfterOuter);
+  // Scroll inner down to row 200
+  await scrollToAndWait(inner, 200 * 32);
+  check("nested scrollers react to inner scroll", inner.querySelector('li[data-id="200"]') !== null);
+  stop();
+  outer.remove();
+
+  // Wrapper that later becomes scrollable
+  const dynWrap = document.createElement("div");
+  document.body.append(dynWrap);
+  stop = $.renderTo(dynWrap, browserMod.UlList, ctx, { rows: makeItems(500) });
+  await waitResize(dynWrap, () => { dynWrap.style.cssText = "height:200px;overflow-y:auto"; });
+  await scrollToAndWait(dynWrap, 150 * 32);
+  check("wrapper becoming scrollable later updates rows", dynWrap.querySelector('li[data-id="150"]') !== null);
+  stop();
+  dynWrap.remove();
+
+  // 8. Defect 2: focused row pinned at TRUE position (above and below), never moved in DOM
+  const pinBox = document.createElement("div");
+  pinBox.style.cssText = "height:320px;overflow-y:auto;position:relative";
+  document.body.append(pinBox);
+  const pinSig = $.signal(makeItems(1000));
+  stop = $.renderTo(pinBox, browserMod.UlList, ctx, { get rows() { return pinSig.get(); } });
+  const ul = pinBox.querySelector("ul");
+  const li3 = pinBox.querySelector('li[data-id="3"]');
+  const in3 = li3.querySelector("input");
+  let li3Moved = false;
+  const mo = new MutationObserver((muts) => {
+    for (const m of muts) {
+      for (const n of m.removedNodes) if (n === li3) li3Moved = true;
+      for (const n of m.addedNodes) if (n === li3) li3Moved = true;
+    }
+  });
+  mo.observe(ul, { childList: true });
+  in3.focus();
+  await scrollToAndWait(pinBox, 500 * 32);
+  const ulTop = ul.getBoundingClientRect().top;
+  const li3Offset = li3.getBoundingClientRect().top - ulTop;
+  check("pinned row above stays at true position", Math.abs(li3Offset - 3 * 32) <= 2, "offset=" + li3Offset);
+  check("pinned row above never moved in DOM", !li3Moved && document.activeElement === in3, "moved=" + li3Moved);
+  in3.scrollIntoView({ block: "nearest" });
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  check("scrolling focused row into view returns to row 3", pinBox.scrollTop < 200, "scrollTop=" + pinBox.scrollTop);
+  mo.disconnect();
+  in3.blur();
+
+  // Pin BELOW visible window
+  await scrollToAndWait(pinBox, 500 * 32);
+  const li500 = pinBox.querySelector('li[data-id="500"]');
+  const in500 = li500.querySelector("input");
+  let li500Moved = false;
+  const mo2 = new MutationObserver((muts) => {
+    for (const m of muts) {
+      for (const n of m.removedNodes) if (n === li500) li500Moved = true;
+      for (const n of m.addedNodes) if (n === li500) li500Moved = true;
+    }
+  });
+  mo2.observe(ul, { childList: true });
+  in500.focus();
+  await scrollToAndWait(pinBox, 0);
+  const li500Offset = li500.getBoundingClientRect().top - ul.getBoundingClientRect().top;
+  check("pinned row below stays at true position", Math.abs(li500Offset - 500 * 32) <= 2, "offset=" + li500Offset);
+  check("pinned row below never moved in DOM", !li500Moved && document.activeElement === in500, "moved=" + li500Moved);
+  mo2.disconnect();
+  in500.blur();
+  stop();
+  pinBox.remove();
+
+  // 9. Defect 3: overflowAnchor refcount with two lists in one scroller (both disposal orders)
+  for (const order of ["first-then-second", "second-then-first"]) {
+    const sc = document.createElement("div");
+    sc.style.cssText = "height:320px;overflow-y:auto;overflow-anchor:auto";
+    const h1 = document.createElement("div"), h2 = document.createElement("div");
+    sc.append(h1, h2);
+    document.body.append(sc);
+    const s1 = $.renderTo(h1, browserMod.UlList, ctx, { rows: makeItems(100, 0, "x") });
+    const s2 = $.renderTo(h2, browserMod.UlList, ctx, { rows: makeItems(100, 0, "y") });
+    const duringBoth = sc.style.overflowAnchor;
+    if (order === "first-then-second") { s1(); } else { s2(); }
+    const afterOne = sc.style.overflowAnchor;
+    if (order === "first-then-second") { s2(); } else { s1(); }
+    const afterBoth = sc.style.overflowAnchor;
+    check("overflowAnchor restored (" + order + ")", duringBoth === "none" && afterOne === "none" && afterBoth === "auto", `${duringBoth}/${afterOne}/${afterBoth}`);
+    sc.remove();
+  }
+
+  // 10. Defect 4: scroll-created rows have proper owner/batch: effect sees DOM, Suspense/resource, forms, error in row body
+  const pending = new Map();
+  globalThis.slow = (name) => new Promise((res) => pending.set(name, res));
+  const fxInDom = new Map();
+  const origLog = console.log;
+  const richBox = document.createElement("div");
+  richBox.style.cssText = "height:200px;overflow-y:auto";
+  document.body.append(richBox);
+  console.log = (msg) => {
+    if (typeof msg === "string" && msg.startsWith("fx:")) {
+      const id = Number(msg.slice(3));
+      fxInDom.set(id, richBox.querySelector(`li[data-rich-id="${id}"]`) !== null);
+    } else origLog(msg);
+  };
+  stop = $.renderTo(richBox, browserMod.RichList, ctx, {
+    rows: makeItems(400, 0, "v"),
+    bad_id: -1,
+  });
+  // Initial row 0
+  const r0 = richBox.querySelector('li[data-rich-id="0"]');
+  check("initial row effect sees DOM", fxInDom.get(0) === true, String(fxInDom.get(0)));
+  check("initial row suspense fallback", r0?.querySelector("i")?.textContent === "wait");
+  pending.get("r-0")?.("ok-0");
+  await new Promise((r) => setTimeout(r, 10));
+  check("initial row suspense resolved", r0?.querySelector("b")?.textContent === "ok-0", r0?.querySelector("b")?.textContent);
+  // Scroll to row 200 (created from scroll event)
+  await scrollToAndWait(richBox, 200 * 32);
+  const r200 = richBox.querySelector('li[data-rich-id="200"]');
+  check("scroll row effect sees DOM", fxInDom.get(200) === true, String(fxInDom.get(200)));
+  check("scroll row suspense fallback", r200?.querySelector("i")?.textContent === "wait");
+  pending.get("r-200")?.("ok-200");
+  await new Promise((r) => setTimeout(r, 10));
+  check("scroll row suspense resolved", r200?.querySelector("b")?.textContent === "ok-200", r200?.querySelector("b")?.textContent);
+  // Forms inside scroll-created row
+  const txt200 = r200.querySelector("input.txt");
+  const chk200 = r200.querySelector("input.chk");
+  txt200.value = "edited";
+  txt200.dispatchEvent(new Event("input"));
+  chk200.checked = true;
+  chk200.dispatchEvent(new Event("change"));
+  check("scroll row form bindings work", r200.querySelector("em.out")?.textContent === "edited:Y", r200.querySelector("em.out")?.textContent);
+  stop();
+  richBox.remove();
+
+  // Error inside a scroll-created row body: error surfaces cleanly without leaking effects/DOM
+  const errBox = document.createElement("div");
+  errBox.style.cssText = "height:200px;overflow-y:auto";
+  document.body.append(errBox);
+  let scrollErr = null;
+  const onWinErr = (e) => { e.preventDefault(); scrollErr = e.error; };
+  window.addEventListener("error", onWinErr);
+  let badFxRan = false;
+  console.log = (msg) => {
+    if (msg === "fx:200") badFxRan = true;
+    else if (typeof msg !== "string" || !msg.startsWith("fx:")) origLog(msg);
+  };
+  stop = $.renderTo(errBox, browserMod.RichList, ctx, {
+    rows: makeItems(300, 0, "e"),
+    bad_id: 200,
+  });
+  await scrollToAndWait(errBox, 200 * 32);
+  window.removeEventListener("error", onWinErr);
+  console.log = origLog;
+  check("scroll row error surfaces cleanly without running its effect", scrollErr !== null && !badFxRan && errBox.querySelector('li[data-rich-id="200"]') === null, `err=${scrollErr}, fx=${badFxRan}`);
+  stop();
+  errBox.remove();
+  delete globalThis.slow;
+
+  // 11. Defect 6: ARIA omitted for two lists in one table & tfoot; mismatched row heights settle without looping
+  const t2Box = document.createElement("div");
+  t2Box.style.cssText = "height:320px;overflow-y:auto";
+  document.body.append(t2Box);
+  stop = $.renderTo(t2Box, browserMod.TwoListsInTable, ctx, { first: makeItems(50, 0, "a"), second: makeItems(50, 100, "b") });
+  const t2 = t2Box.querySelector("table");
+  check("two lists in one tbody omit aria-rowcount/index", t2.getAttribute("aria-rowcount") === null && t2Box.querySelector("tr[aria-rowindex]") === null, t2.getAttribute("aria-rowcount"));
+  stop();
+  t2Box.remove();
+
+  const tb2Box = document.createElement("div");
+  tb2Box.style.cssText = "height:320px;overflow-y:auto";
+  document.body.append(tb2Box);
+  stop = $.renderTo(tb2Box, browserMod.TwoTbodiesTable, ctx, { first: makeItems(50, 0, "a"), second: makeItems(50, 100, "b") });
+  const tb2 = tb2Box.querySelector("table");
+  check("two tbodies in one table omit aria-rowcount/index", tb2.getAttribute("aria-rowcount") === null && tb2Box.querySelector("tr[aria-rowindex]") === null, tb2.getAttribute("aria-rowcount"));
+  stop();
+  tb2Box.remove();
+
+  const tfBox = document.createElement("div");
+  tfBox.style.cssText = "height:320px;overflow-y:auto";
+  document.body.append(tfBox);
+  stop = $.renderTo(tfBox, browserMod.TfootTable, ctx, { rows: makeItems(50, 0, "f") });
+  const tf = tfBox.querySelector("table");
+  check("table with tfoot omits aria-rowcount/index", tf.getAttribute("aria-rowcount") === null && tfBox.querySelector("tr[aria-rowindex]") === null, tf.getAttribute("aria-rowcount"));
+  stop();
+  tfBox.remove();
+
+  // Mismatched row heights (taller 56px and shorter 16px vs row_height=32) must settle without looping
+  for (const css_h of ["56px", "16px"]) {
+    const mmBox = document.createElement("div");
+    mmBox.style.cssText = "height:320px;overflow-y:auto";
+    document.body.append(mmBox);
+    stop = $.renderTo(mmBox, browserMod.MismatchedList, ctx, { rows: makeItems(200), css_h });
+    await scrollToAndWait(mmBox, 100 * 32);
+    await scrollToAndWait(mmBox, mmBox.scrollHeight);
+    let mutations = 0;
+    const mmObs = new MutationObserver(() => { mutations++; });
+    mmObs.observe(mmBox.querySelector("ul"), { childList: true, attributes: true, subtree: true });
+    for (let f = 0; f < 6; f++) await new Promise((r) => requestAnimationFrame(r));
+    mmObs.disconnect();
+    check("mismatched height " + css_h + " settles without looping", mutations < 5, "mutations=" + mutations);
+    stop();
+    mmBox.remove();
+  }
+
   return out;
 }

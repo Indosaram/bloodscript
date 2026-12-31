@@ -1,11 +1,36 @@
 // Windowed <For row_height={...}>: keeps only rows near the visible viewport in the DOM.
 import { trap } from "./core.js";
 import { putOut } from "./html.js";
-import { adopt, close, dispose, nextNode, place, render, effect, scope, signal, untrack } from "./ui.js";
+import { adopt, attr, batch, close, dispose, effect, nextNode, place, render, scope, signal, untrack } from "./ui.js";
 
 // Number of rows rendered on the server before the trailing spacer.
 export const SSR_ROWS = 40;
-const OVERSCAN = 6;
+// Minimum overscan rows per side; actual overscan scales with viewport height (1x viewport).
+const MIN_OVERSCAN = 6;
+
+// Reference-counted overflow-anchor: none so overlapping lists restore the prior value in any disposal order.
+const anchorRefs = new WeakMap();
+// Tracks windowed lists per table so aria-rowcount/aria-rowindex are omitted when >1 list shares a table.
+const tableLists = new WeakMap();
+
+function disableAnchor(el) {
+  let rec = anchorRefs.get(el);
+  if (!rec) {
+    rec = { count: 0, prev: el.style.overflowAnchor };
+    anchorRefs.set(el, rec);
+    el.style.overflowAnchor = "none";
+  }
+  rec.count++;
+}
+
+function restoreAnchor(el) {
+  const rec = anchorRefs.get(el);
+  if (!rec) return;
+  if (--rec.count === 0) {
+    el.style.overflowAnchor = rec.prev;
+    anchorRefs.delete(el);
+  }
+}
 
 function checkHeight(h) {
   if (typeof h !== "number" || !(h > 0 && Number.isFinite(h))) trap("row_height", String(h));
@@ -59,14 +84,12 @@ function setSpacer(el, kind, h) {
   }
 }
 
-function findScroller(parent) {
-  let cur = parent;
-  while (cur && cur !== document.body && cur !== document.documentElement) {
-    const oy = getComputedStyle(cur).overflowY;
-    if (oy === "auto" || oy === "scroll" || oy === "overlay") return cur;
-    cur = cur.parentElement;
+function clippingAncestors(parent) {
+  const out = [];
+  for (let cur = parent; cur && cur !== document.documentElement; cur = cur.parentElement) {
+    if (getComputedStyle(cur).overflowY !== "visible") out.push(cur);
   }
-  return window;
+  return out;
 }
 
 function nodes(row, f) {
@@ -110,11 +133,11 @@ export function eachWindowOut(out, items, key, body, marks, rowHeight, parentTag
   out.push(spacerHtml(kind, (items.length - count) * h));
 }
 
-// Browser rendering: mounts only rows near the visible viewport of the nearest scrolling ancestor.
+// Browser rendering: mounts only rows near the intersection of all clipping ancestors and the window.
 export function eachWindow(el, start, list, key, body, live, rowHeight) {
   const at = place(el, start);
   const parent = at.parent;
-  const parentTag = parent.localName ?? "";
+  const parentTag = parent.localName;
   const kind = spacerKind(parentTag);
   const getHeight = typeof rowHeight === "function" ? rowHeight : () => rowHeight;
 
@@ -122,62 +145,126 @@ export function eachWindow(el, start, list, key, body, live, rowHeight) {
   let keys = [];
   let h = 0;
   let rendered = [];
-  let mounted = new Map();
+  const mounted = new Map();
   let startIdx = 0;
   let endIdx = 0;
   let pinnedIdx = -1;
   let topH = 0;
   let botH = 0;
   let topSpacer = null;
+  let midSpacer = null;
   let bottomSpacer = null;
-  let scroller = null;
   let resizeObserver = null;
   let tableEl = null;
   let disposed = false;
   let attached = false;
-  let prevParentAnchor = null;
-  let prevScrollerAnchor = null;
-  let anchoredScroller = null;
+  const anchored = new Set();
 
-  const parentRole = parent.getAttribute?.("role") ?? "";
+  const parentRole = parent.getAttribute("role") ?? "";
   const isTable = parentTag === "tbody" || parentTag === "table" || parentRole === "rowgroup" || parentRole === "table" || parentRole === "grid" || parentRole === "treegrid";
   const isList = parentTag === "ul" || parentTag === "ol" || parentTag === "menu" || parentRole === "list" || parentRole === "listbox" || parentRole === "menu" || parentRole === "tree";
+
+  const clearRowAria = () => {
+    for (let i = 0; i < rendered.length; i++) {
+      const first = rendered[i].first;
+      if (first && first.nodeType === 1) attr(first, "aria-rowindex", null);
+    }
+  };
+
+  function registerTable() {
+    if (!isTable || tableEl) return;
+    tableEl = parent.closest("table,[role=table],[role=grid],[role=treegrid]");
+    if (!tableEl) return;
+    let set = tableLists.get(tableEl);
+    if (!set) {
+      set = new Set();
+      tableLists.set(tableEl, set);
+    }
+    set.add(clearRowAria);
+    if (set.size > 1) {
+      attr(tableEl, "aria-rowcount", null);
+      for (const fn of set) fn();
+    }
+  }
+
+  function soleContent() {
+    return !topSpacer.previousElementSibling && !bottomSpacer.nextElementSibling;
+  }
+
+  function canSetTableAria() {
+    if (!isTable || !tableEl) return false;
+    if ((tableLists.get(tableEl)?.size ?? 0) !== 1) return false;
+    if (tableEl.localName === "table" && (tableEl.tFoot || tableEl.tBodies.length > 1)) return false;
+    return soleContent();
+  }
+
+  function updateAriaTable() {
+    if (!isTable) return -1;
+    registerTable();
+    if (!tableEl) return -1;
+    if (!canSetTableAria()) {
+      attr(tableEl, "aria-rowcount", null);
+      return -1;
+    }
+    const headerRows = tableEl.querySelectorAll("thead tr").length;
+    attr(tableEl, "aria-rowcount", String(items.length + headerRows));
+    return headerRows;
+  }
+
+  function applyRowAria(row, idx, headerRows, listAria) {
+    const first = row.first;
+    if (!first || first.nodeType !== 1) return;
+    if (isTable) {
+      attr(first, "aria-rowindex", headerRows >= 0 ? String(idx + 1 + headerRows) : null);
+    } else if (isList) {
+      attr(first, "aria-setsize", listAria ? String(items.length) : null);
+      attr(first, "aria-posinset", listAria ? String(idx + 1) : null);
+    }
+  }
 
   const create = (k, item, before, idx) => {
     const hydrating = nextNode() !== undefined;
     const row = { k, item: live ? signal(item) : item, first: null, last: null, scope: null, idx };
-    row.scope = scope(() => {
-      row.first = body(row.item)(parent, before);
-      if (hydrating) {
-        const after = nextNode();
-        row.last = after ? after.previousSibling : parent.lastChild;
-      } else {
-        row.last = before ? before.previousSibling : parent.lastChild;
+    const prev = !hydrating ? (before ? before.previousSibling : parent.lastChild) : null;
+    try {
+      scope((s) => {
+        row.scope = s;
+        row.first = body(row.item)(parent, before);
+        if (hydrating) {
+          const after = nextNode();
+          row.last = after ? after.previousSibling : parent.lastChild;
+        } else {
+          row.last = before ? before.previousSibling : parent.lastChild;
+        }
+      }, true);
+    } catch (e) {
+      if (row.scope) dispose(row.scope);
+      if (!hydrating) {
+        for (let n = prev ? prev.nextSibling : parent.firstChild; n && n !== before; ) {
+          const next = n.nextSibling;
+          n.remove();
+          n = next;
+        }
       }
-    }, true);
+      throw e;
+    }
     return row;
   };
 
-  function updateAriaTable() {
-    if (!isTable) return;
-    if (!tableEl) tableEl = parent.closest?.("table,[role=table],[role=grid],[role=treegrid]") ?? null;
-    if (!tableEl) return;
-    const headerRows = tableEl.querySelectorAll ? tableEl.querySelectorAll("thead tr").length : 0;
-    const count = String(items.length + headerRows);
-    if (tableEl.getAttribute("aria-rowcount") !== count) tableEl.setAttribute("aria-rowcount", count);
-    return headerRows;
-  }
-
-  function applyRowAria(row, idx, headerRows) {
-    const first = row.first;
-    if (!first || first.nodeType !== 1) return;
-    if (isTable) {
-      const val = String(idx + 1 + headerRows);
-      if (first.getAttribute("aria-rowindex") !== val) first.setAttribute("aria-rowindex", val);
-    } else if (isList) {
-      const sz = String(items.length), pos = String(idx + 1);
-      if (first.getAttribute("aria-setsize") !== sz) first.setAttribute("aria-setsize", sz);
-      if (first.getAttribute("aria-posinset") !== pos) first.setAttribute("aria-posinset", pos);
+  function syncAnchors(clips) {
+    const next = new Set(clips);
+    next.add(parent);
+    for (const el of next) {
+      if (!anchored.has(el)) {
+        disableAnchor(el);
+        anchored.add(el);
+      }
+    }
+    for (const el of anchored) {
+      if (!next.has(el)) {
+        restoreAnchor(el);
+        anchored.delete(el);
+      }
     }
   }
 
@@ -185,8 +272,8 @@ export function eachWindow(el, start, list, key, body, live, rowHeight) {
     if (kind !== "tr" || topH > 0) return topSpacer.getBoundingClientRect().top;
     for (let i = 0; i < rendered.length; i++) {
       const r = rendered[i];
-      if (r.idx === startIdx && r.first && r.first.nodeType === 1) {
-        return r.first.getBoundingClientRect().top - startIdx * h;
+      if (r.first && r.first.nodeType === 1) {
+        return r.first.getBoundingClientRect().top - r.idx * h;
       }
     }
     if (botH > 0) return bottomSpacer.getBoundingClientRect().top;
@@ -200,35 +287,36 @@ export function eachWindow(el, start, list, key, body, live, rowHeight) {
       const count = Math.min(n, SSR_ROWS);
       return [0, count, 0, count * h];
     }
-    // Hidden container (display: none): wait for ResizeObserver when shown.
-    if (parent.getClientRects && parent.getClientRects().length === 0) {
-      return [0, 0, 0, 0];
+    if (parent.getClientRects().length === 0) return [0, 0, 0, 0];
+
+    const clips = clippingAncestors(parent);
+    if (attached) syncAnchors(clips);
+
+    let viewTop = 0;
+    let viewBottom = window.innerHeight;
+    for (let i = 0; i < clips.length; i++) {
+      const r = clips[i].getBoundingClientRect();
+      if (r.top > viewTop) viewTop = r.top;
+      if (r.bottom < viewBottom) viewBottom = r.bottom;
     }
-    let viewTop, viewBottom;
-    if (!scroller || scroller === window) {
-      viewTop = 0;
-      viewBottom = window.innerHeight || 0;
-    } else {
-      const sr = scroller.getBoundingClientRect();
-      if (sr.height <= 0) return [0, 0, 0, 0];
-      viewTop = sr.top;
-      viewBottom = sr.bottom;
-    }
+    if (viewBottom <= viewTop) return [0, 0, 0, 0];
+
     const listTop = getListTop();
     const relTop = viewTop - listTop;
     const relBottom = viewBottom - listTop;
     const total = n * h;
     if (relBottom <= 0) return [0, 0, relTop, relBottom];
     if (relTop >= total) return [n, n, relTop, relBottom];
-    const s = Math.max(0, Math.floor(relTop / h) - OVERSCAN);
-    const e = Math.min(n, Math.ceil(relBottom / h) + OVERSCAN);
+    const overscan = Math.max(MIN_OVERSCAN, Math.ceil((viewBottom - viewTop) / h));
+    const s = Math.max(0, Math.floor(relTop / h) - overscan);
+    const e = Math.min(n, Math.ceil(relBottom / h) + overscan);
     return [s, e, relTop, relBottom];
   }
 
   function findPinnedIdx() {
-    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const active = document.activeElement;
     if (!active || active === document.body || active === document.documentElement) return -1;
-    if (!parent.contains || !parent.contains(active)) return -1;
+    if (!parent.contains(active)) return -1;
     for (let i = 0; i < rendered.length; i++) {
       const r = rendered[i];
       if (rowHasFocus(r, active)) return keys.indexOf(r.k);
@@ -238,13 +326,13 @@ export function eachWindow(el, start, list, key, body, live, rowHeight) {
 
   function reconcile(s, e, pin, forceUpdate) {
     const n = items.length;
-    const wantIndices = [];
-    if (pin >= 0 && pin < s) wantIndices.push(pin);
-    for (let i = s; i < e; i++) wantIndices.push(i);
-    if (pin >= e && pin < n) wantIndices.push(pin);
+    const pinAbove = pin >= 0 && pin < s;
+    const pinBelow = pin >= e && pin < n;
+    const pinInside = pin >= s && pin < e;
 
     const wantKeys = new Set();
-    for (let i = 0; i < wantIndices.length; i++) wantKeys.add(keys[wantIndices[i]]);
+    if (pinAbove || pinBelow) wantKeys.add(keys[pin]);
+    for (let i = s; i < e; i++) wantKeys.add(keys[i]);
 
     for (let i = 0; i < rendered.length; i++) {
       const r = rendered[i];
@@ -254,44 +342,87 @@ export function eachWindow(el, start, list, key, body, live, rowHeight) {
       }
     }
 
-    const headerRows = updateAriaTable() ?? 0;
-    const nextRendered = new Array(wantIndices.length);
-    let before = bottomSpacer;
-    for (let i = wantIndices.length - 1; i >= 0; i--) {
-      const idx = wantIndices[i];
-      const k = keys[idx];
-      const item = items[idx];
-      let row = mounted.get(k);
-      if (!row) {
-        row = create(k, item, before, idx);
-        mounted.set(k, row);
-      } else {
-        if (forceUpdate) {
-          if (live) {
-            row.item.set(item);
-          } else if (row.item !== item) {
-            removeRow(row);
-            row = create(k, item, before, idx);
-            mounted.set(k, row);
+    const headerRows = updateAriaTable();
+    const listAria = isList && soleContent();
+    const pinRow = pin >= 0 ? mounted.get(keys[pin]) : null;
+
+    const updatePinned = (row, idx) => {
+      if (forceUpdate && live) row.item.set(items[idx]);
+      row.idx = idx;
+      applyRowAria(row, idx, headerRows, listAria);
+    };
+
+    const placeRange = (fromIdx, toIdx, beforeNode, outArr, outOffset) => {
+      let before = beforeNode;
+      for (let idx = toIdx - 1; idx >= fromIdx; idx--) {
+        const k = keys[idx];
+        const item = items[idx];
+        let row = mounted.get(k);
+        if (!row) {
+          row = create(k, item, before, idx);
+          mounted.set(k, row);
+        } else {
+          if (forceUpdate) {
+            if (live) {
+              row.item.set(item);
+            } else if (row.item !== item) {
+              removeRow(row);
+              row = create(k, item, before, idx);
+              mounted.set(k, row);
+            }
+          }
+          row.idx = idx;
+          if (row.last.nextSibling !== before) {
+            const to = before;
+            nodes(row, (node) => parent.insertBefore(node, to));
           }
         }
-        row.idx = idx;
-        if (row.last.nextSibling !== before) {
-          const to = before;
-          nodes(row, (node) => parent.insertBefore(node, to));
-        }
+        applyRowAria(row, idx, headerRows, listAria);
+        outArr[outOffset + (idx - fromIdx)] = row;
+        before = row.first;
       }
-      applyRowAria(row, idx, headerRows);
-      nextRendered[i] = row;
-      before = row.first;
-    }
+    };
 
-    const pinAbove = pin >= 0 && pin < s ? 1 : 0;
-    const pinBelow = pin >= e && pin < n ? 1 : 0;
-    topH = Math.max(0, (s - pinAbove) * h);
-    botH = Math.max(0, (n - e - pinBelow) * h);
-    setSpacer(topSpacer, kind, topH);
-    setSpacer(bottomSpacer, kind, botH);
+    const totalOut = (e - s) + (pinRow && (pinAbove || pinBelow) ? 1 : 0);
+    const nextRendered = new Array(totalOut);
+
+    if (pinRow && pinAbove) {
+      updatePinned(pinRow, pin);
+      if (!midSpacer) midSpacer = makeSpacer(kind);
+      if (pinRow.last.nextSibling !== midSpacer) parent.insertBefore(midSpacer, pinRow.last.nextSibling);
+      nextRendered[0] = pinRow;
+      placeRange(s, e, bottomSpacer, nextRendered, 1);
+      topH = pin * h;
+      setSpacer(topSpacer, kind, topH);
+      setSpacer(midSpacer, kind, (s - pin - 1) * h);
+      botH = (n - e) * h;
+      setSpacer(bottomSpacer, kind, botH);
+    } else if (pinRow && pinBelow) {
+      updatePinned(pinRow, pin);
+      if (!midSpacer) midSpacer = makeSpacer(kind);
+      if (midSpacer.nextSibling !== pinRow.first) parent.insertBefore(midSpacer, pinRow.first);
+      placeRange(s, e, midSpacer, nextRendered, 0);
+      nextRendered[e - s] = pinRow;
+      topH = s * h;
+      setSpacer(topSpacer, kind, topH);
+      setSpacer(midSpacer, kind, (pin - e) * h);
+      botH = (n - pin - 1) * h;
+      setSpacer(bottomSpacer, kind, botH);
+    } else {
+      if (midSpacer && midSpacer.parentNode) midSpacer.remove();
+      if (pinRow && pinInside) {
+        updatePinned(pinRow, pin);
+        placeRange(pin + 1, e, bottomSpacer, nextRendered, pin + 1 - s);
+        nextRendered[pin - s] = pinRow;
+        placeRange(s, pin, pinRow.first, nextRendered, 0);
+      } else {
+        placeRange(s, e, bottomSpacer, nextRendered, 0);
+      }
+      topH = s * h;
+      botH = (n - e) * h;
+      setSpacer(topSpacer, kind, topH);
+      setSpacer(bottomSpacer, kind, botH);
+    }
 
     rendered = nextRendered;
     startIdx = s;
@@ -306,85 +437,71 @@ export function eachWindow(el, start, list, key, body, live, rowHeight) {
 
     // If list shrank while scrolled past its new end, shrink spacers first so the browser clamps scrollTop, then re-measure.
     if (forceUpdate && items.length > 0 && s === items.length && e === items.length && relTop >= items.length * h) {
-      reconcile(0, 0, pin, forceUpdate);
+      batch(() => reconcile(0, 0, pin, forceUpdate));
       [s, e] = computeRange();
     }
 
     if (!forceUpdate && s === startIdx && e === endIdx && pin === pinnedIdx) return;
-    reconcile(s, e, pin, forceUpdate);
+    batch(() => reconcile(s, e, pin, forceUpdate));
   }
 
-  const onScroll = () => sync(false);
+  const onScroll = (e) => {
+    const t = e.target;
+    if (t !== document && !t.contains?.(parent)) return;
+    sync(false);
+  };
   const onResize = () => sync(false);
   const onFocusOut = () => {
     if (pinnedIdx >= 0) queueMicrotask(() => { if (!disposed) sync(false); });
   };
 
-  function detachScroller() {
-    if (scroller) {
-      scroller.removeEventListener("scroll", onScroll);
-      if (scroller === window) window.removeEventListener("resize", onResize);
-      scroller = null;
-    }
-    if (anchoredScroller) {
-      anchoredScroller.style.overflowAnchor = prevScrollerAnchor ?? "";
-      anchoredScroller = null;
-      prevScrollerAnchor = null;
-    }
-  }
-
-  function attachScroller() {
-    if (disposed || !parent.isConnected) return;
-    const next = findScroller(parent);
-    if (next === scroller) return;
-    detachScroller();
-    scroller = next;
-    scroller.addEventListener("scroll", onScroll, { passive: true });
-    if (scroller === window) {
-      window.addEventListener("resize", onResize, { passive: true });
-    } else {
-      prevScrollerAnchor = scroller.style.overflowAnchor;
-      scroller.style.overflowAnchor = "none";
-      anchoredScroller = scroller;
-      if (resizeObserver) resizeObserver.observe(scroller);
-    }
-  }
-
   function setup() {
     if (disposed || attached) return;
     attached = true;
-    prevParentAnchor = parent.style.overflowAnchor;
-    parent.style.overflowAnchor = "none";
     parent.addEventListener("focusout", onFocusOut);
-    if (typeof ResizeObserver !== "undefined") {
-      resizeObserver = new ResizeObserver(() => {
-        if (disposed) return;
-        attachScroller();
-        sync(false);
+    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    window.addEventListener("resize", onResize, { passive: true });
+    let resizeQueued = false;
+    resizeObserver = new ResizeObserver(() => {
+      if (disposed || resizeQueued) return;
+      resizeQueued = true;
+      requestAnimationFrame(() => {
+        resizeQueued = false;
+        if (!disposed) sync(false);
       });
-      const target = parentTag === "tbody" && parent.parentElement ? parent.parentElement : parent;
-      resizeObserver.observe(target);
+    });
+    const firstTarget = parentTag === "tbody" && parent.parentElement ? parent.parentElement : parent;
+    for (let cur = firstTarget; cur && cur !== document.body && cur !== document.documentElement; cur = cur.parentElement) {
+      resizeObserver.observe(cur);
     }
-    attachScroller();
     sync(false);
   }
 
   adopt(() => {
     disposed = true;
-    detachScroller();
     if (resizeObserver) {
       resizeObserver.disconnect();
       resizeObserver = null;
     }
     if (attached) {
       parent.removeEventListener("focusout", onFocusOut);
-      parent.style.overflowAnchor = prevParentAnchor ?? "";
+      document.removeEventListener("scroll", onScroll, { capture: true });
+      window.removeEventListener("resize", onResize);
     }
+    for (const el of anchored) restoreAnchor(el);
+    anchored.clear();
     if (tableEl) {
-      tableEl.removeAttribute("aria-rowcount");
+      const set = tableLists.get(tableEl);
+      if (set) {
+        set.delete(clearRowAria);
+        if (set.size === 0) {
+          tableLists.delete(tableEl);
+          attr(tableEl, "aria-rowcount", null);
+        }
+      }
       tableEl = null;
     }
-    for (let i = 0; i < rendered.length; i++) dispose(rendered[i].scope);
+    for (const row of mounted.values()) dispose(row.scope);
     rendered = [];
     mounted.clear();
   });
@@ -416,12 +533,10 @@ export function eachWindow(el, start, list, key, body, live, rowHeight) {
           close(topSpacer, topSpacer, parent, at.before);
 
           const count = Math.min(n, SSR_ROWS);
-          const headerRows = updateAriaTable() ?? 0;
           const init = new Array(count);
           for (let i = 0; i < count; i++) {
             const row = create(keys[i], items[i], null, i);
             mounted.set(keys[i], row);
-            applyRowAria(row, i, headerRows);
             init[i] = row;
           }
           rendered = init;
@@ -435,6 +550,10 @@ export function eachWindow(el, start, list, key, body, live, rowHeight) {
           bottomSpacer = bs;
           bottomSpacer._h = botH + "px";
           close(bottomSpacer, bottomSpacer, parent, at.before);
+
+          const headerRows = updateAriaTable();
+          const listAria = isList && soleContent();
+          for (let i = 0; i < count; i++) applyRowAria(init[i], i, headerRows, listAria);
           return;
         }
         topSpacer = makeSpacer(kind);

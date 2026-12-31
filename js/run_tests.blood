@@ -176,6 +176,8 @@ priv fn run_window(browser: str) needs { std.sys.Fs, std.sys.Process } fails { s
         let maps: Map<str, ModuleMap> = Map.new()
         assert run_compile("fixtures/dom", "window.bsx", "$out/server", "../../../runtime/index.js", true, mut maps)? == ""
         assert run_compile("fixtures/dom", "window.bsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
+        std.sys.Fs.write("$out/browser/slow.js", std.sys.Fs.read("fixtures/dom/slow.js")?)?
+        std.sys.Fs.write("$out/server/slow.js", std.sys.Fs.read("fixtures/dom/slow.js")?)?
         std.sys.Fs.write("$out/window.js", std.sys.Fs.read("fixtures/dom/window.js")?)?
         let seen = run_browser(browser, ["scripts/dom.mjs", "$out/window.js"])?
         assert !seen.contains("FAIL:") && !seen.contains("pageerror:") && seen.contains("ok: 100 rounds zero leaked listeners and observers")
