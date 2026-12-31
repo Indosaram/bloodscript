@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { partOut, eachOut, resourceOut, suspenseOut, renderToStream, renderToString } from "./html.js";
+import { partOut, eachOut, islandOut, resourceOut, suspenseOut, renderToStatic, renderToStream, renderToString, stateIn } from "./html.js";
 import { withPart, partFn, resource } from "./async.js";
 
 const ctx = { std$Clock: { now_ms: () => 0 } };
@@ -472,4 +472,98 @@ test("nested partOut and direct resource in same boundary keep exact order and o
   gA.resolve("A");
   const html = await p;
   assert.match(html, /<template id="app-b0\.0"><a>A<\/a><b>B<\/b><d>D<\/d><e>E<\/e><\/template>/);
+});
+
+test("eachOut with marks wraps changing rows and starts row loads in parallel", async () => {
+  const gates = [deferred(), deferred()];
+  const started = [];
+  const view = () => (out) => suspenseOut(out, (o) => {
+    eachOut(o, [0, 1], (i) => i, (i) => {
+      const r = resourceOut(async () => { started.push(i); return gates[i].promise; });
+      const v = r.get();
+      return (s) => s.push("<p>" + (v.tag ? v._0 : "-") + "</p>");
+    }, true);
+  }, () => (o) => o.push("wait"));
+
+  const done = drain(renderToStream(view, ctx));
+  await tick();
+  assert.deepEqual(started, [0, 1]);
+  gates[1].resolve("B");
+  gates[0].resolve("A");
+  const html = await done;
+  assert.match(html, /<template id="app-b0\.0"><!--\[--><p>A<\/p><!--\]--><!--\[--><p>B<\/p><!--\]--><\/template>/);
+  assert.match(html, /id="app-r0\.0\.0\.0"/);
+  assert.match(html, /id="app-r0\.0\.1\.0"/);
+});
+
+test("renderToStatic runs sibling loads via stream.load under limit and matches island sub-part IDs", async () => {
+  const n = 20;
+  const gates = Array.from({ length: n }, deferred);
+  let inFlight = 0, maxInFlight = 0;
+  const islandGates = [deferred(), deferred()];
+  const islandView = () => (out) => {
+    partOut(out, (s) => { const v = resourceOut(() => islandGates[0].promise).get(); s.push("<a>" + v._0 + "</a>"); });
+    partOut(out, (s) => { const v = resourceOut(() => islandGates[1].promise).get(); s.push("<b>" + v._0 + "</b>"); });
+  };
+  const view = () => (out) => {
+    eachOut(out, Array.from({ length: n }, (_, i) => i), (i) => i, (i) => (s) => {
+      const v = resourceOut(async () => {
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        try { return await gates[i].promise; } finally { inFlight--; }
+      }).get();
+      s.push("<li>" + v._0 + "</li>");
+    });
+    islandOut(out, "mod#Widget", "load", islandView, ctx, { k: 1 });
+  };
+
+  const pending = renderToStatic(view, ctx, {}, { title: "t", script: "/islands/start.js" });
+  await tick();
+  assert.equal(maxInFlight, 16);
+  for (let i = 0; i < n; i++) gates[i].resolve("r" + i);
+  islandGates[0].resolve("ia");
+  islandGates[1].resolve("ib");
+  const html = await pending;
+  assert.equal(maxInFlight, 16);
+  assert.match(html, /<li>r0<\/li>.*<li>r19<\/li>/);
+  assert.match(html, /<!--island:0\.20--><a>ia<\/a><b>ib<\/b><!--\]-->/);
+
+  // Verify the island's serialized data keys match client takeIsland (withPart(..., boundary=true) + partFn).
+  const m = html.match(/<script type="application\/json" id="bs-islands">([\s\S]*?)<\/script>/);
+  assert.ok(m);
+  const { islands } = stateIn(m[1]);
+  assert.equal(islands.length, 1);
+  const island = islands[0];
+  const clientKeys = [];
+  const fakePage = { read: (k) => { clientKeys.push(k); return island.data[k]; }, waits: new Map(), sameTime: (f) => f() };
+  withPart(fakePage, island.id, () => {
+    partFn(() => { resource(() => new Promise(() => {}), () => {}); return () => {}; })();
+    partFn(() => { resource(() => new Promise(() => {}), () => {}); return () => {}; })();
+  }, true);
+  assert.deepEqual(clientKeys, Object.keys(island.data));
+  assert.equal(island.data[clientKeys[0]].v._0, "ia");
+  assert.equal(island.data[clientKeys[1]].v._0, "ib");
+});
+
+test("islandOut on a streamed page runs inside partOut and matches partFn IDs", async () => {
+  const g0 = deferred(), g1 = deferred();
+  const started = [];
+  const child = (name, gate) => () => (out) => {
+    const v = resourceOut(async () => { started.push(name); return gate.promise; }).get();
+    out.push("<span>" + v._0 + "</span>");
+  };
+  const view = () => (out) => suspenseOut(out, (o) => {
+    islandOut(o, "mod#A", "load", child("a", g0), ctx, {});
+    islandOut(o, "mod#B", "load", child("b", g1), ctx, {});
+  }, () => (o) => o.push("wait"));
+
+  const done = drain(renderToStream(view, ctx));
+  await tick();
+  assert.deepEqual(started, ["a", "b"]);
+  g0.resolve("A");
+  g1.resolve("B");
+  const html = await done;
+  assert.match(html, /<template id="app-b0\.0"><span>A<\/span><span>B<\/span><\/template>/);
+  assert.match(html, /id="app-r0\.0\.0\.0"/);
+  assert.match(html, /id="app-r0\.0\.1\.0"/);
 });

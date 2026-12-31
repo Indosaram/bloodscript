@@ -49,6 +49,12 @@ priv fn needs_missing(actual: Needs, allowed: Needs) -> Needs {
 /// Where a build runs. `Shared` code runs in both.
 @derive(Copy, Eq, Show) pub enum Target { Browser, Server, Shared }
 
+/// The pages of a static site are the .bsx files below pages/.
+pub fn is_static_page(path: str) -> bool { path.starts_with("pages/") && path.ends_with(".bsx") }
+
+/// Where an entry runs when nothing else is said. A static page is rendered by the build, which can do what a server can.
+pub fn target_of(path: str) -> Target { if path.ends_with(".bsx") && !is_static_page(path) { .Browser } else { .Server } }
+
 /// The services a target provides by itself.
 pub fn Target.services(t: Target) -> Vec<str> {
     let names: Vec<str> = ["Clock", "Http", "Random"]
@@ -62,7 +68,7 @@ pub fn Target.services(t: Target) -> Vec<str> {
     out
 }
 
-/// What the entry module may ask of its target. `main` and exported views may need only services the target provides,
+/// What the entry module may ask of its target. `main`, `paths` of a static page, and exported views may need only services the target provides,
 /// so nothing they reach can use another. A server renders views and never runs their client part. Browser and shared
 /// builds cannot contain a module that imports "std/server", nor shared ones "std/web".
 pub fn check_target(g: hir.Graph, env: Env, target: Target, entry: str) -> Vec<hir.ModuleDiag> {
@@ -78,7 +84,7 @@ pub fn check_target(g: hir.Graph, env: Env, target: Target, entry: str) -> Vec<h
             let used = Needs.none()
             if env.meanings.get_view(def_key(d.id)) is .Some(meaning) {
                 match meaning.to_owned() {
-                    .Fn { info } => { if d.id.name == "main" { used = info.sig.needs } }
+                    .Fn { info } => { if d.id.name == "main" || (d.id.name == "paths" && is_static_page(entry)) { used = info.sig.needs } }
                     .View { info } => { if d.exported { used = if target == .Server { info.render } else { needs_union(info.render, info.client) } } }
                     _ => {}
                 }

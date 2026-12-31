@@ -12,13 +12,18 @@ export function putOut(out, v) {
   else if (Array.isArray(v)) for (const x of v) putOut(out, x);
   else if (v.tag === 1) putOut(out, v._0);
 }
-export function eachOut(out, items, key, body) {
+// With marks set, a row is a changing part.
+export function eachOut(out, items, key, body, marks) {
   const seen = new Set();
   for (const x of items) {
     const k = key(x);
     if (seen.has(k)) trap("duplicate_key", String(k));
     seen.add(k);
-    partOut(out, (o) => body(x)(o));
+    partOut(out, (o) => {
+      if (marks) o.push("<!--[-->");
+      putOut(o, body(x));
+      if (marks) o.push("<!--]-->");
+    });
   }
 }
 
@@ -84,13 +89,13 @@ export const resourceOut = (load) => logged((id) => {
   if (stream) r.arrived = stream.load(async () => {
     try {
       r.value = { tag: 1, _0: await load() };
-      stream.chunk("r" + id, stateOut({ v: r.value }));
+      stream.chunk("r" + id, { v: r.value });
       r.state = 1;
     } catch (e) {
       r.value = None;
       r.state = 2;
-      stream.chunk("r" + id, stateOut({}));
-      onTaskError(e);
+      stream.chunk("r" + id, {});
+      stream.failed(e);
     }
   });
   return r;
@@ -146,6 +151,10 @@ export function suspenseOut(out, content, fallback, error) {
   if (done) {
     out.push("<!--" + done.kind + b.id + "-->" + done.html);
     part.waiting.push(...b.waiting);
+  } else if (stream?.whole) {
+    part.missing.push(...b.missing);
+    part.pending.push(...b.pending);
+    if (b.missing.length) throw STOP;
   } else {
     out.push("<!--?" + b.id + "-->" + alone(fallback));
     part.waiting.push(b);
@@ -171,9 +180,10 @@ function attempt(b) {
 }
 
 // Everything read from the clock while rendering is one moment, which the browser uses again for its first rendering.
+const atTime = (ctx, now) => Object.freeze({ ...ctx, std$Clock: { ...ctx.std$Clock, now_ms: () => now } });
 function shell(view, ctx, props, { id = "app", nonce, script }, stream) {
   const now = ctx.std$Clock.now_ms(), out = newOut(), page = newPart("0", stream);
-  inPart(page, () => view(Object.freeze({ ...ctx, std$Clock: { ...ctx.std$Clock, now_ms: () => now } }), props)(out));
+  inPart(page, () => view(atTime(ctx, now), props)(out));
   const mark = nonce === undefined ? "" : attrOut("nonce", nonce);
   const html = "<div" + attrOut("id", id) + ">" + out.join("") + '</div><script type="application/json"' + attrOut("id", id + "-state") + mark + ">" +
     stateOut({ now, props, stream: Boolean(stream) }) + "</script>" +
@@ -190,20 +200,51 @@ const reveal = "$bs=(a,k)=>{const e=document.getElementById(a),t=document.getEle
   "while((n=m.nextSibling)&&(d||n.data!=']'||n.nodeType!=8)){if(n.nodeType==8)d+=n.data=='['?1:n.data==']'?-1:0;n.remove()}" +
   "m.data=(t.dataset.bad==null?'!':'x')+i;m.after(t.content)}";
 
-// The page at once with fallbacks, then each boundary when its data is there. A ReadableStream of UTF-8.
-export function renderToStream(view, ctx, props = {}, options = {}) {
-  const encoder = new TextEncoder();
-  const queue = [], wakes = new Set();
-  let open = 0, active = 0, head = 0, closed = false, control, made;
-  const write = (text) => { if (!closed) control.enqueue(encoder.encode(text)); };
-  const ran = (key) => "<script" + made.mark + ">$bs(" + JSON.stringify(made.id).replace(/</g, "\\u003c") + "," + JSON.stringify(key) + ")</script>";
+// Runs resource loads under the per-render concurrency limit, starting queued loads in page order.
+function makeLoader(onStart, onEnd, isClosed) {
+  const queue = [];
+  let active = 0, head = 0;
   const pump = () => {
-    while (!closed && active < MAX_LOADS && head < queue.length) {
+    while (!isClosed() && active < MAX_LOADS && head < queue.length) {
       const next = queue[head++];
       if (head === queue.length) { queue.length = 0; head = 0; }
       next();
     }
   };
+  const load = (f) => {
+    onStart();
+    let done;
+    const work = new Promise((res) => { done = res; });
+    const finish = () => { done(); onEnd(); };
+    const run = () => {
+      if (isClosed()) { finish(); return; }
+      active++;
+      Promise.resolve().then(f).catch(onTaskError).then(() => {
+        active--;
+        pump();
+        finish();
+      });
+    };
+    if (active < MAX_LOADS) run();
+    else queue.push(run);
+    return work;
+  };
+  const cancel = () => {
+    while (head < queue.length) queue[head++]();
+    queue.length = 0;
+    head = 0;
+  };
+  return { load, cancel };
+}
+
+// The page at once with fallbacks, then each boundary when its data is there. A ReadableStream of UTF-8.
+export function renderToStream(view, ctx, props = {}, options = {}) {
+  const encoder = new TextEncoder();
+  const wakes = new Set();
+  let open = 0, closed = false, control, made;
+  const write = (text) => { if (!closed) control.enqueue(encoder.encode(text)); };
+  const ran = (key) => "<script" + made.mark + ">$bs(" + JSON.stringify(made.id).replace(/</g, "\\u003c") + "," + JSON.stringify(key) + ")</script>";
+  const loader = makeLoader(() => { open++; }, () => { if (!--open && !closed) { closed = true; control.close(); } }, () => closed);
   const stream = {
     // The stream stays open until every task has ended.
     task(f) {
@@ -213,31 +254,11 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
       work.then(() => { if (!--open && !closed) { closed = true; control.close(); } });
       return work;
     },
-    // Runs a resource load under the per-render concurrency limit, starting queued loads in page order.
-    load(f) {
-      open++;
-      let done;
-      const work = new Promise((res) => { done = res; });
-      const finish = () => {
-        done();
-        if (!--open && !closed) { closed = true; control.close(); }
-      };
-      const run = () => {
-        if (closed) { finish(); return; }
-        active++;
-        Promise.resolve().then(f).catch(onTaskError).then(() => {
-          active--;
-          pump();
-          finish();
-        });
-      };
-      if (active < MAX_LOADS) run();
-      else queue.push(run);
-      return work;
+    load: loader.load,
+    chunk(key, v) {
+      write('<script type="application/json"' + attrOut("id", made.id + "-" + key) + made.mark + ">" + stateOut(v) + "</script>" + ran(key));
     },
-    chunk(key, json) {
-      write('<script type="application/json"' + attrOut("id", made.id + "-" + key) + made.mark + ">" + json + "</script>" + ran(key));
-    },
+    failed: onTaskError,
   };
   const follow = (boundaries) => {
     for (const b of boundaries) stream.task(async () => {
@@ -319,11 +340,89 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
     },
     cancel() {
       closed = true;
-      while (head < queue.length) queue[head++]();
-      queue.length = 0;
-      head = 0;
+      loader.cancel();
       for (const w of wakes) w();
       wakes.clear();
     },
   });
+}
+
+// On a static page an island is marked, so that the browser finds it. On any other page it is an ordinary view.
+export function islandOut(out, name, on, view, ctx, props) {
+  const { stream } = part;
+  if (!stream?.islands) return partOut(out, (o) => view(ctx, props)(o));
+  const b = logged((id) => newPart(id, { ...stream, islands: null }, true));
+  // Props can be getters, and what they read can be missing.
+  props = { ...props };
+  b.next = 0;
+  b.missing = [];
+  b.pending = [];
+  out.push("<!--island:" + b.id + "-->");
+  try {
+    inPart(b, () => view(ctx, props)(out));
+  } catch (e) {
+    if (e === STOP) part.missing.push(...b.missing);
+    throw e;
+  }
+  if (b.pending.length) {
+    part.pending.push(...b.pending);
+    return;
+  }
+  out.push("<!--]-->");
+  stream.islands.set(b.id, { name, on, props });
+}
+
+// A whole document, made once everything it loads has arrived. A load that fails fails the page: a mistake must not be
+// kept in a file. Without islands the page has no JavaScript; with them, script takes them over (see takeIslands).
+export async function renderToStatic(view, ctx, props = {}, { title = "", script } = {}) {
+  const sent = new Map(), islands = new Map(), tasks = [], errors = [];
+  let stopped = false;
+  const loader = makeLoader(() => {}, () => {}, () => stopped);
+  const stream = {
+    whole: true,
+    islands,
+    load(f) { const work = loader.load(f); tasks.push(work); return work; },
+    chunk: (key, v) => sent.set(key, v),
+    failed: (e) => errors.push(e),
+  };
+  const now = ctx.std$Clock.now_ms(), page = newPart("0", stream, true), still = atTime(ctx, now);
+  let html;
+  try {
+    while (html === undefined) {
+      const out = newOut();
+      page.next = 0;
+      page.missing = [];
+      page.pending = [];
+      try {
+        inPart(page, () => view(still, props)(out));
+        if (errors.length) throw errors[0];
+        if (!page.missing.length && !page.pending.length) {
+          html = out.join("");
+          break;
+        }
+      } catch (e) {
+        if (e !== STOP) throw errors.length ? errors[0] : e;
+      }
+      if (errors.length) throw errors[0];
+      const waits = [];
+      for (const r of page.missing) if (!r.state) waits.push(r.arrived);
+      for (const p of page.pending) if (p.wait && !p.wait.state) waits.push(p.wait.arrived);
+      if (waits.length) await Promise.race(waits);
+      if (errors.length) throw errors[0];
+    }
+    await Promise.all(tasks);
+    if (errors.length) throw errors[0];
+  } finally {
+    stopped = true;
+    loader.cancel();
+  }
+  if (!/^<html[\s>]/.test(html)) {
+    html = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>' + textOut(title) + "</title></head><body>" + html + "</body></html>";
+  }
+  if (islands.size) {
+    const state = Array.from(islands, ([id, i]) => ({ id, ...i, data: Object.fromEntries([...sent].filter(([k]) => k.startsWith("r" + id + "."))) }));
+    const end = html.lastIndexOf("</body>"), at = end < 0 ? html.length : end;
+    html = html.slice(0, at) + '<script type="application/json" id="bs-islands">' + stateOut({ now, islands: state }) + '</script><script type="module"' + attrOut("src", script) + "></script>" + html.slice(at);
+  }
+  return "<!doctype html>\n" + html + "\n";
 }

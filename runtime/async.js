@@ -113,7 +113,7 @@ function wait(at, content, fallback, error, first) {
     return (state = s);
   });
   render(() => {
-    const s = now.get(), view = (f) => untrack(() => put(f(), at));
+    const s = now.get(), view = (f) => { const v = f(); untrack(() => put(v, at)); };
     if (drawn || (s && first)) at.empty();
     if (s === 1) at.parent.insertBefore(hidden, at.before);
     else if (s === 2) { dispose(made); view(error); }

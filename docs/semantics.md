@@ -61,15 +61,28 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - Browser builds provide `Clock Dom Http Random UnsafeJs`, server builds `Clock Db Fs Http Random UnsafeJs`, shared builds `Clock Http Random`, and `@wasm` functions none. Only the entry's `main` and exported views are compared with this. A browser build cannot contain a module that imports `std/server`.
 
 ## Views
-- A view shows the last expression of its body. Markup before that is `E_MARKUP_DROPPED`; put several elements in one, or in a list. The body runs once. A `let` keeps the value from that moment; `signal`, `derived`, `resource`, and props read in markup, in `derived`, and in `effect` stay current.
+- A view shows the last expression of its body. Markup before that is `E_MARKUP_DROPPED`; put several elements in one, or in a list. The statements before it run once. A `let` keeps the value from that moment; `signal`, `derived`, `resource`, and props read in markup, in `derived`, and in `effect` stay current.
 - Changes made in one event handler are shown together. Rendering goes from parents to children, then `effect` blocks run. One that keeps changing what it reads is stopped with a `reactive_cycle` trap.
 - One listener on the document serves every `on:click`, so JavaScript that stops a click before the document also stops these. Other events are listened to on the element.
-- `<For>` keeps the nodes of an item whose key stays. If its function is only markup, a new item with the same key updates just what differs; otherwise that row is made again. Two equal keys trap with `duplicate_key`.
+- `<For>` keeps the nodes of an item whose key stays. A new item with the same key updates just what differs. A row given as a named function or a function value is made again.
+- Text in markup is shown as it is written: `&amp;` is not read as `&`. Tables need their `<tbody>`, or `E_HTML_NESTING`.
+- `if` and `match` in markup or as the last expression of a view keep their nodes, and the state of the views in them, while the same branch is chosen. Names bound by the pattern stay current. A branch that declares a `var` or a signal of its own is made again. Two equal keys trap with `duplicate_key`.
 - `false` and `None` leave an attribute out; `aria-*`, `contenteditable`, `draggable`, and `spellcheck` write `true` or `false`. `bind:value` on a number ignores text that is not one.
-- `<Suspense fallback={..} error={..}>` shows its content when every resource read in it has arrived, or `error` if one failed. A `resource` may call a function that `fails`, without `?`. Without `error`, a failed resource stays `None`. A resource read outside any `<Suspense>` starts as `None`.
+- `<Suspense fallback={..} error={..}>` shows its content when every resource read in it has arrived, or `error` if one failed. A `resource` may call a function that `fails`, without `?`. Without `error`, a failed resource stays `None`. Once shown, content stays: when a later load fails, the last value remains. A resource read outside any `<Suspense>` starts as `None`.
 - When streaming, each sibling component and `<For>` row inside a `<Suspense>` runs in its own sub-part: at a missing resource it discards that part's output, records what is missing, and goes on to the next sibling so independent loads start together. Dependent reads within a view still wait.
 - `<Portal target="#id">` adds its content to the end of that element, in the browser only. A missing target is a `portal_target` trap.
+- `<Island on="load">` holds one view and matters on static pages, see below. On any other page it is that view and nothing more.
 - `javascript:`, `data:`, and `vbscript:` URLs are refused, at compile time when written out (`E_URL`). Markup that a parser would rearrange is `E_HTML_NESTING`.
+
+## Static pages
+- Every `.bsx` file below `pages/` exports a view `App` and becomes an HTML file when `bs build` runs: `pages/about.bsx` is `/about/`, `index.bsx` is its directory, and `404.bsx` is `404.html`. The files of `public/` are copied beside them. Views that are not pages belong outside `pages/`.
+- `pages/posts/[slug].bsx` is made once for every text that its `export fn paths() -> List<str>` returns, with `view App(slug: str)`. `paths` can be async, fail, and use services. A text may contain `/`.
+- The build runs the page, so rendering may use what a server build provides, such as `Fs`. A page waits for everything it reads, also outside `<Suspense>`, and never shows a fallback. A `resource` that fails stops the build, even when there is an `error` to show.
+- A page has no JavaScript except for its islands. An event handler, binding, `effect`, or `<Portal>` in a view shown outside one would never run and is a mistake (`E_STATIC`).
+- An island is rendered by the build and taken over in the browser. Its code is loaded when the page is there (`on="load"`, the default), when the browser has nothing else to do (`"idle"`), or when it is first seen (`"visible"`). Each view is a file of its own, shared by all pages.
+- The props of an island are written into the page, so they must be data (`E_ISLAND_PROP`): no functions, no children. Its view may only use services of the browser (`E_ISLAND_SERVICE`). A `resource` in it is loaded by the build and its result sent along. Islands share nothing; one inside another is part of it.
+- `Clock` stands at the time of the build until an island is taken over. Read it in an `effect` for the time of the visit.
+- Keep islands in files without code meant for the build only: a source map contains the whole file of each view in it.
 
 ## Tests
 - `test "title" { .. }` passes unless it traps, fails, or something it spawned does. `property "title"(n: i32) { .. }` is tried with 100 sets of random values; a failure is reduced to simpler values and printed with its seed.
