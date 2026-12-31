@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Builds `bls` for macOS arm64 and Linux on a Mac, takes a ready out/bls.exe for Windows x64, and packs the npm package into out/npm. Publish it with `npm publish out/npm/*.tgz`.
+# Linking for Linux needs `brew install lld@22`.
 set -euo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)"
 hash="$(scripts/source-hash.sh)"

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Snapshot the working tree, run it on GitHub Actions, and return the real result.
-# usage: scripts/remote.sh check | test FILTER | build | smoke
+# usage: scripts/remote.sh check | test FILTER | build | smoke | pack
 set -euo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)"
 mode="${1:?mode}"; filter="${2:-}"; repo="${BLS_REPO:-Indosaram/bloodscript}"
-[[ "$mode" =~ ^(check|test|build|smoke)$ && "$filter" =~ ^[A-Za-z0-9_]*$ ]] || { echo "bad arguments" >&2; exit 2; }
+[[ "$mode" =~ ^(check|test|build|smoke|pack)$ && "$filter" =~ ^[A-Za-z0-9_]*$ ]] || { echo "bad arguments" >&2; exit 2; }
 id="$(date +%s)-$$"; branch="ci/$id"; idx="$(git rev-parse --absolute-git-dir)/ci-index-$id"
 cleanup() { rm -f "$idx"; if [ -n "${pushed:-}" ]; then git push -q origin --delete "$branch" || echo "could not delete $branch" >&2; fi; }
 trap cleanup EXIT
@@ -27,3 +27,4 @@ gh run view "$run" -R "$repo" --log | cut -f3- | sed 's/^[0-9TZ:.-]* //'
 [ "$(gh run view "$run" -R "$repo" --json conclusion --jq .conclusion)" = success ] || { echo "remote $mode failed" >&2; exit 1; }
 [ "$rc" = 0 ]
 if [ "$mode" = build ]; then rm -rf out; mkdir -p out; gh run download "$run" -R "$repo" -n bls-macos -D out; gh run download "$run" -R "$repo" -n bls-windows -D out; chmod +x out/bls; scripts/check-fresh.sh; fi
+if [ "$mode" = pack ]; then rm -rf out/npm; mkdir -p out/npm; gh run download "$run" -R "$repo" -n bls-npm -D out/npm; ls out/npm; fi
