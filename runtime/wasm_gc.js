@@ -4,7 +4,7 @@ import { f64, i32, i64, imports, instantiate, Io as MemoryIo, shared } from "./w
 export { bool, f64, i32, i64, map, set, u32, u64, unit, wrap } from "./wasm.js";
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const STRICT = { fatal: true, ignoreBOM: true }, decoder = new TextDecoder("utf-8", STRICT);
 
 // (type (struct (field i32))) (func (param i32) (result i32) (struct.get 0 0 (struct.new 0 (local.get 0))))
 const PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 10, 2, 95, 1, 127, 0, 96, 1, 127, 1, 127, 3, 2, 1, 1, 10, 13, 1, 11, 0, 32, 0, 251, 0, 0, 251, 2, 0, 0, 11]);
@@ -88,18 +88,19 @@ function bindStruct(fields, key, x, asTuple, tag) {
   return { put, take };
 }
 
+const bound = (bind) => ({
+  wasm: "ref",
+  _bind: bind,
+  put(io, x) { return bind(io.x).put(io, x); },
+  take(io, at) { return bind(io.x).take(io, at); },
+});
 const structCodec = (parts, asTuple) => {
   let fields, key;
   const bind = perInstance((x) => {
     if (!fields) { fields = parts(); key = describe(fields); }
     return bindStruct(fields, key, x, asTuple);
   });
-  return {
-    wasm: "ref",
-    _bind: bind,
-    put(io, x) { return bind(io.x).put(io, x); },
-    take(io, at) { return bind(io.x).take(io, at); },
-  };
+  return bound(bind);
 };
 export const record = (parts) => structCodec(parts, false);
 export const tuple = (parts) => structCodec(parts, true);
@@ -110,12 +111,7 @@ export function choice(parts) {
     const tag = x.tag, vs = specs.map((s) => bindStruct(s.fields, s.key, x, false, s.tag));
     return { put: (io, v) => vs[v.tag].put(io, v), take: (io, at) => vs[tag(at)].take(io, at) };
   });
-  return {
-    wasm: "ref",
-    _bind: bind,
-    put(io, x) { return bind(io.x).put(io, x); },
-    take(io, at) { return bind(io.x).take(io, at); },
-  };
+  return bound(bind);
 }
 
 export const list = (element, changes) => {
@@ -146,30 +142,33 @@ export const list = (element, changes) => {
   };
 };
 
-// Bulk copy Bytes / F64Array in 64 KiB chunks via staging memory.
+// Bulk copies go through the staging memory, 64 KiB at a time.
+const putAll = (io, of, view, xs, at) => {
+  const n = xs.length, chunk = view.length, putn = io.x["putn " + of];
+  for (let off = 0; off < n; off += chunk) {
+    const len = Math.min(n - off, chunk);
+    view.set(len === n ? xs : xs.subarray(off, off + len));
+    putn(at, off, len);
+  }
+  return at;
+};
+const getAll = (io, of, view, n, at, f) => {
+  const chunk = view.length, getn = io.x["getn " + of];
+  for (let off = 0; off < n; off += chunk) {
+    const len = Math.min(n - off, chunk);
+    getn(at, off, len);
+    f(len === chunk ? view : view.subarray(0, len), off, off + len < n);
+  }
+};
 const bulkArray = (Type, of) => (changes) => ({
   ...shared(changes, {
     make: (io, at) => new Type(io.x["len " + of](at)),
     fill(io, xs, me) {
-      const n = xs.length, at = io.x["list " + of](n), putn = io.x["putn " + of];
+      const at = io.x["list " + of](xs.length);
       io.share(xs, at, me);
-      const view = io.stage(Type), chunk = view.length;
-      for (let off = 0; off < n; off += chunk) {
-        const len = n - off < chunk ? n - off : chunk;
-        view.set(len === n ? xs : xs.subarray(off, off + len));
-        putn(at, off, len);
-      }
-      return at;
+      return putAll(io, of, io.stage(Type), xs, at);
     },
-    update(io, xs, at) {
-      const n = io.x["len " + of](at), getn = io.x["getn " + of];
-      const view = io.stage(Type), chunk = view.length;
-      for (let off = 0; off < n; off += chunk) {
-        const len = n - off < chunk ? n - off : chunk;
-        getn(at, off, len);
-        xs.set(len === chunk ? view : view.subarray(0, len), off);
-      }
-    },
+    update(io, xs, at) { getAll(io, of, io.stage(Type), io.x["len " + of](at), at, (part, off) => xs.set(part, off)); },
   }),
   wasm: "ref",
 });
@@ -183,42 +182,25 @@ export const gcImports = (io) => ({
   u64_text: (n) => String(BigInt.asUintN(64, n)),
   // Encode via the shared 64 KiB staging memory; fast single pass when worst-case UTF-8 fits.
   from_text(s) {
-    const n = s.length, list = io.x["list Bytes"];
-    if (n === 0) return list(0);
-    const view = io.stage(Uint8Array), chunk = view.length, putn = io.x["putn Bytes"];
-    if (n * 3 <= chunk) {
-      const { written } = encoder.encodeInto(s, view);
-      const at = list(written);
-      putn(at, 0, written);
+    const list = io.x["list Bytes"];
+    if (!s) return list(0);
+    const view = io.stage(Uint8Array);
+    if (s.length * 3 <= view.length) {
+      const { written } = encoder.encodeInto(s, view), at = list(written);
+      io.x["putn Bytes"](at, 0, written);
       return at;
     }
-    const b = encoder.encode(s), len = b.length, at = list(len);
-    for (let off = 0; off < len; off += chunk) {
-      const step = len - off < chunk ? len - off : chunk;
-      view.set(step === len ? b : b.subarray(off, off + step));
-      putn(at, off, step);
-    }
-    return at;
+    const b = encoder.encode(s);
+    return putAll(io, "Bytes", view, b, list(b.length));
   },
-  // Decode via staging memory; fresh streaming decoder handles multi-byte chars across 64 KiB chunks.
+  // A character can lie across two chunks, so longer text needs a decoder of its own that keeps the rest.
   to_text(at) {
     const n = io.x["len Bytes"](at);
-    if (n === 0) return "";
-    const view = io.stage(Uint8Array), chunk = view.length, getn = io.x["getn Bytes"];
-    if (n <= chunk) {
-      getn(at, 0, n);
-      try { return decoder.decode(n === chunk ? view : view.subarray(0, n)); } catch { return null; }
-    }
-    const sd = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    if (!n) return "";
+    const view = io.stage(Uint8Array), d = n > view.length ? new TextDecoder("utf-8", STRICT) : decoder;
     let out = "";
-    try {
-      for (let off = 0; off < n; off += chunk) {
-        const step = n - off < chunk ? n - off : chunk;
-        getn(at, off, step);
-        out += sd.decode(step === chunk ? view : view.subarray(0, step), { stream: off + step < n });
-      }
-      return out;
-    } catch { return null; }
+    try { getAll(io, "Bytes", view, n, at, (part, _, stream) => { out += d.decode(part, { stream }); }); } catch { return null; }
+    return out;
   },
   index_of: (s, part, from) => s.indexOf(part, from),
 });
