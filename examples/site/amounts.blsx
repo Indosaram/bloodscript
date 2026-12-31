@@ -1,4 +1,4 @@
-import { Item, show_grams } from "./recipes.bs"
+import { Item, show_grams } from "./recipes.bls"
 
 export view Amounts(serves: i32, items: List<Item>) {
     signal people = serves

@@ -1,0 +1,66 @@
+import { Bug, Line } from "./bugs.bls"
+
+struct Shown { n: i32, bug: Bug }
+
+view Code(name: str, lines: List<Line>) {
+    <pre tabindex="0" role="region" aria-label={name}><code><For each={lines} key={fn(l) { l.n }}>{fn(l) {
+        <span class="line"><For each={l.parts} key={fn(p) { p.n }}>{fn(p) { <span class={p.kind}>{p.text}</span> }}</For></span>
+    }}</For></code></pre>
+}
+
+/// The way of a bug, with a mark for each place where it can be stopped. `stop` names the one that stops it.
+view Trail(stop: str) {
+    <div class={"trail stop-${stop}"} aria-hidden="true">
+        <svg viewBox="0 0 520 96">
+            <path class="way" d="M12 48 H474"/>
+            <path class="mark check" d="M163 30 V66"/>
+            <path class="mark boundary" d="M313 30 V66"/>
+            <path class="mark" d="M474 30 V66"/>
+            <path class="stain" d="M474 18 C489 14 494 26 503 30 C515 34 510 46 506 52 C513 63 499 72 490 70 C482 82 468 80 463 71 C449 74 440 64 445 53 C436 44 441 31 453 30 C458 22 463 20 474 18Z M516 20 a4 4 0 1 1 .1 0Z M436 82 a5 5 0 1 1 .1 0Z M508 88 a3 3 0 1 1 .1 0Z"/>
+            <path class="bug" d="M17 0 C10 -11 -3 -14 -10 -8 C-17 -3 -17 5 -10 9 C-3 14 10 11 17 0Z"/>
+        </svg>
+        <span class="at-check">check</span><span class="at-boundary">data in</span><span class="at-run">run</span>
+    </div>
+}
+
+view Side(name: str, file: str, lines: List<Line>, stop: str, verdict: str, said: str, after: str, class: str) {
+    <article class={"side ${class}"}>
+        <h3>{name}</h3>
+        <Code name={file} lines={lines}/>
+        <Trail stop={stop}/>
+        <div class="said">
+            <p class="verdict">{verdict}</p>
+            <pre tabindex="0" role="region" aria-label={"What ${name} prints"}><code>{if said == "" { "(nothing)" } else { said }}</code></pre>
+            <p>{after}</p>
+        </div>
+    </article>
+}
+
+fn verdict(stop: str) -> str {
+    if stop == "check" { "bls check: stopped" } else if stop == "boundary" { "bls check: 0 mistakes. At run time: stopped" } else { "bls check: 0 mistakes. At run time: correct" }
+}
+
+export view BugTrail(bugs: List<Bug>) {
+    signal at = 0
+    signal runs = 0
+    // The island is loaded when it is seen, and that sends the first bug.
+    effect { runs = 1 }
+    <div class="bugtrail">
+        <fieldset>
+            <legend class="unseen">Bug</legend>
+            <For each={bugs} key={fn(b) { b.slug }}>{fn(b) {
+                <label><input type="radio" name="bug" value={b.slug} checked={b.slug == bugs[at].slug} on:change={fn() {
+                    for i in 0..bugs.len() { if bugs[i].slug == b.slug { at = i } }
+                    runs = runs + 1
+                }}/><span>{b.name}</span></label>
+            }}</For>
+            <button class="button" type="button" on:click={fn() { runs = runs + 1 }}>Send it again</button>
+        </fieldset>
+        <For each={[Shown { n: runs, bug: bugs[at] }]} key={fn(s) { s.n }}>{fn(s) {
+            <div class="sides">
+                <Side class="ts" name="TypeScript" file="code.ts" lines={s.bug.ts_code} stop="never" verdict="tsc --strict: 0 errors. At run time:" said={s.bug.ts} after={s.bug.ts_after}/>
+                <Side class="bls" name="BloodScript" file="main.bls" lines={s.bug.bls_code} stop={s.bug.stop} verdict={verdict(s.bug.stop)} said={s.bug.bls} after={s.bug.bls_after}/>
+            </div>
+        }}</For>
+    </div>
+}

@@ -515,8 +515,8 @@ priv fn parse_expr_primary(mut p: Parser) -> Expr {
         return Expr { kind: .Block { block }, span: p.span_from(start) }
     }
     if p.at_punct("<") && parse_expr_is_markup_start(p) {
-        if !p.is_bsx {
-            p.error("E_VIEW_FILE", p.tok.span, "markup is only allowed in .bsx files")
+        if !p.is_blsx {
+            p.error("E_VIEW_FILE", p.tok.span, "markup is only allowed in .blsx files")
         }
         let elem = parse_element(mut p)
         let end = if p.prev_end > start { p.prev_end } else { elem.span.end }

@@ -1,0 +1,7 @@
+struct User { name: str }
+extern module "global:JSON" { fn parse(text: str) -> User }
+
+export fn main() {
+    let user = parse("{\"nmae\":\"Kim\"}")
+    print("Hello ${user.name}")
+}
