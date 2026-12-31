@@ -5,7 +5,7 @@ pub const MAX_DEPTH: u64 = 256
 
 pub struct Parser {
     pub src: str,
-    pub is_bsx: bool,
+    pub is_blsx: bool,
     /// Accept functions without a body, for declaration files.
     pub declarations: bool,
     pub tok: Token,
@@ -16,11 +16,11 @@ pub struct Parser {
     pub no_struct: bool,
 }
 
-pub fn Parser.new(src: str, is_bsx: bool) -> Parser {
+pub fn Parser.new(src: str, is_blsx: bool) -> Parser {
     let comments: Vec<Token> = []
     let diags: Vec<Diag> = []
     let tok = lex_code(src, 0, mut comments, mut diags)
-    Parser { src: src.clone(), is_bsx, declarations: false, tok: move tok, prev_end: 0, diags: move diags, comments: move comments, depth: 0, no_struct: false }
+    Parser { src: src.clone(), is_blsx, declarations: false, tok: move tok, prev_end: 0, diags: move diags, comments: move comments, depth: 0, no_struct: false }
 }
 
 /// Continue lexing code at byte `at`; used after string parts and markup text.

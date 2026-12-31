@@ -10,6 +10,14 @@ struct ViewStep { deps: str, code: str, shared: bool }
 /// The template being built. `walk` finds its nodes; `steps` fill them afterwards, when nothing moves the search any more.
 struct View { html: str, walk: str, steps: Vec<ViewStep> }
 
+/// The views that a view shows, those it shows as islands, and the first thing in it that only runs in the browser.
+@derive(Eq, Show) pub struct ViewUse { pub id: hir.DefId, pub shown: Vec<hir.DefId>, pub islands: Vec<hir.DefId>, pub browser_only: Option<syntax.Span> }
+
+fn view_use(module: str, name: str) -> ViewUse {
+    ViewUse { id: hir.DefId { module: module.clone(), name: name.clone() }, shown: [], islands: [], browser_only: .None }
+}
+fn view_browser_only(mut g: Gen, span: syntax.Span) { if g.uses.browser_only.is_none() { g.uses.browser_only = .Some(span) } }
+
 fn view_dep(mut g: Gen, name: str) { if !g.deps.contains(name) { g.deps.push(name.clone()) } }
 
 /// Run `f`'s worth of output apart: call before, and `view_collect` after, to learn what was read in between.
@@ -33,6 +41,36 @@ fn view_thunk(env: types.Env, mut g: Gen, e: types.TExpr) -> Thunk {
     let lines = text.split("\n")
     let code = if lines.len() == 2 && text.starts_with("return ") { "() => ${text[7..text.len() - 2]}" } else { "() => {\n$text}" }
     Thunk { code, deps }
+}
+
+/// The same for nodes. Its branches come first, as constants: choosing the same one again gives the same block, which
+/// stays in the page.
+priv fn view_choice(env: types.Env, mut g: Gen, e: types.TExpr) -> Thunk {
+    if g.server { return view_thunk(env, mut g, e) }
+    let outer = std.mem.take(mut g.arms)
+    g.arms = [Arms { code: "", locals: [], ctx: g.ctx.clone() }]
+    let t = view_thunk(env, mut g, e)
+    let code = g.arms[0].code.clone()
+    g.arms = move outer
+    g.put(code)
+    t
+}
+/// The block of a branch. What the branch itself has bound may differ each time, so it is passed in.
+fn view_arm(env: types.Env, mut g: Gen, node: types.TMarkup) -> str {
+    let arms = std.mem.take(mut g.arms)
+    for id in arms[0].locals { g.reads.insert(id, "${g.local(id)}.get()") }
+    let block = view_block(env, mut g, [node.clone()])
+    let names: Vec<str> = []
+    for id in arms[0].locals {
+        let _ = g.reads.remove(id)
+        let name = g.local(id)
+        if block.contains("$name.get()") && !names.contains(name) { names.push(name) }
+    }
+    let arm = g.temp()
+    let list = std.text.join(names, ", ")
+    arms[0].code.push(if names.is_empty() { "const $arm = $block;\n" } else { "const $arm = $$.arm(($list) => $block);\n" })
+    g.arms = move arms
+    if names.is_empty() { arm } else { "$arm($list)" }
 }
 
 /// Whether values of a type can hold a function, which may read signals when it is called.
@@ -72,6 +110,38 @@ priv fn view_holds_fn_in(env: types.Env, ty: types.Ty, mut seen: Vec<types.Ty>) 
     false
 }
 
+/// Whether values of a type can be written into a page and read again: data all the way down.
+priv fn view_is_data(env: types.Env, ty: types.Ty, mut seen: Vec<types.Ty>) -> bool {
+    if seen.contains(ty) { return true }
+    // Give up on types that grow without end.
+    if seen.len() > 200 { return false }
+    seen.push(ty.clone())
+    let parts: Vec<types.Ty> = []
+    match ty {
+        .Bool | .I32 | .U32 | .I64 | .U64 | .F64 | .Str | .Unit | .Never => return true,
+        .Tuple { items } => { for t in items { parts.push(t.clone()) } }
+        .Named { id, args } => {
+            for t in args { parts.push(t.clone()) }
+            if id.module == "std" && !(id.name is "Option" | "Result" | "List" | "Map" | "Set" | "Bytes" | "F64Array" | "Range") { return id.name is "HttpError" | "Response" }
+            let .Some(m) = env.meanings.get_view(types.def_key(id)) else { return false }
+            match m.to_owned() {
+                .Struct { info } => {
+                    let map = types.zip_types(info.generics, args)
+                    for f in info.fields { parts.push(types.subst(f.ty, map, Map.new())) }
+                }
+                .Enum { info } => {
+                    let map = types.zip_types(info.generics, args)
+                    for v in info.variants { for f in v.fields { parts.push(types.subst(f.ty, map, Map.new())) } }
+                }
+                _ => return false,
+            }
+        }
+        _ => return false,
+    }
+    for t in parts { if !view_is_data(env, t, mut seen) { return false } }
+    true
+}
+
 priv fn view_node(mut g: Gen) -> str {
     g.temps += 1
     "$$n${g.temps}"
@@ -99,10 +169,12 @@ fn view_block(env: types.Env, mut g: Gen, nodes: Vec<types.TMarkup>) -> str {
         v.html.push("<!---->")
         if !items.is_empty() { last = "$last.nextSibling" }
     }
-    let svg = items.len() > 0 && items[0] is .Element { tag, .. } && html_is_svg_part(tag)
+    let around = ""
+    for i in items { if around.is_empty() && i is .Element { tag, .. } { around = html_outer(tag) } }
+    let ns = if around.is_empty() { "" } else { ", \"$around\"" }
     let name = "$$tpl${g.template_count}"
     g.template_count += 1
-    g.templates.push("const $name = /*#__PURE__*/ $$.template(${gen_quote(v.html)}, $single, $svg);\n")
+    g.templates.push("const $name = /*#__PURE__*/ $$.template(${gen_quote(v.html)}, $single$ns);\n")
     let steps = view_join(v.steps)
     "((parent, before) => {\nconst $root = $$.open($name);\n${v.walk}${steps}return $$.close($root, $last, parent, before);\n})"
 }
@@ -296,6 +368,32 @@ fn view_content_rules(mut g: Gen, tag: str, items: Vec<types.TMarkup>, changes: 
 
 fn view_is_fixed(e: types.TExpr) -> bool { e.kind is .Str { .. } | .Bool { .. } | .Int { .. } }
 
+/// Mistakes in what a changing part shows, whose nodes go into `parent` as well.
+fn view_inside_rules(mut g: Gen, parent: str, n: types.TMarkup) {
+    match n {
+        .Element { tag, span, .. } => {
+            let why = html_misplaced(parent, tag)
+            if !why.is_empty() { view_error(mut g, "E_HTML_NESTING", span, why) }
+        }
+        .Fragment { children } | .Show { children, .. } | .Suspense { children, .. } => { for c in children { view_inside_rules(mut g, parent, c) } }
+        .For { body, .. } => { if view_row(body) is .Some(r) { view_inside_rules(mut g, parent, r.node) } }
+        .Dynamic { value } => view_value_rules(mut g, parent, value),
+        _ => {}
+    }
+}
+priv fn view_value_rules(mut g: Gen, parent: str, e: types.TExpr) {
+    match e.kind {
+        .Markup { node } => view_inside_rules(mut g, parent, node.view().to_owned()),
+        .Block { block: b } => { if b.tail is .Some(t) { view_value_rules(mut g, parent, t.view()) } }
+        .If { then, otherwise, .. } => {
+            if then.tail is .Some(t) { view_value_rules(mut g, parent, t.view()) }
+            if otherwise is .Some(o) { view_value_rules(mut g, parent, o.view()) }
+        }
+        .Match { arms, .. } => { for a in arms { view_value_rules(mut g, parent, a.body) } }
+        _ => {}
+    }
+}
+
 /// Write the items into the template and find the nodes that need code. `first` is the first item's node. Returns an
 /// expression for the last one.
 priv fn view_children(env: types.Env, mut g: Gen, mut v: View, items: Vec<types.TMarkup>, parent: str, first: str) -> str {
@@ -374,6 +472,7 @@ priv fn view_element(
 }
 
 priv fn view_content(env: types.Env, mut g: Gen, mut v: View, tag: str, items: Vec<types.TMarkup>, at: str, span: syntax.Span) {
+    for i in items { if !(i is .Element { .. }) { view_inside_rules(mut g, tag, i) } }
     let changes = false
     for i in items { if view_changes(i) { changes = true } }
     if !view_content_rules(mut g, tag, items, changes, span) { return }
@@ -472,10 +571,14 @@ priv fn view_attr(env: types.Env, mut g: Gen, mut v: View, tag: str, a: types.TA
     match a.space {
         .On => {
             let outer = view_begin(mut g)
-            let h = expr(env, mut g, a.value).code
-            // A handler that comes from a prop is looked up when the event happens.
-            let is_fixed = a.value.kind is .Closure { .. } || g.deps.is_empty()
-            g.line("$$.on($at, ${gen_quote(a.name)}, ${if is_fixed { h } else { "(c, e) => $h(c, e)" }}, ${g.ctx});")
+            let h = if a.value.kind is .Closure { .. } {
+                expr(env, mut g, a.value).code
+            } else {
+                // A handler that may change is looked up when the event happens.
+                let t = view_thunk(env, mut g, a.value)
+                if t.deps.is_empty() { "(${t.code})()" } else { "(c, e) => (${t.code})()(c, e)" }
+            }
+            g.line("$$.on($at, ${gen_quote(a.name)}, $h, ${g.ctx});")
             view_step(mut g, mut v, outer)
             v.steps[v.steps.len() - 1].shared = false
         }
@@ -489,7 +592,8 @@ priv fn view_attr(env: types.Env, mut g: Gen, mut v: View, tag: str, a: types.TA
             let val = expr(env, mut g, a.value).code
             let name = gen_quote(a.name)
             if html_is_property(tag, a.name) {
-                let value = if a.value.ty is .Bool | .Str { val } else { "(${view_attr_text(mut g, val, a.value.ty, a.name)} ?? \"\")" }
+                let value = if a.value.ty is .Bool | .Str { val.clone() } else { "(${view_attr_text(mut g, val, a.value.ty, a.name)} ?? \"\")" }
+                if a.value.ty is .Named { args, .. } && args.len() == 1 && args[0] == .Bool { value = "${g.keep(gen_val(val))}._0 === true" }
                 g.line("$$.prop($at, $name, $value);")
             } else {
                 g.line("$$.attr($at, $name, ${view_attr_text(mut g, val, a.value.ty, a.name)});")
@@ -521,6 +625,17 @@ fn view_class_text(env: types.Env, mut g: Gen, class: Option<types.TExpr>, toggl
 
 /// A part whose nodes can change: all of `el`, or what follows the comment `start`.
 priv fn view_part(env: types.Env, mut g: Gen, mut v: View, n: types.TMarkup, el: str, start: str) {
+    if n is .Island { view, .. } {
+        // In a page that the browser takes over as a whole, it is a view like any other.
+        if view.view() is .View { props, .. } {
+            for p in props {
+                let seen: Vec<types.Ty> = []
+                if !view_is_data(env, p.value.ty, mut seen) { view_error(mut g, "E_ISLAND_PROP", p.value.span, "`${p.name}` is sent to the browser with the page, so it must be data, not ${types.show_ty(p.value.ty)}") }
+            }
+        }
+        view_part(env, mut g, mut v, view.view(), el, start)
+        return
+    }
     let outer = view_begin(mut g)
     match n {
         .Dynamic { value } => {
@@ -532,7 +647,7 @@ priv fn view_part(env: types.Env, mut g: Gen, mut v: View, n: types.TMarkup, el:
                 view_text(env, mut g, mut v, [n.clone()], node)
                 return
             }
-            let t = view_thunk(env, mut g, value)
+            let t = view_choice(env, mut g, value)
             if t.deps.is_empty() { g.line("$$.mount($el, $start, (${t.code})());") } else { g.line("$$.insert($el, $start, ${t.code});") }
         }
         .View { id, props, .. } => {
@@ -542,7 +657,7 @@ priv fn view_part(env: types.Env, mut g: Gen, mut v: View, n: types.TMarkup, el:
         .Show { when, fallback, children } => {
             let cond = view_thunk(env, mut g, when)
             let yes = view_block(env, mut g, children)
-            let no = if fallback is .Some(f) { ", ${view_thunk(env, mut g, f).code}" } else { "" }
+            let no = if fallback is .Some(f) { ", ${view_choice(env, mut g, f).code}" } else { "" }
             g.line("$$.show($el, $start, ${cond.code}, $yes$no);")
         }
         .For { each, key, body } => view_for(env, mut g, each, key, body, el, start),
@@ -562,6 +677,19 @@ priv fn view_part(env: types.Env, mut g: Gen, mut v: View, n: types.TMarkup, el:
     v.steps[v.steps.len() - 1].shared = false
 }
 
+/// What a function written for `<For>` shows for its item: markup, or a changing part if it has statements or chooses.
+struct Row { param: u64, node: types.TMarkup, changes: bool }
+fn view_row(body: types.TExpr) -> Option<Row> {
+    let .Closure { params, body: b, .. } = body.kind else { return .None }
+    let .Some(tail) = b.tail else { return .None }
+    if params.len() != 1 { return .None }
+    if b.stmts.is_empty() && tail.view().kind is .Markup { node } {
+        return .Some(Row { param: params[0], node: node.view().to_owned(), changes: false })
+    }
+    let value = types.TExpr { kind: .Block { block: b.clone() }, ty: tail.view().ty.clone(), span: body.span }
+    .Some(Row { param: params[0], node: .Dynamic { value }, changes: true })
+}
+
 priv fn view_for(env: types.Env, mut g: Gen, each: types.TExpr, key: types.TExpr, body: types.TExpr, el: str, start: str) {
     let list = view_thunk(env, mut g, each)
     let k = expr(env, mut g, key)
@@ -570,16 +698,14 @@ priv fn view_for(env: types.Env, mut g: Gen, each: types.TExpr, key: types.TExpr
     if key.ty is .Fn { sig } && !gen_is_prim(sig.view().ret) {
         call = "${dict_expr(env, mut g, sig.view().ret, types.std_id("Key"))}.key($call)"
     }
-    if body.kind is .Closure { params, body: b, .. } && b.stmts.is_empty() && params.len() == 1 {
-        if b.tail is .Some(tail) && tail.view().kind is .Markup { node } {
-            // The row reads its item through a signal, so a new item only updates what differs.
-            let item = g.local(params[0])
-            g.reads.insert(params[0], "$item.get()")
-            let row = view_block(env, mut g, [node.view().to_owned()])
-            let _ = g.reads.remove(params[0])
-            g.line("$$.each($el, $start, ${list.code}, (x) => $call, ($item) => $row, true);")
-            return
-        }
+    if view_row(body) is .Some(r) {
+        // The row reads its item through a signal, so a new item only updates what differs.
+        let item = g.local(r.param)
+        g.reads.insert(r.param, "$item.get()")
+        let row = view_block(env, mut g, [r.node.clone()])
+        let _ = g.reads.remove(r.param)
+        g.line("$$.each($el, $start, ${list.code}, (x) => $call, ($item) => $row, true);")
+        return
     }
     let f = expr(env, mut g, body)
     let row_fn = g.keep(f)
@@ -588,6 +714,10 @@ priv fn view_for(env: types.Env, mut g: Gen, each: types.TExpr, key: types.TExpr
 
 /// A view with its props. A prop that may change is read again each time.
 fn view_call(env: types.Env, mut g: Gen, id: hir.DefId, props: Vec<types.TField>) -> str {
+    let values = view_props(env, mut g, props)
+    "${g.item(id.module, id.name)}(${g.ctx}, $values)"
+}
+fn view_props(env: types.Env, mut g: Gen, props: Vec<types.TField>) -> str {
     let parts: Vec<str> = []
     for p in props {
         let name = gen_prop(p.name)
@@ -595,7 +725,7 @@ fn view_call(env: types.Env, mut g: Gen, id: hir.DefId, props: Vec<types.TField>
             parts.push("$name: ${expr(env, mut g, p.value).code}")
             continue
         }
-        let t = view_thunk(env, mut g, p.value)
+        let t = view_choice(env, mut g, p.value)
         if t.deps.is_empty() {
             let v = expr(env, mut g, p.value)
             parts.push("$name: ${g.keep(v)}")
@@ -605,7 +735,7 @@ fn view_call(env: types.Env, mut g: Gen, id: hir.DefId, props: Vec<types.TField>
             parts.push("get $name() { return ${t.code[6..t.code.len()]}; }")
         }
     }
-    "${g.item(id.module, id.name)}(${g.ctx}, { ${std.text.join(parts, ", ")} })"
+    "{ ${std.text.join(parts, ", ")} }"
 }
 
 /// The function of a view: it runs once and returns the block to show.
@@ -615,10 +745,17 @@ fn view_fn(env: types.Env, mut g: Gen, b: types.TBody, name: str) {
     g.dicts = []
     g.reads = Map.new()
     g.deps = []
-    g.ctx = "__bs_ctx"
+    g.ctx = "__bls_ctx"
+    g.uses = view_use(g.module, name)
     for p in b.params { g.reads.insert(p, "$$props.${gen_prop(b.locals[p].name)}") }
-    g.line("${gen_mark(b.body.span)}export function $name(__bs_ctx, $$props) {")
-    block(env, mut g, b.body, .Return)
+    g.line("${gen_mark(b.body.span)}export function $name(__bls_ctx, $$props) {")
+    if b.body.tail is .Some(tail) && !(tail.view().kind is .Markup { .. }) && tail.view().ty != .Never {
+        // A view that chooses what to show chooses again when what it read changes.
+        for s in b.body.stmts { stmt(env, mut g, s) }
+        let shown = view_block(env, mut g, [.Dynamic { value: tail.view().to_owned() }])
+        g.line("return $shown;")
+    } else { block(env, mut g, b.body, .Return) }
     g.line("}")
+    g.views.push(g.uses.clone())
     g.reads = Map.new()
 }

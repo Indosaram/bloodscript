@@ -1,30 +1,30 @@
 exit 1
-ok   p.bs: adding is symmetric
-FAIL p.bs: small
+ok   p.bls: adding is symmetric
+FAIL p.bls: small
     assert
-    at p.bs:2:28
+    at p.bls:2:28
     with n = 1000
-    again: bs test --seed 7
-FAIL p.bs: short lists
+    again: bls test --seed 7
+FAIL p.bls: short lists
     assert
-    at p.bs:3:55
+    at p.bls:3:55
     with items = [0, 0, 0], name = ""
-    again: bs test --seed 7
-FAIL p.bs: all kinds
+    again: bls test --seed 7
+FAIL p.bls: all kinds
     assert
-    at p.bs:4:80
+    at p.bls:4:80
     with a = 0, b = 0, c = Some((false, "")), d = 0, e = 0
-    again: bs test --seed 7
-FAIL p.bs: stops
+    again: bls test --seed 7
+FAIL p.bls: stops
     index
-    at p.bs:7:14
-FAIL p.bs: background
+    at p.bls:7:14
+FAIL p.bls: background
     panic: too late
-    at p.bs:10:19
+    at p.bls:10:19
 1 passed, 5 failed, 0 unchanged
 the same again
 the same on Bun
 remembered
-ok   p.bs: small
-bs: unknown engine `deno`
+ok   p.bls: small
+bls: unknown engine `deno`
 exit 2

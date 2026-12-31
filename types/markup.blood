@@ -8,6 +8,7 @@ pub fn check_markup(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
             "Show" => markup_check_show(env, mut cx, el),
             "Suspense" => markup_check_suspense(env, mut cx, el),
             "Portal" => markup_check_portal(env, mut cx, el),
+            "Island" => markup_check_island(env, mut cx, el),
             _ => markup_check_view(env, mut cx, el),
         }
     } else {
@@ -527,6 +528,33 @@ priv fn markup_check_portal(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup
     let tchildren = markup_check_children(env, mut cx, el.children)
     if last > 0 { cx.frames[last - 1].needs = move outer }
     .Portal { target: target_te, children: tchildren }
+}
+
+/// The view inside runs again in the browser, wherever it was rendered first, so it can use only what is there.
+priv fn markup_check_island(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
+    let on = ""
+    for attr in el.attrs {
+        if attr.space != .Plain || attr.name.text != "on" {
+            cx.error("E_PROP_UNKNOWN", attr.name.span, "unknown prop '${attr.name.text}' on Island")
+            continue
+        }
+        if !on.is_empty() { cx.error("E_ATTR_DUPLICATE", attr.span, "duplicate attribute 'on'") }
+        on = if attr.value is .Text { value } { value.clone() } else { "" }
+        if !(on is "load" | "idle" | "visible") { cx.error("E_TYPE", attr.span, "Island 'on' must be \"load\", \"idle\", or \"visible\"") }
+    }
+    if on.is_empty() { on = "load" }
+    let children = markup_check_children(env, mut cx, el.children)
+    if children.len() != 1 || !(children[0] is .View { .. }) {
+        cx.error("E_CHILD_TYPE", el.span, "Island requires exactly one view as its child")
+        return .Fragment { children }
+    }
+    if children[0] is .View { id, span, .. } && env.get(mut cx, id) is .Some(.View { info }) {
+        let there = Target.Browser.services()
+        for s in needs_union(info.render, info.client).services {
+            if !there.contains(s) { cx.error("E_ISLAND_SERVICE", span, "`${id.name}` needs `${service_name(s)}`, which the browser does not provide; load it outside and pass the result") }
+        }
+    }
+    .Island { on, view: Box.new(children[0].clone()) }
 }
 
 priv fn markup_find_param(params: Vec<ParamInfo>, name: str) -> Option<u64> {

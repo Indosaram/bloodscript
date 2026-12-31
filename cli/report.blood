@@ -22,7 +22,7 @@ fn print_report(o: Options, r: Report, written: Vec<str>) -> u8 needs { std.sys.
 }
 
 priv fn report_text(r: Report, written: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if !r.warning.is_empty() { std.sys.Stdio.eprintln("bs: ${r.warning}") }
+    if !r.warning.is_empty() { std.sys.Stdio.eprintln("bls: ${r.warning}") }
     for d in r.diags {
         let source = r.sources.get(d.module) ?? ""
         let at = place_of(source, d.diag.span.start)
@@ -41,6 +41,7 @@ priv fn report_text(r: Report, written: Vec<str>) needs { std.sys.Stdio } fails 
         std.sys.Stdio.write_out("no mistakes in $total definitions (${r.reused} unchanged)\n")?
     } else {
         for f in written { if f.split("/").len() == 2 { std.sys.Stdio.write_out("wrote $f\n")? } }
+        if !r.site.is_empty() { std.sys.Stdio.write_out("${r.site}\n")? }
     }
 }
 
