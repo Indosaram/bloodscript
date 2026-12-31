@@ -22,6 +22,14 @@ db.exec(`
     created_ms REAL NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id);
+  CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions (created_ms);
+
+  CREATE TABLE IF NOT EXISTS login_attempts (
+    name TEXT PRIMARY KEY,
+    fails INTEGER NOT NULL DEFAULT 0,
+    window_start_ms REAL NOT NULL,
+    locked_until_ms REAL NOT NULL DEFAULT 0
+  );
 
   CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY,

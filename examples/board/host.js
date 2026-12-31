@@ -142,10 +142,10 @@ export async function serve(answer) {
     res.writeHead(200, {
       ...HEADERS,
       "content-type": "text/html; charset=utf-8",
-      "content-security-policy": `default-src 'none'; script-src 'self' 'nonce-${nonce}' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
+      "content-security-policy": `default-src 'none'; script-src 'self' 'nonce-${nonce}' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
     });
     res.write(head(nonce));
-    const reader = stream({}, { services: { fetch }, nonce, script: "/app.js" }).getReader();
+    const reader = stream({ initial_url: req.url ?? "/" }, { services: { fetch }, nonce, script: "/app.js" }).getReader();
     res.on("close", () => reader.cancel());
     for (;;) {
       const { done, value } = await reader.read();
@@ -191,6 +191,9 @@ export async function serve(answer) {
     }
     if (req.method !== "GET" && req.method !== "HEAD") {
       return send(res, 405, "text/plain; charset=utf-8", "Method not allowed.");
+    }
+    if (path === "/favicon.ico") {
+      return send(res, 204, "", "");
     }
     const file = FILES.get(path);
     if (file) {

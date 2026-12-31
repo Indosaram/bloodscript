@@ -5,10 +5,12 @@ export struct Task { id: i32, title: str, text: str, state: State, assignee: Use
 export struct Comment { id: i32, author: User, text: str, at_ms: f64 }
 export struct TaskPage { tasks: List<Task>, total: i32 }
 export struct NewTask { title: str, text: str, assignee: i32? }
+export struct NewComment { text: str }
 export struct Login { name: str, password: str }
 
 let MAX_TITLE: i32 = 120
 let MAX_TEXT: i32 = 4000
+let MAX_COMMENT: i32 = 2000
 let MIN_NAME: i32 = 2
 let MAX_NAME: i32 = 40
 let MIN_PASSWORD: i32 = 8
@@ -51,6 +53,14 @@ export fn check_login(l: Login) -> str? {
     if has_control(l.password, false) { return Some("The password cannot contain control characters.") }
     if l.password.len() < MIN_PASSWORD { return Some("The password must have at least 8 characters.") }
     if l.password.len() > MAX_PASSWORD { return Some("The password can have at most 200 characters.") }
+    None
+}
+
+/// What is wrong with a comment, or None.
+export fn check_comment(text: str) -> str? {
+    if has_control(text, true) { return Some("The comment cannot contain control characters.") }
+    if text.trim().len() == 0 { return Some("Enter a comment.") }
+    if text.len() > MAX_COMMENT { return Some("The comment can have at most 2000 characters.") }
     None
 }
 
@@ -119,6 +129,33 @@ test "contract types round-trip through JSON" {
     let login = Login { name: "Ann", password: "correct-horse-battery" }
     let fallback_login = Login { name: "", password: "" }
     assert_eq(Json.parse<Login>(Json.text(login)) ?? fallback_login, login)
+
+    let nc = NewComment { text: "Looks good\nnext line" }
+    let fallback_nc = NewComment { text: "" }
+    assert_eq(Json.parse<NewComment>(Json.text(nc)) ?? fallback_nc, nc)
+}
+
+test "check_comment accepts valid input and rejects bad input" {
+    assert_eq(check_comment("Looks good"), None)
+    assert_eq(check_comment("Line 1\n\tLine 2"), None)
+    assert_eq(check_comment(repeat("c", 2000)), None)
+    assert(check_comment("").is_some())
+    assert(check_comment("   \n\t ").is_some())
+    assert(check_comment(repeat("c", 2001)).is_some())
+    assert(check_comment("bad\u{0000}char").is_some())
+    assert(check_comment("bad\u{001b}esc").is_some())
+    assert(check_comment("bad\u{007f}del").is_some())
+
+    let bad_new_comments = ["{}", "{\"text\":123}", "{\"text\":null}", "\"bare string\""]
+    for raw in bad_new_comments {
+        let rejected = try {
+            let _ = Json.parse<NewComment>(raw)?
+            false
+        } catch {
+            _ => true
+        }
+        assert(rejected)
+    }
 }
 
 test "check_task accepts valid input and rejects bad input" {

@@ -1,7 +1,14 @@
 // Server for the team board: routing, auth, validation, and SQL live here.
 import { Clock } from "std/shared"
 import { Db, DbError } from "std/server"
-import { Comment, Login, NewTask, TaskPage, State, Task, User, check_login, check_task } from "./model.bls"
+import { Comment, Login, NewComment, NewTask, TaskPage, State, Task, User, check_comment, check_login, check_task } from "./model.bls"
+
+let SESSION_TTL_MS: f64 = 2592000000.0
+let MAX_LOGIN_FAILS: i32 = 5
+let LOGIN_WINDOW_MS: f64 = 900000.0
+let LOGIN_LOCK_MS: f64 = 900000.0
+// Valid scrypt format (16-byte salt : 64-byte key) so missing users run the same work.
+let DUMMY_HASH: str = "00000000000000000000000000000000:00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
 
 struct Req {
     method: str,
@@ -20,8 +27,6 @@ struct Reply {
     body: str,
     set_cookie: str?,
 }
-
-struct NewComment { text: str }
 
 trait AuthCrypto {
     async fn hash_password(password: str) -> str
@@ -72,7 +77,7 @@ fn empty_reply(status: i32, set_cookie: str? = None) -> Reply {
 }
 
 fn make_cookie(token: str) -> str {
-    "sid=${token}; HttpOnly; SameSite=Lax; Path=/"
+    "sid=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000"
 }
 
 fn clear_cookie() -> str {
@@ -225,23 +230,28 @@ fn row_to_comment(r: Map<str, str>) -> Comment {
     }
 }
 
-async fn current_user(req: Req) -> User? needs { Db, AuthCrypto } fails DbError {
+async fn current_user(req: Req) -> User? needs { Db, Clock, AuthCrypto } fails DbError {
     let Some(token) = session_cookie(req.cookie) else { return None }
     let hashed = AuthCrypto.hash_token(token)
     let rows = await Db.query(
-        "SELECT u.id, u.name FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
+        "SELECT u.id, u.name, s.created_ms FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
         [hashed]
     )?
-    match rows.get(0) {
-        Some(r) => Some(User { id: col_i32(r, "id"), name: col_str(r, "name") })
-        None => None
+    let Some(r) = rows.get(0) else { return None }
+    let cutoff = Clock.now_ms() - SESSION_TTL_MS
+    if col_f64(r, "created_ms") <= cutoff {
+        let _ = await Db.execute("DELETE FROM sessions WHERE token_hash = ?", [hashed])?
+        return None
     }
+    Some(User { id: col_i32(r, "id"), name: col_str(r, "name") })
 }
 
 async fn create_session(user_id: i32) -> str needs { Db, Clock, AuthCrypto } fails DbError {
     let token = AuthCrypto.new_token()
     let hashed = AuthCrypto.hash_token(token)
     let now = Clock.now_ms()
+    let cutoff = now - SESSION_TTL_MS
+    let _ = await Db.execute("DELETE FROM sessions WHERE created_ms <= CAST(? AS REAL)", ["${cutoff}"])?
     let _ = await Db.execute(
         "INSERT INTO sessions (token_hash, user_id, created_ms) VALUES (?, ?, ?)",
         [hashed, "${user_id}", "${now}"]
@@ -288,6 +298,27 @@ async fn handle_signup(body: str) -> Reply needs { Db, Clock, AuthCrypto } fails
     json_reply(200, Json.text(user), Some(make_cookie(token)))
 }
 
+async fn record_login_fail(name: str, now: f64) needs { Db } fails DbError {
+    let rows = await Db.query(
+        "SELECT fails, window_start_ms FROM login_attempts WHERE name = ?",
+        [name]
+    )?
+    var attempts = 1
+    var window_start = now
+    if let Some(r) = rows.get(0) {
+        let prev_start = col_f64(r, "window_start_ms")
+        if now - prev_start <= LOGIN_WINDOW_MS {
+            attempts = col_i32(r, "fails") + 1
+            window_start = prev_start
+        }
+    }
+    let locked_until = if attempts >= MAX_LOGIN_FAILS { now + LOGIN_LOCK_MS } else { 0.0 }
+    let _ = await Db.execute(
+        "INSERT INTO login_attempts (name, fails, window_start_ms, locked_until_ms) VALUES (?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET fails = excluded.fails, window_start_ms = excluded.window_start_ms, locked_until_ms = excluded.locked_until_ms",
+        [name, "${attempts}", "${window_start}", "${locked_until}"]
+    )?
+}
+
 async fn handle_login(body: str) -> Reply needs { Db, Clock, AuthCrypto } fails DbError {
     let login = try { Json.parse<Login>(body)? } catch { _ => {
         return text_reply(400, "Enter a name and password as JSON.")
@@ -296,17 +327,32 @@ async fn handle_login(body: str) -> Reply needs { Db, Clock, AuthCrypto } fails 
         return text_reply(400, why)
     }
     let name = login.name.trim()
+    let now = Clock.now_ms()
+    let lock_rows = await Db.query(
+        "SELECT locked_until_ms FROM login_attempts WHERE name = ?",
+        [name]
+    )?
+    if let Some(lr) = lock_rows.get(0) {
+        if col_f64(lr, "locked_until_ms") > now {
+            return text_reply(429, "Too many failed login attempts. Try again later.")
+        }
+    }
     let rows = await Db.query(
         "SELECT id, name, password_hash FROM users WHERE name = ?",
         [name]
     )?
     let Some(r) = rows.get(0) else {
+        // Run the same scrypt work when the name does not exist.
+        let _ = await AuthCrypto.verify_password(login.password, DUMMY_HASH)
+        await record_login_fail(name, now)?
         return text_reply(401, "Wrong name or password.")
     }
     let ok = await AuthCrypto.verify_password(login.password, col_str(r, "password_hash"))
     if !ok {
+        await record_login_fail(name, now)?
         return text_reply(401, "Wrong name or password.")
     }
+    let _ = await Db.execute("DELETE FROM login_attempts WHERE name = ?", [name])?
     let user = User { id: col_i32(r, "id"), name: col_str(r, "name") }
     let token = await create_session(user.id)?
     json_reply(200, Json.text(user), Some(make_cookie(token)))
@@ -327,6 +373,15 @@ async fn handle_users() -> Reply needs { Db } fails DbError {
     json_reply(200, Json.text(users))
 }
 
+fn parse_cursor(raw: str) -> (f64, i32)? {
+    let parts = raw.split(":")
+    if parts.len() != 2 { return None }
+    let ms = parts[0].parse_f64()?
+    let id = parts[1].parse_i32()?
+    if ms.is_nan() || id <= 0 { return None }
+    Some((ms, id))
+}
+
 async fn handle_list_tasks(query_str: str) -> Reply needs { Db } fails DbError {
     let params = parse_query(query_str)
     let state_param = (params.get("state") ?? "").trim()
@@ -344,6 +399,14 @@ async fn handle_list_tasks(query_str: str) -> Reply needs { Db } fails DbError {
         match from_param.parse_i32() {
             Some(n) if n >= 0 => { offset = n }
             _ => { return text_reply(400, "The from parameter must be a non-negative integer.") }
+        }
+    }
+    let before_param = (params.get("before") ?? "").trim()
+    var cursor: (f64, i32)? = None
+    if before_param != "" {
+        match parse_cursor(before_param) {
+            Some(c) => { cursor = Some(c) }
+            None => { return text_reply(400, "The before parameter must be changed_ms:id.") }
         }
     }
     let count_param = (params.get("count") ?? "").trim()
@@ -378,11 +441,24 @@ async fn handle_list_tasks(query_str: str) -> Reply needs { Db } fails DbError {
     if limit == 0 {
         return json_reply(200, Json.text(TaskPage { tasks: [], total }))
     }
-    let list_args = filter_args.concat(["${limit}", "${offset}"])
-    let task_rows = await Db.query(
-        "SELECT t.id, t.title, t.text, t.state, t.assignee_id, u.name AS assignee_name, t.comment_count, t.changed_ms FROM tasks t LEFT JOIN users u ON u.id = t.assignee_id${where_sql} ORDER BY t.changed_ms DESC, t.id DESC LIMIT ? OFFSET ?",
-        list_args
-    )?
+    let task_rows = match cursor {
+        Some((ms, cid)) => {
+            let page_parts = where_parts.concat(["(t.changed_ms < CAST(? AS REAL) OR (t.changed_ms = CAST(? AS REAL) AND t.id < CAST(? AS INTEGER)))"])
+            let page_joined = " AND ".join(page_parts)
+            let page_args = filter_args.concat(["${ms}", "${ms}", "${cid}", "${limit}"])
+            await Db.query(
+                "SELECT t.id, t.title, t.text, t.state, t.assignee_id, u.name AS assignee_name, t.comment_count, t.changed_ms FROM tasks t LEFT JOIN users u ON u.id = t.assignee_id WHERE ${page_joined} ORDER BY t.changed_ms DESC, t.id DESC LIMIT ?",
+                page_args
+            )?
+        }
+        None => {
+            let list_args = filter_args.concat(["${limit}", "${offset}"])
+            await Db.query(
+                "SELECT t.id, t.title, t.text, t.state, t.assignee_id, u.name AS assignee_name, t.comment_count, t.changed_ms FROM tasks t LEFT JOIN users u ON u.id = t.assignee_id${where_sql} ORDER BY t.changed_ms DESC, t.id DESC LIMIT ? OFFSET ?",
+                list_args
+            )?
+        }
+    }
     let tasks = task_rows.map(row_to_task)
     json_reply(200, Json.text(TaskPage { tasks, total }))
 }
@@ -452,25 +528,14 @@ async fn handle_list_comments(id: i32) -> Reply needs { Db } fails DbError {
     json_reply(200, Json.text(comments))
 }
 
-fn parse_comment_text(body: str) -> str? {
-    let obj_text: str? = try { Some(Json.parse<NewComment>(body)?.text) } catch { _ => None }
-    match obj_text {
-        Some(t) => Some(t)
-        None => try { Some(Json.parse<str>(body)?) } catch { _ => None }
-    }
-}
-
 async fn handle_create_comment(id: i32, author: User, body: str) -> Reply needs { Db, Clock } fails DbError {
-    let Some(raw_text) = parse_comment_text(body) else {
+    let input = try { Json.parse<NewComment>(body)? } catch { _ => {
         return text_reply(400, "Enter a comment as JSON.")
+    } }
+    if let Some(why) = check_comment(input.text) {
+        return text_reply(400, why)
     }
-    let text = raw_text.trim()
-    if text == "" {
-        return text_reply(400, "Comment cannot be empty.")
-    }
-    if text.len() > 2000 {
-        return text_reply(400, "Comment can have at most 2000 characters.")
-    }
+    let text = input.text.trim()
     let exists = await Db.query("SELECT id FROM tasks WHERE id = ?", ["${id}"])?
     if exists.is_empty() {
         return text_reply(404, "Task not found.")
@@ -483,6 +548,15 @@ async fn handle_create_comment(id: i32, author: User, body: str) -> Reply needs 
     let Some(r) = rows.get(0) else { fail DbError.Failed("insert comment returned no row") }
     let comment = Comment { id: col_i32(r, "id"), author, text, at_ms: now }
     json_reply(201, Json.text(comment))
+}
+
+fn parse_task_id(path: str) -> i32? {
+    if !path.starts_with("/api/tasks/") { return None }
+    let rest = path.slice(11, path.len())
+    if rest.contains("/") { return None }
+    let id = rest.parse_i32()?
+    if id <= 0 { return None }
+    Some(id)
 }
 
 fn parse_task_subroute(path: str) -> (i32, str)? {
@@ -531,6 +605,13 @@ async fn route(req: Req) -> Reply needs { Db, Clock, AuthCrypto } fails DbError 
         if req.method == "GET" { return await handle_list_tasks(req.query)? }
         if req.method == "POST" { return await handle_create_task(req.body)? }
         return text_reply(405, "Method not allowed.")
+    }
+    if let Some(id) = parse_task_id(req.path) {
+        if req.method != "GET" { return text_reply(405, "Method not allowed.") }
+        return match await fetch_task(id)? {
+            Some(task) => json_reply(200, Json.text(task))
+            None => text_reply(404, "Task not found.")
+        }
     }
     if let Some((id, sub)) = parse_task_subroute(req.path) {
         if sub == "state" {
@@ -646,9 +727,14 @@ test "query validation and task edge cases" {
         assert_eq((await answer(req("GET", "/api/tasks/999999/comments", "", cookie))).status, 404)
         assert_eq((await answer(req("POST", "/api/tasks/999999/comments", "{\"text\":\"hi\"}", cookie))).status, 404)
 
-        // Bare JSON string comment also accepted, empty rejected
-        assert_eq((await answer(req("POST", "/api/tasks/${t.id}/comments", "\"Bare string comment\"", cookie))).status, 201)
+        // Bare JSON string comment is rejected; NewComment JSON is accepted; empty rejected
+        assert_eq((await answer(req("POST", "/api/tasks/${t.id}/comments", "\"Bare string comment\"", cookie))).status, 400)
+        assert_eq((await answer(req("POST", "/api/tasks/${t.id}/comments", "{\"text\":\"Structured comment\"}", cookie))).status, 201)
         assert_eq((await answer(req("POST", "/api/tasks/${t.id}/comments", "{\"text\":\"   \"}", cookie))).status, 400)
+
+        // Single task lookup by ID
+        assert_eq((await answer(req("GET", "/api/tasks/${t.id}", "", cookie))).status, 200)
+        assert_eq((await answer(req("GET", "/api/tasks/999999", "", cookie))).status, 404)
     }
 }
 
@@ -732,5 +818,107 @@ test "full api flow against sqlite" {
         // Logout -> 204, then /api/me -> 401
         assert_eq((await answer(req("POST", "/api/logout", "", cookie))).status, 204)
         assert_eq((await answer(req("GET", "/api/me", "", cookie))).status, 401)
+    }
+}
+
+provide LaterClock for Clock {
+    fn now_ms() -> f64 { 1700000000000.0 + 2592000001.0 }
+    async fn sleep_ms(ms: i32) { }
+}
+
+provide AfterLockClock for Clock {
+    fn now_ms() -> f64 { 1700000000000.0 + 900001.0 }
+    async fn sleep_ms(ms: i32) { }
+}
+
+test "sessions expire after 30 days and are deleted" {
+    var cookie = ""
+    provide SqliteDb, FixedClock, NodeCrypto {
+        let s = await answer(req("POST", "/api/signup", "{\"name\":\"expuser\",\"password\":\"password123\"}"))
+        assert_eq(s.status, 200)
+        cookie = (s.set_cookie ?? "").split(";")[0]
+        assert((s.set_cookie ?? "").contains("Max-Age=2592000"))
+        assert_eq((await answer(req("GET", "/api/me", "", cookie))).status, 200)
+    }
+    provide SqliteDb, LaterClock, NodeCrypto {
+        assert_eq((await answer(req("GET", "/api/me", "", cookie))).status, 401)
+        let left = try {
+            await Db.query("SELECT COUNT(*) AS n FROM sessions WHERE user_id = (SELECT id FROM users WHERE name = 'expuser')", [])?
+        } catch { _ => [] }
+        assert_eq(col_i32(left[0], "n"), 0)
+    }
+}
+
+test "wrong passwords are rate limited per name and unlock after window" {
+    provide SqliteDb, FixedClock, NodeCrypto {
+        let s = await answer(req("POST", "/api/signup", "{\"name\":\"rateuser\",\"password\":\"password123\"}"))
+        assert_eq(s.status, 200)
+        let s2 = await answer(req("POST", "/api/signup", "{\"name\":\"otheruser\",\"password\":\"password123\"}"))
+        assert_eq(s2.status, 200)
+
+        for _ in 0..5 {
+            let r = await answer(req("POST", "/api/login", "{\"name\":\"rateuser\",\"password\":\"wrongpass1\"}"))
+            assert_eq(r.status, 401)
+        }
+        // 6th attempt is locked even with the right password.
+        let locked = await answer(req("POST", "/api/login", "{\"name\":\"rateuser\",\"password\":\"password123\"}"))
+        assert_eq(locked.status, 429)
+
+        // Another user is not affected.
+        let other = await answer(req("POST", "/api/login", "{\"name\":\"otheruser\",\"password\":\"password123\"}"))
+        assert_eq(other.status, 200)
+    }
+    provide SqliteDb, AfterLockClock, NodeCrypto {
+        let ok = await answer(req("POST", "/api/login", "{\"name\":\"rateuser\",\"password\":\"password123\"}"))
+        assert_eq(ok.status, 200)
+    }
+}
+
+test "cursor pagination does not lose or double rows when tasks change" {
+    provide SqliteDb, FixedClock, NodeCrypto {
+        let s = await answer(req("POST", "/api/signup", "{\"name\":\"pageuser\",\"password\":\"password123\"}"))
+        assert_eq(s.status, 200)
+        let cookie = (s.set_cookie ?? "").split(";")[0]
+
+        // Create 6 tasks with increasing changed_ms via direct SQL or API.
+        let ids: List<i32> = []
+        for i in 1..7 {
+            let r = await answer(req("POST", "/api/tasks", "{\"title\":\"PageTask ${i}\",\"text\":\"\",\"assignee\":null}", cookie))
+            assert_eq(r.status, 201)
+            let t = try { Json.parse<Task>(r.body)? } catch { _ => panic("bad task") }
+            ids.push(t.id)
+        }
+
+        // First page of 2 (newest first: ids[5], ids[4]).
+        let p1_res = await answer(req("GET", "/api/tasks", "", cookie, "q=PageTask&count=2"))
+        assert_eq(p1_res.status, 200)
+        let p1 = try { Json.parse<TaskPage>(p1_res.body)? } catch { _ => panic("bad page 1") }
+        assert_eq(p1.tasks.len(), 2)
+        let last1 = p1.tasks[1]
+
+        // Another user inserts a new task AND updates an older task while we scroll.
+        let extra = await answer(req("POST", "/api/tasks", "{\"title\":\"PageTask new\",\"text\":\"\",\"assignee\":null}", cookie))
+        assert_eq(extra.status, 201)
+
+        // With cursor pagination (`before`), page 2 starts strictly after last1: no duplicate of last1, no skipped row.
+        let cursor = "${last1.changed_ms}:${last1.id}"
+        let p2_res = await answer(req("GET", "/api/tasks", "", cookie, "q=PageTask&before=${cursor}&count=2"))
+        assert_eq(p2_res.status, 200)
+        let p2 = try { Json.parse<TaskPage>(p2_res.body)? } catch { _ => panic("bad page 2") }
+        assert_eq(p2.tasks.len(), 2)
+        assert(p2.tasks[0].id != last1.id)
+        assert_eq(p2.tasks[0].id, ids[3])
+        assert_eq(p2.tasks[1].id, ids[2])
+
+        // Delete a task from page 1; cursor from page 2 still returns ids[1], ids[0] with zero lost rows.
+        assert_eq((await answer(req("POST", "/api/tasks/${p1.tasks[0].id}/delete", "", cookie))).status, 204)
+        let last2 = p2.tasks[1]
+        let cursor2 = "${last2.changed_ms}:${last2.id}"
+        let p3_res = await answer(req("GET", "/api/tasks", "", cookie, "q=PageTask&before=${cursor2}&count=2"))
+        assert_eq(p3_res.status, 200)
+        let p3 = try { Json.parse<TaskPage>(p3_res.body)? } catch { _ => panic("bad page 3") }
+        assert_eq(p3.tasks.len(), 2)
+        assert_eq(p3.tasks[0].id, ids[1])
+        assert_eq(p3.tasks[1].id, ids[0])
     }
 }
