@@ -63,7 +63,7 @@ Lint rules can find some of these in TypeScript. BloodScript needs none.
 npm install -g bloodscript
 ```
 
-This installs `bls` for macOS and Linux, on ARM and x64. It is one program with no npm dependencies. Then make a project:
+This installs `bls` for macOS arm64, Linux x64, Linux arm64, and Windows x64. It is one program with no npm dependencies. Then make a project:
 
 ```
 bls new demo && cd demo

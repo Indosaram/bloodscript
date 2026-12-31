@@ -41,7 +41,7 @@ fn test_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pro
     if files.is_empty() { return main_failed("there are no .bls or .blsx files here") }
     let version = std.sys.command(o.engine)
     std.sys.arg(mut version, "--version")
-    let ran = try { Option.Some(std.sys.Process.run_status(version)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    let ran = try { Option.Some(run_program(version)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
     let .Some(engine) = ran else { return main_failed("`${o.engine}` is not installed") }
     let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
     let graphs: Vec<hir.Graph> = []
@@ -139,7 +139,7 @@ process.exit();
     let cmd = std.sys.command(o.engine)
     std.sys.arg(mut cmd, "$stage/run.js")
     cmd.timeout_ns = 600_000_000_000
-    let r = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    let r = try { Option.Some(run_program(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
     let results = if std.sys.Fs.exists("$stage/results")? { std.sys.Fs.read_text("$stage/results")? } else { "" }
     if r is .Some(x) { (.Some("${x.stdout}${x.stderr}"), results) } else { (.Some("the tests took more than 10 minutes\n"), results) }
 }

@@ -88,7 +88,7 @@ fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.s
 
     let check = std.sys.command("bun")
     std.sys.arg(mut check, "--version")
-    let has_bun = try { Option.Some(std.sys.Process.run_status(check)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    let has_bun = try { Option.Some(run_program(check)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
     if has_bun.is_none() { return main_failed("Bun is needed to serve: https://bun.sh") }
 
     let .Some(script) = serve_script_text() else { return main_failed("serve.js is missing from the runtime") }

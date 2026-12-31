@@ -252,8 +252,9 @@ priv fn store_write(mut db: bsqlite.Database, key: Key, entry: Entry) needs { st
 
 /// Open or create the database. A damaged or old-schema file is replaced and described in `warning`.
 pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { std.sys.IoError } {
-    let parent = std.path.parent(path) ?? ""
-    if !parent.is_empty() && parent != "." {
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, path) ?? ""
+    if !parent.is_empty() && parent != "." && !std.path.is_root_in(flavor, parent) {
         std.sys.Fs.make_dir_all(parent)?
     }
     // Without the lock, another process writing right now would look like a damaged file.

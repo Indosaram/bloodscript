@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Builds `bls` for macOS and Linux on a Mac and packs the npm package into out/npm. Publish it with `npm publish out/npm/*.tgz`.
+# Builds `bls` for macOS arm64 and Linux on a Mac, takes a ready out/bls.exe for Windows x64, and packs the npm package into out/npm. Publish it with `npm publish out/npm/*.tgz`.
 set -euo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)"
+hash="$(scripts/source-hash.sh)"
+[ -f out/bls.exe ] || { echo "missing out/bls.exe; run scripts/remote.sh build first" >&2; exit 1; }
+LC_ALL=C grep -aFq -- "$hash" out/bls.exe || { echo "stale out/bls.exe: does not contain source hash $hash; run scripts/remote.sh build first" >&2; exit 1; }
 alpine="https://dl-cdn.alpinelinux.org/alpine/v3.22/main"
 work="$(mktemp -d)"; cp cli/build_info.blood "$work/build_info"
 trap 'cp "$work/build_info" cli/build_info.blood; rm -rf "$work"' EXIT
@@ -22,12 +25,12 @@ for arch in x86_64 aarch64; do
 done
 export BLOOD_MUSL_SYSROOT="$work/sysroot"
 
-hash="$(scripts/source-hash.sh)"
 printf 'namespace cli\n\npub const SOURCE_HASH: str = "%s"\n' "$hash" > cli/build_info.blood
 rm -rf out/npm; mkdir -p out/npm/package/bin
-for pair in darwin-arm64:aarch64-apple-darwin darwin-x64:x86_64-apple-darwin linux-arm64:aarch64-unknown-linux-musl linux-x64:x86_64-unknown-linux-musl; do
+for pair in darwin-arm64:aarch64-apple-darwin linux-arm64:aarch64-unknown-linux-musl linux-x64:x86_64-unknown-linux-musl; do
   blood build cli.main --release --target "${pair#*:}" -o "out/npm/package/bin/bls-${pair%%:*}"
 done
+cp out/bls.exe out/npm/package/bin/bls-win32-x64.exe
 cp npm/package.json npm/bls.js README.md LICENSE out/npm/package/
 want="bls $(node -p 'require("./npm/package.json").version') $hash"; got="$(node out/npm/package/bls.js --version)"
 [ "$want" = "$got" ] || { echo "the package is $want, but the program says $got" >&2; exit 1; }

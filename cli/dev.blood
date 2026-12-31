@@ -154,7 +154,7 @@ priv fn dev_take_line(mut input: std.bytes.Bytes) -> Option<str> {
 }
 
 priv fn dev_norm_path(raw: str) -> str {
-    let norm = std.path.normalize(raw)
+    let norm = hir.slash_path(std.path.normalize(raw))
     if norm.starts_with("./") { norm[2..norm.len()].clone() } else { norm }
 }
 

@@ -63,7 +63,7 @@ export view App() {
         <section class="start" id="start">
             <div>
                 <h2>Draw first blood</h2>
-                <p>BloodScript is in early development. It runs on macOS and Linux. Building a page also needs <a href="https://bun.sh">Bun</a>.</p>
+                <p>BloodScript is in early development. It runs on macOS arm64, Linux x64, Linux arm64, and Windows x64. Building a page also needs <a href="https://bun.sh">Bun</a>.</p>
                 <p class="actions"><a class="button main" href="https://github.com/Indosaram/bloodscript">Open on GitHub</a></p>
             </div>
             <pre tabindex="0" role="region" aria-label="Commands"><code>
