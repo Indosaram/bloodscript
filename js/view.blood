@@ -896,7 +896,8 @@ fn view_props(env: types.Env, mut g: Gen, props: Vec<types.TField>) -> str {
 }
 
 /// The function of a view: it runs once and returns the block to show.
-fn view_fn(env: types.Env, mut g: Gen, b: types.TBody, name: str) {
+fn view_fn(env: types.Env, mut g: Gen, b: types.TBody, raw_name: str) {
+    let name = gen_ident(raw_name)
     g.locals = b.locals.clone()
     g.temps = 0
     g.dicts = []
@@ -904,15 +905,20 @@ fn view_fn(env: types.Env, mut g: Gen, b: types.TBody, name: str) {
     g.deps = []
     g.ctx = "__bls_ctx"
     g.uses = view_use(g.module, name)
+    if g.hot { g.signal_counts = Map.new() }
     for p in b.params { g.reads.insert(p, "$$props.${gen_prop(b.locals[p].name)}") }
-    g.line("${gen_mark(b.body.span)}export function $name(__bls_ctx, $$props) {")
+    if g.hot {
+        g.line("${gen_mark(b.body.span)}export const $name = $$hot.view(${gen_quote("${g.module}#$raw_name")}, function $name(__bls_ctx, $$props) {")
+    } else {
+        g.line("${gen_mark(b.body.span)}export function $name(__bls_ctx, $$props) {")
+    }
     if b.body.tail is .Some(tail) && !(tail.view().kind is .Markup { .. }) && tail.view().ty != .Never {
         // A view that chooses what to show chooses again when what it read changes.
         for s in b.body.stmts { stmt(env, mut g, s) }
         let shown = view_block(env, mut g, [.Dynamic { value: tail.view().to_owned() }])
         g.line("return $shown;")
     } else { block(env, mut g, b.body, .Return) }
-    g.line("}")
+    g.line(if g.hot { "});" } else { "}" })
     g.views.push(g.uses.clone())
     g.reads = Map.new()
 }

@@ -38,6 +38,10 @@ struct Gen {
     selectors: Map<str, str>,
     /// Views become text instead of nodes.
     server: bool, tests: Option<Vec<str>>,
+    /// Hot mode: wrap views and signals for in-place refresh.
+    hot: bool,
+    /// How many times each signal name has appeared in the current view.
+    signal_counts: Map<str, u64>,
     /// What the current definition reaches on the server.
     uses: ViewUse,
     views: Vec<ViewUse>,
@@ -56,12 +60,19 @@ struct Gen {
 
 fn Gen.new(module: str) -> Gen {
     Gen {
-        module: module.clone(), imports: [], externs: [], bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", dicts: [], reads: Map.new(), arms: [], deps: [], row_id: .None, selectors: Map.new(), server: false, tests: .None,
+        module: module.clone(), imports: [], externs: [], bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", dicts: [], reads: Map.new(), arms: [], deps: [], row_id: .None, selectors: Map.new(), server: false, tests: .None, hot: false, signal_counts: Map.new(),
         uses: view_use(module, ""), views: [],
         templates: "", template_count: 0,
         autos: Map.new(), maker_code: "", shared_code: "", diags: [], wasm: .None, uses_wasm: false, uses_window: false, lifted: Set.new(),
         maker_uses: Map.new(),
     }
+}
+
+/// The hot-reload key of a signal in the current view: `"name"`, then `"name#2"`, `"name#3"`, ...
+fn Gen.signal_key(mut g: Gen, base: str) -> str {
+    let n: u64 = if g.signal_counts.get_view(base) is .Some(v) { v + 1 } else { 1 }
+    g.signal_counts.insert(base.clone(), n)
+    if n == 1 { base.clone() } else { "$base#$n" }
 }
 
 fn Gen.open(mut g: Gen) { g.bufs.push("") }

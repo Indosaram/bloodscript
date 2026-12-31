@@ -37,7 +37,7 @@ fn site_plan(graphs: Vec<hir.Graph>, mut r: Report) -> Option<Site> {
         if !why.is_empty() { r.diags.push(site_diag(p, "E_START", syntax.Span { start: 0, end: 0 }, why)) }
     }
     if !r.diags.is_empty() { return .None }
-    let server = driver.emit_all(graph, "modules", "../runtime/index.js", js.Mode.Server)
+    let server = driver.emit_all(graph, "modules", "../runtime/index.js", js.Mode.Server, false)
     let views: Map<str, js.ViewUse> = Map.new()
     for v in server.views { views.insert(types.def_key(v.id), v.clone()) }
     let islands: Vec<hir.DefId> = []
@@ -118,7 +118,7 @@ process.exit(await writeSite(pages, ${json_text("$stage/site")}, \"/islands/star
     }
     if s.islands.is_empty() { return "" }
 
-    let made = driver.emit_all(s.graph, "modules", "../runtime/index.js", js.Mode.Browser)
+    let made = driver.emit_all(s.graph, "modules", "../runtime/index.js", js.Mode.Browser, false)
     build_stage(s.graph, made, "$stage/browser")?
     let loads: Vec<str> = []
     for i in 0..s.islands.len() {

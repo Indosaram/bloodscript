@@ -16,7 +16,7 @@ priv fn server_compile_one(dir: str, file: str, out: str) -> str needs { std.sys
         }
         if !problems.is_empty() { continue }
         let uses: Map<str, ViewUse> = Map.new()
-        let js = emit_module(env, m, defs, "../../runtime/index.js", Mode.Server, .None, mut uses)
+        let js = emit_module(env, m, defs, "../../runtime/index.js", Mode.Server, .None, mut uses, false)
         for x in js.diags { problems.push("${m.path}@${x.span.start} ${x.code} ${x.message}") }
         let rendered = render_marked(js.code, m.source)
         std.sys.Fs.write("$out/${js.path}", std.bytes.of_str(rendered.code))?

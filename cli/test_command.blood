@@ -118,7 +118,7 @@ priv fn test_run(
     for (path, text) in runtime_files() { build_write(stage, driver.OutFile { path: "runtime/$path", text: text.clone() })? }
     build_write(stage, driver.OutFile { path: "package.json", text: "{ \"type\": \"module\" }\n" })?
     for g in graphs {
-        for f in driver.emit_all(g, "modules", "../runtime/index.js", js.Mode.Test).files { build_write(stage, f)? }
+        for f in driver.emit_all(g, "modules", "../runtime/index.js", js.Mode.Test, false).files { build_write(stage, f)? }
         for x in extern_files(g)? { build_write(stage, driver.OutFile { path: "modules/$x", text: std.sys.Fs.read_text(x)? })? }
     }
     let seed = if o.seed.is_empty() { "" } else { ", seed: ${o.seed}" }
