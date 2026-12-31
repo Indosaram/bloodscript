@@ -109,19 +109,19 @@ priv fn graph_module_exists(state: GraphState, rel: str) -> bool needs { std.sys
 }
 
 priv fn graph_resolve_with_ext(state: GraphState, rel: str) -> Option<str> needs { std.sys.Fs } {
-    if rel.ends_with(".bs") || rel.ends_with(".bsx") {
+    if rel.ends_with(".bls") || rel.ends_with(".blsx") {
         if graph_module_exists(state, rel) {
             return .Some(rel.clone())
         }
         return .None
     }
-    let try_bs = "${rel}.bs"
-    if graph_module_exists(state, try_bs) {
-        return .Some(try_bs)
+    let try_bls = "${rel}.bls"
+    if graph_module_exists(state, try_bls) {
+        return .Some(try_bls)
     }
-    let try_bsx = "${rel}.bsx"
-    if graph_module_exists(state, try_bsx) {
-        return .Some(try_bsx)
+    let try_blsx = "${rel}.blsx"
+    if graph_module_exists(state, try_blsx) {
+        return .Some(try_blsx)
     }
     if graph_module_exists(state, rel) {
         return .Some(rel.clone())
@@ -228,8 +228,8 @@ priv fn graph_load_module(mut state: GraphState, mod_path: str) needs { std.sys.
 
     state.visiting.push(mod_path.clone())
 
-    let is_bsx = mod_path.ends_with(".bsx")
-    let parsed = syntax.parse(source, is_bsx)
+    let is_blsx = mod_path.ends_with(".blsx")
+    let parsed = syntax.parse(source, is_blsx)
     for d in parsed.diags {
         state.diags.push(ModuleDiag { module: mod_path.clone(), diag: d.clone() })
     }

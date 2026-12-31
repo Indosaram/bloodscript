@@ -21,7 +21,7 @@ struct Gen {
     typed: Map<str, types.TypedDef>,
     /// Types whose values the program changes, so that the caller's own must be updated.
     changed: Set<str>,
-    /// Where traps can happen, as "module.bs:line:column".
+    /// Where traps can happen, as "module.bls:line:column".
     sites: Vec<str>,
     /// Each with the number of the function it was found in.
     diags: Vec<(u64, hir.ModuleDiag)>,

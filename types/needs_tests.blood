@@ -7,10 +7,10 @@ priv fn needs_test_target(src: str, target: Target) -> str {
     let r = syntax.parse(src, true)
     for d in r.diags { assert "$d" == "" }
     let ignored: Vec<hir.ModuleDiag> = []
-    let defs = hir.module_defs("a.bsx", src, r.file, mut ignored)
-    let g = hir.Graph { modules: [hir.Module { path: "a.bsx", source: src.clone(), file: r.file, imports: [], defs }], externs: [], diags: [] }
+    let defs = hir.module_defs("a.blsx", src, r.file, mut ignored)
+    let g = hir.Graph { modules: [hir.Module { path: "a.blsx", source: src.clone(), file: r.file, imports: [], defs }], externs: [], diags: [] }
     let codes: Vec<str> = []
-    for d in check_target(g, Env.build(g), target, "a.bsx") { codes.push(d.diag.code.clone()) }
+    for d in check_target(g, Env.build(g), target, "a.blsx") { codes.push(d.diag.code.clone()) }
     std.text.join(codes, " ")
 }
 

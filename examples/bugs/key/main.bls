@@ -1,0 +1,7 @@
+struct Seat { row: i32, place: i32 }
+
+export fn main() {
+    let taken: Map<Seat, str> = Map.new()
+    taken.set(Seat { row: 4, place: 2 }, "Kim")
+    print(taken.get(Seat { row: 4, place: 2 }) ?? "free")
+}
