@@ -116,6 +116,30 @@ describe("BsMap and Map_*", () => {
     assert.equal(sh.show(m1), '{"a": 1, "b": 2}');
     assert.equal(sh.nested(m1), '{"a": 1, "b": 2}');
   });
+
+  it("returns ordered independent copies for Map_keys and Map_values, including empty maps", () => {
+    const m = Map_new(keyPrim);
+    assert.deepEqual(Map_keys(keyPrim, m), []);
+    assert.deepEqual(Map_values(keyPrim, m), []);
+
+    Map_set(keyPrim, m, "a", 1);
+    Map_set(keyPrim, m, "b", 2);
+    Map_set(keyPrim, m, "c", 3);
+    Map_delete(keyPrim, m, "b");
+    Map_set(keyPrim, m, "b", 20);
+
+    const keys = Map_keys(keyPrim, m);
+    const values = Map_values(keyPrim, m);
+    assert.deepEqual(keys, ["a", "c", "b"]);
+    assert.deepEqual(values, [1, 3, 20]);
+
+    keys[0] = "z";
+    keys.push("extra");
+    values[0] = 999;
+    values.pop();
+    assert.deepEqual(Map_keys(keyPrim, m), ["a", "c", "b"]);
+    assert.deepEqual(Map_values(keyPrim, m), [1, 3, 20]);
+  });
 });
 
 describe("BsSet and Set_*", () => {

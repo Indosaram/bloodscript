@@ -21,8 +21,19 @@ export const Map_has = (d, m, k) => m.entries.has(d.key(k));
 export const Map_set = (d, m, k, v) => { m.entries.set(d.key(k), [k, v]); };
 export const Map_delete = (d, m, k) => m.entries.delete(d.key(k));
 export const Map_clear = (d, m) => { m.entries.clear(); };
-export const Map_keys = (d, m) => Array.from(m.entries.values(), (e) => e[0]);
-export const Map_values = (d, m) => Array.from(m.entries.values(), (e) => e[1]);
+// Pre-allocate and fill directly; Array.from(iter, f) takes a slow path in V8.
+export function Map_keys(d, m) {
+  const out = new Array(m.entries.size);
+  let i = 0;
+  for (const e of m.entries.values()) out[i++] = e[0];
+  return out;
+}
+export function Map_values(d, m) {
+  const out = new Array(m.entries.size);
+  let i = 0;
+  for (const e of m.entries.values()) out[i++] = e[1];
+  return out;
+}
 export const Map_entries = (d, m) => Array.from(m.entries.values());
 
 export const Set_new = () => new BsSet();
