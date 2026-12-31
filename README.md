@@ -76,6 +76,8 @@ node out/main.js
 
 `bls guide` explains the language in one page, and `bls guide std` lists everything built in. A new project has an `AGENTS.md` that sends coding agents there first.
 
+For local development with hot refresh, run `bls dev` (default `http://127.0.0.1:5173`). To serve a finished build without compiling, run `bls serve` (default `out` on `http://127.0.0.1:4173`). Both need [Bun](https://bun.sh); see [docs/dev.md](docs/dev.md) for options and what hot refresh keeps.
+
 To build `bls` itself, use Blood 0.0.28: `blood build cli.main --release -o out/bls`.
 
 ## Examples
@@ -86,4 +88,4 @@ To build `bls` itself, use Blood 0.0.28: `blood build cli.main --release -o out/
 
 ## Documentation
 
-[docs/semantics.md](docs/semantics.md) describes the language, [docs/grammar.md](docs/grammar.md) its syntax, and [docs/js-abi.md](docs/js-abi.md) what the compiler writes.
+[docs/semantics.md](docs/semantics.md) describes the language, [docs/grammar.md](docs/grammar.md) its syntax, [docs/js-abi.md](docs/js-abi.md) what the compiler writes, and [docs/dev.md](docs/dev.md) covers `bls dev`, `bls serve`, and hot refresh.
