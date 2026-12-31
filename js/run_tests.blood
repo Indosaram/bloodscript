@@ -185,8 +185,8 @@ test "t8_views_in_a_browser" { provide { std.sys.SystemProcess, std.sys.SystemFs
 
 test "t8_signal_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/ui.test.js"])?.contains("# pass 9\n")
-        assert run_program("bun", ["test", "runtime/ui.test.js"])?.contains(" 9 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/ui.test.js"])?.contains("# pass 10\n")
+        assert run_program("bun", ["test", "runtime/ui.test.js"])?.contains(" 10 pass")
     }
 }
 
@@ -389,5 +389,22 @@ test "t9_static_page_no_script" {
         let web_maps: Map<str, ModuleMap> = Map.new()
         assert run_compile("examples/web-app", "app.blsx", web_out, "../../../runtime/index.js", true, mut web_maps)? == ""
         assert !std.sys.Fs.read_text("$web_out/app.js")?.contains("App.static = true;")
+    }
+}
+
+test "t8_view_prop_memo" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = "out/test-prop-memo"
+        std.sys.Fs.make_dir_all("$out/server")?
+        std.sys.Fs.make_dir_all("$out/browser")?
+        let maps: Map<str, ModuleMap> = Map.new()
+        assert run_compile("fixtures/dom", "prop_memo.blsx", "$out/server", "../../../runtime/index.js", true, mut maps)? == ""
+        assert run_compile("fixtures/dom", "prop_memo.blsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
+        for f in ["prop_memo.js", "prop_memo_server.mjs"] { std.sys.Fs.write("$out/$f", std.sys.Fs.read("fixtures/dom/$f")?)? }
+        for tool in ["node", "bun"] {
+            assert run_program(tool, ["$out/prop_memo_server.mjs"])? == "server ok\n"
+        }
+        let want = "init many=2:2:2 ticks=1\nunused=ok\nhandler before=0 ticks=0\ntree items=23 ticks=22\nsusp before=wait:none\nhandler click1=10 ticks=1\nafter inc many=4:4:4 ticks=2\nif keep=true text=1:f2 ticks=2\nmatch keep=true text=1:s2 ticks=2\nhandler click2=20 ticks=2\nfn=2->1\nafter flip if=0:t2 match=none\nsusp after=none:OK\n"
+        assert run_browser("chromium", ["scripts/dom.mjs", "$out/prop_memo.js"])? == want
     }
 }

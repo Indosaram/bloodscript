@@ -680,7 +680,62 @@ priv fn view_for(env: types.Env, mut g: Gen, each: types.TExpr, key: types.TExpr
     g.line("$$.each($el, $start, ${list.code}, (x) => $call, (x) => $.partFn(() => $row_fn(${g.ctx}, x)), false);")
 }
 
-/// A view with its props. A prop that may change is read again each time.
+/// A prop expression cheap enough to read through a plain getter instead of a memo.
+priv fn view_is_cheap(e: types.TExpr) -> bool {
+    match e.kind {
+        .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } | .Unit | .Local { .. } | .Const { .. } | .FnRef { .. } => true,
+        .Field { target, .. } => view_is_cheap(target.view()),
+        .Call { callee, args, .. } => callee is .Builtin { ty: "Resource", name: "get" | "is_loading", .. } && args.len() == 1 && view_is_cheap(args[0]),
+        _ => false,
+    }
+}
+
+/// True when evaluating `e` on the server cannot trap, suspend, or have side effects.
+priv fn view_is_infallible_read(g: Gen, e: types.TExpr) -> bool {
+    match e.kind {
+        .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } | .Unit | .Const { .. } | .FnRef { .. } => true,
+        .Local { id } => !g.reads.contains(id) && g.locals[id].kind is .Let | .Var | .Param | .Signal,
+        .Field { target, .. } => view_is_infallible_read(g, target.view()),
+        _ => false,
+    }
+}
+
+/// Whether values of a type can hold a `ViewNode` (markup or children).
+priv fn view_holds_node(env: types.Env, ty: types.Ty) -> bool {
+    let seen: Vec<types.Ty> = []
+    view_holds_node_in(env, ty, mut seen)
+}
+priv fn view_holds_node_in(env: types.Env, ty: types.Ty, mut seen: Vec<types.Ty>) -> bool {
+    if seen.contains(ty) { return false }
+    if seen.len() > 200 { return true }
+    seen.push(ty.clone())
+    let parts: Vec<types.Ty> = []
+    match ty {
+        .Tuple { items } => { for t in items { parts.push(t.clone()) } }
+        .Named { id, args } => {
+            if id.module == "std" && id.name == "ViewNode" { return true }
+            for t in args { parts.push(t.clone()) }
+            if env.meanings.get_view(types.def_key(id)) is .Some(m) {
+                match m.to_owned() {
+                    .Struct { info } => {
+                        let map = types.zip_types(info.generics, args)
+                        for f in info.fields { parts.push(types.subst(f.ty, map, Map.new())) }
+                    }
+                    .Enum { info } => {
+                        let map = types.zip_types(info.generics, args)
+                        for v in info.variants { for f in v.fields { parts.push(types.subst(f.ty, map, Map.new())) } }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    for t in parts { if view_holds_node_in(env, t, mut seen) { return true } }
+    false
+}
+
+/// A view with its props. Cheap reactive reads and markup keep a plain getter; computed ones memoize lazily.
 fn view_call(env: types.Env, mut g: Gen, id: hir.DefId, props: Vec<types.TField>) -> str {
     let values = view_props(env, mut g, props)
     "${g.item(id.module, id.name)}(${g.ctx}, $values)"
@@ -694,13 +749,33 @@ fn view_props(env: types.Env, mut g: Gen, props: Vec<types.TField>) -> str {
             continue
         }
         let t = view_choice(env, mut g, p.value)
-        if t.deps.is_empty() {
+        if t.deps.is_empty() || (g.server && view_is_infallible_read(g, p.value)) {
             let v = expr(env, mut g, p.value)
             parts.push("$name: ${g.keep(v)}")
-        } else if t.code.starts_with("() => {\n") {
-            parts.push("get $name() ${t.code[6..t.code.len()]}")
+        } else if view_is_cheap(p.value) || view_holds_node(env, p.value.ty) {
+            if t.code.starts_with("() => {\n") {
+                parts.push("get $name() ${t.code[6..t.code.len()]}")
+            } else {
+                parts.push("get $name() { return ${t.code[6..t.code.len()]}; }")
+            }
+        } else if g.server {
+            let val = g.temp()
+            let done = g.temp()
+            g.line("let $val, $done;")
+            if t.code.starts_with("() => {\n") {
+                let outer = view_watch(mut g)
+                g.open()
+                into(env, mut g, p.value, .Set { name: val.clone() })
+                let body = g.close()
+                let _ = view_collect(mut g, outer)
+                parts.push("get $name() { if (!$done) {\n$body$done = 1;\n} return $val; }")
+            } else {
+                parts.push("get $name() { if (!$done) { $val = ${t.code[6..t.code.len()]}; $done = 1; } return $val; }")
+            }
         } else {
-            parts.push("get $name() { return ${t.code[6..t.code.len()]}; }")
+            let memo = g.temp()
+            g.line("const $memo = $$.derived(${t.code});")
+            parts.push("get $name() { return $memo.get(); }")
         }
     }
     "{ ${std.text.join(parts, ", ")} }"
