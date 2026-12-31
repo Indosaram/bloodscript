@@ -2,23 +2,46 @@
 /// them over. Handlers and effects are left out.
 namespace js
 
-/// Text waits in `text` until code has to run.
-struct Page { text: str }
+/// Static text and expression pieces waiting for one `out.push(...)`.
+struct Page { text: str, parts: Vec<str>, first_is_str: bool }
 
-priv fn Page.flush(mut p: Page, mut g: Gen) {
-    if !p.text.is_empty() { g.line("out.push(${gen_quote(p.text)});") }
+priv fn Page.new() -> Page { Page { text: "", parts: [], first_is_str: false } }
+
+priv fn Page.push_text(mut p: Page) {
+    if p.text.is_empty() { return }
+    if p.parts.is_empty() { p.first_is_str = true }
+    p.parts.push(gen_quote(p.text))
     p.text = ""
 }
-/// Write a value after the text so far.
-priv fn Page.value(mut p: Page, mut g: Gen, code: str) {
-    if p.text.is_empty() { g.line("out.push($code);") } else { g.line("out.push(${gen_quote(p.text)} + $code);") }
-    p.text = ""
+
+priv fn Page.add(mut p: Page, code: str, is_str: bool) {
+    p.push_text()
+    if p.parts.is_empty() { p.first_is_str = is_str }
+    p.parts.push(code.clone())
+}
+
+priv fn Page.flush(mut p: Page, mut g: Gen) {
+    p.push_text()
+    if p.parts.is_empty() { return }
+    let body = std.text.join(p.parts, " + ")
+    if p.first_is_str { g.line("out.push($body);") } else { g.line("out.push(\"\" + $body);") }
+    p.parts = []
+    p.first_is_str = false
+}
+
+/// Evaluate an expression, flushing pending pieces first if it needs statements.
+priv fn server_expr(env: types.Env, mut g: Gen, mut p: Page, e: types.TExpr) -> Val {
+    g.open()
+    let v = expr(env, mut g, e)
+    let before = g.close()
+    if !before.is_empty() { p.flush(mut g); g.put(before) }
+    v
 }
 
 fn server_block(env: types.Env, mut g: Gen, nodes: Vec<types.TMarkup>) -> str {
     let items: Vec<types.TMarkup> = []
     view_flatten(nodes, mut items)
-    let p = Page { text: "" }
+    let p = Page.new()
     g.open()
     if items.len() == 1 && items[0] is .View { .. } {
         server_part(env, mut g, mut p, items[0])
@@ -67,19 +90,69 @@ priv fn server_element(
         if is_value && tag == "select" { chosen = .Some(a.value.clone()); continue }
         if a.space == .Plain && view_is_fixed(a.value) {
             p.text.push(view_fixed_attr(a))
-            if is_value && tag == "option" { p.value(mut g, "$$.selectedOut(out, ${gen_quote(server_fixed_text(a.value))})") }
+            if is_value && tag == "option" {
+                p.flush(mut g)
+                g.line("out.push($$.selectedOut(out, ${gen_quote(server_fixed_text(a.value))}));")
+            }
             continue
         }
-        p.flush(mut g)
-        let v = expr(env, mut g, a.value)
-        let text = view_attr_text(mut g, g.keep(v), a.value.ty, a.name)
-        if is_value && tag == "option" { p.value(mut g, "$$.selectedOut(out, $text)") }
-        p.value(mut g, "$$.attrOut(${gen_quote(a.name)}, $text)")
+        if is_value && tag == "option" {
+            p.flush(mut g)
+            let v = expr(env, mut g, a.value)
+            let text = view_attr_text(mut g, g.keep(v), a.value.ty, a.name)
+            g.line("out.push($$.selectedOut(out, $text) + $$.attrOut(${gen_quote(a.name)}, $text));")
+            continue
+        }
+        let v = server_expr(env, mut g, mut p, a.value)
+        match a.value.ty {
+            .I32 | .U32 | .I64 | .U64 => {
+                p.text.push(" ${a.name}=\"")
+                p.add(v.code, false)
+                p.text.push("\"")
+            }
+            .F64 => {
+                p.text.push(" ${a.name}=\"")
+                p.add("$$.showF64.show(${v.code})", true)
+                p.text.push("\"")
+            }
+            .Bool => {
+                if html_is_true_false(a.name) {
+                    p.text.push(" ${a.name}=\"")
+                    p.add(v.code, false)
+                    p.text.push("\"")
+                } else {
+                    p.add("(${v.code} ? ${gen_quote(" ${a.name}")} : \"\")", true)
+                }
+            }
+            _ => {
+                g.open()
+                let text = view_attr_text(mut g, v.code, a.value.ty, a.name)
+                let before = g.close()
+                if !before.is_empty() { p.flush(mut g); g.put(before) }
+                p.add("$$.attrOut(${gen_quote(a.name)}, $text)", true)
+            }
+        }
     }
     if !toggles.is_empty() {
-        p.flush(mut g)
-        let text = view_class_text(env, mut g, class, toggles)
-        p.value(mut g, "$$.attrOut(\"class\", $text)")
+        if class is .Some(c) && c.kind is .Str { value } && !value.is_empty() {
+            let values: Vec<types.TExpr> = []
+            for t in toggles { values.push(t.value.clone()) }
+            g.open()
+            let vals = operands(env, mut g, values)
+            let before = g.close()
+            if !before.is_empty() { p.flush(mut g); g.put(before) }
+            p.text.push(" class=\"${html_attr(value)}")
+            for i in 0..toggles.len() {
+                p.add("(${vals[i].code} ? ${gen_quote(html_attr(" ${toggles[i].name}"))} : \"\")", true)
+            }
+            p.text.push("\"")
+        } else {
+            g.open()
+            let text = view_class_text(env, mut g, class, toggles)
+            let before = g.close()
+            if !before.is_empty() { p.flush(mut g); g.put(before) }
+            p.add("$$.attrOut(\"class\", $text)", true)
+        }
     }
     p.text.push(">")
     let items: Vec<types.TMarkup> = []
@@ -133,9 +206,12 @@ priv fn server_text(env: types.Env, mut g: Gen, mut p: Page, items: Vec<types.TM
         match i {
             .Text { value } => p.text.push(html_text(value)),
             .Dynamic { value } => {
-                p.flush(mut g)
-                let v = expr(env, mut g, value)
-                p.value(mut g, "$$.textOut(${view_show(v.code, value.ty)})")
+                let v = server_expr(env, mut g, mut p, value)
+                match value.ty {
+                    .I32 | .U32 | .I64 | .U64 | .Bool => p.add(v.code, false),
+                    .F64 => p.add("$$.showF64.show(${v.code})", true),
+                    _ => p.add("$$.textOut(${view_show(v.code, value.ty)})", true),
+                }
             }
             _ => {}
         }
