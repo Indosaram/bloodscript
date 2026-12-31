@@ -1,4 +1,4 @@
-// HTTP for main.bs, on Node and Bun: the streamed page, the files that `bs build` wrote for the browser, and /api/.
+// HTTP for main.bls, on Node and Bun: the streamed page, the files that `bls build` wrote for the browser, and /api/.
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -43,7 +43,7 @@ async function body(req) {
 }
 
 export async function serve(answer) {
-  // Only a built program has a page; `bs test` runs without one.
+  // Only a built program has a page; `bls test` runs without one.
   const { stream } = await import("../app.server.js");
 
   // While it renders, the page asks for /api/ without going through the network.
