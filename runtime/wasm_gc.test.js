@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as gc from "./wasm_gc.js";
+import * as lin from "./wasm.js";
 import { Io as BaseIo } from "./wasm.js";
 
 class FakeIo extends BaseIo {
@@ -275,4 +276,239 @@ test("nested from_text and to_text calls do not clobber staging memory", () => {
   const res = wrapOuter(outerBytes);
   assert.equal(res, outerBytes);
   assert.equal(imp.to_text(res), "b".repeat(65535) + "한outer");
+});
+
+function makeTrackedExports(instId, base) {
+  const lookups = Object.create(null);
+  const raw = {
+    failing: { value: 0 },
+    tag: (o) => o.tag,
+    "list i32": (n) => ({ inst: instId, items: new Array(n) }),
+    "len i32": (a) => a.items.length,
+    "put i32": (a, i, v) => { a.items[i] = v; },
+    "at i32": (a, i) => a.items[i],
+    "list ref": (n) => ({ inst: instId, items: new Array(n) }),
+    "len ref": (a) => a.items.length,
+    "put ref": (a, i, v) => { a.items[i] = v; },
+    "at ref": (a, i) => a.items[i],
+    ...base,
+  };
+  const exports = new Proxy(raw, {
+    get(target, prop, recv) {
+      if (typeof prop === "string") lookups[prop] = (lookups[prop] ?? 0) + 1;
+      return Reflect.get(target, prop, recv);
+    },
+  });
+  return { exports, lookups };
+}
+
+function addStructExports(bag, instId, key, arity, tagged = false) {
+  bag["new " + key] = (...args) => tagged
+    ? { inst: instId, tag: args[0], vals: args.slice(1) }
+    : { inst: instId, vals: args };
+  for (let i = 0; i < arity; i++) {
+    bag["get" + i + " " + key] = (o) => {
+      assert.equal(o.inst, instId);
+      return o.vals[i];
+    };
+  }
+}
+
+test("record and tuple resolve exports once per instance and isolate separate instances", () => {
+  const raw1 = {}, raw2 = {};
+  addStructExports(raw1, 1, "i32,text,f64", 3);
+  addStructExports(raw2, 2, "i32,text,f64", 3);
+  addStructExports(raw1, 1, "i32,f64", 2);
+  addStructExports(raw2, 2, "i32,f64", 2);
+  const t1 = makeTrackedExports(1, raw1), t2 = makeTrackedExports(2, raw2);
+  const io1 = new FakeIo([]), io2 = new FakeIo([]);
+  io1.start(t1.exports);
+  io2.start(t2.exports);
+
+  const rec = gc.record(() => [["b", 0, gc.i32], ["a", 4, gc.str], ["c", 8, gc.f64]]);
+  const tup = gc.tuple(() => [["0", 0, gc.i32], ["1", 8, gc.f64]]);
+
+  for (let i = 0; i < 5; i++) {
+    const r1 = rec.put(io1, { b: i, a: "x" + i, c: i + 0.5 });
+    const r2 = rec.put(io2, { b: i + 10, a: "y" + i, c: i + 1.5 });
+    assert.equal(r1.inst, 1);
+    assert.equal(r2.inst, 2);
+    const out1 = rec.take(io1, r1);
+    const out2 = rec.take(io2, r2);
+    assert.deepEqual(Object.keys(out1), ["b", "a", "c"]);
+    assert.deepEqual(out1, { b: i, a: "x" + i, c: i + 0.5 });
+    assert.deepEqual(out2, { b: i + 10, a: "y" + i, c: i + 1.5 });
+
+    const u1 = tup.put(io1, [i, i * 2.5]);
+    const u2 = tup.put(io2, [i + 1, i * 3.5]);
+    assert.equal(u1.inst, 1);
+    assert.equal(u2.inst, 2);
+    const tu1 = tup.take(io1, u1);
+    const tu2 = tup.take(io2, u2);
+    assert.ok(Array.isArray(tu1) && Array.isArray(tu2));
+    assert.deepEqual(tu1, [i, i * 2.5]);
+    assert.deepEqual(tu2, [i + 1, i * 3.5]);
+  }
+
+  for (const lookups of [t1.lookups, t2.lookups]) {
+    assert.equal(lookups["new i32,text,f64"], 1);
+    assert.equal(lookups["get0 i32,text,f64"], 1);
+    assert.equal(lookups["get1 i32,text,f64"], 1);
+    assert.equal(lookups["get2 i32,text,f64"], 1);
+    assert.equal(lookups["new i32,f64"], 1);
+    assert.equal(lookups["get0 i32,f64"], 1);
+    assert.equal(lookups["get1 i32,f64"], 1);
+  }
+});
+
+test("choice resolves exports once per instance and preserves Option, tag order, and u64", () => {
+  const raw1 = {}, raw2 = {};
+  for (const [bag, id] of [[raw1, 1], [raw2, 2]]) {
+    addStructExports(bag, id, "#", 0, true);
+    addStructExports(bag, id, "#f64", 1, true);
+    addStructExports(bag, id, "#text", 1, true);
+    addStructExports(bag, id, "#i32,i64,ref", 3, true);
+  }
+  const t1 = makeTrackedExports(1, raw1), t2 = makeTrackedExports(2, raw2);
+  const io1 = new FakeIo([]), io2 = new FakeIo([]);
+  io1.start(t1.exports);
+  io2.start(t2.exports);
+
+  const optStr = gc.choice(() => [[[], 4], [[["_0", 4, gc.str]], 8]]);
+  const shape = gc.choice(() => [
+    [[], 4],
+    [[["_0", 8, gc.f64]], 16],
+    [[["w", 4, gc.i32], ["h", 8, gc.u64], ["label", 16, optStr]], 24],
+  ]);
+
+  const cases = [
+    { tag: 0 },
+    { tag: 1, _0: 2.5 },
+    { tag: 2, w: 7, h: 18446744073709551615n, label: { tag: 0 } },
+    { tag: 2, w: -3, h: 42n, label: { tag: 1, _0: "hi" } },
+  ];
+  for (let round = 0; round < 3; round++) {
+    for (const c of cases) {
+      const a1 = shape.put(io1, c), a2 = shape.put(io2, c);
+      assert.equal(a1.inst, 1);
+      assert.equal(a2.inst, 2);
+      const o1 = shape.take(io1, a1), o2 = shape.take(io2, a2);
+      assert.deepEqual(o1, c);
+      assert.deepEqual(o2, c);
+      assert.equal(Object.keys(o1)[0], "tag");
+      if (c.tag === 2) assert.deepEqual(Object.keys(o1), ["tag", "w", "h", "label"]);
+    }
+  }
+  for (const lookups of [t1.lookups, t2.lookups]) {
+    assert.equal(lookups["new #i32,i64,ref"], 1);
+    assert.equal(lookups["get0 #i32,i64,ref"], 1);
+    assert.equal(lookups["get1 #i32,i64,ref"], 1);
+    assert.equal(lookups["get2 #i32,i64,ref"], 1);
+    assert.equal(lookups["new #f64"], 1);
+    assert.equal(lookups["get0 #f64"], 1);
+  }
+});
+
+test("list (inArray) resolves exports once per instance, preserves sharing, and converts u32", () => {
+  const raw1 = { mutate: (a) => { a.items.push(99); a.items[0] = 42; return a; } };
+  const raw2 = { echo: (a) => a };
+  const t1 = makeTrackedExports(1, raw1), t2 = makeTrackedExports(2, raw2);
+  const io1 = new FakeIo([]), io2 = new FakeIo([]);
+  io1.start(t1.exports);
+  io2.start(t2.exports);
+
+  const listI32 = gc.list(() => gc.i32, true);
+  const mutate = gc.wrap(io1, "mutate", [listI32], listI32);
+  const echo = gc.wrap(io2, "echo", [listI32], listI32);
+
+  for (let i = 0; i < 4; i++) {
+    const xs = [1, 2, 3];
+    const out = mutate(xs);
+    assert.equal(out, xs);
+    assert.deepEqual(xs, [42, 2, 3, 99]);
+    const ys = [10, 20];
+    assert.equal(echo(ys), ys);
+  }
+  for (const lookups of [t1.lookups, t2.lookups]) {
+    assert.equal(lookups["list i32"], 1);
+    assert.equal(lookups["put i32"], 1);
+    assert.equal(lookups["len i32"], 1);
+    assert.equal(lookups["at i32"], 1);
+  }
+
+  // u32 must not be treated as an identity codec (values >= 2^31 convert via |0 and >>>0).
+  const listU32 = gc.list(() => gc.u32, false);
+  const rawU = { echo_u32: (a) => { assert.equal(a.items[0], 4000000000 | 0); return a; } };
+  const tu = makeTrackedExports(3, rawU);
+  const iou = new FakeIo([]);
+  iou.start(tu.exports);
+  const echoU32 = gc.wrap(iou, "echo_u32", [listU32], listU32);
+  assert.deepEqual(echoU32([4000000000, 0, 4294967295]), [4000000000, 0, 4294967295]);
+});
+
+test("nested structs, 5+ field structs, and recursive enums round-trip cleanly", () => {
+  const raw = {};
+  addStructExports(raw, 1, "i32,i32,i32,i32,text", 5);
+  addStructExports(raw, 1, "i32,ref,i32", 3);
+  addStructExports(raw, 1, "#", 0, true);
+  addStructExports(raw, 1, "#ref,i32", 2, true);
+  const t = makeTrackedExports(1, raw);
+  const io = new FakeIo([]);
+  io.start(t.exports);
+
+  // 5-field struct with bool + u32 + unit + i32 + str
+  const wide = gc.record(() => [
+    ["flag", 0, gc.bool],
+    ["u", 4, gc.u32],
+    ["empty", 8, gc.unit],
+    ["n", 12, gc.i32],
+    ["s", 16, gc.str],
+  ]);
+  const wv = { flag: true, u: 3000000000, empty: undefined, n: -7, s: "five" };
+  const wOut = wide.take(io, wide.put(io, wv));
+  assert.deepEqual(Object.keys(wOut), ["flag", "u", "empty", "n", "s"]);
+  assert.deepEqual(wOut, wv);
+
+  // Recursive enum Tree { Leaf, Node { left: List<Tree>, value: i32 } }
+  const treeList = gc.list(() => tree, false);
+  const tree = gc.choice(() => [
+    [[], 4],
+    [[["left", 4, treeList], ["value", 8, gc.i32]], 12],
+  ]);
+  const sample = {
+    tag: 1,
+    left: [{ tag: 0 }, { tag: 1, left: [{ tag: 0 }], value: 2 }],
+    value: 1,
+  };
+  assert.deepEqual(tree.take(io, tree.put(io, sample)), sample);
+});
+
+test("linear tuple.take caches parts() and preserves field values and order", () => {
+  const mem = new WebAssembly.Memory({ initial: 1 });
+  let heap = 64;
+  const io = new lin.Io([]);
+  io.start({
+    memory: mem,
+    heap: { value: 64 },
+    reset: (base) => { heap = base; },
+    alloc: (size) => { const at = heap; heap += (size + 7) & ~7; return at; },
+    failing: { value: 0 },
+  });
+
+  let partCalls = 0;
+  const pair = lin.tuple(() => {
+    partCalls++;
+    return [["0", 0, lin.i32], ["1", 8, lin.f64], ["2", 16, lin.u32]];
+  }, 24);
+
+  const ptrs = [];
+  for (let i = 0; i < 10; i++) ptrs.push(pair.put(io, [i - 5, i * 0.5, 4000000000 + i]));
+  const afterPutCalls = partCalls;
+  for (let i = 0; i < 10; i++) {
+    const got = pair.take(io, ptrs[i]);
+    assert.ok(Array.isArray(got));
+    assert.deepEqual(got, [i - 5, i * 0.5, 4000000000 + i]);
+  }
+  // parts() must be resolved once for take, not once per tuple.
+  assert.equal(partCalls - afterPutCalls, 1);
 });

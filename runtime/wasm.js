@@ -95,7 +95,16 @@ export function record(parts, size) {
 }
 export function tuple(parts, size) {
   const inner = record(parts, size);
-  return { ...inner, take: (io, at) => parts().map(([, offset, codec]) => io.read(codec, (at >>> 0) + offset)) };
+  let fields;
+  return {
+    ...inner,
+    take(io, at) {
+      at >>>= 0;
+      const fs = (fields ??= parts()), n = fs.length, out = new Array(n);
+      for (let i = 0; i < n; i++) { const f = fs[i]; out[i] = io.read(f[2], at + f[1]); }
+      return out;
+    },
+  };
 }
 // `parts` returns [fields, size] for each variant.
 export function choice(parts) {
