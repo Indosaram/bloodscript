@@ -18,6 +18,8 @@ If your project has a `main.bls` whose `main` needs the `Server` service (and no
 - **Clean restarts without duplicate requests.** Editing `main.bls` or shared server modules restarts the app server before reloading the browser. Incoming requests during the restart wait until the new server is listening, and mutating requests are never sent twice. Rapid saves while a restart is running coalesce into one additional restart.
 - **Errors and crashes under strict CSP.** The error overlay loads its stylesheet from `/@bls/overlay.css`, so strict `style-src 'self'` CSP headers do not block it. On a compile error after startup, the previous app server stays up and keeps serving `/api/`; on an initial compile error, `/` returns a `500` overlay page and `/api/` returns `503`. If the app server crashes, `/api/` returns `502`, the browser shows `E_SERVER_CRASH` in the overlay, and the next file save restarts it.
 
+The terminal says after each save how long it took, or what is wrong and where.
+
 When a build fails, the previous output in `.bls/dev/out` stays untouched. Compile errors and errors thrown while updating a view appear in an in-page overlay. Press `Escape` to close the overlay; it also disappears on the next good build.
 
 Press `Ctrl+C` to stop the dev server, the compiler process, and any managed app server together. Nothing is left running in the background, even if the parent process is killed.
