@@ -25,7 +25,13 @@ export function eachOut(out, items, key, body) {
 // Bytes and Float64Array are sent as base64 of their little-endian bytes when shorter than plain JSON.
 // Every Node, Bun, and browser platform supported here is little-endian.
 const toB64 = (v) => Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("base64");
-const fromB64 = (s) => Uint8Array.fromBase64 ? Uint8Array.fromBase64(s) : Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+function fromB64(s) {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(s);
+  // Older browsers. A plain loop: Uint8Array.from with a function is slower than reading the plain array.
+  const text = atob(s), out = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) out[i] = text.charCodeAt(i);
+  return out;
+}
 function f64PlainShorter(v) {
   const n = v.length, k = Math.min(n, 100);
   if (!k) return true;
