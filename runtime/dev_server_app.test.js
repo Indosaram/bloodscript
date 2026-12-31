@@ -21,7 +21,6 @@ async function withProject(files, fn) {
 }
 
 function openSSE(url) {
-  const ac = new AbortController();
   const events = [];
   const waiters = [];
 
@@ -37,31 +36,15 @@ function openSSE(url) {
     }
   };
 
-  const ready = fetch(`${url}/@bls/events`, { signal: ac.signal }).then(async (res) => {
-    assert.equal(res.status, 200);
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-    let buf = "";
-    (async () => {
-      try {
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buf += dec.decode(value, { stream: true });
-          let nl;
-          while ((nl = buf.indexOf("\n")) >= 0) {
-            const line = buf.slice(0, nl).trim();
-            buf = buf.slice(nl + 1);
-            if (line.startsWith("data:")) {
-              events.push(JSON.parse(line.slice(5).trim()));
-              notify();
-            }
-          }
-        }
-      } catch {
-        // Aborted on close.
-      }
-    })();
+  const wsUrl = url.replace(/^http/, "ws") + "/@bls/ws";
+  const ws = new WebSocket(wsUrl);
+  const ready = new Promise((resolve, reject) => {
+    ws.addEventListener("open", () => resolve(), { once: true });
+    ws.addEventListener("error", () => reject(new Error("WebSocket failed to open")), { once: true });
+  });
+  ws.addEventListener("message", (ev) => {
+    events.push(JSON.parse(String(ev.data)));
+    notify();
   });
 
   function nextEvent(pred, { from = 0, timeoutMs = 8000 } = {}) {
@@ -69,7 +52,7 @@ function openSSE(url) {
     if (idx >= 0) return Promise.resolve({ event: events[idx], index: idx });
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        reject(new Error(`timed out waiting for SSE event; seen=${JSON.stringify(events)}`));
+        reject(new Error(`timed out waiting for dev event; seen=${JSON.stringify(events)}`));
       }, timeoutMs);
       waiters.push({ from, pred, resolve, timer });
     });
@@ -79,7 +62,7 @@ function openSSE(url) {
     ready,
     events,
     nextEvent,
-    close() { ac.abort(); },
+    close() { ws.close(); },
   };
 }
 
@@ -142,7 +125,7 @@ function createMinimalDom() {
 
 test("dev_client overlay uses external /@bls/overlay.css link for strict CSP and supports inline fallback", () => {
   const dom1 = createMinimalDom();
-  const c1 = startDevClient({ EventSource: null, document: dom1.document, window: dom1.window });
+  const c1 = startDevClient({ WebSocket: null, document: dom1.document, window: dom1.window });
   try {
     c1.showCompileErrors([{ code: "E_TEST", message: "boom" }]);
     const root = c1.overlay.shadowRoot;
@@ -157,7 +140,7 @@ test("dev_client overlay uses external /@bls/overlay.css link for strict CSP and
   }
 
   const dom2 = createMinimalDom();
-  const c2 = startDevClient({ EventSource: null, overlayCssUrl: null, document: dom2.document, window: dom2.window });
+  const c2 = startDevClient({ WebSocket: null, overlayCssUrl: null, document: dom2.document, window: dom2.window });
   try {
     c2.showCompileErrors([{ code: "E_TEST", message: "boom" }]);
     const root = c2.overlay.shadowRoot;
