@@ -22,7 +22,9 @@ jobs:
           && '[{"os":"ubuntu-24.04","name":"linux","asset":"linux-x86_64","sha":"6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b","artifact_path":"out/bls"},{"os":"macos-15","name":"macos","asset":"macos-arm64","sha":"67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1","artifact_path":"out/bls"},{"os":"windows-2025","name":"windows","asset":"windows-x86_64","sha":"096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b","artifact_path":"out/bls.exe"}]'
           || (inputs.mode == 'smoke'
           && '[{"os":"windows-2025","name":"windows","asset":"windows-x86_64","sha":"096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b","artifact_path":"out/bls.exe"}]'
-          || '[{"os":"ubuntu-24.04","name":"linux","asset":"linux-x86_64","sha":"6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b","artifact_path":"out/bls"}]')) }}
+          || (github.event_name == 'push'
+          && '[{"os":"ubuntu-24.04","name":"linux","asset":"linux-x86_64","sha":"6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b","artifact_path":"out/bls"},{"os":"windows-2025","name":"windows","asset":"windows-x86_64","sha":"096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b","artifact_path":"out/bls.exe"}]'
+          || '[{"os":"ubuntu-24.04","name":"linux","asset":"linux-x86_64","sha":"6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b","artifact_path":"out/bls"}]'))) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -199,9 +201,9 @@ jobs:
             $want = [System.IO.File]::ReadAllText("$env:GITHUB_WORKSPACE\fixtures\lsp\session.out").Replace("`r", "").Trim()
             if ($got -cne $want) { Write-Host $got; throw "the language server session differs from fixtures/lsp/session.out" }
             Write-Host "=== npm launcher ==="
-            New-Item -ItemType Directory -Force -Path "npm\bin" | Out-Null
+            New-Item -ItemType Directory -Force -Path "npm\node_modules\@bloodscript\win32-x64\bin" | Out-Null
             Copy-Item "$env:GITHUB_WORKSPACE\npm\bls.js", "$env:GITHUB_WORKSPACE\npm\package.json" "npm"
-            Copy-Item -LiteralPath $bls "npm\bin\bls-win32-x64.exe"
+            Copy-Item -LiteralPath $bls "npm\node_modules\@bloodscript\win32-x64\bin\bls.exe"
             & node npm\bls.js --version
             if ($LASTEXITCODE -ne 0) { throw "npm launcher failed (exit $LASTEXITCODE)" }
             $env:BLS_PLAYWRIGHT = "$work\pw\"
@@ -253,7 +255,7 @@ jobs:
       - if: inputs.mode == 'build' || inputs.mode == 'pack'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with: { name: "bls-${{ matrix.name }}", path: "${{ matrix.artifact_path }}", if-no-files-found: error }
-  # The npm package, made the way it is published.
+  # The npm packages, made the way they are published.
   package:
     if: inputs.mode == 'pack'
     needs: run
@@ -277,7 +279,7 @@ jobs:
       - run: scripts/pack-npm.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with: { name: bls-npm, path: out/npm/*.tgz, if-no-files-found: error }
-  # The package on every platform that it is for.
+  # Installed from a registry on every platform that they are for.
   installed:
     needs: package
     strategy:
@@ -287,16 +289,24 @@ jobs:
     timeout-minutes: 30
     defaults: { run: { shell: bash } }
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with: { persist-credentials: false }
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with: { node-version: 24.4.1 }
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with: { bun-version: 1.4.0 }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with: { name: bls-npm, path: . }
+        with: { name: bls-npm, path: packages }
       - name: Install and use
         run: |
           node -p 'process.platform + " " + process.arch'
-          npm install -g ./bloodscript-*.tgz
+          node scripts/npm-registry.mjs packages 4873 > registry.txt & registry=$!
+          trap 'kill $registry' EXIT
+          for _ in $(seq 100); do grep -q serving registry.txt && break; sleep 0.1; done
+          npm install -g bloodscript --registry http://localhost:4873
+          # Only this machine's program came.
+          [ "$(ls "$(npm root -g)/bloodscript/node_modules/@bloodscript")" = "$(node -p 'process.platform + "-" + process.arch')" ]
+          cd "$RUNNER_TEMP"
           bls --version
           bls new demo && cd demo
           bls check && bls build
@@ -310,7 +320,7 @@ jobs:
         run: |
           $dir = Join-Path $env:RUNNER_TEMP "clean"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          tar -xzf (Get-Item bloodscript-*.tgz).FullName -C $dir
+          Copy-Item -Recurse -LiteralPath (Join-Path (npm root -g) "bloodscript") "$dir\bloodscript"
           Copy-Item (Get-Command node.exe).Source $dir
           Set-Content -LiteralPath "$dir\use.cmd" -Value @'
           @echo off
@@ -318,11 +328,11 @@ jobs:
           if exist C:\Windows\System32\vcruntime140.dll echo this image has the Visual C++ runtime& exit /b 1
           set PATH=C:\clean;%PATH%
           cd /d C:\
-          node C:\clean\package\bls.js --version || exit /b 1
-          node C:\clean\package\bls.js new demo || exit /b 1
+          node C:\clean\bloodscript\bls.js --version || exit /b 1
+          node C:\clean\bloodscript\bls.js new demo || exit /b 1
           cd demo
-          C:\clean\package\bin\bls-win32-x64.exe check || exit /b 1
-          C:\clean\package\bin\bls-win32-x64.exe build main.bls || exit /b 1
+          C:\clean\bloodscript\node_modules\@bloodscript\win32-x64\bin\bls.exe check || exit /b 1
+          C:\clean\bloodscript\node_modules\@bloodscript\win32-x64\bin\bls.exe build main.bls || exit /b 1
           node out\main.js || exit /b 1
           echo CLEAN_WINDOWS_OK
           '@

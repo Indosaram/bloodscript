@@ -1,23 +1,22 @@
 #!/usr/bin/env node
 // Starts the `bls` program made for this machine.
 import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
 import { constants } from "node:os";
-import { fileURLToPath } from "node:url";
 
-const targets = {
-  "darwin-arm64": "bin/bls-darwin-arm64",
-  "linux-arm64": "bin/bls-linux-arm64",
-  "linux-x64": "bin/bls-linux-x64",
-  "win32-x64": "bin/bls-win32-x64.exe",
-};
-const binary = targets[`${process.platform}-${process.arch}`];
-if (!binary) {
-  console.error(
-    `bls: unsupported platform ${process.platform}-${process.arch} (supported: macOS arm64, Linux x64, Linux arm64, Windows x64)`
-  );
+const target = `${process.platform}-${process.arch}`;
+if (!["darwin-arm64", "linux-arm64", "linux-x64", "win32-x64"].includes(target)) {
+  console.error(`bls: unsupported platform ${target} (supported: macOS arm64, Linux x64, Linux arm64, Windows x64)`);
   process.exit(1);
 }
-const program = fileURLToPath(new URL(binary, import.meta.url));
+// npm installs only the package with this machine's program.
+let program;
+try {
+  program = createRequire(import.meta.url).resolve(`@bloodscript/${target}/bin/bls${process.platform === "win32" ? ".exe" : ""}`);
+} catch {
+  console.error(`bls: the package @bloodscript/${target} is missing; install bloodscript again on this machine, with optional dependencies`);
+  process.exit(1);
+}
 const child = spawn(program, process.argv.slice(2), { stdio: "inherit" });
 const win32 = process.platform === "win32";
 const signals = win32 ? ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"] : ["SIGINT", "SIGTERM", "SIGHUP"];
