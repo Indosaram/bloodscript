@@ -4,21 +4,10 @@ namespace cli
 priv const DEV_OUT: str = ".bls/dev/out"
 priv const DEV_RUNTIME: str = "../runtime/index.js"
 
-/// Cached parsed file so unchanged modules are not re-read, re-parsed, or re-hashed.
-struct DevCachedFile {
-    source: str,
-    source_hash: str,
-    file: syntax.File,
-    defs: Vec<hir.Def>,
-    parse_diags: Vec<hir.ModuleDiag>,
-}
-
 /// Persistent in-memory state kept across compile requests.
 struct DevState {
     entry: str,
-    files: Map<str, DevCachedFile>,
-    extern_hashes: Map<str, str>,
-    extern_texts: Map<str, str>,
+    cache: hir.GraphCache,
     store: cache.Store,
     graph: Option<hir.Graph>,
     mod_index: Map<str, u64>,
@@ -49,9 +38,7 @@ fn dev_compile_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio,
     let timing = std.sys.Env.var("BLS_DEV_TIMING") == .Some("1")
     let state = DevState {
         entry,
-        files: Map.new(),
-        extern_hashes: Map.new(),
-        extern_texts: Map.new(),
+        cache: hir.new_cache(),
         store: cache.Store.in_memory(),
         graph: .None,
         mod_index: Map.new(),
@@ -129,58 +116,6 @@ priv fn dev_handle_line(mut s: DevState, line: str) -> str needs { std.sys.Fs, s
     dev_compile_request(mut s, id, changed, t0)?
 }
 
-/// Incremental graph loading state.
-struct DevLoadState {
-    visited: Set<str>,
-    visiting: Vec<str>,
-    modules: Vec<hir.Module>,
-    defs_by_mod: Map<str, Vec<hir.Def>>,
-    externs: Vec<hir.ExternFile>,
-    seen_externs: Set<str>,
-    diags: Vec<hir.ModuleDiag>,
-    sources: Set<str>,
-}
-
-priv enum DevResolve { Ok { path: str }, RootEscape, Invalid }
-
-priv fn dev_normalize_parts(move base: Vec<str>, rel: str) -> DevResolve {
-    let parts: Vec<str> = base
-    for seg in rel.split("/") {
-        if seg.is_empty() || seg == "." { continue }
-        if seg == ".." {
-            if parts.is_empty() { return .RootEscape }
-            let _ = parts.pop() ?? ""
-        } else {
-            parts.push(seg.clone())
-        }
-    }
-    if parts.is_empty() { return .Invalid }
-    .Ok { path: std.text.join(parts, "/") }
-}
-
-priv fn dev_dir_parts(mod_path: str) -> Vec<str> {
-    let segs = mod_path.split("/")
-    let parts: Vec<str> = []
-    if segs.len() <= 1 { return parts }
-    for i in 0..segs.len() - 1 {
-        if segs.get_view(i) is .Some(seg) {
-            if !seg.is_empty() && seg != "." { parts.push(seg.to_owned()) }
-        }
-    }
-    parts
-}
-
-priv fn dev_resolve_specifier(from_mod: str, spec: str) -> DevResolve {
-    if spec.starts_with("./") || spec.starts_with("../") {
-        dev_normalize_parts(dev_dir_parts(from_mod), spec)
-    } else if spec.starts_with("/") {
-        let base: Vec<str> = []
-        dev_normalize_parts(move base, spec)
-    } else {
-        .Invalid
-    }
-}
-
 priv fn dev_file_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
@@ -194,61 +129,6 @@ priv fn dev_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
 
 priv fn dev_read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
-}
-
-priv fn dev_file_available(s: DevState, rel: str, full_scan: bool, dirty: Set<str>) -> bool needs { std.sys.Fs } {
-    if !full_scan && !dirty.contains(rel) && s.files.get_view(rel).is_some() { return true }
-    dev_file_exists(rel)
-}
-
-priv fn dev_resolve_with_ext(s: DevState, rel: str, full_scan: bool, dirty: Set<str>) -> Option<str> needs { std.sys.Fs } {
-    if rel.ends_with(".bls") || rel.ends_with(".blsx") {
-        if dev_file_available(s, rel, full_scan, dirty) { return .Some(rel.clone()) }
-        return .None
-    }
-    let try_bls = "${rel}.bls"
-    if dev_file_available(s, try_bls, full_scan, dirty) { return .Some(try_bls) }
-    let try_blsx = "${rel}.blsx"
-    if dev_file_available(s, try_blsx, full_scan, dirty) { return .Some(try_blsx) }
-    if dev_file_available(s, rel, full_scan, dirty) { return .Some(rel.clone()) }
-    .None
-}
-
-priv fn dev_watch_missing(mut sources: Set<str>, rel: str) {
-    if rel.ends_with(".bls") || rel.ends_with(".blsx") {
-        let _ = sources.insert(rel.clone())
-    } else {
-        let _ = sources.insert("${rel}.bls")
-        let _ = sources.insert("${rel}.blsx")
-    }
-}
-
-priv fn dev_parse_file(mod_path: str, source: str) -> DevCachedFile {
-    let source_hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(source).view_of()))
-    let is_blsx = mod_path.ends_with(".blsx")
-    let parsed = syntax.parse(source, is_blsx)
-    let parse_diags: Vec<hir.ModuleDiag> = []
-    for d in parsed.diags {
-        parse_diags.push(hir.ModuleDiag { module: mod_path.clone(), diag: d.clone() })
-    }
-    let defs = hir.module_defs(mod_path, source, parsed.file, mut parse_diags)
-    DevCachedFile { source: source.clone(), source_hash, file: parsed.file, defs, parse_diags }
-}
-
-priv fn dev_load_cached(mut s: DevState, mod_path: str, full_scan: bool, dirty: Set<str>) -> Option<DevCachedFile> needs { std.sys.Fs } {
-    if !full_scan && !dirty.contains(mod_path) {
-        if s.files.get_view(mod_path) is .Some(cached) { return .Some(cached.to_owned()) }
-    }
-    let .Some(source) = dev_read_text_opt(mod_path) else {
-        let _ = s.files.remove(mod_path)
-        return .None
-    }
-    if s.files.get_view(mod_path) is .Some(prev) {
-        if prev.source == source { return .Some(prev.to_owned()) }
-    }
-    let cached = dev_parse_file(mod_path, source)
-    s.files.insert(mod_path.clone(), cached.clone())
-    .Some(cached)
 }
 
 priv fn dev_import_specs(file: syntax.File) -> Vec<str> {
@@ -286,21 +166,21 @@ priv fn dev_try_fast_update(mut s: DevState, changed: Vec<str>) -> bool needs { 
         s.graph = .Some(g)
         return false
     }
-    let patches: Vec<(u64, DevCachedFile)> = []
+    let patches: Vec<(u64, hir.CachedFile)> = []
     for p in changed {
         let .Some(idx) = s.mod_index.lookup(p) else {
             s.graph = .Some(g)
             return false
         }
         let .Some(source) = dev_read_text_opt(p) else {
-            let _ = s.files.remove(p)
+            let _ = s.cache.files.remove(p)
             s.graph = .Some(g)
             return false
         }
         let old = g.modules[idx]
         if old.source == source { continue }
-        let cached = dev_parse_file(p, source)
-        s.files.insert(p.clone(), cached.clone())
+        let cached = hir.parse_cached(p, source)
+        s.cache.files.insert(p.clone(), cached.clone())
         if !cached.parse_diags.is_empty()
             || dev_import_specs(cached.file) != dev_import_specs(old.file)
             || dev_extern_specs(cached.file) != dev_extern_specs(old.file)
@@ -327,176 +207,24 @@ priv fn dev_try_fast_update(mut s: DevState, changed: Vec<str>) -> bool needs { 
     true
 }
 
-priv fn dev_push_diag(mut st: DevLoadState, module: str, code: str, span: syntax.Span, message: str) {
-    st.diags.push(hir.ModuleDiag {
-        module: module.clone(),
-        diag: syntax.Diag { code: code.clone(), span, message: message.clone() },
-    })
-}
-
-priv fn dev_find_in_stack(stack: Vec<str>, target: str) -> Option<u64> {
-    for i in 0..stack.len() {
-        if stack.get_view(i) is .Some(item) {
-            if item == target { return .Some(i) }
-        }
-    }
-    .None
-}
-
-priv fn dev_cycle_message(stack: Vec<str>, start: u64, target: str) -> str {
-    let parts: Vec<str> = []
-    for i in start..stack.len() {
-        if stack.get_view(i) is .Some(item) { parts.push(item.to_owned()) }
-    }
-    parts.push(target.clone())
-    "import cycle: ${std.text.join(parts, " -> ")}"
-}
-
-priv fn dev_find_exported_def(st: DevLoadState, target_mod: str, name: str) -> Option<hir.DefId> {
-    if st.defs_by_mod.get_view(target_mod) is .Some(defs) {
-        for d in defs {
-            if d.id.name == name && d.exported { return .Some(d.id.clone()) }
-        }
-    }
-    .None
-}
-
-priv fn dev_record_extern(mut st: DevLoadState, specifier: str, path: str, hash: str) {
-    let key = "${specifier}\n${path}"
-    if st.seen_externs.contains(key) { return }
-    let _ = st.seen_externs.insert(move key)
-    st.externs.push(hir.ExternFile { specifier: specifier.clone(), path: path.clone(), hash: hash.clone() })
-}
-
-priv fn dev_handle_externs(mut st: DevLoadState, mut s: DevState, mod_path: str, file: syntax.File, full_scan: bool, dirty: Set<str>) needs { std.sys.Fs } {
-    for item in file.items {
-        if item.kind is .Extern { source, .. } {
-            if source.starts_with("./") || source.starts_with("../") {
-                match dev_resolve_specifier(mod_path, source) {
-                    .Ok { path } => {
-                        let _ = st.sources.insert(path.clone())
-                        let cached_hash: Option<str> = if !full_scan && !dirty.contains(path) { s.extern_hashes.lookup(path) } else { .None }
-                        if cached_hash is .Some(digest) {
-                            dev_record_extern(mut st, source, path, digest)
-                        } else if dev_read_bytes_opt(path) is .Some(bytes) {
-                            let digest = std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
-                            s.extern_hashes.insert(path.clone(), digest.clone())
-                            s.extern_texts.insert(path.clone(), std.text.from_utf8_lossy(bytes.view_of()))
-                            dev_record_extern(mut st, source, path, digest)
-                        } else {
-                            let _ = s.extern_hashes.remove(path)
-                            let _ = s.extern_texts.remove(path)
-                            dev_push_diag(mut st, mod_path, "E_EXTERN_MISSING", item.span, "missing extern module: ${source}")
-                        }
-                    }
-                    .RootEscape => dev_push_diag(mut st, mod_path, "E_EXTERN_MISSING", item.span, "extern module leaves project root: ${source}"),
-                    .Invalid => dev_push_diag(mut st, mod_path, "E_EXTERN_MISSING", item.span, "invalid extern module: ${source}"),
-                }
-            } else {
-                dev_record_extern(mut st, source, "", "")
-            }
-        }
-    }
-}
-
-priv fn dev_load_module(mut st: DevLoadState, mut s: DevState, mod_path: str, full_scan: bool, dirty: Set<str>) needs { std.sys.Fs } {
-    if st.visited.contains(mod_path) { return }
-    let _ = st.sources.insert(mod_path.clone())
-    let .Some(cached) = dev_load_cached(mut s, mod_path, full_scan, dirty) else {
-        dev_push_diag(mut st, mod_path, "E_IMPORT_MISSING", syntax.Span { start: 0, end: 0 }, "missing module: ${mod_path}")
-        return
-    }
-    st.visiting.push(mod_path.clone())
-    for d in cached.parse_diags { st.diags.push(d.clone()) }
-    st.defs_by_mod.insert(mod_path.clone(), cached.defs.clone())
-
-    let resolved_imports: Vec<hir.ResolvedImport> = []
-    for imp in cached.file.imports {
-        if imp.source.starts_with("std/") { continue }
-        match dev_resolve_specifier(mod_path, imp.source) {
-            .RootEscape => dev_push_diag(mut st, mod_path, "E_IMPORT_ROOT", imp.span, "import leaves project root: ${imp.source}"),
-            .Invalid => dev_push_diag(mut st, mod_path, "E_IMPORT_MISSING", imp.span, "cannot resolve import: ${imp.source}"),
-            .Ok { path } => {
-                if dev_resolve_with_ext(s, path, full_scan, dirty) is .Some(target_path) {
-                    if dev_find_in_stack(st.visiting, target_path) is .Some(idx) {
-                        dev_push_diag(mut st, mod_path, "E_IMPORT_CYCLE", imp.span, dev_cycle_message(st.visiting, idx, target_path))
-                    } else if !st.visited.contains(target_path) {
-                        dev_load_module(mut st, mut s, target_path, full_scan, dirty)
-                    }
-                    for name in imp.names {
-                        if dev_find_exported_def(st, target_path, name.text) is .Some(def_id) {
-                            resolved_imports.push(hir.ResolvedImport { name: name.clone(), target: move def_id })
-                        } else {
-                            dev_push_diag(mut st, mod_path, "E_IMPORT_NAME", name.span, "module '${target_path}' does not export '${name.text}'")
-                        }
-                    }
-                } else {
-                    dev_watch_missing(mut st.sources, path)
-                    dev_push_diag(mut st, mod_path, "E_IMPORT_MISSING", imp.span, "missing module: ${imp.source}")
-                }
-            }
-        }
-    }
-
-    dev_handle_externs(mut st, mut s, mod_path, cached.file, full_scan, dirty)
-
-    let _ = st.visiting.pop() ?? ""
-    let _ = st.visited.insert(mod_path.clone())
-    st.modules.push(hir.Module {
-        path: mod_path.clone(),
-        source: cached.source,
-        file: cached.file,
-        imports: move resolved_imports,
-        defs: cached.defs,
-    })
-}
-
 priv fn dev_load_graph(mut s: DevState, full_scan: bool, dirty: Set<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let st = DevLoadState {
-        visited: Set.new(),
-        visiting: [],
-        modules: [],
-        defs_by_mod: Map.new(),
-        externs: [],
-        seen_externs: Set.new(),
-        diags: [],
-        sources: Set.new(),
-    }
-    let base: Vec<str> = []
-    match dev_normalize_parts(move base, s.entry) {
-        .RootEscape => {
-            let _ = st.sources.insert(s.entry.clone())
-            dev_push_diag(mut st, s.entry, "E_IMPORT_ROOT", syntax.Span { start: 0, end: 0 }, "entry leaves project root: ${s.entry}")
-        }
-        .Invalid => {
-            let _ = st.sources.insert(s.entry.clone())
-            dev_push_diag(mut st, s.entry, "E_IMPORT_MISSING", syntax.Span { start: 0, end: 0 }, "invalid entry: ${s.entry}")
-        }
-        .Ok { path } => {
-            if dev_resolve_with_ext(s, path, full_scan, dirty) is .Some(entry_path) {
-                dev_load_module(mut st, mut s, entry_path, full_scan, dirty)
-            } else {
-                dev_watch_missing(mut st.sources, path)
-                dev_push_diag(mut st, s.entry, "E_IMPORT_MISSING", syntax.Span { start: 0, end: 0 }, "missing entry module: ${s.entry}")
-            }
-        }
-    }
-    let g = hir.Graph { modules: st.modules, externs: st.externs, diags: st.diags }
+    let loaded = hir.load_cached(".", s.entry, mut s.cache, full_scan, dirty)
+    let g = loaded.graph
+    let watched = loaded.watched
     let ext_files = if g.externs.is_empty() { [] } else { extern_files(g)? }
-    for x in ext_files { let _ = st.sources.insert(x.clone()) }
+    for x in ext_files { let _ = watched.insert(x.clone()) }
 
-    // Drop cached files that are no longer watched so edits while unwatched are never missed.
-    let drop_files: Vec<str> = []
-    for k in s.files.keys_view() {
-        if !st.sources.contains(k) { drop_files.push(k.clone()) }
+    let drop_ext: Vec<str> = []
+    for k in s.cache.extern_texts.keys_view() {
+        if !watched.contains(k) { drop_ext.push(k.clone()) }
     }
-    for k in drop_files { let _ = s.files.remove(k) }
+    for k in drop_ext { let _ = s.cache.extern_texts.remove(k) }
 
     let mod_index: Map<str, u64> = Map.new()
     for i in 0..g.modules.len() { mod_index.insert(g.modules[i].path.clone(), i) }
 
     let sources: Vec<str> = []
-    for src in st.sources.items_view() { sources.push(src.clone()) }
+    for src in watched.items_view() { sources.push(src.clone()) }
     sources.sort()
 
     s.graph = .Some(g)
@@ -715,7 +443,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         for i in 0..g.modules.len() {
             let m = g.modules[i]
             let out_rel = "modules/${js.output_path(m.path)}"
-            let cur_hash = if s.files.get_view(m.path) is .Some(cf) { cf.source_hash.clone() } else { "" }
+            let cur_hash = if s.cache.files.get_view(m.path) is .Some(cf) { cf.source_hash.clone() } else { "" }
             let needs_emit = s.last_source_hash.get_view(m.path) != .Some(cur_hash)
                 || checked_mods.contains(m.path)
                 || s.written_text.get_view(out_rel).is_none()
@@ -792,11 +520,11 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         for x in ext_list {
             let rel = "modules/$x"
             let _ = current_outputs.insert(rel.clone())
-            let ext_text = if !full_scan && !dirty_files.contains(x) && s.extern_texts.get_view(x).is_some() {
-                s.extern_texts.lookup(x) ?? ""
+            let ext_text = if !full_scan && !dirty_files.contains(x) && s.cache.extern_texts.get_view(x).is_some() {
+                s.cache.extern_texts.lookup(x) ?? ""
             } else {
                 let loaded = dev_read_text_opt(x) ?? ""
-                s.extern_texts.insert(x.clone(), loaded.clone())
+                s.cache.extern_texts.insert(x.clone(), loaded.clone())
                 loaded
             }
             if dev_write_text_if_changed(mut s, rel, ext_text)? { written.push(rel) }
@@ -818,7 +546,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
 
     for idx in emit_indices {
         let p = g.modules[idx].path.clone()
-        if s.files.get_view(p) is .Some(cf) { s.last_source_hash.insert(p, cf.source_hash.clone()) }
+        if s.cache.files.get_view(p) is .Some(cf) { s.last_source_hash.insert(p, cf.source_hash.clone()) }
     }
     s.pending_emit = Set.new()
     s.last_wasm_mods = wasm_mods

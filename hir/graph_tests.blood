@@ -161,3 +161,152 @@ test "t3_graph_extern_module_hash_and_missing" {
         assert found_pkg
     }
 }
+
+test "t3_graph_load_cached_reuse_dirty_and_full_scan" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/b.bls", "export fn b() -> i64 { 1 }\n")?
+        std.sys.write_text("/proj/a.bls", "import { b } from \"./b\"\nexport fn a() -> i64 { b() }\n")?
+        let cache = new_cache()
+        let empty: Set<str> = Set.new()
+
+        let r1 = load_cached("/proj", "a.bls", mut cache, true, empty)
+        assert r1.graph.diags.is_empty()
+        assert r1.graph.modules.len() == 2
+        assert r1.watched.contains("a.bls")
+        assert r1.watched.contains("b.bls")
+        assert cache.files.get_view("b.bls").is_some()
+
+        // Overwrite b.bls without marking it dirty: non-full-scan reuses cached parse.
+        std.sys.write_text("/proj/b.bls", "export fn b() -> i64 { 2 }\n")?
+        let r2 = load_cached("/proj", "a.bls", mut cache, false, empty)
+        let .Some(ib2) = graph_test_index_of(r2.graph.modules, "b.bls") else { assert false; return }
+        assert r2.graph.modules[ib2].source == "export fn b() -> i64 { 1 }\n"
+
+        // Marking b.bls dirty reloads it from disk.
+        let dirty: Set<str> = Set.new()
+        let _ = dirty.insert("b.bls")
+        let r3 = load_cached("/proj", "a.bls", mut cache, false, dirty)
+        let .Some(ib3) = graph_test_index_of(r3.graph.modules, "b.bls") else { assert false; return }
+        assert r3.graph.modules[ib3].source == "export fn b() -> i64 { 2 }\n"
+
+        // Full scan reloads changes even with an empty dirty set.
+        std.sys.write_text("/proj/b.bls", "export fn b() -> i64 { 3 }\n")?
+        let r4 = load_cached("/proj", "a.bls", mut cache, true, empty)
+        let .Some(ib4) = graph_test_index_of(r4.graph.modules, "b.bls") else { assert false; return }
+        assert r4.graph.modules[ib4].source == "export fn b() -> i64 { 3 }\n"
+    }
+}
+
+test "t3_graph_load_cached_watches_missing_and_prunes_unwatched" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let cache = new_cache()
+        let empty: Set<str> = Set.new()
+
+        // Missing entry without extension watches both .bls and .blsx.
+        let m1 = load_cached("/proj", "app", mut cache, true, empty)
+        assert graph_test_has_diag(m1.graph.diags, "E_IMPORT_MISSING")
+        assert m1.watched.contains("app.bls")
+        assert m1.watched.contains("app.blsx")
+
+        // Missing entry with extension watches only that path.
+        let m2 = load_cached("/proj", "app.blsx", mut cache, true, empty)
+        assert graph_test_has_diag(m2.graph.diags, "E_IMPORT_MISSING")
+        assert m2.watched.contains("app.blsx")
+        assert !m2.watched.contains("app.bls")
+
+        // Missing imports (with and without extension) and missing extern are watched.
+        std.sys.write_text("/proj/main.bls", "import { x } from \"./missing_noext\"\nimport { y } from \"./missing_ext.blsx\"\nextern module \"./missing.js\" { fn z() -> i64 }\nexport fn main() -> i64 { 0 }\n")?
+        let m3 = load_cached("/proj", "main.bls", mut cache, true, empty)
+        assert m3.watched.contains("main.bls")
+        assert m3.watched.contains("missing_noext.bls")
+        assert m3.watched.contains("missing_noext.blsx")
+        assert m3.watched.contains("missing_ext.blsx")
+        assert m3.watched.contains("missing.js")
+        assert graph_test_count_diag(m3.graph.diags, "E_IMPORT_MISSING") == 2
+        assert graph_test_count_diag(m3.graph.diags, "E_EXTERN_MISSING") == 1
+
+        // Unwatched modules and externs are pruned from cache so later re-imports read fresh disk state.
+        std.sys.write_text("/proj/extra.bls", "export fn e() -> i64 { 10 }\n")?
+        std.sys.write_text("/proj/ext.js", "export const k = 1;\n")?
+        std.sys.write_text("/proj/main.bls", "import { e } from \"./extra.bls\"\nextern module \"./ext.js\" { fn k() -> i64 }\nexport fn main() -> i64 { e() }\n")?
+        let r_on = load_cached("/proj", "main.bls", mut cache, true, empty)
+        assert r_on.graph.diags.is_empty()
+        assert cache.files.get_view("extra.bls").is_some()
+        assert cache.extern_hashes.get_view("ext.js").is_some()
+
+        std.sys.write_text("/proj/main.bls", "export fn main() -> i64 { 0 }\n")?
+        let dirty_main: Set<str> = Set.new()
+        let _ = dirty_main.insert("main.bls")
+        let r_off = load_cached("/proj", "main.bls", mut cache, false, dirty_main)
+        assert r_off.graph.diags.is_empty()
+        assert !r_off.watched.contains("extra.bls")
+        assert !r_off.watched.contains("ext.js")
+        assert cache.files.get_view("extra.bls").is_none()
+        assert cache.extern_hashes.get_view("ext.js").is_none()
+        assert cache.extern_texts.get_view("ext.js").is_none()
+
+        // Edit extra.bls while unwatched, then re-import it with only main.bls marked dirty.
+        std.sys.write_text("/proj/extra.bls", "export fn e() -> i64 { 20 }\n")?
+        std.sys.write_text("/proj/main.bls", "import { e } from \"./extra.bls\"\nexport fn main() -> i64 { e() }\n")?
+        let r_back = load_cached("/proj", "main.bls", mut cache, false, dirty_main)
+        let .Some(ie) = graph_test_index_of(r_back.graph.modules, "extra.bls") else { assert false; return }
+        assert r_back.graph.modules[ie].source == "export fn e() -> i64 { 20 }\n"
+    }
+}
+
+test "t3_graph_load_cached_extern_cache_and_delete_recovery" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/native.js", "export const x = 1;\n")?
+        std.sys.write_text("/proj/main.bls", "extern module \"./native.js\" { fn x() -> i64 }\nexport fn main() -> i64 { 0 }\n")?
+        let cache = new_cache()
+        let empty: Set<str> = Set.new()
+
+        let r1 = load_cached("/proj", "main.bls", mut cache, true, empty)
+        assert r1.graph.diags.is_empty()
+        assert r1.graph.externs.len() == 1
+        let h1 = r1.graph.externs[0].hash.clone()
+        assert h1.len() == 64
+        assert cache.extern_texts.lookup("native.js") == .Some("export const x = 1;\n")
+
+        // Unmarked edit reuses cached hash.
+        std.sys.write_text("/proj/native.js", "export const x = 2;\n")?
+        let r2 = load_cached("/proj", "main.bls", mut cache, false, empty)
+        assert r2.graph.externs[0].hash == h1
+
+        // Marked dirty reloads hash and text.
+        let dirty_ext: Set<str> = Set.new()
+        let _ = dirty_ext.insert("native.js")
+        let r3 = load_cached("/proj", "main.bls", mut cache, false, dirty_ext)
+        assert r3.graph.externs[0].hash != h1
+        assert cache.extern_texts.lookup("native.js") == .Some("export const x = 2;\n")
+
+        // Delete extern -> E_EXTERN_MISSING, still watched, evicted from cache; restore -> ok.
+        std.sys.Fs.remove("/proj/native.js")?
+        let r4 = load_cached("/proj", "main.bls", mut cache, false, dirty_ext)
+        assert graph_test_has_diag(r4.graph.diags, "E_EXTERN_MISSING")
+        assert r4.watched.contains("native.js")
+        assert cache.extern_hashes.get_view("native.js").is_none()
+        assert cache.extern_texts.get_view("native.js").is_none()
+
+        std.sys.write_text("/proj/native.js", "export const x = 2;\n")?
+        let r5 = load_cached("/proj", "main.bls", mut cache, false, dirty_ext)
+        assert r5.graph.diags.is_empty()
+        assert r5.graph.externs.len() == 1
+    }
+}
+
+test "t3_graph_load_cached_matches_load_diagnostics" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/sub")?
+        std.sys.write_text("/proj/sub/a.bls", "import { b } from \"./b\"\nimport { secret } from \"../../outside\"\nimport { nope } from \"./missing\"\nextern module \"./missing.js\" { fn m() -> i64 }\nexport fn a() -> i64 { 1 }\n")?
+        std.sys.write_text("/proj/sub/b.bls", "import { a, priv_fn } from \"./a\"\nexport fn b() -> i64 { 2 }\n")?
+
+        let g_plain = load("/proj", "sub/a.bls")
+        let cache = new_cache()
+        let g_cached = load_cached("/proj", "sub/a.bls", mut cache, true, Set.new()).graph
+        assert g_cached == g_plain
+    }
+}
