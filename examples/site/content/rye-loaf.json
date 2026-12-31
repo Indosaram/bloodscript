@@ -1,0 +1,29 @@
+{
+  "title": "Rye loaf",
+  "about": "Dark, dense, and better on the second day.",
+  "serves": 8,
+  "items": [
+    {
+      "name": "Rye flour",
+      "grams": 500
+    },
+    {
+      "name": "Water",
+      "grams": 450
+    },
+    {
+      "name": "Sourdough starter",
+      "grams": 100
+    },
+    {
+      "name": "Salt",
+      "grams": 10
+    }
+  ],
+  "steps": [
+    "Mix everything until no dry flour is left.",
+    "Cover and leave for 12 hours.",
+    "Move to a tin and leave for 2 hours.",
+    "Bake for 60 minutes at 220 °C."
+  ]
+}
