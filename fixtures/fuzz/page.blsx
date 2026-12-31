@@ -1,4 +1,5 @@
-extern module "./load.js" { async fn load(id: i32) -> str fails str }
+extern module "./load.js" { async fn load(id: i32) -> str fails str
+    fn tree() -> List<T> }
 export enum T { Text(str), Res(i32), Dep(i32, i32), Susp { err: bool, kids: List<T>, id: i32 }, Rows(List<T>), Cond(i32, T, T) }
 fn kid(p: (i32, T)) -> i32 { p.0 }
 fn num(xs: List<T>) -> List<(i32, T)> { var i = 0
@@ -25,4 +26,5 @@ view Node(t: T) {
 }
 view Pick(n: i32, a: T, b: T) { signal c = n
     <div><button class="p" on:click={fn() { c = c + 1 }}>pick</button>{if c % 2 == 0 { <Node t={a}/> } else { <Node t={b}/> }}</div> }
-export view App(t: List<T>) { <main><Btn id="top"/><Kids kids={t}/></main> }
+export view App() { let t = tree()
+    <main><Btn id="top"/><Kids kids={t}/></main> }

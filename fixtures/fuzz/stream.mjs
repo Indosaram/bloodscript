@@ -10,8 +10,9 @@ import { launch } from "../../../scripts/browser.mjs";
 import { rng } from "../../../fixtures/fuzz/programs.mjs";
 
 setTaskErrorHandler(() => {});
-const Text = 0, Res = 1, Dep = 2, Susp = 3, Rows = 4, Cond = 5;
+const Text = "Text", Res = "Res", Dep = "Dep", Susp = "Susp", Rows = "Rows", Cond = "Cond";
 let now;
+globalThis.tree = () => now.t;
 globalThis.load = async (id) => {
   const { delays, fails } = now;
   if (delays[id]) await after(delays[id]);
@@ -59,8 +60,8 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, { "content-type": "text/javascript" }).end(readFileSync("out/page.js"));
   } else if (req.url === "/") {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    res.write("<!doctype html><title>t</title><script>load = async (id) => { if (" + JSON.stringify(now.fails) + ".includes(id)) throw new Error('failed'); return 'v' + id; }</script><body>");
-    for await (const bytes of stream({ t: now.t }, { script: "/app.js" })) {
+    res.write("<!doctype html><title>t</title><script>load = async (id) => { if (" + JSON.stringify(now.fails) + ".includes(id)) throw new Error('failed'); return 'v' + id; }; tree = () => (" + JSON.stringify(now.t).replaceAll("<", "\\u003c") + ");</script><body>");
+    for await (const bytes of stream({}, { script: "/app.js" })) {
       for (let at = 0, size; at < bytes.length; at += size) {
         size = now.cut ? 1 + now.r(Math.ceil(bytes.length / 3)) : bytes.length;
         res.write(bytes.subarray(at, at + size));
