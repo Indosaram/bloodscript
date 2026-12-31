@@ -283,3 +283,10 @@ test "t7_boundary_tests_pass" {
         assert run_program("bun", ["test", "runtime/ffi.test.js"])?.contains(" 0 fail")
     }
 }
+
+test "t8_html_tests_pass" {
+    provide { std.sys.SystemProcess } {
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 13\n")
+        assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 13 pass")
+    }
+}

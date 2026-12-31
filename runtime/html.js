@@ -84,10 +84,13 @@ export const resourceOut = (load) => logged((id) => {
   const { stream } = part, r = { value: None, state: 0, arrived: null, isLoading: () => (read(r), !r.state), get: () => (read(r), r.value) };
   if (stream) r.arrived = stream.task(async () => {
     try {
-      r.value = { tag: 1, _0: await load() };
+      const value = await load();
+      if (stream.isClosed()) return;
+      r.value = { tag: 1, _0: value };
       stream.chunk("r" + id, { v: r.value });
       r.state = 1;
     } catch (e) {
+      if (stream.isClosed()) return;
       r.value = None;
       r.state = 2;
       stream.chunk("r" + id, {});
@@ -164,12 +167,14 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
   let open = 0, closed = false, control, made;
   const write = (text) => { if (!closed) control.enqueue(encoder.encode(text)); };
   const ran = (key, more) => "<script" + made.mark + ">$bls(" + JSON.stringify(made.id).replace(/</g, "\\u003c") + "," + JSON.stringify(key) + (more ? ",1" : "") + ")</script>";
+  const release = (b) => { b.content = b.error = b.log = b.waiting = b.missing = null; };
   const stream = {
+    isClosed: () => closed,
     // The stream stays open until every task has ended.
     task(f) {
       open++;
       // Later than the shell, which is still being made.
-      const work = Promise.resolve().then(f).catch(onTaskError);
+      const work = Promise.resolve().then(() => (closed ? undefined : f())).catch(onTaskError);
       work.then(() => { if (!--open && !closed) { closed = true; control.close(); } });
       return work;
     },
@@ -179,16 +184,23 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
     failed: onTaskError,
   };
   const follow = (boundaries) => {
-    for (const b of boundaries) stream.task(async () => {
-      let done = null;
-      while (!done && !closed) {
-        await b.missing.arrived;
-        done = attempt(b);
-      }
-      if (closed) return;
-      write("<template" + attrOut("id", made.id + "-b" + b.id) + (done.kind === "x" ? " data-bad" : "") + ">" + done.html + "</template>" + ran("b" + b.id, b.waiting.length));
-      follow(b.waiting);
-    });
+    for (let i = 0; i < boundaries.length; i++) {
+      const b = boundaries[i];
+      boundaries[i] = null;
+      stream.task(async () => {
+        let done = null;
+        while (!done && !closed) {
+          await b.missing.arrived;
+          if (closed) break;
+          done = attempt(b);
+        }
+        if (closed) { release(b); return; }
+        write("<template" + attrOut("id", made.id + "-b" + b.id) + (done.kind === "x" ? " data-bad" : "") + ">" + done.html + "</template>" + ran("b" + b.id, b.waiting.length));
+        const next = b.waiting;
+        release(b);
+        follow(next);
+      });
+    }
   };
   return new ReadableStream({
     start(c) {
@@ -197,7 +209,10 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
       write(made.html);
       stream.task(() => follow(made.page.waiting));
     },
-    cancel() { closed = true; },
+    cancel() {
+      closed = true;
+      if (made?.page) made.page.waiting = made.page.log = null;
+    },
   });
 }
 
@@ -225,6 +240,7 @@ export async function renderToStatic(view, ctx, props = {}, { title = "", script
     task(f) { const work = Promise.resolve().then(f); tasks.push(work); return work; },
     chunk: (key, v) => sent.set(key, v),
     failed: (e) => errors.push(e),
+    isClosed: () => false,
   };
   const now = ctx.std$Clock.now_ms(), page = newPart("0", stream, true), still = atTime(ctx, now);
   let html;
