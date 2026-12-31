@@ -339,12 +339,14 @@ priv fn expr_coalesce(env: types.Env, mut g: Gen, left: types.TExpr, right: type
 
 priv fn expr_closure(env: types.Env, mut g: Gen, params: Vec<u64>, is_async: bool, is_unit: bool, body: types.TBlock) -> Val {
     let outer = g.ctx.clone()
-    g.ctx = "__bs_ctx"
-    let names: Vec<str> = ["__bs_ctx"]
+    g.ctx = "__bls_ctx"
+    let names: Vec<str> = ["__bls_ctx"]
     for p in params { names.push(g.local(p)) }
+    let arms = std.mem.take(mut g.arms)
     g.open()
     block(env, mut g, body, if is_unit { Dest.Discard } else { Dest.Return })
     let text = g.close()
+    g.arms = move arms
     g.ctx = move outer
     gen_val("(${if is_async { "async " } else { "" }}(${std.text.join(names, ", ")}) => {\n$text})")
 }
@@ -353,9 +355,9 @@ priv fn expr_closure(env: types.Env, mut g: Gen, params: Vec<u64>, is_async: boo
 priv fn expr_fn_ref(env: types.Env, mut g: Gen, callee: types.Callee, e: types.TExpr) -> Val {
     let .Fn { sig } = e.ty else { return gen_stable("undefined") }
     let outer = g.ctx.clone()
-    g.ctx = "__bs_ctx"
+    g.ctx = "__bls_ctx"
     let args: Vec<Val> = []
-    let names: Vec<str> = ["__bs_ctx"]
+    let names: Vec<str> = ["__bls_ctx"]
     for i in 0..sig.view().params.len() {
         names.push("$$a$i")
         args.push(gen_stable("$$a$i"))

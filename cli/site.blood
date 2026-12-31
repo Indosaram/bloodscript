@@ -1,0 +1,163 @@
+/// Static pages: each .blsx file below pages/ becomes an HTML file below site/ in the output directory. The build runs
+/// their code; the browser gets only what is inside <Island>.
+namespace cli
+
+/// What is known about the pages before any is made. `graph` has the modules of all of them.
+struct Site { graph: hir.Graph, server: driver.Emitted, pages: Vec<str>, islands: Vec<hir.DefId> }
+
+/// Every page of the project, sorted.
+fn site_pages() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    if !std.sys.Fs.exists("pages")? { return out }
+    let all: Vec<str> = []
+    test_files("pages", mut all)?
+    for f in all { if types.is_static_page(f) { out.push(f.clone()) } }
+    out
+}
+
+/// Prepare the pages among checked programs, and report what makes one of them impossible.
+fn site_plan(graphs: Vec<hir.Graph>, mut r: Report) -> Option<Site> {
+    let graph = hir.Graph { modules: [], externs: [], diags: [] }
+    let pages: Vec<str> = []
+    let have: Set<str> = Set.new()
+    for g in graphs {
+        if g.modules.is_empty() { continue }
+        let path = g.modules[g.modules.len() - 1].path.clone()
+        if !types.is_static_page(path) { continue }
+        pages.push(move path)
+        for m in g.modules { if have.insert(m.path.clone()) { graph.modules.push(m.clone()) } }
+        for x in g.externs { if !graph.externs.contains(x) { graph.externs.push(x.clone()) } }
+    }
+    if pages.is_empty() { return .None }
+    let env = types.Env.build(graph)
+    let exported: Set<str> = Set.new()
+    for m in graph.modules { for d in m.defs { if d.exported { let _ = exported.insert(types.def_key(d.id)) } } }
+    for p in pages {
+        let why = site_start(env, exported, p)
+        if !why.is_empty() { r.diags.push(site_diag(p, "E_START", syntax.Span { start: 0, end: 0 }, why)) }
+    }
+    if !r.diags.is_empty() { return .None }
+    let server = driver.emit_all(graph, "modules", "../runtime/index.js", js.Mode.Server)
+    let views: Map<str, js.ViewUse> = Map.new()
+    for v in server.views { views.insert(types.def_key(v.id), v.clone()) }
+    let islands: Vec<hir.DefId> = []
+    let seen: Set<str> = Set.new()
+    for p in pages {
+        let todo: Vec<str> = ["$p#App"]
+        while !todo.is_empty() {
+            let key = todo.pop() ?? ""
+            if !seen.insert(key.clone()) { continue }
+            let .Some(v) = views.lookup(key) else { continue }
+            if v.browser_only is .Some(span) { r.diags.push(site_diag(v.id.module, "E_STATIC", span, "this only runs in the browser, but the static page `$p` shows `${v.id.name}` outside <Island>")) }
+            for s in v.shown { todo.push(types.def_key(s)) }
+            for i in v.islands { if !islands.contains(i) { islands.push(i.clone()) } }
+        }
+    }
+    .Some(Site { graph, server, pages, islands })
+}
+
+priv fn site_diag(module: str, code: str, span: syntax.Span, message: str) -> hir.ModuleDiag {
+    hir.ModuleDiag { module: module.clone(), diag: syntax.Diag { code: code.clone(), span, message: message.clone() } }
+}
+
+/// Why a page cannot be made, or "". pages/posts/[slug].blsx is made once for each value of its `paths`.
+priv fn site_start(env: types.Env, exported: Set<str>, page: str) -> str {
+    let parts = page.split("[")
+    let .Some(.View { info: app }) = site_item(env, exported, "$page#App") else { return "a page must have `export view App`" }
+    if parts.len() == 1 && !page.contains("]") {
+        return if app.params.is_empty() { "" } else { "`App` of a static page has no props, unless its file is named after one, like [slug].blsx" }
+    }
+    let ends = parts[parts.len() - 1].split("]")
+    if parts.len() != 2 || parts[0].contains("]") || ends.len() != 2 || ends[0].is_empty() || ends[0].contains("/") { return "a page's path can have one name in brackets, like pages/posts/[slug].blsx" }
+    let name = ends[0].clone()
+    if app.params.len() != 1 || app.params[0].name != name || app.params[0].ty != .Str { return "this page needs `export view App($name: str)`" }
+    let made = if site_item(env, exported, "$page#paths") is .Some(.Fn { info }) {
+        info.sig.params.is_empty() && info.generics.is_empty() && info.sig.ret == types.std_ty("List", [types.Ty.Str])
+    } else { false }
+    if made { "" } else { "this page needs `export fn paths() -> List<str>`, which gives every $name" }
+}
+
+priv fn site_item(env: types.Env, exported: Set<str>, key: str) -> Option<types.Meaning> {
+    if !exported.contains(key) { return .None }
+    if env.meanings.get_view(key) is .Some(m) { .Some(m.to_owned()) } else { .None }
+}
+
+/// Render every page and bundle the islands. Returns what went wrong, or "".
+fn site_files(s: Site, stage: str, mut files: Vec<driver.OutFile>) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    build_stage(s.graph, s.server, "$stage/server")?
+    let pages: Vec<str> = []
+    for p in s.pages { pages.push("  { file: ${json_text(p)}, load: () => import(${json_text("./modules/${js.output_path(p)}")}) },\n") }
+    build_write("$stage/server", driver.OutFile {
+        path: "site.js"
+        text: "import { writeSite } from \"./runtime/site.js\";
+const pages = [
+${std.text.join(pages, "")}];
+process.exit(await writeSite(pages, ${json_text("$stage/site")}, \"/islands/start.js\") ? 0 : 1);
+"
+    })?
+    let cmd = std.sys.command("bun")
+    std.sys.arg(mut cmd, "$stage/server/site.js")
+    cmd.timeout_ns = 600_000_000_000
+    let ran = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    let .Some(r) = ran else { return "$BUN_MISSING" }
+    if !(r.status is std.sys.Exit.Code { code: 0 }) { return "a page could not be made\n${r.stdout}${r.stderr}" }
+    // What the pages print goes where it does not mix with the report.
+    if !r.stdout.is_empty() || !r.stderr.is_empty() { std.sys.Stdio.eprintln("${r.stdout}${r.stderr}".trim()) }
+
+    let paths: Vec<str> = []
+    site_list("$stage/site", "", mut paths)?
+    for p in paths { files.push(driver.OutFile { path: "site/$p", text: std.sys.Fs.read_text("$stage/site/$p")? }) }
+    if std.sys.Fs.exists("public")? {
+        let given: Vec<str> = []
+        site_list("public", "", mut given)?
+        for p in given {
+            if paths.contains(p) { return "public/$p and a page both make $p" }
+            if p.starts_with("islands/") { return "public/islands is taken: the code of the islands goes there" }
+            files.push(driver.OutFile { path: "site/$p", text: "", data: std.sys.Fs.read("public/$p")? })
+        }
+    }
+    if s.islands.is_empty() { return "" }
+
+    let made = driver.emit_all(s.graph, "modules", "../runtime/index.js", js.Mode.Browser)
+    build_stage(s.graph, made, "$stage/browser")?
+    let loads: Vec<str> = []
+    for i in 0..s.islands.len() {
+        let id = s.islands[i]
+        // A file for each, so that a bundle has only the views that are islands.
+        build_write("$stage/browser", driver.OutFile { path: "islands/$i.js", text: "export { ${id.name} as view } from ${json_text("../modules/${js.output_path(id.module)}")};\n" })?
+        loads.push("  ${json_text(types.def_key(id))}: () => import(\"./islands/$i.js\").then((m) => m.view),\n")
+    }
+    build_write("$stage/browser", driver.OutFile {
+        path: "start.js"
+        text: "import { browserServices, takeIslands } from \"./runtime/index.js\";
+takeIslands({
+${std.text.join(loads, "")}}, browserServices());
+"
+    })?
+    build_bundle("$stage/browser", "start.js", made, "site/islands/", ["--splitting", "--chunk-naming=[name]-[hash].[ext]"], mut files)?
+}
+
+/// The files below a directory, relative to it and sorted.
+priv fn site_list(dir: str, below: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<(str, bool)> = []
+    for e in std.sys.Fs.list("$dir/$below")? { names.push((e.name.clone(), e.kind is .Dir)) }
+    names.sort()
+    for (name, is_dir) in names {
+        if name == ".DS_Store" { continue }
+        if is_dir { site_list(dir, "$below$name/", mut out)? } else { out.push("$below$name") }
+    }
+}
+
+/// Take away what the last build put into site/ and this one did not. Other files there are left alone.
+fn site_clean(out: str, files: Vec<driver.OutFile>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let list = "$out/site.files"
+    let now: Set<str> = Set.new()
+    let names: Vec<str> = []
+    for f in files { if f.path.starts_with("site/") { names.push(f.path.clone()); let _ = now.insert(f.path.clone()) } }
+    if std.sys.Fs.exists(list)? {
+        for old in std.sys.Fs.read_text(list)?.split("\n") {
+            if old.starts_with("site/") && !now.contains(old) && std.sys.Fs.exists("$out/$old")? { std.sys.Fs.remove("$out/$old")? }
+        }
+    }
+    build_write(out, driver.OutFile { path: "site.files", text: std.text.join(names, "\n") })?
+}

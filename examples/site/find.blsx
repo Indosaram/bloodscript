@@ -1,0 +1,14 @@
+import { Entry, matches } from "./recipes.bls"
+
+export view Find(entries: List<Entry>) {
+    signal words = ""
+    derived found = entries.filter(fn(e) { matches(e, words) })
+    <div class="find">
+        <label for="words">Find a recipe</label>
+        <input id="words" type="search" autocomplete="off" bind:value={words}/>
+        <ul><For each={found} key={fn(e) { e.slug }}>{fn(e) {
+            <li><a href={"/recipes/${e.slug}/"}>{e.title}</a><p>{e.about}</p></li>
+        }}</For></ul>
+        <p role="status">{if found.is_empty() { "Nothing is called that." } else { "" }}</p>
+    </div>
+}
