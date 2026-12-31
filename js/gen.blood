@@ -75,6 +75,104 @@ fn Gen.signal_key(mut g: Gen, base: str) -> str {
     if n == 1 { base.clone() } else { "$base#$n" }
 }
 
+/// Type text for `$hot.signal`: appends a short structural hash when `ty` reaches any non-std struct or enum,
+/// so field or variant changes (direct, nested, generic, recursive, or cross-module) reset stale values.
+fn hot_signal_type(env: types.Env, ty: types.Ty) -> str {
+    let base = types.show_ty(ty)
+    let seen: Set<str> = Set.new()
+    let parts: Vec<str> = []
+    let has_nominal = false
+    hot_ty_parts(env, ty, mut seen, mut parts, mut has_nominal)
+    if !has_nominal { return base }
+    let digest = hir.hash_parts(parts)
+    "$base#${digest[0..12]}"
+}
+
+priv fn hot_ty_parts(env: types.Env, ty: types.Ty, mut seen: Set<str>, mut parts: Vec<str>, mut has_nominal: bool) {
+    match ty {
+        .Bool => parts.push("bool"),
+        .I32 => parts.push("i32"),
+        .U32 => parts.push("u32"),
+        .I64 => parts.push("i64"),
+        .U64 => parts.push("u64"),
+        .F64 => parts.push("f64"),
+        .Str => parts.push("str"),
+        .Unit => parts.push("()"),
+        .Never => parts.push("Never"),
+        .Param { name } => { parts.push("P"); parts.push(name.clone()) }
+        .Var { id } => { parts.push("V"); parts.push("$id") }
+        .Error => parts.push("E"),
+        .Tuple { items } => {
+            parts.push("T")
+            parts.push("${items.len()}")
+            for item in items { hot_ty_parts(env, item, mut seen, mut parts, mut has_nominal) }
+        }
+        .Fn { sig } => {
+            let s = sig.view()
+            parts.push(if s.is_async { "FA" } else { "F" })
+            parts.push("${s.params.len()}")
+            for p in s.params { hot_ty_parts(env, p, mut seen, mut parts, mut has_nominal) }
+            hot_ty_parts(env, s.ret, mut seen, mut parts, mut has_nominal)
+            if s.fails is .Some(f) {
+                parts.push("!")
+                hot_ty_parts(env, f, mut seen, mut parts, mut has_nominal)
+            } else {
+                parts.push(".")
+            }
+        }
+        .Named { id, args } => {
+            parts.push("N")
+            parts.push(id.module.clone())
+            parts.push(id.name.clone())
+            parts.push("${args.len()}")
+            for arg in args { hot_ty_parts(env, arg, mut seen, mut parts, mut has_nominal) }
+            if id.module == "std" { return }
+            let key = types.def_key(id)
+            let .Some(m) = env.meanings.get_view(key) else { return }
+            match m.to_owned() {
+                .Struct { info } => {
+                    if info.builtin { return }
+                    has_nominal = true
+                    if !seen.insert(key) { return }
+                    parts.push("S")
+                    parts.push("${info.generics.len()}")
+                    for gp in info.generics { parts.push(gp.clone()) }
+                    parts.push("${info.fields.len()}")
+                    for f in info.fields {
+                        parts.push(f.name.clone())
+                        hot_ty_parts(env, f.ty, mut seen, mut parts, mut has_nominal)
+                    }
+                }
+                .Enum { info } => {
+                    has_nominal = true
+                    if !seen.insert(key) { return }
+                    parts.push("U")
+                    parts.push("${info.generics.len()}")
+                    for gp in info.generics { parts.push(gp.clone()) }
+                    parts.push("${info.variants.len()}")
+                    for v in info.variants {
+                        parts.push(v.name.clone())
+                        parts.push(match v.shape { .Unit => "0", .Tuple => "1", .Record => "2" })
+                        parts.push("${v.fields.len()}")
+                        for f in v.fields {
+                            parts.push(f.name.clone())
+                            hot_ty_parts(env, f.ty, mut seen, mut parts, mut has_nominal)
+                        }
+                    }
+                }
+                .Alias { generics, ty: aliased } => {
+                    if !seen.insert(key) { return }
+                    parts.push("A")
+                    parts.push("${generics.len()}")
+                    for gp in generics { parts.push(gp.clone()) }
+                    hot_ty_parts(env, aliased, mut seen, mut parts, mut has_nominal)
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fn Gen.open(mut g: Gen) { g.bufs.push("") }
 fn Gen.close(mut g: Gen) -> str { g.bufs.pop() ?? "" }
 fn Gen.put(mut g: Gen, text: str) {

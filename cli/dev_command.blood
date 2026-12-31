@@ -89,7 +89,7 @@ priv fn write_if_changed(rel: str, text: str) needs { std.sys.Fs } fails { std.s
 }
 
 /// Run `cmd` with inherited stdio, forwarding SIGINT/SIGTERM/SIGHUP and the exit code, leaving no child process behind.
-priv fn run_inherited(cmd: std.sys.Command) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+fn run_inherited(cmd: std.sys.Command) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
     provide { std.sys.Signals.Live } {
         let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
         let opts = std.sys.SpawnOptions {

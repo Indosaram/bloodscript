@@ -87,7 +87,7 @@ priv fn emit_module_impl(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef
         }
     }
     if g.tests is .Some(list) { g.line("export const __bls_tests = [${std.text.join(list, ", ")}];") }
-    if g.hot { g.line("$$hot.module(${gen_quote(m.path)}, { onlyViews: ${module_only_views(m)} });") }
+    if g.hot { g.line("$$hot.module(${gen_quote(m.path)}, { onlyViews: ${module_only_views(env, m)} });") }
     let functions = g.close()
     let head = "import * as $$ from ${gen_quote(module_relative(m.path, runtime))};\n"
     if g.hot { head.push("import * as $$hot from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "hot.js")))};\n") }
@@ -115,14 +115,71 @@ priv fn module_kind(m: hir.Module, d: types.TypedDef) -> hir.DefKind {
     .Test
 }
 
-/// True when the module exports at least one view and every export is a view.
-priv fn module_only_views(m: hir.Module) -> bool {
-    let has_view = false
+/// True when the module exports at least one view and nothing else that importers can call or read at run time.
+priv fn module_only_views(env: types.Env, m: hir.Module) -> bool {
+    let visible: Set<str> = Set.new()
     for d in m.defs {
         if !d.exported { continue }
-        if d.kind == .View { has_view = true } else { return false }
+        if d.kind is .Struct | .Enum | .Trait { let _ = visible.insert(d.id.name.clone()) }
+        if d.kind == .Alias {
+            if env.meanings.get_view(types.def_key(d.id)) is .Some(x) {
+                if x.to_owned() is .Alias { ty, .. } { module_collect_local_types(m.path, ty, mut visible) }
+            }
+        }
+    }
+    let has_view = false
+    for d in m.defs {
+        if d.kind == .Impl {
+            for imp in env.impls {
+                if imp.id != d.id { continue }
+                if imp.trait_ty.is_none() && imp.methods.is_empty() { continue }
+                if imp.self_ty is .Named { id, .. } && id.module == m.path && !visible.contains(id.name) { continue }
+                return false
+            }
+            continue
+        }
+        if !d.exported { continue }
+        match d.kind {
+            .View => has_view = true,
+            .Struct | .Alias => {}
+            .Enum => {
+                if env.meanings.get_view(types.def_key(d.id)) is .Some(x) {
+                    if x.to_owned() is .Enum { info } {
+                        for v in info.variants { if v.fields.is_empty() { return false } }
+                    }
+                }
+            }
+            .Trait => {
+                if env.meanings.get_view(types.def_key(d.id)) is .Some(x) {
+                    if x.to_owned() is .Trait { info } { if !info.is_service { return false } }
+                }
+            }
+            .Extern => {
+                if m.file.items[d.item].kind is .Extern { members, .. } {
+                    for mem in members { if mem is .Fn { .. } { return false } }
+                }
+            }
+            _ => return false,
+        }
     }
     has_view
+}
+
+priv fn module_collect_local_types(module: str, ty: types.Ty, mut out: Set<str>) {
+    match ty {
+        .Named { id, args } => {
+            if id.module == module { let _ = out.insert(id.name.clone()) }
+            for a in args { module_collect_local_types(module, a, mut out) }
+        }
+        .Tuple { items } => { for a in items { module_collect_local_types(module, a, mut out) } }
+        .Fn { sig } => {
+            let s = sig.view()
+            for p in s.params { module_collect_local_types(module, p, mut out) }
+            module_collect_local_types(module, s.ret, mut out)
+            if s.fails is .Some(f) { module_collect_local_types(module, f, mut out) }
+        }
+        _ => {}
+    }
 }
 
 /// The path of `to` as written in `from`; both are relative to the project.

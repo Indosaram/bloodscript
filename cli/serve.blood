@@ -38,12 +38,6 @@ priv fn serve_options(args: Vec<str>, mut o: ServeOptions) -> str {
     ""
 }
 
-priv fn serve_arg(s: str) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.new()
-    b.push_str(s)
-    b
-}
-
 priv fn serve_script_text() -> Option<str> {
     for (name, text) in tool_files() {
         if name == "serve.js" { return .Some(text.clone()) }
@@ -51,7 +45,32 @@ priv fn serve_script_text() -> Option<str> {
     .None
 }
 
-fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn write_serve_if_changed(dir: str, name: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/$name"
+    let bytes = std.bytes.of_str(text)
+    if std.sys.Fs.exists(path)? {
+        let same = try { std.sys.Fs.read(path)? == bytes } catch { std.sys.IoError { .. } => false }
+        if same { return path }
+    }
+    build_write(dir, driver.OutFile { path: name.clone(), text: text.clone() })?
+    path
+}
+
+priv fn prepare_serve_script(script: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let local = try {
+        Option.Some(write_serve_if_changed(".bls/serve", "serve.js", script.clone())?)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None
+    }
+    if local is .Some(p) { return p }
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let clean = if tmp.ends_with("/") && tmp.len() > 1 { tmp[0..tmp.len() - 1].clone() } else { tmp }
+    // Others can write to this folder too, so the name must not be known before.
+    let (pid, nonce) = std.sys.Fs.temp_seed("serve")
+    write_serve_if_changed("$clean/bls-serve-$pid-$nonce", "serve.mjs", script)?
+}
+
+fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let o = ServeOptions { dir: "out", port: "", host: "127.0.0.1", ssr: false }
     let problem = serve_options(args, mut o)
     if !problem.is_empty() { return main_failed(problem) }
@@ -67,43 +86,23 @@ fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         return main_failed("no build found in `${o.dir}` (run `bls build` first)")
     }
 
-    let .Some(script) = serve_script_text() else { return main_failed("serve.js is missing from the runtime") }
-    let script_path = ".bls/serve/serve.js"
-    build_write(".bls/serve", driver.OutFile { path: "serve.js", text: script })?
+    let check = std.sys.command("bun")
+    std.sys.arg(mut check, "--version")
+    let has_bun = try { Option.Some(std.sys.Process.run_status(check)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    if has_bun.is_none() { return main_failed("Bun is needed to serve: https://bun.sh") }
 
-    let argv: Vec<std.bytes.Bytes> = [
-        serve_arg("bun"),
-        serve_arg(script_path),
-        serve_arg(o.dir),
-        serve_arg("--host"),
-        serve_arg(o.host),
-        serve_arg("--watch-parent"),
-    ]
+    let .Some(script) = serve_script_text() else { return main_failed("serve.js is missing from the runtime") }
+    let script_path = prepare_serve_script(script)?
+
+    let cmd = std.sys.command("bun")
+    for a in [script_path, o.dir, "--host", o.host, "--watch-parent"] { std.sys.arg(mut cmd, a) }
     if !o.port.is_empty() {
-        argv.push(serve_arg("--port"))
-        argv.push(serve_arg(o.port))
+        std.sys.arg(mut cmd, "--port")
+        std.sys.arg(mut cmd, o.port)
     }
     if o.ssr {
-        argv.push(serve_arg("--ssr"))
+        std.sys.arg(mut cmd, "--ssr")
     }
 
-    let cmd = std.sys.RawCommand.new(move argv)
-    let opts = std.sys.SpawnOptions {
-        stdin: .Inherit,
-        stdout: .Inherit,
-        stderr: .Inherit,
-        own_group: false,
-        reset_sigpipe: true,
-    }
-    let exit = try {
-        std.sys.run_raw_inherit(cmd, opts)?
-    } catch {
-        std.sys.IoError { kind: .NotFound, .. } => return main_failed("Bun is needed to serve: https://bun.sh"),
-        e => fail e,
-    }
-    match exit {
-        .Code { code } => code,
-        .Signal { number } => if number == 2 || number == 15 { 0 } else { 128 + number },
-        .Unknown => 1,
-    }
+    run_inherited(cmd)?
 }
