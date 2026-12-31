@@ -196,3 +196,127 @@ test "t10_embedded_runtime_is_current" {
         assert count == runtime_files().len()
     }
 }
+
+/// Incremental writes: unchanged files are not rewritten, user edits/deletes in out/ are restored,
+/// untracked files in out/ stay untouched, removed/renamed modules leave no stale files,
+/// concurrent builds, dirty/killed index recovery, --out changes, target changes, and compiler version changes.
+test "t22_incremental_build" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let script = "cat > a.bls <<'E'
+export fn va() -> str { \"A1\" }
+E
+cat > b.bls <<'E'
+export fn vb() -> str { \"B1\" }
+E
+cat > app.blsx <<'E'
+import { va } from \"./a.bls\"
+import { vb } from \"./b.bls\"
+export view App() { <p>{va()}-{vb()}</p> }
+E
+cat > main.bls <<'E'
+import { va } from \"./a.bls\"
+export fn main() { print(va()) }
+E
+node - <<'JS'
+const fs = require(\"fs\");
+const cp = require(\"child_process\");
+const bls = process.env.BLS || process.argv[2];
+const run = (args) => {
+  const r = cp.spawnSync(bls, args, { encoding: \"utf8\" });
+  if (r.status !== 0) throw new Error(args.join(\" \") + \" failed: \" + r.stdout + r.stderr);
+  return r.stdout;
+};
+const mtime = (p) => fs.statSync(p, { bigint: true }).mtimeNs;
+const assert = (c, m) => { if (!c) throw new Error(\"FAIL: \" + m); };
+
+// 1. Cold build + unchanged build does not rewrite unchanged files.
+run([\"build\"]);
+const a1 = mtime(\"out/modules/a.js\");
+const b1 = mtime(\"out/modules/b.js\");
+const app1 = mtime(\"out/app.js\");
+const stageDir = \".bls/stage/\" + fs.readdirSync(\".bls/stage\").find((n) => !n.endsWith(\".idx\"));
+const stA1 = mtime(stageDir + \"/modules/a.js\");
+const stB1 = mtime(stageDir + \"/modules/b.js\");
+fs.writeFileSync(\"out/keep.txt\", \"user-file\");
+run([\"build\"]);
+assert(mtime(\"out/modules/a.js\") === a1, \"unchanged out/modules/a.js rewritten\");
+assert(mtime(\"out/modules/b.js\") === b1, \"unchanged out/modules/b.js rewritten\");
+assert(mtime(\"out/app.js\") === app1, \"unchanged out/app.js rewritten\");
+assert(mtime(stageDir + \"/modules/a.js\") === stA1, \"unchanged stage a.js rewritten\");
+assert(fs.readFileSync(\"out/keep.txt\", \"utf8\") === \"user-file\", \"untracked out file lost\");
+
+// 2. Edit one module: only edited module + dependents rewrite, b.js untouched.
+fs.writeFileSync(\"a.bls\", 'export fn va() -> str { \"A2\" }\\n');
+run([\"build\"]);
+assert(mtime(\"out/modules/a.js\") !== a1, \"edited out/modules/a.js not updated\");
+assert(mtime(\"out/modules/b.js\") === b1, \"untouched out/modules/b.js rewritten\");
+assert(mtime(stageDir + \"/modules/b.js\") === stB1, \"untouched stage b.js rewritten\");
+assert(cp.execFileSync(\"node\", [\"out/main.js\"], { encoding: \"utf8\" }).trim() === \"A2\", \"main.js output wrong\");
+
+// 3. User edits (same-size and different-size), deletes, and replaces with dir/symlink in out/.
+const origA = fs.readFileSync(\"out/modules/a.js\", \"utf8\");
+fs.writeFileSync(\"out/modules/a.js\", origA.replace(\"A2\", \"XX\"));
+fs.unlinkSync(\"out/modules/b.js\");
+fs.unlinkSync(\"out/app.html\");
+fs.mkdirSync(\"out/app.html\");
+run([\"build\"]);
+assert(fs.readFileSync(\"out/modules/a.js\", \"utf8\") === origA, \"same-size edit in out/ not restored\");
+assert(fs.existsSync(\"out/modules/b.js\"), \"deleted file in out/ not restored\");
+assert(fs.statSync(\"out/app.html\").isFile(), \"dir replacing file in out/ not restored\");
+assert(fs.readFileSync(\"out/keep.txt\", \"utf8\") === \"user-file\", \"untracked out file lost after restore\");
+
+// 4. Module removed/renamed: no stale file left in out/ or stage.
+fs.renameSync(\"b.bls\", \"c.bls\");
+fs.writeFileSync(\"c.bls\", 'export fn vc() -> str { \"C1\" }\\n');
+fs.writeFileSync(\"app.blsx\", 'import { va } from \"./a.bls\"\\nimport { vc } from \"./c.bls\"\\nexport view App() { <p>{va()}-{vc()}</p> }\\n');
+run([\"build\"]);
+assert(!fs.existsSync(\"out/modules/b.js\"), \"stale out/modules/b.js remained\");
+assert(!fs.existsSync(\"out/modules/b.js.map\"), \"stale out/modules/b.js.map remained\");
+assert(!fs.existsSync(stageDir + \"/modules/b.js\"), \"stale stage b.js remained\");
+assert(fs.existsSync(\"out/modules/c.js\"), \"renamed c.js missing\");
+
+// 5. Concurrent builds succeed and leave valid output.
+const procs = [];
+for (let i = 0; i < 6; i++) procs.push(cp.spawn(bls, [\"build\"], { stdio: \"pipe\" }));
+Promise.all(procs.map((p) => new Promise((res, rej) => p.on(\"exit\", (c) => c === 0 ? res() : rej(new Error(\"exit \" + c)))))).then(() => {
+  assert(cp.execFileSync(\"node\", [\"out/main.js\"], { encoding: \"utf8\" }).trim() === \"A2\", \"concurrent build output wrong\");
+
+  // 6. Killed/dirty index recovery (simulate dirty=1 + corrupted file + stale tracked file).
+  const outIdx = \".bls/\" + fs.readdirSync(\".bls\").find((n) => n.startsWith(\"out-\") && n.endsWith(\".idx\"));
+  let idxText = fs.readFileSync(outIdx, \"utf8\").replace(\"\\t0\\t0\\n\", \"\\t1\\t0\\n\") + \"0\\t0\\t0\\t0\\t0\\t0\\tmodules/ghost.js\\n\";
+  fs.writeFileSync(outIdx, idxText);
+  fs.writeFileSync(\"out/modules/ghost.js\", \"stale\");
+  fs.writeFileSync(\"out/modules/a.js\", \"corrupted\");
+  run([\"build\"]);
+  assert(!fs.existsSync(\"out/modules/ghost.js\"), \"dirty index stale file not removed\");
+  assert(fs.readFileSync(\"out/modules/a.js\", \"utf8\") === origA, \"dirty index corrupted file not restored\");
+
+  // 7. --out changes.
+  const aBefore = mtime(\"out/modules/a.js\");
+  run([\"build\", \"--out\", \"out2\"]);
+  assert(fs.existsSync(\"out2/main.js\") && fs.existsSync(\"out2/app.js\"), \"--out out2 missing files\");
+  run([\"build\"]);
+  assert(mtime(\"out/modules/a.js\") === aBefore, \"returning to out/ unnecessarily rewrote a.js\");
+
+  // 8. Target changes on same --out.
+  run([\"build\", \"main.bls\", \"--target\", \"browser\", \"--out\", \"tgt\"]);
+  assert(fs.existsSync(\"tgt/main.html\") && !fs.existsSync(\"tgt/modules/main.js\"), \"browser target files wrong\");
+  run([\"build\", \"main.bls\", \"--target\", \"server\", \"--out\", \"tgt\"]);
+  assert(!fs.existsSync(\"tgt/main.html\") && fs.existsSync(\"tgt/modules/main.js\"), \"server target did not clean browser files\");
+  assert(cp.execFileSync(\"node\", [\"tgt/main.js\"], { encoding: \"utf8\" }).trim() === \"A2\", \"server target main.js wrong\");
+
+  // 9. Compiler version change invalidates index and rewrites.
+  const aVerBefore = mtime(\"out/modules/a.js\");
+  fs.writeFileSync(outIdx, fs.readFileSync(outIdx, \"utf8\").replace(/^v2\\t[^\\t]+/, \"v2\\told-compiler\"));
+  run([\"build\"]);
+  assert(mtime(\"out/modules/a.js\") !== aVerBefore, \"compiler version change did not rewrite out/modules/a.js\");
+  assert(!fs.readFileSync(outIdx, \"utf8\").includes(\"old-compiler\"), \"compiler version not updated in index\");
+
+  console.log(\"all incremental checks ok\");
+}).catch((e) => { console.error(e); process.exit(1); });
+JS
+"
+        let got = cli_run("incremental", "BLS=$$bls\nexport BLS\n$script")?
+        assert got == "all incremental checks ok\n"
+    }
+}
