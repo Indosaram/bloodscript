@@ -336,7 +336,7 @@ test "t6_unsupported_is_an_error" {
 priv fn run_failed(out: str) -> str {
     let found: Vec<str> = []
     for line in out.lines() {
-        if line.trim().starts_with("not ok") || line.starts_with("(fail)") || line.contains("timed out") || line.trim().starts_with("error:") && out.contains("\n(fail)") {
+        if line.trim().starts_with("not ok") || line.starts_with("(fail)") || line.contains("timed out") || line.trim().starts_with("error:") && (out.contains("\n(fail)") || out.contains("not ok")) {
             found.push(line.clone())
         }
     }
