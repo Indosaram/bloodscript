@@ -31,3 +31,126 @@ test("a failed task is reported once and a caught trap is thrown again", async (
   assert.deepEqual(seen, ["index"]);
   assert.throws(() => $.failValue(new $.Trap("index")), $.Trap);
 });
+
+test("structured keys stay prefix-free across edge cases and recursive types", () => {
+  const d2 = $.keyStruct([["a", $.keyPrim], ["b", $.keyPrim]]);
+  // Strings with separators, quotes, colons, digits, and encoding markers.
+  assert.notEqual(d2.key({ a: "1,2", b: "3" }), d2.key({ a: "1", b: "2,3" }));
+  assert.notEqual(d2.key({ a: 'a"b', b: "c" }), d2.key({ a: "a", b: 'b"c' }));
+  assert.notEqual(d2.key({ a: "s1:a", b: "" }), d2.key({ a: "s1:a", b: "x" }));
+  assert.notEqual(d2.key({ a: "a:1", b: "2" }), d2.key({ a: "a", b: "1:2" }));
+  assert.notEqual(d2.key({ a: true, b: "T" }), d2.key({ a: "T", b: "T" }));
+  assert.notEqual(d2.key({ a: false, b: "F" }), d2.key({ a: "F", b: "F" }));
+  assert.notEqual(d2.key({ a: 1, b: "2" }), d2.key({ a: "1", b: 2 }));
+  assert.notEqual(d2.key({ a: 1, b: "n1," }), d2.key({ a: "n1,", b: 1 }));
+  assert.notEqual(d2.key({ a: 1n, b: 2 }), d2.key({ a: 1, b: 2 }));
+  assert.notEqual(d2.key({ a: 0n, b: 0 }), d2.key({ a: 0, b: 0 }));
+  assert.notEqual(d2.key({ a: 1n, b: "b1," }), d2.key({ a: "b1,", b: 1 }));
+  assert.notEqual(d2.key({ a: "", b: "" }), d2.key({ a: "s0:", b: "" }));
+  assert.notEqual(d2.key({ a: "😀", b: "" }), d2.key({ a: "😀x", b: "" }));
+  assert.notEqual(d2.key({ a: "\\", b: "" }), d2.key({ a: "\\\\", b: "" }));
+
+  // -0 equals 0; NaN equals NaN and stays distinct from Infinity, -Infinity, null, undefined.
+  assert.equal(d2.key({ a: -0, b: "x" }), d2.key({ a: 0, b: "x" }));
+  assert.equal(d2.key({ a: NaN, b: "x" }), d2.key({ a: NaN, b: "x" }));
+  assert.notEqual(d2.key({ a: NaN, b: "x" }), d2.key({ a: Infinity, b: "x" }));
+  assert.notEqual(d2.key({ a: Infinity, b: "x" }), d2.key({ a: -Infinity, b: "x" }));
+  assert.notEqual(d2.key({ a: NaN, b: "x" }), d2.key({ a: null, b: "x" }));
+  assert.notEqual(d2.key({ a: Infinity, b: "x" }), d2.key({ a: null, b: "x" }));
+
+  // Empty struct does not collide with undefined field; unit uses keyUnit.
+  const d0 = $.keyStruct([]);
+  const d1 = $.keyStruct([["a", $.keyPrim]]);
+  assert.notEqual(d0.key({}), d1.key({ a: undefined }));
+  const dUnit = $.keyStruct([["a", $.keyUnit]]);
+  assert.equal(dUnit.key({ a: undefined }), dUnit.key({ a: undefined }));
+
+  // Tuples, enums, and recursive structs/enums.
+  const t2 = $.keyTuple([$.keyPrim, $.keyPrim]);
+  assert.equal(t2.key([1, "a:b"]), t2.key([1, "a:b"]));
+  assert.notEqual(t2.key([1, "a:b"]), t2.key([1, "a:c"]));
+  const t3 = $.keyTuple([$.keyPrim, t2, $.keyPrim]);
+  assert.notEqual(t3.key(["a", [1, "b"], "c"]), t3.key(["a", [1, "bc"], ""]));
+
+  const eDict = $.keyEnum([[], [["_0", $.keyPrim]], [["a", $.keyPrim]]]);
+  assert.notEqual(eDict.key({ tag: 0 }), eDict.key({ tag: 1, _0: 0 }));
+  assert.notEqual(eDict.key({ tag: 1, _0: 1 }), eDict.key({ tag: 2, a: 1 }));
+
+  // Deep recursive struct stays linear in length (fails on old JSON-escaping code: 1,048,646 chars).
+  let recNode;
+  recNode = $.keyStruct([["s", $.keyPrim], ["next", $.keyEnum([[], [["_0", () => recNode]]])]]);
+  let node = { s: 'q"0', next: { tag: 0 } };
+  for (let i = 1; i <= 18; i++) node = { s: `q"${i}`, next: { tag: 1, _0: node } };
+  const deepKey = recNode.key(node);
+  assert.ok(deepKey.length < 400, `expected linear key length, got ${deepKey.length}`);
+
+  // Trait key (Key$dyn) wrapping primitives, nested structs, and nested Key$dyn.
+  const dynStruct = $.keyStruct([["k", $.Key$dyn], ["tag", $.keyPrim]]);
+  const inner = $.keyStruct([["x", $.keyPrim], ["y", $.keyPrim]]);
+  assert.equal(
+    dynStruct.key({ k: { dict: inner, value: { x: 1, y: "a" } }, tag: "t" }),
+    dynStruct.key({ k: { dict: inner, value: { x: 1, y: "a" } }, tag: "t" }),
+  );
+  assert.notEqual(
+    dynStruct.key({ k: { dict: $.keyPrim, value: "[n1,]" }, tag: "t" }),
+    dynStruct.key({ k: { dict: $.keyStruct([["a", $.keyPrim]]), value: { a: 1 } }, tag: "t" }),
+  );
+  assert.equal(
+    dynStruct.key({ k: { dict: $.Key$dyn, value: { dict: inner, value: { x: 2, y: "b" } } }, tag: "t" }),
+    dynStruct.key({ k: { dict: inner, value: { x: 2, y: "b" } }, tag: "t" }),
+  );
+
+  // Custom key dict without $w nested inside keyStruct.
+  const custom = { key: (x) => `c:${x}` };
+  const withCustom = $.keyStruct([["a", custom], ["b", $.keyPrim]]);
+  assert.notEqual(withCustom.key({ a: "1,2", b: "3" }), withCustom.key({ a: "1", b: "2,3" }));
+});
+
+test("randomised key equality matches the old JSON-based encoding for valid Key types", () => {
+  const now = (d) => (typeof d === "function" ? d() : d);
+  const oldKeyText = (k) => (typeof k === "bigint" ? k + "n" : JSON.stringify(k));
+  const oldKeyAll = (fields, a) => "[" + fields.map(([n, d]) => oldKeyText(now(d).key(a[n]))).join() + "]";
+  const oldKeyStruct = (fields) => ({ key: (a) => oldKeyAll(fields, a) });
+  const oldKeyTuple = (ds) => oldKeyStruct(ds.map((d, i) => [i, d]));
+  const oldKeyEnum = (variants) => ({ key: (a) => a.tag + oldKeyAll(variants[a.tag], a) });
+
+  let seed = 0x12345678;
+  const rand = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 0x100000000);
+  const pick = (xs) => xs[Math.floor(rand() * xs.length)];
+  const strs = ["", "a", "1", "1,2", 'q"w', "a:b", "s1:a", "T", "F", "n0,", "b1,", "u", "\\", "[]", "e0[]", "😀"];
+  const nums = [0, -0, 1, -1, 42, 2147483647, -2147483648];
+  const bigs = [0n, 1n, -1n, 9007199254740993n];
+  const bools = [true, false];
+  const prim = () => pick([...strs, ...nums, ...bigs, ...bools]);
+
+  let oldTree, newTree;
+  const oldPair = oldKeyStruct([["a", $.keyPrim], ["b", $.keyPrim]]);
+  const newPair = $.keyStruct([["a", $.keyPrim], ["b", $.keyPrim]]);
+  const oldTup = oldKeyTuple([$.keyPrim, $.keyPrim]);
+  const newTup = $.keyTuple([$.keyPrim, $.keyPrim]);
+  oldTree = oldKeyEnum([
+    [["v", $.keyPrim]],
+    [["p", oldPair], ["t", oldTup]],
+    [["l", () => oldTree], ["r", () => oldTree]],
+  ]);
+  newTree = $.keyEnum([
+    [["v", $.keyPrim]],
+    [["p", newPair], ["t", newTup]],
+    [["l", () => newTree], ["r", () => newTree]],
+  ]);
+
+  const genTree = (depth) => {
+    const kind = depth <= 0 ? 0 : Math.floor(rand() * 3);
+    if (kind === 0) return { tag: 0, v: prim() };
+    if (kind === 1) return { tag: 1, p: { a: prim(), b: prim() }, t: [prim(), prim()] };
+    return { tag: 2, l: genTree(depth - 1), r: genTree(depth - 1) };
+  };
+
+  const samples = Array.from({ length: 120 }, () => genTree(3));
+  for (let i = 0; i < samples.length; i++) {
+    for (let j = i; j < samples.length; j++) {
+      const a = samples[i], b = samples[j];
+      assert.equal(newTree.key(a) === newTree.key(b), oldTree.key(a) === oldTree.key(b));
+    }
+  }
+});

@@ -127,7 +127,10 @@ const shower = (show, nested = show) => ({ show, nested });
 export const showWith = (d) => ({ ...d, nested: d.show });
 // A value of trait type carries its own dictionary.
 export const Show$dyn = { show: (x) => x.dict.show(x.value), nested: (x) => x.dict.nested(x.value) };
-export const Key$dyn = { key: (x) => x.dict.key(x.value) };
+export const Key$dyn = {
+  $w: (out, x) => writeKey(out, x.dict, x.value),
+  key: (x) => x.dict.key(x.value),
+};
 export const showInt = /*#__PURE__*/ shower(String);
 export const showBool = /*#__PURE__*/ shower(String);
 export const showUnit = /*#__PURE__*/ shower(() => "()");
@@ -146,14 +149,43 @@ const eqAll = (fields, a, b) => {
 const label = (name) => (name.endsWith("$") ? name.slice(0, -1) : name);
 const showFields = (fields, a) => fields.map(([name, d]) => label(name) + ": " + now(d).nested(a[name])).join(", ");
 const showRecord = (name, fields, a) => (fields.length ? name + " { " + showFields(fields, a) + " }" : name + " {}");
-// JSON keeps strings apart from numbers and quotes separators; BigInt needs its own mark.
-const keyText = (k) => (typeof k === "bigint" ? k + "n" : JSON.stringify(k));
-const keyAll = (fields, a) => "[" + fields.map(([name, d]) => keyText(now(d).key(a[name]))).join() + "]";
+// Length-prefix strings and tag primitives so nested keys never re-escape and stay prefix-free.
+const keyPart = (k) => {
+  const t = typeof k;
+  if (t === "string") return "s" + k.length + ":" + k;
+  if (t === "number") return "n" + (k === 0 ? 0 : k) + ",";
+  if (t === "boolean") return k ? "T" : "F";
+  if (t === "bigint") return "b" + k + ",";
+  return "u";
+};
+const writeKey = (out, d, v) => {
+  const dd = now(d);
+  if (dd.$w) dd.$w(out, v);
+  else out.push(keyPart(dd.key(v)));
+};
+const keyWriter = (fields) => (out, a) => {
+  out.push("[");
+  for (let i = 0; i < fields.length; i++) writeKey(out, fields[i][1], a[fields[i][0]]);
+  out.push("]");
+};
+const keyFromWriter = (w) => ({ $w: w, key: (a) => { const out = []; w(out, a); return out.join(""); } });
 const indexed = (ds) => ds.map((d, i) => [i, d]);
 
 export const eqStruct = (fields) => ({ eq: (a, b) => a === b && fields.length === 0 || eqAll(fields, a, b) });
 export const showStruct = (name, fields) => shower((a) => showRecord(name, fields, a));
-export const keyStruct = (fields) => ({ key: (a) => keyAll(fields, a) });
+export const keyStruct = (fields) => {
+  if (fields.length === 1 && fields[0][1] === keyPrim) {
+    const f0 = fields[0][0];
+    const key = (a) => "[" + keyPart(a[f0]) + "]";
+    return { $w: (out, a) => { out.push(key(a)); }, key };
+  }
+  if (fields.length === 2 && fields[0][1] === keyPrim && fields[1][1] === keyPrim) {
+    const f0 = fields[0][0], f1 = fields[1][0];
+    const key = (a) => "[" + keyPart(a[f0]) + keyPart(a[f1]) + "]";
+    return { $w: (out, a) => { out.push(key(a)); }, key };
+  }
+  return keyFromWriter(keyWriter(fields));
+};
 export const eqTuple = (ds) => eqStruct(indexed(ds));
 export const showTuple = (ds) => shower((a) => "(" + ds.map((d, i) => now(d).nested(a[i])).join(", ") + ")");
 export const keyTuple = (ds) => keyStruct(indexed(ds));
@@ -163,7 +195,10 @@ export const showEnum = (variants) => shower((a) => {
   if (!fields.length) return name;
   return isTuple ? name + "(" + fields.map(([f, d]) => now(d).nested(a[f])).join(", ") + ")" : showRecord(name, fields, a);
 });
-export const keyEnum = (variants) => ({ key: (a) => a.tag + keyAll(variants[a.tag], a) });
+export const keyEnum = (variants) => {
+  const writers = variants.map(keyWriter);
+  return keyFromWriter((out, a) => { out.push("e" + a.tag); writers[a.tag](out, a); });
+};
 export const eqList = (d) => ({
   eq(a, b) {
     if (a.length !== b.length) return false;
