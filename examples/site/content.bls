@@ -1,5 +1,5 @@
 // Reads the recipes. Only the build runs this, so it can use files.
-import { Recipe } from "./recipes.bs"
+import { Recipe } from "./recipes.bls"
 
 extern module "./files.js" {
     async fn read_all() -> List<Recipe> fails str

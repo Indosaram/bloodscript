@@ -1,5 +1,5 @@
 // The finished system: how fast WebAssembly is on Node and Bun, and how much examples/web-app sends to a browser.
-// usage: node bench/final.mjs [--bs PATH] [--samples N] [--min-mean N] [--min-kernel N] [--max-app-bytes N]
+// usage: node bench/final.mjs [--bls PATH] [--samples N] [--min-mean N] [--min-kernel N] [--max-app-bytes N]
 // Prints JSON, then a line for each threshold. Exits 1 when one fails.
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -10,10 +10,10 @@ import { gzipSync } from "node:zlib";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const option = (name, fallback) => { const i = process.argv.indexOf("--" + name); return i < 0 ? fallback : process.argv[i + 1]; };
-const bs = resolve(option("bs", join(here, "../out/bs"))), samples = Number(option("samples", 30));
+const bls = resolve(option("bls", join(here, "../out/bls"))), samples = Number(option("samples", 30));
 // Fixed before the first measurement. Do not change them to make a result pass.
 const minMean = Number(option("min-mean", 1.2)), minKernel = Number(option("min-kernel", 0.9)), maxApp = Number(option("max-app-bytes", 15000));
-const work = mkdtempSync(join(tmpdir(), "bs-final-"));
+const work = mkdtempSync(join(tmpdir(), "bls-final-"));
 const run = (cmd, args, cwd) => {
   const r = spawnSync(cmd, args, { cwd, encoding: "utf8", maxBuffer: 1 << 26 });
   if (r.status !== 0) throw new Error(cmd + " " + args.join(" ") + "\n" + r.stdout + r.stderr + (r.error ?? ""));
@@ -21,12 +21,12 @@ const run = (cmd, args, cwd) => {
 };
 const verdicts = [];
 try {
-  const kernels = readFileSync(join(here, "kernels.bs"), "utf8");
-  for (const [name, mark] of [["js", ""], ["gc", "@wasm"], ["linear", '@wasm(mode = "linear")']]) writeFileSync(join(work, name + ".bs"), kernels.replaceAll(/^@kernel$/gm, mark));
-  cpSync(join(here, "loops.bs"), join(work, "loops.bs"));
+  const kernels = readFileSync(join(here, "kernels.bls"), "utf8");
+  for (const [name, mark] of [["js", ""], ["gc", "@wasm"], ["linear", '@wasm(mode = "linear")']]) writeFileSync(join(work, name + ".bls"), kernels.replaceAll(/^@kernel$/gm, mark));
+  cpSync(join(here, "loops.bls"), join(work, "loops.bls"));
   for (const name of ["js", "gc", "linear", "loops"]) {
     const from = join(work, name);
-    run(bs, ["build", name + ".bs", "--target", "server", "--out", from], work);
+    run(bls, ["build", name + ".bls", "--target", "server", "--out", from], work);
     // One directory for all, as they share the runtime.
     cpSync(join(from, "modules"), join(work, "all/modules"), { recursive: true });
     cpSync(join(from, "runtime"), join(work, "all/runtime"), { recursive: true });
@@ -40,8 +40,8 @@ try {
   }
   const app = join(work, "app");
   mkdirSync(app);
-  cpSync(join(here, "../examples/web-app"), app, { recursive: true, filter: (path) => !/[/\\](out|\.bs)$/.test(path) });
-  run(bs, ["build"], app);
+  cpSync(join(here, "../examples/web-app"), app, { recursive: true, filter: (path) => !/[/\\](out|\.bls)$/.test(path) });
+  run(bls, ["build"], app);
   const sizes = Object.fromEntries(["app.js", "app.wasm", "app.gc.wasm"].map((file) => [file, gzipSync(readFileSync(join(app, "out", file)), { level: 9 }).length]));
   verdicts.push(["examples/web-app, app.js after gzip", sizes["app.js"], "below " + maxApp, sizes["app.js"] < maxApp]);
   console.log(JSON.stringify({ speed, sizes }, null, 1));
