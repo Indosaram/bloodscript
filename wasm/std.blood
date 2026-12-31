@@ -1,10 +1,14 @@
 /// The built-in types' methods, written in BloodScript. `raw_` functions are single operations made in raw.blood; their
 /// bodies here are never used. Arithmetic in this module is not checked for overflow.
+/// A `Rep` is what a Map or a Set holds: entries in the order they were added, and `slots` to find them by hash. A loop
+/// over it remembers the id of an entry, which stays the same when `Rep_pack` moves the entries that are left together.
+/// `count` is how many are live, then the next id, or 0 while every id is still the entry's index (`ids` is empty then).
+/// Ids start again after a billion entries; only a loop that runs at that moment ends early.
 namespace wasm
 
 fn std_source() -> str {
     """
-export struct Rep<K, V> { slots: List<i32>, keys: List<K>, vals: List<V>, live: List<bool>, count: List<i32> }
+export struct Rep<K, V> { slots: List<i32>, keys: List<K>, vals: List<V>, live: List<bool>, ids: List<i32>, count: List<i32> }
 
 export fn raw_at<T>(xs: List<T>, i: i32) -> T { xs[i] }
 export fn raw_put<T>(xs: List<T>, i: i32, v: T) {}
@@ -297,7 +301,7 @@ export fn List_show<T>(xs: List<T>) -> str {
     out
 }
 
-export fn Rep_new<K, V>() -> Rep<K, V> { Rep { slots: [0, 0, 0, 0, 0, 0, 0, 0], keys: [], vals: [], live: [], count: [0] } }
+export fn Rep_new<K, V>() -> Rep<K, V> { Rep { slots: [0, 0, 0, 0, 0, 0, 0, 0], keys: [], vals: [], live: [], ids: [], count: [0, 0] } }
 export fn Rep_find<K, V>(r: Rep<K, V>, key: K) -> i32 {
     let mask = r.slots.len() - 1
     var at = raw_hash(key) & mask
@@ -316,16 +320,61 @@ export fn Rep_link<K, V>(r: Rep<K, V>, i: i32) {
     raw_put(r.slots, at, i + 1)
 }
 export fn Rep_add<K, V>(r: Rep<K, V>, key: K, value: V) {
-    let i = r.keys.len()
+    if (r.keys.len() + 1) * 4 >= r.slots.len() * 3 { Rep_room(r) }
+    let id = raw_at(r.count, 1)
+    if id > 0 {
+        r.ids.push(id)
+        raw_put(r.count, 1, id + 1)
+    }
     r.keys.push(key)
     r.vals.push(value)
     r.live.push(true)
     raw_put(r.count, 0, raw_at(r.count, 0) + 1)
-    if (i + 1) * 4 < r.slots.len() * 3 { return Rep_link(r, i) }
+    Rep_link(r, r.keys.len() - 1)
+}
+export fn Rep_room<K, V>(r: Rep<K, V>) {
     let size = r.slots.len()
     for k in 0..size { raw_put(r.slots, k, 0) }
-    for _ in 0..size { r.slots.push(0) }
-    for k in 0..i + 1 { if raw_at(r.live, k) { Rep_link(r, k) } }
+    if raw_at(r.count, 0) * 2 <= r.keys.len() { Rep_pack(r) } else { for _ in 0..size { r.slots.push(0) } }
+    for k in 0..r.keys.len() { if raw_at(r.live, k) { Rep_link(r, k) } }
+}
+export fn Rep_pack<K, V>(r: Rep<K, V>) {
+    let n = r.keys.len()
+    if raw_at(r.count, 1) == 0 {
+        for k in 0..n { r.ids.push(k) }
+        raw_put(r.count, 1, n)
+    }
+    var to = 0
+    for k in 0..n {
+        if raw_at(r.live, k) {
+            raw_put(r.keys, to, raw_at(r.keys, k))
+            raw_put(r.vals, to, raw_at(r.vals, k))
+            raw_put(r.ids, to, raw_at(r.ids, k))
+            raw_put(r.live, to, true)
+            to += 1
+        }
+    }
+    Rep_keep(r, to)
+    if raw_at(r.count, 1) > 1073741824 {
+        for k in 0..to { raw_put(r.ids, k, k) }
+        raw_put(r.count, 1, to)
+    }
+}
+export fn Rep_keep<K, V>(r: Rep<K, V>, n: i32) {
+    raw_shrink(r.keys, n)
+    raw_shrink(r.vals, n)
+    raw_shrink(r.live, n)
+    raw_shrink(r.ids, n)
+}
+export fn Rep_seek<K, V>(r: Rep<K, V>, id: i32) -> i32 {
+    if raw_at(r.count, 1) == 0 { return id }
+    var low = 0
+    var high = r.ids.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if raw_at(r.ids, mid) < id { low = mid + 1 } else { high = mid }
+    }
+    low
 }
 export fn Rep_drop<K, V>(r: Rep<K, V>, key: K) -> bool {
     let i = Rep_find(r, key)
@@ -335,14 +384,18 @@ export fn Rep_drop<K, V>(r: Rep<K, V>, key: K) -> bool {
     true
 }
 export fn Rep_clear<K, V>(r: Rep<K, V>) {
-    for i in 0..r.live.len() { raw_put(r.live, i, false) }
+    let next = raw_at(r.count, 1)
+    if next == 0 { raw_put(r.count, 1, r.keys.len()) }
+    if next > 1073741824 { raw_put(r.count, 1, 0) }
+    Rep_keep(r, 0)
     for i in 0..r.slots.len() { raw_put(r.slots, i, 0) }
     raw_put(r.count, 0, 0)
 }
 export fn Rep_next<K, V>(r: Rep<K, V>, from: i32) -> i32 {
-    var i = from
+    var i = Rep_seek(r, from)
     while i < r.live.len() && !raw_at(r.live, i) { i += 1 }
-    if i < r.live.len() { i } else { -1 }
+    if i >= r.live.len() { return -1 }
+    if raw_at(r.count, 1) == 0 { i } else { raw_at(r.ids, i) }
 }
 export fn Rep_keys<K, V>(r: Rep<K, V>) -> List<K> {
     let out: List<K> = []
@@ -386,7 +439,8 @@ export fn Map_entries<K, V>(m: Map<K, V>) -> List<(K, V)> {
 export fn Map_next<K, V>(m: Map<K, V>, from: i32) -> i32 { Rep_next(raw_rep(m), from) }
 export fn Map_item<K, V>(m: Map<K, V>, i: i32) -> (K, V) {
     let r = raw_rep(m)
-    (raw_at(r.keys, i), raw_at(r.vals, i))
+    let at = Rep_seek(r, i)
+    (raw_at(r.keys, at), raw_at(r.vals, at))
 }
 export fn Map_from<K, V>(entries: List<(K, V)>) -> Map<K, V> {
     let m: Map<K, V> = Map_new()
@@ -431,7 +485,10 @@ export fn Set_delete<T>(s: Set<T>, value: T) -> bool { Rep_drop(raw_set_rep(s), 
 export fn Set_clear<T>(s: Set<T>) { Rep_clear(raw_set_rep(s)) }
 export fn Set_values<T>(s: Set<T>) -> List<T> { Rep_keys(raw_set_rep(s)) }
 export fn Set_next<T>(s: Set<T>, from: i32) -> i32 { Rep_next(raw_set_rep(s), from) }
-export fn Set_item<T>(s: Set<T>, i: i32) -> T { raw_at(raw_set_rep(s).keys, i) }
+export fn Set_item<T>(s: Set<T>, i: i32) -> T {
+    let r = raw_set_rep(s)
+    raw_at(r.keys, Rep_seek(r, i))
+}
 export fn Set_from<T>(values: List<T>) -> Set<T> {
     let s: Set<T> = Set_new()
     for v in values { let _ = Set_add(s, v) }

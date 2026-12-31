@@ -78,6 +78,19 @@ fn html_misplaced(parent: str, tag: str) -> str {
     ""
 }
 
+/// The same for `around`, an element further out: its end tag would come before `tag`.
+fn html_closes(around: str, tag: str) -> str {
+    if (around == "p" && html_is_block(tag)) || (around == tag && tag is "a" | "button" | "form") { return "<$tag> cannot be inside <$around>" }
+    ""
+}
+/// Elements that `html_closes` asks about.
+fn html_may_close(tag: str) -> bool { tag is "p" | "a" | "button" | "form" }
+/// Whether what is inside `tag` no longer closes `around`.
+fn html_shields(tag: str, around: str) -> bool {
+    if tag == "button" { return around == "p" }
+    around != "form" && tag is "td" | "th" | "caption" | "object" | "template" | "foreignObject"
+}
+
 priv fn html_is_block(tag: str) -> bool {
     tag is "address" | "article" | "aside" | "blockquote" | "details" | "div" | "dl" | "fieldset" | "figure" | "footer" | "form" | "h1" | "h2"
         | "h3" | "h4" | "h5" | "h6" | "header" | "hr" | "main" | "menu" | "nav" | "ol" | "p" | "pre" | "section" | "table" | "ul"

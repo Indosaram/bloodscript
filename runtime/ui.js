@@ -3,6 +3,8 @@
 import { onTaskError, trap } from "./core.js";
 
 const CHECK = 1, DIRTY = 2, GONE = 3;
+// `waiting` is the boundary whose content is being made, which nodes made in it remember for when they run again.
+export let waiting = null;
 let watcher = null, owner = null, depth = 0, count = 0, queue = [], later = [];
 
 // A signal has no fn. An effect has a rank: rendering in creation order, so parents go before what is inside them,
@@ -13,6 +15,7 @@ class Node {
     this.fn = fn;
     this.rank = rank;
     this.state = fn ? DIRTY : 0;
+    this.waiting = waiting;
     this.from = this.fromAt = this.to = this.toAt = this.kids = null;
     if (fn) adopt(this);
   }
@@ -76,7 +79,7 @@ function run(node) {
   clear(node);
   node.state = 0;
   let v;
-  try { v = inside(node, node, node.fn); } catch (e) {
+  try { v = inside(node, node, node.fn, node.waiting ?? waiting); } catch (e) {
     if (!node.rank && node.state !== GONE) node.state = DIRTY;
     throw e;
   }
@@ -85,12 +88,14 @@ function run(node) {
     if (node.to) for (const o of node.to) if (o.state === CHECK) o.state = DIRTY;
   }
 }
-function inside(newOwner, newWatcher, f) {
-  const o = owner, w = watcher;
+function inside(newOwner, newWatcher, f, newWaiting = waiting) {
+  const o = owner, w = watcher, b = waiting;
   owner = newOwner;
   watcher = newWatcher;
-  try { return f(); } finally { owner = o; watcher = w; }
+  waiting = newWaiting;
+  try { return f(); } finally { owner = o; watcher = w; waiting = b; }
 }
+export const withWaiting = (w, f) => inside(owner, watcher, f, w);
 function flush() {
   let failed = false, error, n = 0;
   const runs = new Map();
@@ -116,9 +121,9 @@ export function batch(f) {
 export const untrack = (f) => inside(owner, null, f);
 // Runs now and again whenever something it read changes.
 export function render(fn) { run(new Node(undefined, fn, ++count)); }
-// Runs once the page is up to date.
-export function effect(fn) {
-  later.push(new Node(undefined, fn, ++count + 1e15));
+// Runs once the page is up to date. Rank 1e15 is before every effect written in a view.
+export function effect(fn, rank = ++count + 1e15) {
+  later.push(new Node(undefined, fn, rank));
   if (!depth) flush();
 }
 export function scope(f, free) {

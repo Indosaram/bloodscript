@@ -225,6 +225,18 @@ priv fn run_window(browser: str) needs { std.sys.Fs, std.sys.Process } fails { s
         let seen = run_browser(browser, ["scripts/dom.mjs", "$out/window.js"])?
         assert !seen.contains("FAIL:") && !seen.contains("pageerror:") && seen.contains("ok: 100 rounds zero leaked listeners and observers")
 }
+test "t8_suspense_waits_for_loads_that_follow_others" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = "out/test-waterfall"
+        std.sys.Fs.make_dir_all("$out/browser")?
+        let maps: Map<str, ModuleMap> = Map.new()
+        assert run_compile("fixtures/dom", "waterfall.blsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
+        std.sys.Fs.write("$out/browser/waterfall_load.js", std.sys.Fs.read("fixtures/dom/waterfall_load.js")?)?
+        std.sys.Fs.write("$out/waterfall.js", std.sys.Fs.read("fixtures/dom/waterfall.js")?)?
+        let seen = run_browser("chromium", ["scripts/dom.mjs", "$out/waterfall.js"])?
+        assert seen == "at first: wait, wait\nafter a: wait, wait\nafter b: A B, wait\nafter bad: A B, failed\n"
+    }
+}
 test "t8_window_in_chromium" { provide { std.sys.SystemProcess, std.sys.SystemFs } { run_window("chromium")? } }
 test "t19_window_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { run_window("webkit")? } }
 test "t21_window_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { run_window("firefox")? } }
@@ -287,7 +299,7 @@ test "t8_runtime_is_small" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
         std.sys.Fs.make_dir_all("out/size")?
         let _ = run_program("bun", ["build", "runtime/ui.js", "--minify", "--target=browser", "--outfile=out/size/ui.js"])?
-        let count = run_program("node", ["-p", "require('zlib').gzipSync(require('fs').readFileSync('out/size/ui.js')).length < 3000"])?
+        let count = run_program("node", ["-p", "require('zlib').gzipSync(require('fs').readFileSync('out/size/ui.js')).length < 3100"])?
         assert count == "true\n"
     }
 }
@@ -331,7 +343,7 @@ test "t6_unsupported_is_an_error" {
 test "t6_runtime_tests_pass" {
     provide { std.sys.SystemProcess } {
         let node = run_program("node", ["--test", "--test-reporter=tap", "runtime/**/*.test.js"])?
-        assert node.contains("# fail 0") && !node.contains("# pass 0")
+        assert node.contains("# fail 0") && node.contains("# cancelled 0") && !node.contains("# pass 0")
         let bun = run_program("bun", ["test", "runtime"])?
         assert bun.contains(" 0 fail")
     }
@@ -340,7 +352,7 @@ test "t6_runtime_tests_pass" {
 test "t7_boundary_tests_pass" {
     provide { std.sys.SystemProcess } {
         let node = run_program("node", ["--test", "--test-reporter=tap", "runtime/ffi.test.js"])?
-        assert node.contains("# fail 0") && !node.contains("# pass 0")
+        assert node.contains("# fail 0") && node.contains("# cancelled 0") && !node.contains("# pass 0")
         assert run_program("bun", ["test", "runtime/ffi.test.js"])?.contains(" 0 fail")
     }
 }

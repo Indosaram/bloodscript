@@ -113,6 +113,29 @@ fn keys(n: i32) -> str {
     for (k, v) in m { if v.len() > 3 { last = "${k}=${v}" } }
     "${m.len()} ${m.get(2997 * 1000003)} ${m.has(5)} ${last}"
 }
+// Removed entries leave no trace, also under a loop that is running.
+@wasm
+fn churn(n: i32) -> str {
+    let m: Map<i32, i32> = Map.new()
+    for i in 0..n { m.set(i, i)
+        if i > 9 { let _ = m.delete(i - 10) } }
+    let seen: List<i32> = []
+    for (k, v) in m {
+        seen.push(k - n)
+        if seen.len() < 30 { let _ = m.delete(k)
+            m.set(k + 10, v) }
+    }
+    let once: Set<i32> = Set.new()
+    for i in 0..n { let _ = once.add(i % 7)
+        if i % 5 == 0 { once.clear() } }
+    "${seen} ${m.len()} ${once}"
+}
+@wasm
+fn inside(xs: List<Set<i32>>, m: Option<Map<Name, List<i32>>>) -> (Map<i32, Set<i32>>, Option<Map<Name, List<i32>>>) {
+    let out: Map<i32, Set<i32>> = Map.new()
+    for x in xs { out.set(x.len(), x) }
+    (out, m)
+}
 @wasm
 fn wide(a: i64, b: i64) -> List<i64> { [a / b, a % b, a.wrapping_mul(b), a >> 3, a & b] }
 
@@ -144,6 +167,10 @@ export fn main() {
     print(dynamic())
     print("${build(3000)} ${nested_calls(100)} ${keys(3000)}")
     print("${wide(-9223372036854775807, 7)}")
+    print(churn(200000))
+    let some: Set<i32> = Set.new()
+    let _ = some.add(4)
+    print("${inside([some, Set.new()], Some(names))}")
     var n = 0
     for i in 0..10000 { n += words("some words to count some").len() + move_point(Point { x: i, tag: "abc", at: (1.0, 2) }).x }
     print("${n}")

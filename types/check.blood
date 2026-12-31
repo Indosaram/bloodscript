@@ -361,7 +361,7 @@ priv fn check_impl_of(env: Env, mut cx: Cx, m: hir.Module, info: ImplInfo, of: T
             let theirs = check_open(mut cx, other.generics)
             let a: Vec<Ty> = [subst(info.self_ty, mine, Map.new()), subst(of, mine, Map.new())]
             let b: Vec<Ty> = [subst(other.self_ty, theirs, Map.new()), subst(o, theirs, Map.new())]
-            if info.self_ty != .Error && cx.infer.unify(Ty.Tuple { items: a }, Ty.Tuple { items: b }) {
+            if info.self_ty != .Error && other.self_ty != .Error && cx.infer.unify(Ty.Tuple { items: a }, Ty.Tuple { items: b }) {
                 cx.error("E_IMPL_OVERLAP", at, "`${id.name}` is already implemented for this type")
             }
         }

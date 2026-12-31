@@ -25,9 +25,13 @@ export function hydrate(view, ctx, { id = "app" } = {}) {
   };
   const page = stream && {
     waits,
+    // Resources whose data was here first. What they show outside every boundary changes once the page is taken over.
+    late: [],
     // Data for "r" keys, a template for "b" keys, undefined for what has not come.
     read(key) {
       const sent = document.getElementById(id + "-" + key);
+      // Without a next sibling the parser may still be inside it. The script after it says when it is complete.
+      if (sent && !sent.nextSibling && document.readyState === "loading") return undefined;
       return sent && key[0] === "r" ? stateIn(sent.textContent) : sent;
     },
     sameTime(f) {
@@ -40,6 +44,7 @@ export function hydrate(view, ctx, { id = "app" } = {}) {
   el.$arrive = arrive;
   try {
     const stop = withPart(page, "0", () => hydrateIn(el, view, still.ctx, props, () => { still.first = false; }));
+    if (page) batch(() => { for (const early of page.late) early.set(false); });
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", end, { once: true }); else end();
     return () => { waits.clear(); stop(); };
   } catch (e) {

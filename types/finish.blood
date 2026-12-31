@@ -23,7 +23,7 @@ pub fn finish_body(env: Env, mut cx: Cx, move body: TBody) -> TBody {
     }
     for i in 0..cx.locals.len() {
         let l = cx.locals[i].clone()
-        if l.kind is .Let | .Var && !cx.read.contains(i) && cx.infer.head(l.ty) is .Named { id, .. } && id == std_id("Promise") {
+        if l.kind is .Let | .Var && !cx.read.contains(i) && holds_promise(cx, l.ty) {
             cx.error("E_PROMISE_DROPPED", l.span, "`${l.name}` is never awaited; use await or spawn")
         }
     }

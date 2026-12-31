@@ -1,0 +1,28 @@
+extern module "./load.js" { async fn load(id: i32) -> str fails str }
+export enum T { Text(str), Res(i32), Dep(i32, i32), Susp { err: bool, kids: List<T>, id: i32 }, Rows(List<T>), Cond(i32, T, T) }
+fn kid(p: (i32, T)) -> i32 { p.0 }
+fn num(xs: List<T>) -> List<(i32, T)> { var i = 0
+    xs.map(fn(x: T) -> (i32, T) { i += 1
+        (i, x) }) }
+view Btn(id: str) { signal n = 0
+    <button class="b" on:click={fn() { n = n + 1 }}>{id}:{n}</button> }
+view Res(id: i32) { resource r = load(id)
+    <span class="r">{r.get() ?? "none"}<Btn id="r${id}"/></span> }
+view Dep(a: i32, b: i32) { resource r = load(a)
+    <span class="d">{match r.get() { Some(x) => <Res2 id={b} pre={x}/>, None => <i>nodep</i> }}</span> }
+view Res2(id: i32, pre: str) { resource r = load(id)
+    <em>{pre}+{r.get() ?? "none"}</em> }
+view Kids(kids: List<T>) { <div class="k"><For each={num(kids)} key={kid}>{fn(p: (i32, T)) -> ViewNode { <Node t={p.1}/> }}</For></div> }
+view Node(t: T) {
+    match t {
+        Text(s) => <b>{s}</b>
+        Res(id) => <Res id={id}/>
+        Dep(a, b) => <Dep a={a} b={b}/>
+        Susp { err, kids, id } => if err { <Suspense fallback={<i class="f">wait{id}</i>} error={<u>err{id}</u>}><Kids kids={kids}/></Suspense> } else { <Suspense fallback={<i class="f">wait{id}</i>}><Kids kids={kids}/></Suspense> }
+        Rows(kids) => <Kids kids={kids}/>
+        Cond(n, a, b) => <Pick n={n} a={a} b={b}/>
+    }
+}
+view Pick(n: i32, a: T, b: T) { signal c = n
+    <div><button class="p" on:click={fn() { c = c + 1 }}>pick</button>{if c % 2 == 0 { <Node t={a}/> } else { <Node t={b}/> }}</div> }
+export view App(t: List<T>) { <main><Btn id="top"/><Kids kids={t}/></main> }
