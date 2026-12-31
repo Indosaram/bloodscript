@@ -671,3 +671,63 @@ test "t4_views_in_tests" {
     assert check_test_codes("${head}test \"a\" { provide Clock { } }\n").contains("`Clock` is a service; write `provide Fake for Clock")
     assert check_test_codes("fn f() { fn g(x: i32) -> i32 { x } }\n").starts_with("E_NESTED_FN")
 }
+
+test "t4_lowercase_fn_and_foreign_types_single_error" {
+    let cases = [
+        ("fn f(raw: str, ok: fn(str) -> bool) -> bool { ok(raw) }\n", "Fn(str) -> bool"),
+        ("async fn f(cb: async fn(str) -> bool) -> bool { await cb(\"a\") }\n", "async Fn(str) -> bool"),
+        ("fn f() -> fn(str) -> bool { fn(s) { true } }\n", "Fn(str) -> bool"),
+        ("struct S { cb: fn(str) -> bool, x: i32 }\nfn f(s: S) -> bool { s.cb(\"a\") }\n", "Fn(str) -> bool"),
+        ("fn f(xs: List<fn(str) -> bool>) -> i32 { xs.len() }\n", "Fn(str) -> bool"),
+        ("fn f(x: i32[]) -> i32 { x.len() }\n", "List<i32>"),
+        ("fn f(x: &str) -> i32 { x.len() }\n", "`str`"),
+        ("fn f(x: &mut str) -> i32 { x.len() }\n", "`str`"),
+        ("fn f(cb: () => i32) -> i32 { cb() }\n", "Fn() -> i32"),
+        ("fn f(cb: (str) => bool) -> bool { cb(\"a\") }\n", "Fn(str) -> bool"),
+    ]
+    for c in cases {
+        let ds = check_test_diags(c.0)
+        assert ds.len() == 1
+        assert ds[0].message.contains(c.1)
+    }
+}
+
+test "t4_shadowed_builtin_static_method_hint" {
+    // Local declarations hiding built-in types.
+    let page_local = check_test_codes("struct Page { total: i32 }\nview App() { <p>hi</p> }\ntest \"open\" { let p = Page.open(<App/>) }\n")
+    assert page_local.contains("no static method `open` on `Page`")
+    assert page_local.contains("declared in this file")
+    assert page_local.contains("hides the built-in `Page`")
+
+    let json_local = check_test_codes("struct Json { raw: str }\nfn f() -> i32 fails str { Json.parse<i32>(\"1\") }\n")
+    assert json_local.contains("no static method `parse` on `Json`")
+    assert json_local.contains("declared in this file")
+    assert json_local.contains("hides the built-in `Json`")
+
+    // Unchanged when the type is not built-in or the method is not a built-in static method.
+    assert check_test_codes("struct Foo { total: i32 }\nfn f() { let _ = Foo.open() }\n") == "E_UNKNOWN_NAME: no static method `open` on `Foo`"
+    assert check_test_codes("struct Page { total: i32 }\nfn f() { let _ = Page.bogus() }\n") == "E_UNKNOWN_NAME: no static method `bogus` on `Page`"
+
+    // Imported type hiding built-in `Page`.
+    let m1_src = "export struct Page { total: i32 }\n"
+    let r1 = syntax.parse(m1_src, false)
+    let d1: Vec<hir.ModuleDiag> = []
+    let defs1 = hir.module_defs("model.bls", m1_src, r1.file, mut d1)
+    let m1 = hir.Module { path: "model.bls", source: m1_src, file: r1.file, imports: [], defs: defs1 }
+
+    let m2_src = "import { Page } from \"./model.bls\"\nview App() { <p>hi</p> }\ntest \"open\" { let p = Page.open(<App/>) }\n"
+    let r2 = syntax.parse(m2_src, true)
+    let d2: Vec<hir.ModuleDiag> = []
+    let defs2 = hir.module_defs("app.blsx", m2_src, r2.file, mut d2)
+    let imp_name = syntax.Name { text: "Page", span: syntax.Span { start: 9, end: 13 } }
+    let imp = hir.ResolvedImport { name: imp_name, target: hir.DefId { module: "model.bls", name: "Page" } }
+    let m2 = hir.Module { path: "app.blsx", source: m2_src, file: r2.file, imports: [imp], defs: defs2 }
+
+    let env = Env.build(hir.Graph { modules: [m1, m2.clone()], externs: [], diags: [] })
+    let out: Vec<str> = []
+    for d in m2.defs { for x in check_def(env, m2, d).diags { out.push("${x.code}: ${x.message}") } }
+    let joined = std.text.join(out, "; ")
+    assert joined.contains("no static method `open` on `Page`")
+    assert joined.contains("imported from `model.bls`")
+    assert joined.contains("hides the built-in `Page`")
+}

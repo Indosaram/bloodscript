@@ -18,7 +18,7 @@ priv fn parse_type_is_fn_start(p: Parser) -> bool {
     if p.at_word("async") {
         return true
     }
-    if p.tok.kind is .Upper && p.tok.text == "Fn" {
+    if (p.tok.kind is .Upper && p.tok.text == "Fn") || p.at_word("fn") {
         let next = p.peek()
         return next.kind is .Punct && next.text == "("
     }
@@ -27,7 +27,11 @@ priv fn parse_type_is_fn_start(p: Parser) -> bool {
 
 priv fn parse_type_fn(mut p: Parser, start: u64) -> Type {
     let is_async = p.eat_word("async")
+    let lower_fn_span: Option<Span> = .None
     if p.tok.kind is .Upper && p.tok.text == "Fn" {
+        p.bump()
+    } else if p.at_word("fn") && p.peek().kind is .Punct && p.peek().text == "(" {
+        lower_fn_span = .Some(p.tok.span)
         p.bump()
     } else {
         let span = p.tok.span
@@ -55,44 +59,81 @@ priv fn parse_type_fn(mut p: Parser, start: u64) -> Type {
     let ret = parse_type(mut p)
     let effects = parse_effects(mut p)
     let span = p.span_from(start)
-    Type {
+    let ty = Type {
         kind: .Fn { is_async, params: move params, ret: Box.new(move ret), effects: Box.new(move effects) },
         span,
     }
+    if lower_fn_span is .Some(fn_span) {
+        let rendered = print_type(ty)
+        p.error("E_EXPECTED", fn_span, "function types are written `$rendered`")
+    }
+    ty
 }
 
 priv fn parse_type_inner(mut p: Parser) -> Type {
     let start = p.tok.span.start
     let ty = if parse_type_is_fn_start(p) {
         parse_type_fn(mut p, start)
+    } else if p.at_punct("&") {
+        // Recover from Rust-style reference types like `&str` or `&mut T`.
+        let amp_start = p.tok.span.start
+        p.bump()
+        let _ = p.eat_word("mut")
+        let ref_span = p.span_from(amp_start)
+        let inner = parse_type(mut p)
+        if !(inner.kind is .Error) {
+            let inner_text = print_type(inner)
+            p.error("E_EXPECTED", ref_span, "BloodScript has no reference types; write `$inner_text`")
+        }
+        Type { kind: move inner.kind, span: p.span_from(start) }
     } else if p.eat_punct("(") {
         let open_span = Span { start, end: p.prev_end }
-        if p.eat_punct(")") {
-            Type { kind: .Tuple { items: [] }, span: p.span_from(start) }
-        } else {
-            let first = parse_type(mut p)
-            if p.eat_punct(",") {
-                let items: Vec<Type> = [move first]
-                if !p.eat_punct(")") {
-                    while !p.at_eof() {
-                        let before = p.tok.span.start
-                        items.push(parse_type(mut p))
-                        if p.eat_punct(",") {
-                            if p.eat_punct(")") { break }
-                            continue
-                        }
-                        if p.eat_punct(")") { break }
-                        p.error("E_UNCLOSED", open_span, "expected `)` in tuple type")
-                        if p.tok.span.start == before && !p.at_eof() { p.bump() }
-                        break
+        let items: Vec<Type> = []
+        let saw_comma = false
+        let named_param_span: Option<Span> = .None
+        if !p.eat_punct(")") {
+            while !p.at_eof() {
+                let before = p.tok.span.start
+                if p.tok.kind is .Ident && p.peek().kind is .Punct && p.peek().text == ":" {
+                    if named_param_span.is_none() {
+                        named_param_span = .Some(p.tok.span)
                     }
+                    p.bump()
+                    p.bump()
                 }
-                Type { kind: .Tuple { items: move items }, span: p.span_from(start) }
-            } else {
-                if !p.eat_punct(")") {
-                    p.error("E_UNCLOSED", open_span, "expected `)`")
+                items.push(parse_type(mut p))
+                if p.eat_punct(",") {
+                    saw_comma = true
+                    if p.eat_punct(")") { break }
+                    continue
                 }
+                if p.eat_punct(")") { break }
+                p.error("E_UNCLOSED", open_span, if saw_comma { "expected `)` in tuple type" } else { "expected `)`" })
+                if p.tok.span.start == before && !p.at_eof() { p.bump() }
+                break
+            }
+        }
+        if p.eat_punct("=>") {
+            // Recover from TypeScript-style arrow function types like `() => T`.
+            let ret = parse_type(mut p)
+            let effects = parse_effects(mut p)
+            let span = p.span_from(start)
+            let fn_ty = Type {
+                kind: .Fn { is_async: false, params: move items, ret: Box.new(move ret), effects: Box.new(move effects) },
+                span,
+            }
+            let rendered = print_type(fn_ty)
+            p.error("E_EXPECTED", span, "function types are written `$rendered`")
+            fn_ty
+        } else {
+            if named_param_span is .Some(sp) {
+                p.error("E_EXPECTED", sp, "unexpected parameter name in tuple type")
+            }
+            if items.len() == 1 && !saw_comma {
+                let first = items.pop() ?? Type { kind: .Error, span: open_span }
                 Type { kind: move first.kind, span: p.span_from(start) }
+            } else {
+                Type { kind: .Tuple { items: move items }, span: p.span_from(start) }
             }
         }
     } else if p.tok.kind is .Upper | .Ident {
@@ -123,9 +164,22 @@ priv fn parse_type_inner(mut p: Parser) -> Type {
         p.error("E_EXPECTED", span, "expected a type")
         Type { kind: .Error, span }
     }
-    while p.eat_punct("?") {
-        let span = p.span_from(start)
-        ty = Type { kind: .Optional { inner: Box.new(move ty) }, span }
+    while p.at_punct("?") || (p.at_punct("[") && p.peek().kind is .Punct && p.peek().text == "]") {
+        if p.eat_punct("?") {
+            let span = p.span_from(start)
+            ty = Type { kind: .Optional { inner: Box.new(move ty) }, span }
+        } else {
+            // Recover from TypeScript-style array types like `T[]`.
+            let bracket_start = p.tok.span.start
+            p.bump()
+            p.bump()
+            let bracket_span = p.span_from(bracket_start)
+            let elem_text = print_type(ty)
+            p.error("E_EXPECTED", bracket_span, "list types are written `List<$elem_text>`")
+            let span = p.span_from(start)
+            let list_name = Name { text: "List", span }
+            ty = Type { kind: .Named { path: [move list_name], args: [move ty] }, span }
+        }
     }
     ty
 }

@@ -37,7 +37,8 @@ pub fn check_path(env: Env, mut cx: Cx, segments: Vec<syntax.Name>, span: syntax
                 if call_find_variant(info.variants, var_name) is .Some(pair) {
                     return call_unit_variant_expr(mut cx, info, pair.0, pair.1, span)
                 }
-                cx.error("E_UNKNOWN_NAME", segments[1].span, "unknown variant `$var_name` on `${info.id.name}`")
+                let hint = call_shadowed_builtin_hint(env, cx, enum_name, var_name)
+                cx.error("E_UNKNOWN_NAME", segments[1].span, "unknown variant `$var_name` on `${info.id.name}`$hint")
                 return TExpr.error(span)
             }
         }
@@ -108,7 +109,8 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                             if find_static(env, mut cx, self_ty, rhs) is .Some(m) {
                                 return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .None, args, span, .None)
                             }
-                            cx.error("E_UNKNOWN_NAME", rhs_span, "no variant or static method `$rhs` on `$lhs`")
+                            let hint = call_shadowed_builtin_hint(env, cx, lhs, rhs)
+                            cx.error("E_UNKNOWN_NAME", rhs_span, "no variant or static method `$rhs` on `$lhs`$hint")
                             return TExpr.error(span)
                         }
                         .Trait { info } => {
@@ -121,7 +123,8 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                                 let c = Callee.Service { service: info.id.clone(), name: rhs, type_args: [] }
                                 return call_invoke_fn(env, mut cx, c, minfo, Map.new(), type_args, .None, args, span, .Some(svc_key))
                             }
-                            cx.error("E_UNKNOWN_NAME", rhs_span, "no method `$rhs` on service `${info.id.name}`")
+                            let hint = call_shadowed_builtin_hint(env, cx, lhs, rhs)
+                            cx.error("E_UNKNOWN_NAME", rhs_span, "no method `$rhs` on service `${info.id.name}`$hint")
                             return TExpr.error(span)
                         }
                         .Struct { info } => {
@@ -129,7 +132,8 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                             if find_static(env, mut cx, self_ty, rhs) is .Some(m) {
                                 return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .None, args, span, .None)
                             }
-                            cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`")
+                            let hint = call_shadowed_builtin_hint(env, cx, lhs, rhs)
+                            cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`$hint")
                             return TExpr.error(span)
                         }
                         .ExternType { id } => {
@@ -137,7 +141,8 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                             if find_static(env, mut cx, self_ty, rhs) is .Some(m) {
                                 return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .None, args, span, .None)
                             }
-                            cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`")
+                            let hint = call_shadowed_builtin_hint(env, cx, lhs, rhs)
+                            cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`$hint")
                             return TExpr.error(span)
                         }
                         .Alias { generics, ty } => {
@@ -149,7 +154,8 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                             if find_static(env, mut cx, self_ty, rhs) is .Some(m) {
                                 return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .None, args, span, .None)
                             }
-                            cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`")
+                            let hint = call_shadowed_builtin_hint(env, cx, lhs, rhs)
+                            cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`$hint")
                             return TExpr.error(span)
                         }
                         _ => {}
@@ -779,4 +785,37 @@ priv fn call_check_record_fields(
         return TExpr { kind: .Variant { id: def_id.clone(), index: v.0, name: v.1.clone(), fields: tfields }, ty: result_ty, span }
     }
     TExpr { kind: .Struct { id: def_id.clone(), fields: tfields, base: tbase }, ty: result_ty, span }
+}
+
+/// True when `lhs` is a prelude type that defines a static method or variant named `rhs`.
+priv fn call_builtin_has_static(env: Env, lhs: str, rhs: str) -> bool {
+    if !prelude_names().contains(lhs) { return false }
+    let .Some(meaning) = env.meanings.get_view("std#$lhs") else { return false }
+    if meaning is .Enum { info } && call_find_variant(info.variants, rhs).is_some() {
+        return true
+    }
+    for imp in env.impls {
+        if imp.id.module == "std" && imp.trait_ty.is_none() {
+            if imp.self_ty is .Named { id, .. } && id.module == "std" && id.name == lhs {
+                for m in imp.methods {
+                    if !m.has_self && m.name == rhs { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Explain when an import or local declaration hides a built-in type that defines `rhs`.
+priv fn call_shadowed_builtin_hint(env: Env, cx: Cx, lhs: str, rhs: str) -> str {
+    if !call_builtin_has_static(env, lhs, rhs) { return "" }
+    let own = "${cx.module}#$lhs"
+    if env.imports.get_view(own) is .Some(target) {
+        if target.module != "std" {
+            return "; `$lhs` here is imported from `${target.module}` and hides the built-in `$lhs`"
+        }
+    } else if env.has_own(cx.module, lhs) {
+        return "; `$lhs` here is declared in this file and hides the built-in `$lhs`"
+    }
+    ""
 }
