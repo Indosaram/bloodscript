@@ -1390,7 +1390,7 @@ function readServerFrames(sock, initial) {
   };
 }
 
-test("WebSocket Origin check, keepalive ping, client ping/pong, close, SSE removed, and non-/@bls/ws upgrade passthrough", async () => {
+test("WebSocket Origin check, keepalive ping, client ping/pong, close, SSE removed, and other addresses refused", async () => {
   // Unit checks for isAllowedWsOrigin
   assert.equal(isAllowedWsOrigin("http://127.0.0.1:5173", "127.0.0.1:5173"), true);
   assert.equal(isAllowedWsOrigin("http://192.168.1.42:5173", "192.168.1.42:5173"), true);
@@ -1456,18 +1456,10 @@ test("WebSocket Origin check, keepalive ping, client ping/pong, close, SSE remov
       await closed;
       ok.sock.destroy();
 
-      // 4. Non-/@bls/ws upgrade requests are not disturbed by dev_server
-      let appUpgradePath = null;
-      srv.server.on("upgrade", (req, socket) => {
-        if (req.url === "/api/ws") {
-          appUpgradePath = req.url;
-          socket.end("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
-        }
-      });
-      const passthrough = await rawWsUpgrade(srv.port, "/api/ws", { Origin: `http://127.0.0.1:${srv.port}` });
-      assert.equal(passthrough.status, 101);
-      assert.equal(appUpgradePath, "/api/ws");
-      passthrough.sock.destroy();
+      // 4. A WebSocket for another address is refused at once
+      const other = await rawWsUpgrade(srv.port, "/api/ws", { Origin: `http://127.0.0.1:${srv.port}` });
+      assert.equal(other.status, 404);
+      other.sock.destroy();
     } finally {
       await srv.close();
     }

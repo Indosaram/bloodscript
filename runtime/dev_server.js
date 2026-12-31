@@ -1678,7 +1678,11 @@ export async function startDevServer(options = {}) {
     const qIdx = rawUrl.indexOf("?");
     const rawPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
     const safe = decodeSafePath(rawPath);
-    if (safe.error || safe.pathname !== "/@bls/ws") return;
+    if (safe.error || safe.pathname !== "/@bls/ws") {
+      // Nothing else here takes a WebSocket, and without an answer the caller would wait forever.
+      rejectUpgrade(socket, 404, "Not Found");
+      return;
+    }
 
     const cleanup = () => { wsClients.delete(socket); };
     socket.on("error", () => { cleanup(); socket.destroy(); });
