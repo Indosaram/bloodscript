@@ -71,37 +71,40 @@ fn build_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pr
     }
     let site = if r.diags.is_empty() { site_plan(graphs, mut r) } else { Option<Site>.None }
     if !r.diags.is_empty() { return print_report(o, r, [])? }
-    let (pid, nonce) = std.sys.Fs.temp_seed("build")
-    let stage = ".bls/build-$pid-$nonce"
+    std.sys.Fs.make_dir_all(".bls")?
+    let lock = std.sys.Fs.lock_path(".bls/build.lock")?
+    defer std.sys.Fs.Lock.release(move lock)
     let files: Vec<driver.OutFile> = []
     let problem = try {
-        let found = build_files(o, graphs, stage, mut files)?
-        if found.is_empty() { if site is .Some(s) { found = site_files(s, stage, mut files)? } }
-        if found.is_empty() && site.is_some() { site_clean(o.out, files)? }
+        let found = build_files(o, graphs, mut files)?
+        if found.is_empty() { if site is .Some(s) { found = site_files(s, mut files)? } }
         found
     } catch {
         std.sys.IoError { path, .. } => "cannot read or write `$path`",
         std.Malformed { .. } => "a file that must be text is not UTF-8",
     }
-    if !problem.is_empty() {
-        if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
-        return main_failed(problem)
-    }
-    let written: Vec<str> = []
-    for f in files {
+    if !problem.is_empty() { return main_failed(problem) }
+    let wasm_stage = ""
+    for i in 0..files.len() {
+        let f = files[i]
         // What public/ holds is copied as it is.
         if !f.data.is_empty() && (!f.path.starts_with("site/") || f.path.starts_with("site/islands/")) {
+            if wasm_stage.is_empty() {
+                let (pid, nonce) = std.sys.Fs.temp_seed("wasm")
+                wasm_stage = ".bls/wasm-$pid-$nonce"
+            }
             let data = f.data.clone()
-            let problem = build_optimize(stage, mut data)?
-            if !problem.is_empty() { r.warning = "${f.path} is larger and slower than it could be: $problem" }
-            build_write(o.out, driver.OutFile { path: f.path.clone(), text: "", data })?
-            written.push("${o.out}/${f.path}")
-            continue
+            let warn = build_optimize(wasm_stage, mut data)?
+            if !warn.is_empty() { r.warning = "${f.path} is larger and slower than it could be: $warn" }
+            files[i] = driver.OutFile { path: f.path.clone(), text: "", data }
         }
-        build_write(o.out, f)?
-        written.push("${o.out}/${f.path}")
     }
-    if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
+    if !wasm_stage.is_empty() && std.sys.Fs.exists(wasm_stage)? { std.sys.Fs.remove_tree(wasm_stage)? }
+    let out_key = hash_key(std.path.normalize(o.out))
+    let _ = sync_dir(o.out, ".bls/out-$out_key.idx", files, SyncMode { verify_disk: true, clean_if_no_index: false })?
+    if site.is_some() { site_clean(o.out, files)? }
+    let written: Vec<str> = []
+    for f in files { written.push("${o.out}/${f.path}") }
     if site is .Some(s) {
         let pages: u64 = 0
         for f in files { if f.path.starts_with("site/") && f.path.ends_with(".html") && f.data.is_empty() { pages += 1 } }
@@ -170,7 +173,7 @@ priv fn build_find_start(g: hir.Graph, mut r: Report) {
 
 /// Make every file. Returns what went wrong, or "".
 priv fn build_files(
-    o: Options, graphs: Vec<hir.Graph>, stage: str, mut files: Vec<driver.OutFile>,
+    o: Options, graphs: Vec<hir.Graph>, mut files: Vec<driver.OutFile>,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     for i in 0..graphs.len() {
         let g = graphs[i]
@@ -183,8 +186,7 @@ priv fn build_files(
         let target = entry_target(o, entry)
         let page = build_is_page(entry)
         if target == .Browser {
-            let problem = build_app(g, entry, "$stage-$i", mut files)?
-            if std.sys.Fs.exists("$stage-$i")? { std.sys.Fs.remove_tree("$stage-$i")? }
+            let problem = build_app(g, entry, mut files)?
             if !problem.is_empty() { return problem }
         }
         if target == .Server || page {
@@ -254,34 +256,48 @@ export const stream = (props = {}, { services, ...options } = {}) =>
 
 const BUN_MISSING: str = "Bun is needed to build for the browser: https://bun.sh"
 
-/// Put a program's modules, the runtime, and the JavaScript they import into `stage`.
-fn build_stage(g: hir.Graph, made: driver.Emitted, stage: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    for f in made.files { build_write(stage, f)? }
-    for (path, text) in runtime_files() { build_write(stage, driver.OutFile { path: "runtime/$path", text: text.clone() })? }
-    build_write(stage, driver.OutFile { path: "package.json", text: "{ \"type\": \"module\" }\n" })?
-    for x in extern_files(g)? { build_write(stage, driver.OutFile { path: "modules/$x", text: std.sys.Fs.read_text(x)? })? }
+/// Collect a program's modules, the runtime, and the JavaScript they import for staging.
+fn collect_stage_files(g: hir.Graph, made: driver.Emitted, mut out: Vec<driver.OutFile>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for f in made.files { out.push(f.clone()) }
+    for (path, text) in runtime_files() { out.push(driver.OutFile { path: "runtime/$path", text: text.clone() }) }
+    out.push(driver.OutFile { path: "package.json", text: "{ \"type\": \"module\" }\n" })
+    for x in extern_files(g)? { out.push(driver.OutFile { path: "modules/$x", text: std.sys.Fs.read_text(x)? }) }
 }
 
 /// Bundle and minify `start` for the browser with Bun. The results go to `files` with `into` before their names, and their
 /// maps name the program's sources. Returns what went wrong, or "".
 fn build_bundle(
-    stage: str, start: str, made: driver.Emitted, into: str, options: Vec<str>, mut files: Vec<driver.OutFile>,
+    stage: str, start: str, made: driver.Emitted, into: str, options: Vec<str>, run_bun: bool, mut files: Vec<driver.OutFile>,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    let cmd = std.sys.command("bun")
-    for a in ["build", "$stage/$start", "--outdir=$stage/bundle", "--minify", "--sourcemap=linked", "--target=browser"] { std.sys.arg(mut cmd, a) }
-    for a in options { std.sys.arg(mut cmd, a) }
-    let ran = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
-    let .Some(r) = ran else { return "$BUN_MISSING" }
-    if !(r.status is std.sys.Exit.Code { code: 0 }) { return "bun build failed\n${r.stderr}${r.stdout}" }
+    if run_bun {
+        if std.sys.Fs.exists("$stage/bundle")? { std.sys.Fs.remove_tree("$stage/bundle")? }
+        let cmd = std.sys.command("bun")
+        for a in ["build", "$stage/$start", "--outdir=$stage/bundle", "--minify", "--sourcemap=linked", "--target=browser"] { std.sys.arg(mut cmd, a) }
+        for a in options { std.sys.arg(mut cmd, a) }
+        let ran = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+        let .Some(r) = ran else { return "$BUN_MISSING" }
+        if !(r.status is std.sys.Exit.Code { code: 0 }) { return "bun build failed\n${r.stderr}${r.stdout}" }
+    }
     // The bundle looks for WebAssembly beside itself.
     for f in made.files { if !f.data.is_empty() { files.push(driver.OutFile { path: "$into${f.path.replace("modules/", "")}", text: "", data: f.data.clone() }) } }
-    let maps: Map<str, js.ModuleMap> = Map.new()
-    for (path, m) in made.maps.entries() { maps.insert("../modules/$path", m.clone()) }
     let names: Vec<str> = []
     for e in std.sys.Fs.list("$stage/bundle")? { if e.name.ends_with(".js") { names.push(e.name.clone()) } }
     names.sort()
+    let maps: Map<str, js.ModuleMap> = Map.new()
+    let maps_ready = false
     for name in names {
-        let .Some(map) = js.compose_bundle(name, std.sys.Fs.read_text("$stage/bundle/$name.map")?, maps) else { return "Bun wrote a source map that cannot be read" }
+        let composed_path = "$stage/bundle/$name.composed.map"
+        let map = if !run_bun && std.sys.Fs.exists(composed_path)? {
+            std.sys.Fs.read_text(composed_path)?
+        } else {
+            if !maps_ready {
+                for (path, m) in made.maps.entries() { maps.insert("../modules/$path", m.clone()) }
+                maps_ready = true
+            }
+            let .Some(m) = js.compose_bundle(name, std.sys.Fs.read_text("$stage/bundle/$name.map")?, maps) else { return "Bun wrote a source map that cannot be read" }
+            write_shared(composed_path, m)?
+            m
+        }
         files.push(driver.OutFile { path: "$into$name", text: std.sys.Fs.read_text("$stage/bundle/$name")? })
         files.push(driver.OutFile { path: "$into$name.map", text: map })
     }
@@ -290,10 +306,14 @@ fn build_bundle(
 
 /// The one file of a page or program that the browser runs as a whole, and the HTML that loads it.
 priv fn build_app(
-    g: hir.Graph, entry: str, stage: str, mut files: Vec<driver.OutFile>,
+    g: hir.Graph, entry: str, mut files: Vec<driver.OutFile>,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let made = driver.emit_all(g, "modules", "../runtime/index.js", js.Mode.Browser, false)
-    build_stage(g, made, stage)?
+    let stage_key = hash_key("app:$entry")
+    let stage = ".bls/stage/$stage_key"
+    let stage_idx = ".bls/stage/$stage_key.idx"
+    let stage_files: Vec<driver.OutFile> = []
+    collect_stage_files(g, made, mut stage_files)?
     let stem = build_stem(entry)
     let module = js.output_path(entry)
     let start = if build_is_page(entry) {
@@ -308,12 +328,198 @@ import { browserServices } from \"./runtime/index.js\";
 main(browserServices());
 "
     }
-    build_write(stage, driver.OutFile { path: "$stem.js", text: start })?
-    let problem = build_bundle(stage, "$stem.js", made, "", [], mut files)?
+    stage_files.push(driver.OutFile { path: "$stem.js", text: start })
+    let synced = sync_dir(stage, stage_idx, stage_files, SyncMode { verify_disk: false, clean_if_no_index: true })?
+    // JavaScript of the program can import packages, which the stage does not hold.
+    let need_bundle = !g.externs.is_empty() || synced.changed || !synced.index.bundle_ok || !std.sys.Fs.exists("$stage/bundle")?
+    let problem = build_bundle(stage, "$stem.js", made, "", [], need_bundle, mut files)?
     if !problem.is_empty() { return problem }
+    if need_bundle {
+        let ok_idx = synced.index
+        ok_idx.bundle_ok = true
+        write_index(stage_idx, ok_idx)?
+    }
     files.push(driver.OutFile {
         path: "$stem.html"
         text: "<!doctype html>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width\">\n<title>$stem</title>\n<div id=\"app\"></div>\n<script type=\"module\" src=\"./$stem.js\"></script>\n"
     })
     ""
+}
+
+@derive(Copy, Eq) struct Digest { h1: u64, h2: u64, len: u64 }
+@derive(Copy) struct IndexEntry { h1: u64, h2: u64, len: u64, mtime_ns: i64, ctime_ns: i64, inode: u64 }
+@derive(Copy) struct SyncMode { verify_disk: bool, clean_if_no_index: bool }
+struct BuildIndex { compiler: str, dirty: bool, bundle_ok: bool, entries: Map<str, IndexEntry> }
+struct SyncResult { changed: bool, index: BuildIndex }
+
+priv fn digest_bytes(data: [u8]) -> Digest {
+    Digest {
+        h1: std.hash.wyhash(data, 0u64),
+        h2: std.hash.wyhash(data, 0x9e37_79b9_7f4a_7c15u64),
+        len: data.len(),
+    }
+}
+
+priv fn hash_key(text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_hex(std.hash.wyhash(text, 0u64), 16, .Lower)
+    buf.into_str_lossy()
+}
+
+priv fn digest_file(f: driver.OutFile) -> Digest {
+    if f.data.is_empty() { digest_bytes(f.text) } else { digest_bytes(f.data) }
+}
+
+priv fn read_index(path: str) -> Option<BuildIndex> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let lines = text.split("\n")
+    if lines.is_empty() { return .None }
+    let head = lines[0].split("\t")
+    if head.len() != 4 || head[0] != "v2" { return .None }
+    let compiler = head[1].clone()
+    let dirty = head[2] == "1"
+    let bundle_ok = head[3] == "1"
+    let entries: Map<str, IndexEntry> = Map.new()
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() != 7 { return .None }
+        let h1 = try { std.num.parse_u64(parts[0])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let h2 = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let len = try { std.num.parse_u64(parts[2])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let mtime_ns = try { std.num.parse_i64(parts[3])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let ctime_ns = try { std.num.parse_i64(parts[4])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let inode = try { std.num.parse_u64(parts[5])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        entries.insert(parts[6].clone(), IndexEntry { h1, h2, len, mtime_ns, ctime_ns, inode })
+    }
+    .Some(BuildIndex { compiler, dirty, bundle_ok, entries })
+}
+
+fn write_index(path: str, idx: BuildIndex) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() && parent != "." { std.sys.Fs.make_dir_all(parent)? }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("v2\t")
+    buf.push_str(idx.compiler)
+    buf.push_str(if idx.dirty { "\t1\t" } else { "\t0\t" })
+    buf.push_str(if idx.bundle_ok { "1\n" } else { "0\n" })
+    for k in idx.entries.keys_view() {
+        let .Some(e) = idx.entries.lookup(k) else { continue }
+        buf.push_u64(e.h1)
+        buf.push_byte(9)
+        buf.push_u64(e.h2)
+        buf.push_byte(9)
+        buf.push_u64(e.len)
+        buf.push_byte(9)
+        buf.push_i64(e.mtime_ns)
+        buf.push_byte(9)
+        buf.push_i64(e.ctime_ns)
+        buf.push_byte(9)
+        buf.push_u64(e.inode)
+        buf.push_byte(9)
+        buf.push_str(k)
+        buf.push_byte(10)
+    }
+    std.sys.Fs.write_atomic(path, buf.view_of())?
+}
+
+priv fn stat_matches(full: str, old: IndexEntry) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .File && st.len == old.len && st.modified.ns == old.mtime_ns && st.changed.ns == old.ctime_ns && st.inode == old.inode
+}
+
+priv fn stat_entry(full: str, d: Digest) -> IndexEntry needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(full)?
+    IndexEntry { h1: d.h1, h2: d.h2, len: st.len, mtime_ns: st.modified.ns, ctime_ns: st.changed.ns, inode: st.inode }
+}
+
+priv fn write_out_file(dir: str, f: driver.OutFile, check_existing: bool, mut made_dirs: Set<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = "$dir/${f.path}"
+    let parent = std.path.parent(full) ?? ""
+    if !parent.is_empty() && made_dirs.insert(parent.clone()) { std.sys.Fs.make_dir_all(parent)? }
+    if check_existing {
+        let st = try { Option.Some(std.sys.Fs.lstat(full)?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None }
+        if st is .Some(s) {
+            if s.kind is .Dir { std.sys.Fs.remove_tree(full)? }
+            else if !(s.kind is .File) { std.sys.Fs.remove(full)? }
+        }
+    }
+    if f.data.is_empty() { write_shared(full, f.text)? } else { write_shared(full, f.data)? }
+}
+
+/// Sync `files` into `dir` using `idx_path`. Only changed or missing files are written; stale tracked files are removed.
+fn sync_dir(
+    dir: str,
+    idx_path: str,
+    files: Vec<driver.OutFile>,
+    mode: SyncMode,
+) -> SyncResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let last_idx: Map<str, u64> = Map.new()
+    for i in 0..files.len() { last_idx.insert(files[i].path.clone(), i) }
+    let uniq: Vec<u64> = []
+    for i in 0..files.len() {
+        if (last_idx.lookup(files[i].path) ?? 0) == i { uniq.push(i) }
+    }
+    let old_opt = read_index(idx_path)?
+    let dir_exists = std.sys.Fs.exists(dir)?
+    if mode.clean_if_no_index && old_opt.is_none() && dir_exists {
+        std.sys.Fs.remove_tree(dir)?
+        dir_exists = false
+    }
+    let usable = if old_opt is .Some(o) { !o.dirty && o.compiler == SOURCE_HASH && dir_exists } else { false }
+    let old_entries = if old_opt is .Some(o) { o.entries } else { Map.new() }
+    let old_bundle_ok = if old_opt is .Some(o) { o.bundle_ok } else { false }
+    let digests: Vec<Digest> = []
+    let to_write: Vec<u64> = []
+    let new_entries: Map<str, IndexEntry> = Map.new()
+    for k in 0..uniq.len() {
+        let f = files[uniq[k]]
+        let d = digest_file(f)
+        digests.push(d)
+        if usable {
+            if old_entries.lookup(f.path) is .Some(oe) && oe.h1 == d.h1 && oe.h2 == d.h2 && oe.len == d.len {
+                if !mode.verify_disk || stat_matches("$dir/${f.path}", oe) {
+                    new_entries.insert(f.path.clone(), oe)
+                    continue
+                }
+            }
+        }
+        to_write.push(k)
+    }
+    let to_remove: Vec<str> = []
+    for p in old_entries.keys_view() {
+        if !last_idx.contains(p) { to_remove.push(p.clone()) }
+    }
+    let changed = !to_write.is_empty() || !to_remove.is_empty() || !usable
+    if !changed {
+        return SyncResult { changed: false, index: BuildIndex { compiler: SOURCE_HASH.clone(), dirty: false, bundle_ok: old_bundle_ok, entries: new_entries } }
+    }
+    let dirty_entries: Map<str, IndexEntry> = Map.new()
+    let empty_entry = IndexEntry { h1: 0, h2: 0, len: 0, mtime_ns: 0, ctime_ns: 0, inode: 0 }
+    for p in old_entries.keys_view() { dirty_entries.insert(p.clone(), empty_entry) }
+    for k in 0..uniq.len() { dirty_entries.insert(files[uniq[k]].path.clone(), empty_entry) }
+    write_index(idx_path, BuildIndex { compiler: SOURCE_HASH.clone(), dirty: true, bundle_ok: false, entries: dirty_entries })?
+    for p in to_remove {
+        let full = "$dir/$p"
+        let st = try { Option.Some(std.sys.Fs.lstat(full)?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None }
+        if st is .Some(s) {
+            if s.kind is .Dir { std.sys.Fs.remove_tree(full)? } else { std.sys.Fs.remove(full)? }
+        }
+    }
+    let made_dirs: Set<str> = Set.new()
+    for k in to_write {
+        let f = files[uniq[k]]
+        write_out_file(dir, f, dir_exists, mut made_dirs)?
+        let entry = if mode.verify_disk {
+            stat_entry("$dir/${f.path}", digests[k])?
+        } else {
+            IndexEntry { h1: digests[k].h1, h2: digests[k].h2, len: digests[k].len, mtime_ns: 0, ctime_ns: 0, inode: 0 }
+        }
+        new_entries.insert(f.path.clone(), entry)
+    }
+    let final_idx = BuildIndex { compiler: SOURCE_HASH.clone(), dirty: false, bundle_ok: false, entries: new_entries }
+    write_index(idx_path, final_idx)?
+    SyncResult { changed: true, index: final_idx }
 }
