@@ -7,7 +7,10 @@ import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname, extname, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createAppServerManager } from "./dev_app_server.js";
+import { OVERLAY_CSS } from "./dev_client.js";
 import { createDevPages, injectDevClient } from "./dev_pages.js";
+import { proxyHttp } from "./proxy.js";
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -364,13 +367,17 @@ export function createModuleGraph() {
       }
     }
     // Server page/component removals or server-only module changes trigger reload;
-    // server mirrors of hot-updatable island browser modules do not force reload on their own.
+    // server mirrors of hot-updatable browser modules (and app.server.js) do not force reload on their own.
     if (serverRemoved.length > 0) fullReload = true;
     for (const url of serverWritten) {
       if (url.startsWith("/server/runtime/")) continue;
+      if (url === "/server/app.server.js" && browserWritten.length > 0) continue;
       if (url.startsWith("/server/modules/")) {
         const browserMirror = "/modules/" + url.slice("/server/modules/".length);
-        if (!browserWrittenSet.has(browserMirror)) fullReload = true;
+        const mirrorMeta = modules.get(browserMirror);
+        if (!browserWrittenSet.has(browserMirror) || (msg.serverEntry && !mirrorMeta?.onlyViews)) {
+          fullReload = true;
+        }
       } else {
         fullReload = true;
       }
@@ -530,6 +537,21 @@ ${clientTag(build)}
 ${boot}`;
 }
 
+function buildVirtualEntryShim(entryUrl, versions, build) {
+  const v = versions.get(entryUrl) || 0;
+  const spec = v > 0 ? `${entryUrl}?v=${v}` : entryUrl;
+  return `import "/@bls/client.js?build=${build}";
+import * as $entry from ${JSON.stringify(spec)};
+import { browserServices, hydrate, renderTo } from "/runtime/index.js";
+if ($entry.App) {
+  if (document.getElementById("app-state")) hydrate($entry.App, browserServices());
+  else renderTo(document.getElementById("app"), $entry.App, browserServices());
+} else if ($entry.main) {
+  $entry.main(browserServices());
+}
+`;
+}
+
 function isIgnoredRelPath(rel, outRelPrefix) {
   if (!rel) return true;
   if (outRelPrefix && (rel === outRelPrefix || rel.startsWith(outRelPrefix + "/"))) return true;
@@ -597,6 +619,8 @@ export async function startDevServer(options = {}) {
   const restartDelayMs = options.restartDelayMs ?? 50;
   const compilerCmd = options.compilerCmd || process.env.BLS_BIN || "bls";
   const compilerArgs = options.compilerArgs || (options.entry ? ["dev-compile", options.entry] : ["dev-compile"]);
+  const serverRuntimeCmd = options.serverRuntimeCmd || process.execPath;
+  const stdoutStream = options.stdout || process.stdout;
   const stderrStream = options.stderr || process.stderr;
 
   const graph = createModuleGraph();
@@ -605,6 +629,7 @@ export async function startDevServer(options = {}) {
   let build = Date.now();
   let lastErrors = null;
   let closing = false;
+  let lastServerEntry = "";
 
   // Compiler child & compile queue state
   let child = null;
@@ -653,6 +678,21 @@ export async function startDevServer(options = {}) {
       try { res.write(line); } catch { sseClients.delete(res); }
     }
   }
+
+  const appServer = createAppServerManager({
+    cwd: realRoot,
+    runtimeCmd: serverRuntimeCmd,
+    readyTimeoutMs: options.appServerReadyTimeoutMs,
+    stopGraceMs: options.appServerStopGraceMs,
+    stdout: stdoutStream,
+    stderr: stderrStream,
+    onCrash(errObj) {
+      if (closing) return;
+      build++;
+      lastErrors = [{ file: "main.bls", line: 0, column: 0, ...errObj }];
+      broadcast({ type: "error", build, errors: lastErrors });
+    },
+  });
 
   function spawnCompiler() {
     if (closing || child) return;
@@ -1007,21 +1047,85 @@ export async function startDevServer(options = {}) {
             await devPages.close();
             devPages = null;
           }
-          hasCompletedInitial = true;
-          if (isInitial) {
-            build++;
-            if (sseClients.size > 0) broadcast({ type: "reload", build });
-          } else if (res.action === "update") {
-            build++;
-            broadcast({ type: "update", build, modules: res.modules });
-          } else if (res.action === "reload" || pagesListChanged) {
-            build++;
-            broadcast({ type: "reload", build });
-          } else if (hadError) {
-            build++;
-            broadcast({ type: "ok", build });
+
+          const nextServerEntry = typeof msg.serverEntry === "string" ? msg.serverEntry : "";
+          if (!nextServerEntry) {
+            if (lastServerEntry) {
+              lastServerEntry = "";
+              await appServer.stop();
+            }
+            hasCompletedInitial = true;
+            if (isInitial) {
+              build++;
+              if (sseClients.size > 0) broadcast({ type: "reload", build });
+            } else if (res.action === "update") {
+              build++;
+              broadcast({ type: "update", build, modules: res.modules });
+            } else if (res.action === "reload" || pagesListChanged) {
+              build++;
+              broadcast({ type: "reload", build });
+            } else if (hadError) {
+              build++;
+              broadcast({ type: "ok", build });
+            }
+          } else {
+            lastServerEntry = nextServerEntry;
+            const serverChanged = msg.serverChanged !== undefined ? Boolean(msg.serverChanged) : res.serverChanged;
+            const needsRestart = isInitial || serverChanged || appServer.state === "crashed" || appServer.state === "idle";
+            if (needsRestart) {
+              const scriptPath = join(outDir, nextServerEntry);
+              if (!isInitial && res.action === "update" && appServer.state === "ready") {
+                // View-only edit: hot-refresh browser now and restart app server in the background for fresh SSR.
+                hasCompletedInitial = true;
+                build++;
+                broadcast({ type: "update", build, modules: res.modules });
+                appServer.restart(scriptPath).then((st) => {
+                  if (st.status === "crashed" && !closing && appServer.state === "crashed") {
+                    build++;
+                    lastErrors = [{ file: "main.bls", line: 0, column: 0, ...st.error }];
+                    broadcast({ type: "error", build, errors: lastErrors });
+                  }
+                });
+              } else {
+                const st = await appServer.restart(scriptPath);
+                if (closing) break;
+                hasCompletedInitial = true;
+                if (st.status === "crashed") {
+                  build++;
+                  lastErrors = [{ file: "main.bls", line: 0, column: 0, ...st.error }];
+                  broadcast({ type: "error", build, errors: lastErrors });
+                } else if (st.status === "ready") {
+                  build++;
+                  if (isInitial) {
+                    if (sseClients.size > 0) broadcast({ type: "reload", build });
+                  } else if (hadError && !serverChanged && res.action === "ok") {
+                    broadcast({ type: "ok", build });
+                  } else {
+                    broadcast({ type: "reload", build });
+                  }
+                }
+              }
+            } else {
+              hasCompletedInitial = true;
+              if (isInitial) {
+                build++;
+                if (sseClients.size > 0) broadcast({ type: "reload", build });
+              } else if (res.action === "update") {
+                build++;
+                broadcast({ type: "update", build, modules: res.modules });
+              } else if (res.action === "reload" || pagesListChanged) {
+                build++;
+                broadcast({ type: "reload", build });
+              } else if (hadError) {
+                build++;
+                broadcast({ type: "ok", build });
+              }
+            }
           }
         } else {
+          if (typeof msg.serverEntry === "string" && msg.serverEntry) {
+            lastServerEntry = msg.serverEntry;
+          }
           hasCompletedInitial = true;
           build++;
           lastErrors = Array.isArray(msg.errors) ? msg.errors : [];
@@ -1259,10 +1363,7 @@ export async function startDevServer(options = {}) {
   const server = createServer(async (req, res) => {
     try {
       await first;
-      if (req.method !== "GET" && req.method !== "HEAD") {
-        sendError(req, res, 405, "method not allowed");
-        return;
-      }
+      const isReadMethod = req.method === "GET" || req.method === "HEAD";
 
       const rawUrl = req.url || "/";
       const qIdx = rawUrl.indexOf("?");
@@ -1276,6 +1377,7 @@ export async function startDevServer(options = {}) {
 
       // SSE endpoint
       if (pathname === "/@bls/events") {
+        if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
         res.writeHead(200, {
           "content-type": "text/event-stream; charset=utf-8",
           "cache-control": "no-cache",
@@ -1293,6 +1395,7 @@ export async function startDevServer(options = {}) {
 
       // Dev client script
       if (pathname === "/@bls/client.js") {
+        if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
         const candidates = [
           options.clientFile,
           join(outDir, "runtime", "dev_client.js"),
@@ -1309,8 +1412,16 @@ export async function startDevServer(options = {}) {
         return;
       }
 
+      // Overlay stylesheet served from same origin so strict style-src 'self' CSP allows it
+      if (pathname === "/@bls/overlay.css") {
+        if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
+        sendWithEtag(req, res, 200, MIME[".css"], OVERLAY_CSS);
+        return;
+      }
+
       // Island bootstrap script served at /islands/start.js from .bls/dev/out/modules/islands_start.js
       if (pathname === "/islands/start.js") {
+        if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
         const found = await resolveSafeFile(join(outDir, "modules"), "islands_start.js");
         if (found.status !== 200) {
           sendError(req, res, found.status, found.status === 403 ? "forbidden" : "not found");
@@ -1324,6 +1435,7 @@ export async function startDevServer(options = {}) {
 
       // Compiled modules from .bls/dev/out/modules
       if (pathname.startsWith("/modules/")) {
+        if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
         const rel = pathname.slice("/modules/".length);
         if (!rel) { sendError(req, res, 404, "not found"); return; }
         const found = await resolveSafeFile(join(outDir, "modules"), rel);
@@ -1346,6 +1458,7 @@ export async function startDevServer(options = {}) {
 
       // Runtime files from .bls/dev/out/runtime (never versioned)
       if (pathname.startsWith("/runtime/")) {
+        if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
         const rel = pathname.slice("/runtime/".length);
         if (!rel) { sendError(req, res, 404, "not found"); return; }
         const found = await resolveSafeFile(join(outDir, "runtime"), rel);
@@ -1356,6 +1469,75 @@ export async function startDevServer(options = {}) {
         const ext = extname(found.path).toLowerCase();
         const data = await readFile(found.path);
         sendWithEtag(req, res, 200, MIME[ext] || "application/octet-stream", data);
+        return;
+      }
+
+      // Virtual browser entry shim (e.g. /app.js) for SSR pages served by the managed app server
+      const entryStem = graph.entry ? posix.basename(graph.entry, posix.extname(graph.entry)) : null;
+      if (lastServerEntry && entryStem && pathname === `/${entryStem}.js` && isReadMethod) {
+        const shim = buildVirtualEntryShim(graph.entry, graph.versions, build);
+        sendWithEtag(req, res, 200, MIME[".js"], shim);
+        return;
+      }
+
+      // Managed app server mode: serve project public/ live (never hiding built files or /api/), proxy everything else
+      if (lastServerEntry) {
+        if (isReadMethod && pathname !== "/" && pathname !== "/index.html" && pathname !== "/api" && !pathname.startsWith("/api/")) {
+          const pubFound = await resolveSafeFile(join(realRoot, "public"), pathname.slice(1));
+          if (pubFound.status === 200) {
+            const ext = extname(pubFound.path).toLowerCase();
+            const data = await readFile(pubFound.path);
+            sendWithEtag(req, res, 200, MIME[ext] || "application/octet-stream", data);
+            return;
+          }
+          if (pubFound.status === 403) {
+            sendError(req, res, 403, "forbidden");
+            return;
+          }
+        }
+
+        const isApiOrMutation = pathname === "/api" || pathname.startsWith("/api/") || !isReadMethod;
+        if (lastErrors && appServer.state !== "ready" && appServer.state !== "starting" && appServer.state !== "crashed") {
+          if (isApiOrMutation) {
+            sendError(req, res, 503, `Compile error: ${lastErrors[0]?.message || "unavailable"}\n`);
+          } else {
+            sendWithEtag(req, res, 500, MIME[".html"], buildAppHtml(null, build));
+          }
+          return;
+        }
+
+        const up = await appServer.waitForTarget();
+        if (res.writableEnded || res.destroyed || req.destroyed) return;
+        if (up.ok) {
+          await proxyHttp(req, res, up.target, {
+            onError(err, _req, _res) {
+              if (!_res.headersSent) {
+                if (isApiOrMutation) {
+                  sendError(req, _res, 502, `App server unavailable: ${err.message}\n`);
+                } else {
+                  sendWithEtag(req, _res, 502, MIME[".html"], buildAppHtml(null, build));
+                }
+              }
+            },
+          });
+          return;
+        }
+        if (up.reason === "crashed") {
+          if (isApiOrMutation) {
+            sendError(req, res, 502, `${up.error?.message || "app server crashed"}\n`);
+          } else {
+            sendWithEtag(req, res, 502, MIME[".html"], buildAppHtml(null, build));
+          }
+          return;
+        }
+        if (up.reason === "stopped") {
+          sendError(req, res, 503, "server stopping\n");
+          return;
+        }
+      }
+
+      if (!isReadMethod) {
+        sendError(req, res, 405, "method not allowed");
         return;
       }
 
@@ -1467,6 +1649,8 @@ export async function startDevServer(options = {}) {
     }
     sseClients.clear();
 
+    await appServer.close();
+
     const proc = child;
     child = null;
     if (proc && proc.exitCode === null && proc.signalCode === null) {
@@ -1495,8 +1679,10 @@ export async function startDevServer(options = {}) {
     port,
     url: `http://${host}:${port}`,
     graph,
+    appServer,
     get build() { return build; },
     get compilerPid() { return child?.pid ?? null; },
+    get serverPid() { return appServer.pid; },
     close,
   };
 }

@@ -10,9 +10,17 @@ bls dev [FILE] [--port N] [--host H]
 
 `bls dev` compiles your project into `.bls/dev/out`, starts a local server, and watches every source file the compiler reads. It serves the page at `/`, compiled code under `/modules/` and `/runtime/`, and static files from `public/` at `/`. The browser asks again for every file, so it never shows an old one.
 
+If your project has a `main.bls` whose `main` needs the `Server` service (and no explicit `FILE` is passed), `bls dev` compiles and runs it automatically alongside the browser app:
+
+- **Single command and live output.** The app server listens on an internal loopback port and `bls dev` proxies page and `/api/` requests to it (preserving cookies, `Host`, CSRF headers, and streaming SSR chunks). The server's stdout and stderr stream live to your terminal.
+- **Hot refresh on SSR pages.** Pages rendered by the server request `/app.js`, which `bls dev` serves as a dev shim that connects `/@bls/client.js` and hydrates the versioned app module. Editing a view-only file hot-refreshes the browser in place while restarting the app server in the background so the next reload gets fresh SSR HTML.
+- **Live `public/` files.** Files in `public/` are served directly from your project folder (never hiding built files or `/api/`), so editing CSS or static assets shows without restarting the app server.
+- **Clean restarts without duplicate requests.** Editing `main.bls` or shared server modules restarts the app server before reloading the browser. Incoming requests during the restart wait until the new server is listening, and mutating requests are never sent twice. Rapid saves while a restart is running coalesce into one additional restart.
+- **Errors and crashes under strict CSP.** The error overlay loads its stylesheet from `/@bls/overlay.css`, so strict `style-src 'self'` CSP headers do not block it. On a compile error after startup, the previous app server stays up and keeps serving `/api/`; on an initial compile error, `/` returns a `500` overlay page and `/api/` returns `503`. If the app server crashes, `/api/` returns `502`, the browser shows `E_SERVER_CRASH` in the overlay, and the next file save restarts it.
+
 When a build fails, the previous output in `.bls/dev/out` stays untouched. Compile errors and errors thrown while updating a view appear in an in-page overlay. Press `Escape` to close the overlay; it also disappears on the next good build.
 
-Press `Ctrl+C` to stop the server and the compiler process together. Nothing is left running in the background, even if the parent process is killed.
+Press `Ctrl+C` to stop the dev server, the compiler process, and any managed app server together. Nothing is left running in the background, even if the parent process is killed.
 
 ## `bls serve`
 
@@ -20,7 +28,7 @@ Press `Ctrl+C` to stop the server and the compiler process together. Nothing is 
 bls serve [DIR] [--port N] [--host H] [--ssr]
 ```
 
-`bls serve` starts a local server for a finished build without running the compiler. By default it serves the `out` directory. Press `Ctrl+C` to stop it.
+`bls serve` starts a local server for a finished build without running the compiler. By default it serves the `out` directory. When `bls build` built a `main.bls` that needs `Server` (and `--ssr` is not passed), `bls serve` runs `out/main.js` directly with `PORT` and `HOST`. Press `Ctrl+C` to stop it.
 
 ## Options
 

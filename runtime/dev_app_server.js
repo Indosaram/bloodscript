@@ -1,0 +1,293 @@
+// Supervises the compiled BloodScript app server (`server/main.js`) inside `bls dev`.
+import { spawn } from "node:child_process";
+import { connect, createServer as createNetServer } from "node:net";
+
+function findFreePort(host = "127.0.0.1") {
+  return new Promise((resolve, reject) => {
+    const srv = createNetServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, host, () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function tryConnect(host, port, timeoutMs = 150) {
+  return new Promise((resolve) => {
+    const sock = connect({ host, port });
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      sock.destroy();
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    timer.unref?.();
+    sock.once("connect", () => finish(true));
+    sock.once("error", () => finish(false));
+  });
+}
+
+export function createAppServerManager(options = {}) {
+  const cwd = options.cwd || process.cwd();
+  const runtimeCmd = options.runtimeCmd || process.execPath;
+  const host = "127.0.0.1";
+  const readyTimeoutMs = options.readyTimeoutMs ?? 10000;
+  const stopGraceMs = options.stopGraceMs ?? 1500;
+  const stdoutStream = options.stdout || process.stdout;
+  const stderrStream = options.stderr || process.stderr;
+  const onCrash = options.onCrash || (() => {});
+
+  // State: "idle" | "starting" | "ready" | "crashed" | "stopped"
+  let state = "idle";
+  let proc = null;
+  let port = null;
+  let lastCrash = null; // { code, message, frame }
+  let closing = false;
+
+  // Single-flight restart loop with one pending slot so bursts coalesce to one more restart.
+  let running = false;
+  let pendingScript = null;
+  let loopPromise = null;
+  let restartSeq = 0;
+
+  async function stopChild(p) {
+    if (!p || p.exitCode !== null || p.signalCode !== null) return;
+    await new Promise((done) => {
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(t1);
+        clearTimeout(t2);
+        done();
+      };
+      p.once("exit", finish);
+      p.once("error", finish);
+      // Close stdin first for graceful cross-platform stop (including Windows).
+      try { p.stdin?.end(); } catch {}
+      const t1 = setTimeout(() => {
+        try { p.kill(process.platform === "win32" ? undefined : "SIGTERM"); } catch {}
+      }, 20);
+      const t2 = setTimeout(() => {
+        try { p.kill("SIGKILL"); } catch {}
+        finish();
+      }, stopGraceMs);
+      t1.unref?.();
+      t2.unref?.();
+    });
+  }
+
+  async function stopCurrent() {
+    const p = proc;
+    proc = null;
+    port = null;
+    await stopChild(p);
+  }
+
+  async function startOnce(scriptPath, mySeq, attempt = 0) {
+    const chosenPort = await findFreePort(host);
+    if (closing || mySeq !== restartSeq) return { status: "cancelled" };
+
+    const t0 = performance.now();
+    const child = spawn(runtimeCmd, [scriptPath], {
+      cwd,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        PORT: String(chosenPort),
+        HOST: host,
+        BLS_DEV: "1",
+        BLS_WATCH_STDIN: "1",
+      },
+    });
+    child.stdin?.on("error", () => {});
+    proc = child;
+    port = chosenPort;
+
+    let bound = false;
+    let exited = false;
+    let exitInfo = null;
+    let sawAddrInUse = false;
+    const recentErr = [];
+
+    // Stream output live to the terminal while keeping recent stderr lines for crash overlays.
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      try { stdoutStream.write(chunk); } catch {}
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      if (!bound && /EADDRINUSE/i.test(chunk)) sawAddrInUse = true;
+      for (const line of chunk.split("\n")) {
+        if (line) {
+          recentErr.push(line);
+          if (recentErr.length > 30) recentErr.shift();
+        }
+      }
+      try { stderrStream.write(chunk); } catch {}
+    });
+
+    child.on("error", (err) => {
+      exited = true;
+      exitInfo = { code: null, signal: null, error: err };
+    });
+    child.on("exit", (code, signal) => {
+      exited = true;
+      exitInfo = { code, signal, error: null };
+      if (proc === child && bound && !closing) {
+        proc = null;
+        port = null;
+        state = "crashed";
+        lastCrash = {
+          code: "E_SERVER_CRASH",
+          message: `app server exited unexpectedly (${signal ? `signal ${signal}` : `code ${code}`})`,
+          frame: recentErr.join("\n"),
+        };
+        onCrash(lastCrash);
+      }
+    });
+
+    const deadline = Date.now() + readyTimeoutMs;
+    while (!exited && !closing && mySeq === restartSeq && Date.now() < deadline) {
+      if (await tryConnect(host, chosenPort, 100)) {
+        if (!exited && !closing && mySeq === restartSeq) {
+          bound = true;
+        }
+        break;
+      }
+      if (!exited && !closing && mySeq === restartSeq) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    }
+
+    if (closing || mySeq !== restartSeq) {
+      if (proc === child) {
+        await stopCurrent();
+      } else {
+        await stopChild(child);
+      }
+      return { status: "cancelled" };
+    }
+
+    if (bound) {
+      const startMs = Math.round(performance.now() - t0);
+      state = "ready";
+      lastCrash = null;
+      return { status: "ready", port: chosenPort, startMs };
+    }
+
+    // Retry once on rare port race between findFreePort and child listen.
+    if (attempt === 0 && sawAddrInUse) {
+      await stopCurrent();
+      return startOnce(scriptPath, mySeq, 1);
+    }
+
+    const timedOut = !exited;
+    if (timedOut) {
+      await stopCurrent();
+    } else if (proc === child) {
+      proc = null;
+      port = null;
+    }
+
+    state = "crashed";
+    lastCrash = {
+      code: timedOut ? "E_SERVER_TIMEOUT" : "E_SERVER_CRASH",
+      message: timedOut
+        ? `app server did not listen on PORT=${chosenPort} within ${readyTimeoutMs}ms`
+        : `app server failed to start (${exitInfo?.error ? exitInfo.error.message : exitInfo?.signal ? `signal ${exitInfo.signal}` : `code ${exitInfo?.code}`})`,
+      frame: recentErr.join("\n"),
+    };
+    return { status: "crashed", error: lastCrash };
+  }
+
+  async function runRestartLoop() {
+    running = true;
+    let lastResult = { status: "stopped" };
+    try {
+      while (!closing && pendingScript !== null) {
+        const script = pendingScript;
+        pendingScript = null;
+        const mySeq = restartSeq;
+        state = "starting";
+        await stopCurrent();
+        if (closing) return { status: "stopped" };
+        if (pendingScript !== null) continue;
+        lastResult = await startOnce(script, mySeq, 0);
+      }
+      return lastResult;
+    } finally {
+      running = false;
+      if (!closing && pendingScript !== null) {
+        loopPromise = runRestartLoop();
+      }
+    }
+  }
+
+  function restart(scriptPath) {
+    if (closing) return Promise.resolve({ status: "stopped" });
+    restartSeq++;
+    pendingScript = scriptPath;
+    state = "starting";
+    if (!running) {
+      loopPromise = runRestartLoop();
+    }
+    return loopPromise;
+  }
+
+  async function stop() {
+    pendingScript = null;
+    restartSeq++;
+    if (running && loopPromise) {
+      await loopPromise;
+    }
+    await stopCurrent();
+    if (!closing) {
+      state = "idle";
+      lastCrash = null;
+    }
+  }
+
+  async function waitForTarget() {
+    while (running && loopPromise && !closing) {
+      await loopPromise;
+    }
+    if (closing || state === "stopped") {
+      return { ok: false, reason: "stopped" };
+    }
+    if (state === "ready" && port) {
+      return { ok: true, target: { protocol: "http:", hostname: host, port, basePath: "" } };
+    }
+    if (state === "idle") {
+      return { ok: false, reason: "idle" };
+    }
+    return { ok: false, reason: "crashed", error: lastCrash };
+  }
+
+  async function close() {
+    closing = true;
+    pendingScript = null;
+    restartSeq++;
+    state = "stopped";
+    if (running && loopPromise) {
+      await loopPromise;
+    }
+    await stopCurrent();
+  }
+
+  return {
+    restart,
+    stop,
+    waitForTarget,
+    close,
+    get state() { return state; },
+    get port() { return port; },
+    get pid() { return proc?.pid ?? null; },
+    get lastCrash() { return lastCrash; },
+  };
+}

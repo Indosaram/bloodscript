@@ -1,7 +1,7 @@
 // Browser dev client served as /@bls/client.js: listens for build events, applies hot updates, and shows errors.
 
 const OVERLAY_ID = "bls-dev-overlay";
-const OVERLAY_CSS = `
+export const OVERLAY_CSS = `
 :host{all:initial;position:fixed;inset:0;z-index:2147483647}
 .back{position:fixed;inset:0;z-index:2147483647;background:rgba(15,17,21,.78);display:flex;align-items:center;justify-content:center;padding:20px;box-sizing:border-box;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif}
 .panel{width:min(920px,100%);max-height:90vh;display:flex;flex-direction:column;background:#16181d;color:#f3f4f6;border:1px solid #ef4444;border-radius:10px;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.6)}
@@ -52,6 +52,7 @@ function formatLocation(e) {
 export function startDevClient(opts = {}) {
   const eventsUrl = opts.eventsUrl ?? "/@bls/events";
   const hotUrl = opts.hotUrl ?? "/runtime/hot.js";
+  const overlayCssUrl = opts.overlayCssUrl === undefined ? "/@bls/overlay.css" : opts.overlayCssUrl;
   const EventSourceCtor = opts.EventSource ?? globalThis.EventSource;
   const importModule = opts.importModule ?? ((url) => import(url));
   const reload = opts.reload ?? (() => globalThis.location.reload());
@@ -116,9 +117,16 @@ export function startDevClient(opts = {}) {
     el.id = OVERLAY_ID;
     const shadow = el.attachShadow({ mode: "open" });
 
-    const style = doc.createElement("style");
-    style.textContent = OVERLAY_CSS;
-    shadow.appendChild(style);
+    if (overlayCssUrl) {
+      const link = doc.createElement("link");
+      link.rel = "stylesheet";
+      link.href = overlayCssUrl;
+      shadow.appendChild(link);
+    } else {
+      const style = doc.createElement("style");
+      style.textContent = OVERLAY_CSS;
+      shadow.appendChild(style);
+    }
 
     const back = doc.createElement("div");
     back.className = "back";
