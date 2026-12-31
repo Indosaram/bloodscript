@@ -102,14 +102,14 @@ describe("browserServices", () => {
 
     await withGlobals(
       {
-        setTimeout: (cb) => {
-          queueMicrotask(cb);
-          return 1;
-        },
-        clearTimeout: () => {},
         fetch: (_url, init) =>
           new Promise((_resolve, reject) => {
-            init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+            // An open connection keeps the process alive; the timer of AbortSignal.timeout does not.
+            const connection = setInterval(() => {}, 1000);
+            init.signal.addEventListener("abort", () => {
+              clearInterval(connection);
+              reject(new Error("aborted"));
+            });
           }),
       },
       async () => {

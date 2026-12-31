@@ -343,11 +343,16 @@ priv fn run_failed(out: str) -> str {
     std.text.join(found, "\n")
 }
 
-test "t6_runtime_tests_pass" {
+test "t6_runtime_tests_pass_on_node" {
     provide { std.sys.SystemProcess } {
         let node = run_program("node", ["--test", "--test-reporter=tap", "runtime/**/*.test.js"])?
         assert run_failed(node) == ""
-        assert node.contains("# fail 0") && !node.contains("# pass 0")
+        assert node.contains("# fail 0") && node.contains("# cancelled 0") && !node.contains("# pass 0")
+    }
+}
+
+test "t6_runtime_tests_pass_on_bun" {
+    provide { std.sys.SystemProcess } {
         let bun = run_program("bun", ["test", "runtime"])?
         assert run_failed(bun) == ""
         assert bun.contains(" 0 fail")
