@@ -1,0 +1,25 @@
+// Temporary copy of the contract types for the server branch; replaced by the real model.bls on merge.
+export struct User { id: i32, name: str }
+export enum State { Todo, Doing, Done }
+export struct Task { id: i32, title: str, text: str, state: State, assignee: User?, comments: i32, changed_ms: f64 }
+export struct Comment { id: i32, author: User, text: str, at_ms: f64 }
+export struct Page { tasks: List<Task>, total: i32 }
+export struct NewTask { title: str, text: str, assignee: i32? }
+export struct Login { name: str, password: str }
+
+export fn check_task(t: NewTask) -> str? {
+    let title = t.title.trim()
+    if title == "" { return Some("Enter a title for the task.") }
+    if title.len() > 200 { return Some("The title can have at most 200 characters.") }
+    if t.text.len() > 4000 { return Some("The description can have at most 4000 characters.") }
+    None
+}
+
+export fn check_login(l: Login) -> str? {
+    let name = l.name.trim()
+    if name.len() < 2 { return Some("Name must be at least 2 characters.") }
+    if name.len() > 40 { return Some("Name can have at most 40 characters.") }
+    if l.password.len() < 8 { return Some("Password must be at least 8 characters.") }
+    if l.password.len() > 128 { return Some("Password can have at most 128 characters.") }
+    None
+}
