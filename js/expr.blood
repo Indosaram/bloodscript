@@ -425,6 +425,7 @@ priv fn expr_call(env: types.Env, mut g: Gen, callee: types.Callee, args: Vec<ty
         for i in 1..vals.len() { list.push(vals[i].code.clone()) }
         return gen_val("${gen_mark(span)}${vals[0].code}(${std.text.join(list, ", ")})")
     }
+    if call_inline_list(env, mut g, callee, args, span) is .Some(v) { return v }
     let vals = operands(env, mut g, args)
     gen_val("${gen_mark(span)}${call_code(env, mut g, callee, vals, span)}")
 }

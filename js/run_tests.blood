@@ -76,8 +76,36 @@ priv fn run_compare(names: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process 
 test "t6_programs_print_what_was_recorded" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
         let names: Vec<str> = ["closures_capture", "collections", "div_by_zero", "enums", "eval_order", "expr_early_return", "f64_edge", "failures",
-            "int_arith", "int_overflow", "loops_match", "names", "services", "str_methods", "surrogate_slice", "traits"]
+            "int_arith", "int_overflow", "list_callbacks", "loops_match", "names", "services", "str_methods", "surrogate_slice", "traits"]
         assert run_compare(names)? == ""
+    }
+}
+
+/// Small list callback literals are inlined; early return, services, and function values stay on the helpers, and traps keep their source position.
+test "t6_list_callbacks_inlined" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = "out/test-list-cb"
+        std.sys.Fs.make_dir_all(out)?
+        let maps: Map<str, ModuleMap> = Map.new()
+        assert run_compile("fixtures/js", "list_callbacks.bls", out, "../../runtime/index.js", false, mut maps)? == ""
+        let code = std.sys.Fs.read_text("$out/list_callbacks.js")?
+        // pure_inlined has all 6 methods inlined into loops, with no runtime helper calls.
+        let pure_part = code.split("export function with_early_return")[0]
+        assert !pure_part.contains("$.List_map(")
+        assert !pure_part.contains("$.List_filter(")
+        assert !pure_part.contains("$.List_fold(")
+        assert !pure_part.contains("$.List_any(")
+        assert !pure_part.contains("$.List_all(")
+        assert !pure_part.contains("$.List_find(")
+        // Early return, Option?, service-using, and non-literal callbacks stay on $.List_map.
+        assert code.contains("$.List_map(")
+        // Source-mapped trap inside an inlined callback still points at list_callbacks.bls:46.
+        let .Some(m) = maps.get_view("list_callbacks.js") else { assert false; return }
+        std.sys.Fs.write("$out/list_callbacks.js.map", std.bytes.of_str(write_map("list_callbacks.js", [m.source.clone()], m.mappings.clone())))?
+        std.sys.Fs.write("$out/list_callbacks.js", std.bytes.of_str("$code\n//# sourceMappingURL=list_callbacks.js.map\n"))?
+        std.sys.Fs.write("$out/check.mjs", std.bytes.of_str("import { trap_in_map, shrink_map_no_holes } from \"./list_callbacks.js\";\nconst r = shrink_map_no_holes();\nif (r.length !== 1 || Object.keys(r).length !== r.length || !(0 in r)) throw new Error(\"hole found\");\ntry { trap_in_map([2, 0]); } catch (e) { console.log(e.code + \"\\n\" + e.stack); }\n"))?
+        let trace = run_program("node", ["--enable-source-maps", "$out/check.mjs"])?
+        assert trace.contains("divide_by_zero") && trace.contains("list_callbacks.bls:46:")
     }
 }
 

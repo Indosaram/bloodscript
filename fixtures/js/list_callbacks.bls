@@ -1,0 +1,117 @@
+import { Clock } from "std/web"
+
+fn mark_list(tag: str, xs: List<i32>) -> List<i32> {
+    print("list:${tag}")
+    xs
+}
+
+fn mark_start(tag: str, v: i32) -> i32 {
+    print("start:${tag}")
+    v
+}
+
+fn pure_inlined(xs: List<i32>) -> str {
+    let m = xs.map(fn(x) { x * 2 })
+    let f = xs.filter(fn(x) { x > 1 })
+    let s = xs.fold(10, fn(a, x) { a + x })
+    let a = xs.any(fn(x) { x == 2 })
+    let l = xs.all(fn(x) { x > 0 })
+    let d = xs.find(fn(x) { x == 3 })
+    "${m} ${f} ${s} ${a} ${l} ${d}"
+}
+
+fn with_early_return(xs: List<i32>) -> List<i32> {
+    xs.map(fn(x) {
+        if x == 2 { return 99 }
+        x + 1
+    })
+}
+
+fn with_option_prop(xs: List<Option<i32>>) -> List<Option<i32>> {
+    xs.map(fn(o) {
+        let v = o?
+        Some(v + 10)
+    })
+}
+
+fn with_service(xs: List<i32>) -> List<f64> needs { Clock } {
+    xs.map(fn(x) { Clock.now_ms() - Clock.now_ms() + x.to_f64() })
+}
+
+fn with_fn_value(xs: List<i32>, f: Fn(i32) -> i32) -> List<i32> {
+    xs.map(f)
+}
+
+export fn trap_in_map(xs: List<i32>) -> List<i32> {
+    xs.map(fn(x) { 10 / x })
+}
+
+export fn shrink_map_no_holes() -> List<i32> {
+    let xs = [1, 2, 3]
+    xs.map(fn(x) {
+        if x == 1 { xs.clear() }
+        x + 5
+    })
+}
+
+export fn main() needs { Clock } {
+    print(pure_inlined([1, 2, 3]))
+
+    // Evaluation order: list first, then fold initial value, then callback.
+    let ord = mark_list("xs", [1, 2]).fold(mark_start("init", 5), fn(a, x) {
+        print("step:${a}:${x}")
+        a + x
+    })
+    print("ord=${ord}")
+
+    // Early return and Option? stay inside the callback.
+    print("ret=${with_early_return([1, 2, 3])}")
+    print("prop=${with_option_prop([Some(1), None, Some(3)])}")
+
+    // Service-using and non-literal callbacks still work.
+    print("svc=${with_service([4, 5])}")
+    let bump = fn(x: i32) -> i32 { x + 100 }
+    print("val=${with_fn_value([1, 2], bump)}")
+
+    // Mutating the iterated list: push is ignored by map/filter/any/all, seen by fold; shrink leaves no holes.
+    let pushed = [1, 2, 3]
+    let mapped_push = pushed.map(fn(x) {
+        if x == 1 { pushed.push(99) }
+        x * 10
+    })
+    print("push_map=${mapped_push} len=${pushed.len()}")
+
+    let shrunk = [1, 2, 3]
+    let mapped_shrink = shrunk.map(fn(x) {
+        if x == 1 { shrunk.clear() }
+        x + 5
+    })
+    print("shrink_map=${mapped_shrink} len=${mapped_shrink.len()}")
+
+    let fold_push = [1, 2]
+    let folded_push = fold_push.fold(0, fn(a, x) {
+        if x == 1 { fold_push.push(10) }
+        a + x
+    })
+    print("push_fold=${folded_push}")
+
+    // Inner closures capture a fresh binding per iteration for both item and fold accumulator.
+    let fns = [10, 20, 30].map(fn(x) { fn() -> i32 { x } })
+    print("cap_map=${fns.map(fn(f) { f() })}")
+
+    let empty_fns: List<Fn() -> i32> = []
+    let fold_fns = [1, 2, 3].fold(empty_fns, fn(a, x) {
+        let next = a.copy()
+        next.push(fn() -> i32 { a.len() * 10 + x })
+        next
+    })
+    print("cap_fold=${fold_fns.map(fn(f) { f() })}")
+
+    // Nested use and Unit-returning map.
+    let nested = [[1, 2], [3, 4]].map(fn(row) {
+        row.filter(fn(x) { x % 2 == 1 }).fold(0, fn(a, x) { a + x })
+    })
+    print("nested=${nested}")
+    let units = [1, 2].map(fn(x) { let _ = x })
+    print("units=${units.len()}")
+}
