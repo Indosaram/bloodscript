@@ -204,48 +204,109 @@ const reveal = "$bls=(a,k,r)=>{const e=document.getElementById(a);if(e.$arrive)r
   "let n,d=0;while((n=m.nextSibling)&&(d||n.data!=']'||n.nodeType!=8)){if(n.nodeType==8)d+=n.data=='['?1:n.data==']'?-1:0;n.remove()}" +
   "r&&x(t.content,b);m.data=(t.dataset.bad==null?'!':'x')+i;m.after(t.content)}";
 
+const encoder = new TextEncoder();
+const BATCH = 16384;
+
 // The page at once with fallbacks, then each boundary when its data is there. A ReadableStream of UTF-8.
 export function renderToStream(view, ctx, props = {}, options = {}) {
-  const encoder = new TextEncoder(), ac = new AbortController();
+  const ac = new AbortController();
   const http = ctx.std$Http?.[abortSignal];
   const reqCtx = http ? Object.freeze({ ...ctx, std$Http: http(ac.signal) }) : ctx;
-  let open = 0, closed = false, control, made;
+  let open = 0, closed = false, scheduled = false, draining = false, head = 0, ahead = 0, control, made;
+  const pending = [];
   const write = (text) => { if (!closed) control.enqueue(encoder.encode(text)); };
   const ran = (key, more) => "<script" + made.mark + ">$bls(" + JSON.stringify(made.id).replace(/</g, "\\u003c") + "," + JSON.stringify(key) + (more ? ",1" : "") + ")</script>";
   const release = (b) => { b.content = b.error = b.log = b.waiting = b.missing = null; };
   const report = (e) => { if (!e?.[aborted]) onTaskError(e); };
+  const tryClose = () => {
+    if (!closed && !open && head === pending.length) {
+      closed = true;
+      control.close();
+    }
+  };
+  // The HTML of a boundary, or "" when it failed or waits for another load, which this starts.
+  const arrived = (b) => {
+    let done;
+    try { done = attempt(b); } catch (e) { onTaskError(e); open--; return ""; }
+    if (!done) { watch(b); return ""; }
+    const html = "<template" + attrOut("id", made.id + "-b" + b.id) + (done.kind === "x" ? " data-bad" : "") + ">" + done.html + "</template>" + ran("b" + b.id, b.waiting.length);
+    const next = b.waiting;
+    release(b);
+    follow(next);
+    open--;
+    return html;
+  };
+  // Encode and enqueue queued resources and ready boundaries only while the reader wants more.
+  const drain = () => {
+    scheduled = false;
+    if (draining || closed) return;
+    draining = true;
+    try {
+      while (!closed && control.desiredSize > 0 && head < pending.length) {
+        let out = "";
+        while (!closed && head < pending.length && out.length < BATCH) {
+          const item = pending[head];
+          pending[head++] = null;
+          if (head === pending.length) { pending.length = 0; head = 0; }
+          if (typeof item === "string") {
+            ahead -= item.length;
+            out += item;
+          } else if (Array.isArray(item)) {
+            const [key, data] = item;
+            try {
+              out += '<script type="application/json"' + attrOut("id", made.id + "-" + key) + made.mark + ">" + stateOut(data) + "</script>" + ran(key);
+            } catch (e) { onTaskError(e); }
+          } else {
+            out += arrived(item);
+          }
+        }
+        if (out) write(out);
+      }
+      tryClose();
+    } finally {
+      draining = false;
+    }
+  };
+  const schedule = () => {
+    if (!scheduled && !closed && control.desiredSize > 0) {
+      scheduled = true;
+      queueMicrotask(drain);
+    }
+  };
   const stream = {
     isClosed: () => closed,
-    // The stream stays open until every task has ended.
+    // The stream stays open until every task has ended and all queued items have been sent.
     task(f) {
       open++;
       // Later than the shell, which is still being made.
       const work = Promise.resolve().then(() => (closed ? undefined : f())).catch(report);
-      work.then(() => { if (!--open && !closed) { closed = true; control.close(); } });
+      work.then(() => { open--; tryClose(); });
       return work;
     },
-    chunk(key, v) {
-      write('<script type="application/json"' + attrOut("id", made.id + "-" + key) + made.mark + ">" + stateOut(v) + "</script>" + ran(key));
+    chunk(key, data) {
+      if (closed) return;
+      pending.push([key, data]);
+      schedule();
     },
     failed: onTaskError,
   };
+  const watch = (b) => {
+    b.missing.arrived.then(() => {
+      if (closed) return;
+      // Loads that depend on this one start now, but a reader that has stopped gets only a little HTML made ahead.
+      if (ahead < BATCH) {
+        const html = arrived(b);
+        if (html) { ahead += html.length; pending.push(html); }
+      } else pending.push(b);
+      schedule();
+      tryClose();
+    });
+  };
   const follow = (boundaries) => {
     for (let i = 0; i < boundaries.length; i++) {
-      const b = boundaries[i];
+      open++;
+      watch(boundaries[i]);
       boundaries[i] = null;
-      stream.task(async () => {
-        let done = null;
-        while (!done && !closed) {
-          await b.missing.arrived;
-          if (closed) break;
-          done = attempt(b);
-        }
-        if (closed) { release(b); return; }
-        write("<template" + attrOut("id", made.id + "-b" + b.id) + (done.kind === "x" ? " data-bad" : "") + ">" + done.html + "</template>" + ran("b" + b.id, b.waiting.length));
-        const next = b.waiting;
-        release(b);
-        follow(next);
-      });
     }
   };
   return new ReadableStream({
@@ -253,11 +314,15 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
       control = c;
       made = shell(view, reqCtx, props, options, stream);
       write(made.html);
-      stream.task(() => follow(made.page.waiting));
+      follow(made.page.waiting);
+      tryClose();
     },
+    pull() { drain(); },
     cancel() {
       closed = true;
       ac.abort();
+      pending.length = 0;
+      head = 0;
       if (made?.page) made.page.waiting = made.page.log = null;
     },
   });
