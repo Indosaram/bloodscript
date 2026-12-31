@@ -18,7 +18,8 @@ pub fn output_path(module: str) -> str {
 
 pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, mode: Mode, code: Option<WasmCode>, mut uses: Map<str, ViewUse>) -> JsModule {
     let g = Gen.new(m.path)
-    g.server = mode != .Browser
+    // Tests show views the way a browser does.
+    g.server = mode == .Server
     g.wasm = code.clone()
     if mode == .Test { g.tests = .Some([]) }
     // Constants run when the module loads, so what they may read comes first.
@@ -55,7 +56,8 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
     }
     if g.tests is .Some(list) { g.line("export const __bls_tests = [${std.text.join(list, ", ")}];") }
     let functions = g.close()
-    let head = "import * as $$ from ${gen_quote(module_relative(m.path, runtime))};\n"
+    let main = if mode == .Test { runtime.replace("index.js", "testing_index.js") } else { runtime.clone() }
+    let head = "import * as $$ from ${gen_quote(module_relative(m.path, main))};\n"
     if g.uses_window { head.push("import * as $$win from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "window.js")))};\n") }
     if code is .Some(c) { if g.uses_wasm { head.push("import * as $$w from ${gen_quote(module_relative(m.path, c.path))};\n") } }
     for i in 0..g.imports.len() {

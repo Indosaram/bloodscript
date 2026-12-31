@@ -96,6 +96,7 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 ## Tests
 - `test "title" { .. }` passes unless it traps, fails, or something it spawned does. `property "title"(n: i32) { .. }` is tried with 100 sets of random values; a failure is reduced to simpler values and printed with its seed.
 - A test replaces a service with `provide Fake { .. }`. One that lists services in `needs` gets the real ones and runs every time.
+- `Page.open(<App/>)` in a test shows a view without a browser, closing the page before it. `click`, `fill` (text fields and selects), and `press` do what a person would and send the same events; `text`, `texts`, `value`, `is_checked`, `is_disabled`, and `attr` read the page, and text comes without the spaces around it. They take a CSS selector, and all but `texts` need exactly one match (a `page` trap otherwise). `await page.settle()` waits for everything that does not wait for a clock or the network. Nothing has a size or a style, so a `<For row_height={..}>` list shows only its first rows. A resource that fails does not fail the test, because the view shows it; a trap in one does.
 - `bls test` skips a test that passed when nothing it can reach has changed: definitions, impls of the types and traits they use, all constants, the compiler, the engine, imported JavaScript files, and package lock files. What imported JavaScript reads while running is not seen; use `--all` for that.
 
 ## WebAssembly

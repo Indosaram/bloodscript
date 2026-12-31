@@ -126,7 +126,7 @@ need `<tbody>`, and attributes are those of HTML: `class`, not `className`. Rend
 `client needs`.
 
 ```blsx
-import { Dom, Http } from "std/web"
+import { Dom, Http, HttpError, Response } from "std/web"
 
 struct Task { id: i32, title: str, done: bool }
 
@@ -161,10 +161,39 @@ export view App() needs { Http } client needs { Dom, Http } {
         </form>
         <Show when={left > 0} fallback={<p>All done</p>}><p>{left} left</p></Show>
         <ul><For each={tasks} key={fn(t) { t.id }}>{fn(t) { <Row task={t} on_toggle={toggle}/> }}</For></ul>
-        <Suspense fallback={<p>Loading</p>} error={<p>Not available</p>}><p>{note.get() ?? ""}</p></Suspense>
+        <Suspense fallback={<p>Loading</p>} error={<p>Not available</p>}><p id="note">{note.get() ?? ""}</p></Suspense>
     </main>
 }
+
+provide FakeHttp for Http {
+    async fn get(url: str) -> Response fails HttpError { if url == "/note" { Response { status: 200, body: "hi" } } else { fail Timeout } }
+    async fn post(url: str, body: str) -> Response fails HttpError { Response { status: 200, body: "" } }
+}
+provide FakeDom for Dom {
+    fn set_title(title: str) { }
+    fn focus(id: str) { }
+    fn location() -> str { "/" }
+    fn navigate(url: str) { }
+}
+
+test "adds a task and checks it off" {
+    provide FakeHttp, FakeDom {
+        let page = Page.open(<App/>)
+        page.fill("#title", "Milk")
+        page.click("form button")
+        assert_eq(page.texts("li"), ["Milk"])
+        page.click("li input")
+        assert_eq(page.text("li.done"), "Milk")
+        await page.settle()
+        assert_eq(page.text("#note"), "hi")
+    }
+}
 ```
+
+**Test a page this way instead of reading `out/` or imitating a browser.** `Page` works with CSS selectors and sends the events a browser
+would: `click`, `fill` (also selects), `press`, then `text`, `texts`, `value`, `is_checked`, `is_disabled`, `attr`. Before `await
+page.settle()` the page still shows what it does while loading; after it, answers have arrived. One fake can answer by URL, and `fail Timeout`
+is a server that cannot be reached.
 
 ## Files
 - `main.bls` exports `main` and runs on Node and Bun. `app.blsx` exports a view `App`. Each `pages/*.blsx` exports a view `App` and becomes
@@ -180,6 +209,7 @@ export view App() needs { Http } client needs { Dom, Http } {
 | `E_UNKNOWN_NAME` | For an enum value write `Enum.Name`; the message shows it |
 | `E_JSON_TYPE` | Use a struct of `i32`, `f64`, `str`, `bool`, `T?`, `List`, and `Map<str, T>` |
 | `E_PROMISE_DROPPED` | Add `await`, or `spawn(...)` when nobody waits for it |
+| `E_NESTED_FN`, `E_UNKNOWN_LAYER` | Write `provide Fake for Http { .. }` at the top level, then `provide Fake { .. }` in the test |
 | `E_TYPE` | Convert by name, such as `.to_f64()`; the message says what is expected |
 | `E_MARKUP_DROPPED` | Put the elements of a view in one element |
 | `E_HTML_NESTING` | Write the markup as a browser would arrange it, with `<tbody>` in tables |

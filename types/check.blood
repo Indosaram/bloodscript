@@ -68,6 +68,7 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
             }
             let fails: Option<Ty> = if effects.fails is .Some(f) { Option.Some(env.lower(mut cx, f)) } else { Option<Ty>.None }
             let sig = FnTy { is_async: true, params: tys, ret: .Unit, needs: env.lower_needs(mut cx, effects.needs), fails }
+            cx.in_test = true
             bodies.push(check_body(env, mut cx, title, params, sig, body))
         }
         .View { params, body, .. } => {

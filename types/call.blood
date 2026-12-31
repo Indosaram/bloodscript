@@ -170,6 +170,14 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
         }
         .Field { target, name } => {
             let recv = check_expr(env, mut cx, target.view().clone(), .None)
+            let open_ty = cx.infer.head(recv.ty)
+            // A number that nothing has given a type yet gets its usual one here, so that it has methods.
+            if open_ty is .Var { id } {
+                if id < cx.infer.lits.len() {
+                    if cx.infer.lits[id] == .Int { let _ = cx.infer.unify(open_ty, .I32) }
+                    if cx.infer.lits[id] == .Float { let _ = cx.infer.unify(open_ty, .F64) }
+                }
+            }
             let recv_ty = cx.infer.head(recv.ty)
             if recv_ty == .Error {
                 return TExpr { kind: .Field { target: Box.new(move recv), name: name.text.clone() }, ty: .Error, span }

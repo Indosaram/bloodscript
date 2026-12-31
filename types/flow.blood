@@ -434,6 +434,9 @@ priv fn flow_check_provide(
                         provided_services.push(key)
                     }
                 }
+                .Some(.Trait { info }) if info.is_service => {
+                    cx.error("E_UNKNOWN_LAYER", nm.span, "`${nm.text}` is a service; write `provide Fake for ${nm.text} { .. }` outside other functions, then `provide Fake { .. }` here")
+                }
                 _ => {
                     cx.error("E_UNKNOWN_LAYER", nm.span, "unknown layer '${nm.text}'")
                 }
