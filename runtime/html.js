@@ -144,17 +144,19 @@ function shell(view, ctx, props, { id = "app", nonce, script }, stream) {
 export const renderToString = (view, ctx, props = {}, options = {}) => shell(view, ctx, props, options).html;
 
 // Puts a boundary's content in place of its fallback, or hands it to the app if that has already taken over the page.
-const reveal = "$bs=(a,k)=>{const e=document.getElementById(a),t=document.getElementById(a+'-'+k),i=k.slice(1);if(e.$arrive)return e.$arrive(k);if(k[0]!='b')return;" +
-  "const w=document.createTreeWalker(e,128);let m,n,d=0;while((m=w.nextNode())&&m.data!='?'+i);if(!m)return;" +
-  "while((n=m.nextSibling)&&(d||n.data!=']'||n.nodeType!=8)){if(n.nodeType==8)d+=n.data=='['?1:n.data==']'?-1:0;n.remove()}" +
-  "m.data=(t.dataset.bad==null?'!':'x')+i;m.after(t.content)}";
+// Indexes pending marker comments once per app root (and any nested ones in revealed templates) to avoid rescanning.
+const reveal = "$bs=(a,k,r)=>{const e=document.getElementById(a);if(e.$arrive)return e.$b=0,e.$arrive(k);if(k[0]!='b')return;" +
+  "const t=document.getElementById(a+'-'+k),i=k.slice(1),x=(p,o)=>{for(let w=document.createTreeWalker(p,128),c,s;c=w.nextNode();)(s=c.data)[0]=='?'&&o.set(s.slice(1),c);return o};" +
+  "const b=e.$b||=x(e,new Map),m=b.get(i);if(!m)return;b.delete(i);" +
+  "let n,d=0;while((n=m.nextSibling)&&(d||n.data!=']'||n.nodeType!=8)){if(n.nodeType==8)d+=n.data=='['?1:n.data==']'?-1:0;n.remove()}" +
+  "r&&x(t.content,b);m.data=(t.dataset.bad==null?'!':'x')+i;m.after(t.content)}";
 
 // The page at once with fallbacks, then each boundary when its data is there. A ReadableStream of UTF-8.
 export function renderToStream(view, ctx, props = {}, options = {}) {
   const encoder = new TextEncoder();
   let open = 0, closed = false, control, made;
   const write = (text) => { if (!closed) control.enqueue(encoder.encode(text)); };
-  const ran = (key) => "<script" + made.mark + ">$bs(" + JSON.stringify(made.id).replace(/</g, "\\u003c") + "," + JSON.stringify(key) + ")</script>";
+  const ran = (key, more) => "<script" + made.mark + ">$bs(" + JSON.stringify(made.id).replace(/</g, "\\u003c") + "," + JSON.stringify(key) + (more ? ",1" : "") + ")</script>";
   const stream = {
     // The stream stays open until every task has ended.
     task(f) {
@@ -176,7 +178,7 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
         done = attempt(b);
       }
       if (closed) return;
-      write("<template" + attrOut("id", made.id + "-b" + b.id) + (done.kind === "x" ? " data-bad" : "") + ">" + done.html + "</template>" + ran("b" + b.id));
+      write("<template" + attrOut("id", made.id + "-b" + b.id) + (done.kind === "x" ? " data-bad" : "") + ">" + done.html + "</template>" + ran("b" + b.id, b.waiting.length));
       follow(b.waiting);
     });
   };
