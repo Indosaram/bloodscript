@@ -6,10 +6,24 @@ import { adopt, batch, derived, dispose, effect, nextNode, place, put, render, s
 // Server and browser count alike, so the numbers name the same things. page is { read, waits, sameTime }.
 let part = null, reads = null;
 const nextId = () => part && part.id + "." + part.next++;
-export function withPart(page, id, f) {
+export function withPart(page, id, f, boundary = false) {
   const outer = part;
-  part = page && { page, id, next: 0 };
+  part = page && { page, id, next: 0, boundary };
   try { return f(); } finally { part = outer; }
+}
+// Matches server partOut: runs a sibling view or row and its returned block inside one sub-part.
+export function partFn(f) {
+  if (!part?.boundary) return f();
+  const p = { page: part.page, id: nextId(), next: 0, boundary: true };
+  const outer = part;
+  part = p;
+  let block;
+  try { block = f(); } finally { part = outer; }
+  return (parent, before) => {
+    const o = part;
+    part = p;
+    try { return block(parent, before); } finally { part = o; }
+  };
 }
 
 // load starts the work. track only reads what load depends on; without it nothing can be taken from the server.
@@ -50,7 +64,7 @@ export function suspense(el, start, content, fallback, error) {
   const make = () => put(content, at), view = (f) => untrack(() => put(f(), at));
   if (!mark) return wait(at, content, fallback, error);
   const first = mark.nextSibling, kind = mark.data[0];
-  if (kind === "!") return withCursor(first, () => withPart(page, id, make));
+  if (kind === "!") return withCursor(first, () => withPart(page, id, make, true));
   if (kind === "x") return withCursor(first, () => withPart(null, "", () => view(error)));
   if (!page) return wait(at, content, fallback, error, first);
   const sent = signal(false);
@@ -66,7 +80,7 @@ export function suspense(el, start, content, fallback, error) {
       try {
         withCursor(node, () => scope((s) => {
           made = s;
-          if (chunk.dataset.bad === undefined) page.sameTime(() => withPart(page, id, make)); else view(error);
+          if (chunk.dataset.bad === undefined) page.sameTime(() => withPart(page, id, make, true)); else view(error);
         }));
       } catch (e) {
         console.error("could not take over a part of the page, so it is made again:", e);

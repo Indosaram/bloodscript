@@ -552,7 +552,7 @@ priv fn view_part(env: types.Env, mut g: Gen, mut v: View, n: types.TMarkup, el:
         }
         .View { id, props, .. } => {
             let call = view_call(env, mut g, id, props)
-            g.line("$$.mount($el, $start, $call);")
+            g.line("$$.mount($el, $start, $.partFn(() => $call));")
         }
         .Show { when, fallback, children } => {
             let cond = view_thunk(env, mut g, when)
@@ -604,12 +604,12 @@ priv fn view_for(env: types.Env, mut g: Gen, each: types.TExpr, key: types.TExpr
         g.reads.insert(r.param, "$item.get()")
         let row = view_block(env, mut g, [r.node.clone()])
         let _ = g.reads.remove(r.param)
-        g.line("$$.each($el, $start, ${list.code}, (x) => $call, ($item) => $row, true);")
+        g.line("$$.each($el, $start, ${list.code}, (x) => $call, ($item) => $.partFn(() => $row), true);")
         return
     }
     let f = expr(env, mut g, body)
     let row_fn = g.keep(f)
-    g.line("$$.each($el, $start, ${list.code}, (x) => $call, (x) => $row_fn(${g.ctx}, x), false);")
+    g.line("$$.each($el, $start, ${list.code}, (x) => $call, (x) => $.partFn(() => $row_fn(${g.ctx}, x)), false);")
 }
 
 /// A view with its props. A prop that may change is read again each time.

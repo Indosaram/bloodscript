@@ -92,7 +92,7 @@ function takeIsland(start, view, ctx, now, { id, props, data }) {
       withCursor(start.nextSibling, () => withPart(page, id, () => {
         show(still.ctx);
         if (nextNode() !== at.before) throw new Error("extra nodes");
-      }));
+      }, true));
       still.first = false;
     });
   } catch (e) {

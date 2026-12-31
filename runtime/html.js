@@ -20,9 +20,11 @@ export function eachOut(out, items, key, body, marks) {
     const k = key(x);
     if (seen.has(k)) trap("duplicate_key", String(k));
     seen.add(k);
-    if (marks) out.push("<!--[-->");
-    putOut(out, body(x));
-    if (marks) out.push("<!--]-->");
+    partOut(out, (o) => {
+      if (marks) o.push("<!--[-->");
+      putOut(o, body(x));
+      if (marks) o.push("<!--]-->");
+    });
   }
 }
 
@@ -111,7 +113,9 @@ export const stateIn = (text) => decode(JSON.parse(text));
 // the start when that arrives, and the numbers in `log` find what was already begun.
 let part = null;
 const STOP = {}, FAILED = {};
-const newPart = (id, stream, boundary, catches) => ({ id, stream, boundary, catches, log: [], next: 0, waiting: [], missing: null });
+// Caps concurrent resource loads per render so large pages do not fan out unboundedly.
+const MAX_LOADS = 16;
+const newPart = (id, stream, boundary, catches) => ({ id, stream, boundary, catches, log: [], next: 0, waiting: [], missing: [], pending: [] });
 function inPart(p, f) {
   const outer = part;
   part = p;
@@ -124,7 +128,7 @@ function logged(make) {
 
 export const resourceOut = (load) => logged((id) => {
   const { stream } = part, r = { value: None, state: 0, arrived: null, isLoading: () => (read(r), !r.state), get: () => (read(r), r.value) };
-  if (stream) r.arrived = stream.task(async () => {
+  if (stream) r.arrived = stream.load(async () => {
     try {
       const value = await load();
       if (stream.isClosed()) return;
@@ -143,8 +147,44 @@ export const resourceOut = (load) => logged((id) => {
   return r;
 });
 function read(r) {
-  if (part.boundary && !r.state) { part.missing = r; throw STOP; }
+  if (part.boundary && !r.state) { part.missing.push(r); throw STOP; }
   if (part.catches && r.state === 2) throw FAILED;
+}
+function runPart(p, f, select) {
+  const sub = Object.assign([], { select: select.slice() });
+  p.next = 0;
+  p.waiting = [];
+  p.missing = [];
+  p.pending = [];
+  p.wait = null;
+  try {
+    inPart(p, () => f(sub));
+    if (p.pending.length) return null;
+    if (!p.waiting.length) { p.done = true; p.html = sub.join(""); }
+    return sub;
+  } catch (e) {
+    if (e !== STOP) throw e;
+    p.wait = p.missing[0];
+    return null;
+  }
+}
+// Runs a sibling view or row in its own sub-part so a missing resource discards only its output and lets siblings load together.
+export function partOut(out, f) {
+  if (!part.boundary) return f(out);
+  const p = logged((id) => newPart(id, part.stream, true, part.catches));
+  if (p.done) { out.push(p.html); return; }
+  if (p.wait && !p.wait.state) { part.pending.push(p); return; }
+  p.fn = f;
+  p.select = out.select.slice();
+  const sub = runPart(p, f, p.select);
+  if (sub) {
+    if (p.done) out.push(p.html);
+    else for (let i = 0; i < sub.length; i++) out.push(sub[i]);
+    for (let i = 0; i < p.waiting.length; i++) part.waiting.push(p.waiting[i]);
+  } else {
+    if (p.wait) part.pending.push(p);
+    for (let i = 0; i < p.pending.length; i++) part.pending.push(p.pending[i]);
+  }
 }
 const alone = (f) => { const out = newOut(); inPart(newPart("", null), () => putOut(out, f())); return out.join(""); };
 const newOut = () => Object.assign([], { select: [] });
@@ -158,8 +198,9 @@ export function suspenseOut(out, content, fallback, error) {
     out.push("<!--" + done.kind + b.id + "-->" + done.html);
     part.waiting.push(...b.waiting);
   } else if (stream?.whole) {
-    part.missing = b.missing;
-    throw STOP;
+    part.missing.push(...b.missing);
+    part.pending.push(...b.pending);
+    if (b.missing.length) throw STOP;
   } else {
     out.push("<!--?" + b.id + "-->" + alone(fallback));
     part.waiting.push(b);
@@ -170,8 +211,11 @@ function attempt(b) {
   const out = newOut();
   b.next = 0;
   b.waiting = [];
+  b.missing = [];
+  b.pending = [];
   try {
     inPart(b, () => putOut(out, b.content));
+    if (b.missing.length || b.pending.length) { b.waiting = []; return null; }
     return { kind: "!", html: out.join("") };
   } catch (e) {
     b.waiting = [];
@@ -207,36 +251,63 @@ const reveal = "$bls=(a,k,r)=>{const e=document.getElementById(a);if(e.$arrive)r
 const encoder = new TextEncoder();
 const BATCH = 16384;
 
+// Runs resource loads under the per-render concurrency limit, starting queued loads in page order.
+const report = (e) => { if (!e?.[aborted]) onTaskError(e); };
+function makeLoader(onStart, onEnd, isClosed) {
+  const queue = [];
+  let active = 0, head = 0;
+  const pump = () => {
+    while (!isClosed() && active < MAX_LOADS && head < queue.length) {
+      const next = queue[head++];
+      if (head === queue.length) { queue.length = 0; head = 0; }
+      next();
+    }
+  };
+  const load = (f) => {
+    onStart();
+    let done;
+    const work = new Promise((res) => { done = res; });
+    const finish = () => { done(); onEnd(); };
+    const run = () => {
+      if (isClosed()) { finish(); return; }
+      active++;
+      Promise.resolve().then(() => (isClosed() ? undefined : f())).catch(report).then(() => {
+        active--;
+        pump();
+        finish();
+      });
+    };
+    if (active < MAX_LOADS) run();
+    else queue.push(run);
+    return work;
+  };
+  const cancel = () => {
+    while (head < queue.length) queue[head++]();
+    queue.length = 0;
+    head = 0;
+  };
+  return { load, cancel };
+}
+
 // The page at once with fallbacks, then each boundary when its data is there. A ReadableStream of UTF-8.
 export function renderToStream(view, ctx, props = {}, options = {}) {
   const ac = new AbortController();
   const http = ctx.std$Http?.[abortSignal];
   const reqCtx = http ? Object.freeze({ ...ctx, std$Http: http(ac.signal) }) : ctx;
-  let open = 0, closed = false, scheduled = false, draining = false, head = 0, ahead = 0, control, made;
-  const pending = [];
+  // `ahead` is the length of the boundary HTML in `pending`; `rooms` are the boundaries that wait for it to shrink.
+  let open = 0, closed = false, scheduled = false, draining = false, head = 0, ahead = 0, rooms = [], control, made;
+  const pending = [], wakes = new Set();
   const write = (text) => { if (!closed) control.enqueue(encoder.encode(text)); };
   const ran = (key, more) => "<script" + made.mark + ">$bls(" + JSON.stringify(made.id).replace(/</g, "\\u003c") + "," + JSON.stringify(key) + (more ? ",1" : "") + ")</script>";
-  const release = (b) => { b.content = b.error = b.log = b.waiting = b.missing = null; };
-  const report = (e) => { if (!e?.[aborted]) onTaskError(e); };
+  const release = (b) => { b.content = b.error = b.log = b.waiting = b.missing = b.pending = null; };
   const tryClose = () => {
     if (!closed && !open && head === pending.length) {
       closed = true;
       control.close();
     }
   };
-  // The HTML of a boundary, or "" when it failed or waits for another load, which this starts.
-  const arrived = (b) => {
-    let done;
-    try { done = attempt(b); } catch (e) { onTaskError(e); open--; return ""; }
-    if (!done) { watch(b); return ""; }
-    const html = "<template" + attrOut("id", made.id + "-b" + b.id) + (done.kind === "x" ? " data-bad" : "") + ">" + done.html + "</template>" + ran("b" + b.id, b.waiting.length);
-    const next = b.waiting;
-    release(b);
-    follow(next);
-    open--;
-    return html;
-  };
-  // Encode and enqueue queued resources and ready boundaries only while the reader wants more.
+  const enter = () => { const all = rooms; rooms = []; for (const go of all) go(); };
+  // Encode and enqueue queued resources and boundaries only while the reader wants more.
   const drain = () => {
     scheduled = false;
     if (draining || closed) return;
@@ -251,17 +322,16 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
           if (typeof item === "string") {
             ahead -= item.length;
             out += item;
-          } else if (Array.isArray(item)) {
+          } else {
             const [key, data] = item;
             try {
               out += '<script type="application/json"' + attrOut("id", made.id + "-" + key) + made.mark + ">" + stateOut(data) + "</script>" + ran(key);
             } catch (e) { onTaskError(e); }
-          } else {
-            out += arrived(item);
           }
         }
         if (out) write(out);
       }
+      if (ahead < BATCH) enter();
       tryClose();
     } finally {
       draining = false;
@@ -273,6 +343,7 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
       queueMicrotask(drain);
     }
   };
+  const loader = makeLoader(() => { open++; }, () => { open--; tryClose(); }, () => closed);
   const stream = {
     isClosed: () => closed,
     // The stream stays open until every task has ended and all queued items have been sent.
@@ -283,6 +354,7 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
       work.then(() => { open--; tryClose(); });
       return work;
     },
+    load: loader.load,
     chunk(key, data) {
       if (closed) return;
       pending.push([key, data]);
@@ -290,23 +362,87 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
     },
     failed: onTaskError,
   };
-  const watch = (b) => {
-    b.missing.arrived.then(() => {
-      if (closed) return;
-      // Loads that depend on this one start now, but a reader that has stopped gets only a little HTML made ahead.
-      if (ahead < BATCH) {
-        const html = arrived(b);
-        if (html) { ahead += html.length; pending.push(html); }
-      } else pending.push(b);
-      schedule();
-      tryClose();
-    });
-  };
   const follow = (boundaries) => {
     for (let i = 0; i < boundaries.length; i++) {
-      open++;
-      watch(boundaries[i]);
+      const b = boundaries[i];
       boundaries[i] = null;
+      stream.task(async () => {
+        const parts = new Set();
+        let ready = [], done = null, direct = null, directReady = false, wake = null, queued = false;
+        const notify = () => {
+          if (queued) return;
+          queued = true;
+          queueMicrotask(() => {
+            queued = false;
+            if (wake) { const w = wake; wake = null; wakes.delete(w); w(); }
+          });
+        };
+        const watchPart = (p) => {
+          if (parts.has(p)) return;
+          parts.add(p);
+          const r = p.wait;
+          if (r.state) { ready.push(p); return; }
+          r.arrived.then(() => {
+            if (parts.has(p)) { ready.push(p); notify(); }
+          });
+        };
+        const watchDirect = (r) => {
+          if (!r || r === direct) return;
+          direct = r;
+          if (r.state) { directReady = true; return; }
+          r.arrived.then(() => {
+            if (direct === r) { directReady = true; notify(); }
+          });
+        };
+        const collect = (list) => { for (let i = 0; i < list.length; i++) watchPart(list[i]); };
+        collect(b.pending);
+        watchDirect(b.missing[0]);
+        while (!done && !closed) {
+          if (!ready.length && !directReady && (parts.size || direct)) {
+            await new Promise((res) => { wake = res; wakes.add(res); });
+            if (closed) return;
+          }
+          if (ready.length) {
+            const batch = ready;
+            ready = [];
+            for (let i = 0; i < batch.length; i++) {
+              const p = batch[i];
+              if (!parts.delete(p)) continue;
+              try {
+                const sub = runPart(p, p.fn, p.select);
+                if (!sub) {
+                  if (p.wait) watchPart(p);
+                  collect(p.pending);
+                }
+              } catch (e) {
+                if (e === FAILED) { done = { kind: "x", html: alone(b.error) }; break; }
+                throw e;
+              }
+            }
+          }
+          if (done || closed) break;
+          if (directReady || (!parts.size && !direct)) {
+            directReady = false;
+            direct = null;
+            // The parts have started every load they can. The HTML waits when a stopped reader has enough already.
+            while (ahead >= BATCH && !closed) await new Promise((res) => rooms.push(res));
+            if (closed) return;
+            done = attempt(b);
+            if (!done) {
+              collect(b.pending);
+              watchDirect(b.missing[0]);
+            }
+          }
+        }
+        if (closed) return;
+        const html = "<template" + attrOut("id", made.id + "-b" + b.id) + (done.kind === "x" ? " data-bad" : "") + ">" + done.html + "</template>" + ran("b" + b.id, b.waiting.length);
+        const next = b.waiting;
+        release(b);
+        ahead += html.length;
+        pending.push(html);
+        schedule();
+        follow(next);
+      });
     }
   };
   return new ReadableStream({
@@ -321,6 +457,10 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
     cancel() {
       closed = true;
       ac.abort();
+      loader.cancel();
+      for (const w of wakes) w();
+      wakes.clear();
+      enter();
       pending.length = 0;
       head = 0;
       if (made?.page) made.page.waiting = made.page.log = null;
@@ -331,13 +471,24 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
 // On a static page an island is marked, so that the browser finds it. On any other page it is an ordinary view.
 export function islandOut(out, name, on, view, ctx, props) {
   const { stream } = part;
-  if (!stream?.islands) return view(ctx, props)(out);
+  if (!stream?.islands) return partOut(out, (o) => view(ctx, props)(o));
   const b = logged((id) => newPart(id, { ...stream, islands: null }, true));
   // Props can be getters, and what they read can be missing.
   props = { ...props };
   b.next = 0;
+  b.missing = [];
+  b.pending = [];
   out.push("<!--island:" + b.id + "-->");
-  try { inPart(b, () => view(ctx, props)(out)); } catch (e) { part.missing = b.missing; throw e; }
+  try {
+    inPart(b, () => view(ctx, props)(out));
+  } catch (e) {
+    if (e === STOP) part.missing.push(...b.missing);
+    throw e;
+  }
+  if (b.pending.length) {
+    part.pending.push(...b.pending);
+    return;
+  }
   out.push("<!--]-->");
   stream.islands.set(b.id, { name, on, props });
 }
@@ -346,30 +497,47 @@ export function islandOut(out, name, on, view, ctx, props) {
 // kept in a file. Without islands the page has no JavaScript; with them, script takes them over (see takeIslands).
 export async function renderToStatic(view, ctx, props = {}, { title = "", script } = {}) {
   const sent = new Map(), islands = new Map(), tasks = [], errors = [];
+  let stopped = false;
+  const loader = makeLoader(() => {}, () => {}, () => stopped);
   const stream = {
     whole: true,
     islands,
-    task(f) { const work = Promise.resolve().then(f); tasks.push(work); return work; },
+    load(f) { const work = loader.load(f); tasks.push(work); return work; },
     chunk: (key, v) => sent.set(key, v),
     failed: (e) => errors.push(e),
     isClosed: () => false,
   };
   const now = ctx.std$Clock.now_ms(), page = newPart("0", stream, true), still = atTime(ctx, now);
   let html;
-  while (html === undefined) {
-    const out = newOut();
-    page.next = 0;
-    try {
-      inPart(page, () => view(still, props)(out));
-      html = out.join("");
-    } catch (e) {
-      if (e !== STOP) throw errors.length ? errors[0] : e;
-      await page.missing.arrived;
+  try {
+    while (html === undefined) {
+      const out = newOut();
+      page.next = 0;
+      page.missing = [];
+      page.pending = [];
+      try {
+        inPart(page, () => view(still, props)(out));
+        if (errors.length) throw errors[0];
+        if (!page.missing.length && !page.pending.length) {
+          html = out.join("");
+          break;
+        }
+      } catch (e) {
+        if (e !== STOP) throw errors.length ? errors[0] : e;
+      }
+      if (errors.length) throw errors[0];
+      const waits = [];
+      for (const r of page.missing) if (!r.state) waits.push(r.arrived);
+      for (const p of page.pending) if (p.wait && !p.wait.state) waits.push(p.wait.arrived);
+      if (waits.length) await Promise.race(waits);
+      if (errors.length) throw errors[0];
     }
+    await Promise.all(tasks);
     if (errors.length) throw errors[0];
+  } finally {
+    stopped = true;
+    loader.cancel();
   }
-  await Promise.all(tasks);
-  if (errors.length) throw errors[0];
   if (!/^<html[\s>]/.test(html)) {
     html = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>' + textOut(title) + "</title></head><body>" + html + "</body></html>";
   }
