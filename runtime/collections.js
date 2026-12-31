@@ -54,7 +54,12 @@ export function Bytes_to_text(b) {
 export const F64Array_new = (n) => make(Float64Array, n);
 export const F64Array_from_list = (xs) => Float64Array.from(xs);
 export const F64Array_len = (a) => a.length;
-export const F64Array_to_list = (a) => Array.from(a);
+// Indexed copy avoids Array.from's generic iterator path on Float64Array.
+export function F64Array_to_list(a) {
+  const n = a.length, out = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = a[i];
+  return out;
+}
 
 export const index = (xs, i) => (i >= 0 && i < xs.length ? xs[i] : trap("index"));
 export function setIndex(xs, i, v) {
