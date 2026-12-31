@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -398,5 +399,206 @@ test("CLI exits cleanly on SIGINT with no process left", async () => {
     child.kill("SIGINT");
     const res = await exited;
     assert.equal(res.code, 0);
+  });
+});
+
+test("never serves app.server.js or server modules/runtime to browsers", async () => {
+  await withTempDir(async (dir) => {
+    await mkdir(join(dir, "modules"), { recursive: true });
+    await mkdir(join(dir, "runtime"), { recursive: true });
+    await mkdir(join(dir, "server"), { recursive: true });
+    await writeFile(join(dir, "app.html"), "<!doctype html><div id=\"app\"></div>");
+    await writeFile(join(dir, "app.js"), "console.log('client');");
+    await writeFile(join(dir, "package.json"), "{ \"type\": \"module\" }\n");
+    await writeFile(join(dir, "modules/secret.js"), "export const secret = 42;");
+    await writeFile(join(dir, "runtime/server.js"), "export const serverOnly = true;");
+    await writeFile(join(dir, "server/page.js"), "export const page = 1;");
+    await writeFile(
+      join(dir, "app.server.js"),
+      `export function stream() { return new ReadableStream({ start(c) { c.enqueue("<div>ssr</div>"); c.close(); } }); }\n`,
+    );
+
+    for (const ssr of [true, false]) {
+      const srv = await startServer({ dir, port: 0, ssr });
+      try {
+        const ok = await rawReq(srv.port, "/app.js");
+        assert.equal(ok.status, 200);
+        const blocked = [
+          "/app.server.js",
+          "/APP.SERVER.JS",
+          "/%61pp.server.js",
+          "/modules/secret.js",
+          "/Modules/secret.js",
+          "/runtime/server.js",
+          "/Runtime/server.js",
+          "/server/page.js",
+          "/package.json",
+        ];
+        for (const p of blocked) {
+          const r = await rawReq(srv.port, p);
+          assert.equal(r.status, 403, `ssr=${ssr} path=${p}`);
+          assert.ok(!r.body.toString().includes("secret"), p);
+          assert.ok(!r.body.toString().includes("serverOnly"), p);
+        }
+      } finally {
+        await srv.close();
+      }
+    }
+  });
+});
+
+test("concurrent first requests for one big file compress it once", async () => {
+  await withTempDir(async (dir) => {
+    const big = "const line = 'bloodscript-compression-dedup';\n".repeat(15000);
+    await writeFile(join(dir, "index.html"), "ok");
+    await writeFile(join(dir, "big.js"), big);
+
+    const srv = await startServer({ dir, port: 0 });
+    try {
+      const gzReqs = await Promise.all(
+        Array.from({ length: 12 }, () => rawReq(srv.port, "/big.js", { headers: { "accept-encoding": "gzip" } })),
+      );
+      for (const r of gzReqs) {
+        assert.equal(r.status, 200);
+        assert.equal(r.headers["content-encoding"], "gzip");
+        assert.equal(gunzipSync(r.body).toString(), big);
+      }
+      assert.equal(srv.cache.compressions, 1);
+
+      const brReqs = await Promise.all(
+        Array.from({ length: 12 }, () => rawReq(srv.port, "/big.js", { headers: { "accept-encoding": "br" } })),
+      );
+      for (const r of brReqs) {
+        assert.equal(r.status, 200);
+        assert.equal(r.headers["content-encoding"], "br");
+        assert.equal(brotliDecompressSync(r.body).toString(), big);
+      }
+      assert.equal(srv.cache.compressions, 2);
+    } finally {
+      await srv.close();
+    }
+  });
+});
+
+test("SSR handles 1000 mid-stream drops, HEAD abort, early drop, and slow readers cleanly", async () => {
+  await withTempDir(async (dir) => {
+    await writeFile(join(dir, "app.html"), "<!doctype html><div>static</div>");
+    await writeFile(join(dir, "big.bin"), Buffer.alloc(256 * 1024, 65));
+    await writeFile(
+      join(dir, "app.server.js"),
+      `let started = 0;
+let cleaned = 0;
+let signalAborts = 0;
+let earlyStarted = null;
+let releaseEarly = null;
+export const stats = () => ({ started, cleaned, signalAborts });
+export const armEarlyDrop = () => new Promise((r) => { earlyStarted = r; });
+export const finishEarly = () => { if (releaseEarly) releaseEarly(); };
+export async function stream(props, options = {}) {
+  started++;
+  let done = false;
+  const finish = () => { if (!done) { done = true; cleaned++; } };
+  options.signal?.addEventListener("abort", () => { signalAborts++; finish(); }, { once: true });
+  if (earlyStarted) {
+    const notify = earlyStarted;
+    earlyStarted = null;
+    await new Promise((r) => { releaseEarly = r; notify(); });
+  }
+  const chunk = new TextEncoder().encode("<div>" + "a".repeat(2048) + "</div>");
+  return new ReadableStream({
+    start(c) {
+      c.enqueue(chunk);
+      options.signal?.addEventListener("abort", () => { try { c.close(); } catch {} }, { once: true });
+    },
+    cancel() {
+      finish();
+    }
+  });
+}
+`,
+    );
+
+    const srv = await startServer({ dir, port: 0, ssr: true });
+    const mod = await import(`file://${join(dir, "app.server.js")}`);
+    try {
+      // 1. HEAD aborts signal and cleans up.
+      const headRes = await rawReq(srv.port, "/", { method: "HEAD" });
+      assert.equal(headRes.status, 200);
+      assert.equal(headRes.body.length, 0);
+      assert.equal(mod.stats().signalAborts, 1);
+      assert.equal(mod.stats().cleaned, 1);
+
+      // 2. Client disconnects before async stream() resolves; stream is still cancelled.
+      const earlyReady = mod.armEarlyDrop();
+      const earlySock = createConnection({ host: "127.0.0.1", port: srv.port });
+      earlySock.write("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+      await earlyReady;
+      const earlyClosed = new Promise((r) => earlySock.once("close", r));
+      earlySock.destroy();
+      await earlyClosed;
+      const deadlineEarly = Date.now() + 2000;
+      while (mod.stats().signalAborts < 2 && Date.now() < deadlineEarly) {
+        await new Promise((r) => setImmediate(r));
+      }
+      mod.finishEarly();
+      assert.equal(mod.stats().signalAborts, 2);
+      assert.equal(mod.stats().cleaned, 2);
+
+      // 3. 1,000 mid-stream client drops: cleanup runs for every single one.
+      const dropOnce = () => new Promise((resolve) => {
+        const req = httpRequest({ host: "127.0.0.1", port: srv.port, path: "/" }, (res) => {
+          res.once("data", () => { req.destroy(); resolve(); });
+          res.once("error", () => resolve());
+        });
+        req.on("error", () => resolve());
+        req.end();
+      });
+      for (let batch = 0; batch < 100; batch++) {
+        await Promise.all(Array.from({ length: 10 }, dropOnce));
+      }
+      const deadline = Date.now() + 5000;
+      while (mod.stats().cleaned < mod.stats().started && Date.now() < deadline) {
+        await new Promise((r) => setImmediate(r));
+      }
+      assert.equal(mod.stats().started, 1002);
+      assert.equal(mod.stats().cleaned, 1002);
+
+      // 4. Slow reader on static file drops mid-transfer; server stays responsive.
+      await new Promise((resolve) => {
+        const sock = createConnection({ host: "127.0.0.1", port: srv.port });
+        sock.write("GET /big.bin HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        sock.once("data", () => {
+          sock.pause();
+          sock.destroy();
+          resolve();
+        });
+      });
+      const after = await rawReq(srv.port, "/app.html");
+      assert.equal(after.status, 200);
+    } finally {
+      await srv.close();
+    }
+  });
+});
+
+test("CLI exits cleanly on SIGHUP and SIGTERM with no process left", async () => {
+  await withTempDir(async (dir) => {
+    await writeFile(join(dir, "index.html"), "ok");
+    for (const sig of ["SIGHUP", "SIGTERM"]) {
+      const child = spawn(process.execPath, [SERVE_PATH, dir, "--port", "0"], { stdio: ["ignore", "pipe", "pipe"] });
+      await new Promise((resolve, reject) => {
+        let out = "";
+        child.stdout.on("data", (d) => {
+          out += d.toString();
+          if (out.includes("\n")) resolve(out.trim());
+        });
+        child.on("error", reject);
+        child.on("exit", (code) => reject(new Error(`exited early with ${code}`)));
+      });
+      const exited = new Promise((resolve) => child.once("exit", (code, s) => resolve({ code, sig: s })));
+      child.kill(sig);
+      const res = await exited;
+      assert.equal(res.code, 0, sig);
+    }
   });
 });

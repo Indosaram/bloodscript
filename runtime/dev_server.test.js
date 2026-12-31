@@ -843,3 +843,43 @@ test("static pages render on demand with client script injected and reload on ch
     }
   });
 });
+
+test("CLI prints clean error on port in use and stops cleanly if project is deleted", async () => {
+  await withProject({
+    "app.blsx": `// ONLY_VIEWS: true\nexport const App = 1;`,
+  }, async (dir, compilerPath) => {
+    const first = await startTestServer(dir, compilerPath);
+    try {
+      // Explicit taken --port exits 2 with a clean error message (no stack trace).
+      const taken = spawn(
+        process.execPath,
+        [DEV_SERVER_PATH, "--root", dir, "--port", String(first.port), "--compiler", process.execPath, "--compiler-args", JSON.stringify([compilerPath, dir])],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let err = "";
+      taken.stderr.on("data", (d) => { err += d.toString(); });
+      const code = await new Promise((r) => taken.once("exit", r));
+      assert.equal(code, 2);
+      assert.match(err, /already in use/);
+      assert.ok(!err.includes("at listenWithPortFallback"));
+
+      // Deleting the project while running still lets the server answer 404 for missing modules and close cleanly.
+      const compPid = first.compilerPid;
+      await rm(dir, { recursive: true, force: true });
+      const res = await fetch(`${first.url}/modules/app.js`);
+      assert.equal(res.status, 404);
+      await first.close();
+      if (compPid) {
+        const deadline = Date.now() + 3000;
+        let dead = false;
+        while (Date.now() < deadline) {
+          try { process.kill(compPid, 0); } catch { dead = true; break; }
+          await new Promise((r) => setImmediate(r));
+        }
+        assert.equal(dead, true);
+      }
+    } finally {
+      await first.close();
+    }
+  });
+});
