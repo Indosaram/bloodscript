@@ -129,6 +129,8 @@ export default async function () {
   const input2 = ulBox.querySelector('li[data-id="2"] input');
   input2.focus();
   input2.value = "typed-before";
+  // Firefox brings a newly focused field into view in the next frame, in any list. Let that happen first.
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   await scrollToAndWait(ulBox, 250 * 32);
   check("focus kept while scrolled out", document.activeElement === input2 && input2.value === "typed-before" && ulBox.querySelector('li[data-id="250"]') !== null);
   input2.value = "typed-while-out";
