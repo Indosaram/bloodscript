@@ -966,6 +966,229 @@ second-one
     }
 }
 
+/// Browser bundle skip with extern JS: skips when only server code changes, and re-bundles whenever
+/// any JS input (direct, relative, transitive, node_modules), config file (package.json, tsconfig.json,
+/// bunfig.toml), bundler version, options, compiler hash, or bundle output changes, is deleted/renamed,
+/// or after an interrupted (missing/dirty/corrupt manifest) build.
+test "t22_bundle_skip_soundness" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let script = "mkdir -p node_modules/dep
+cat > node_modules/dep/package.json <<'E'
+{\"name\":\"dep\",\"type\":\"module\",\"main\":\"index.js\"}
+E
+cat > node_modules/dep/index.js <<'E'
+export const pkg = () => \"PKG1\";
+E
+cat > node_modules/dep/alt.js <<'E'
+export const pkg = () => \"PKG_ALT\";
+E
+cat > leaf.js <<'E'
+export const leaf = () => \"LEAF1\";
+E
+cat > mid.js <<'E'
+export { leaf } from \"./leaf.js\";
+E
+cat > ext.js <<'E'
+import { pkg } from \"dep\";
+import { leaf } from \"./mid.js\";
+export const label = () => pkg() + \":\" + leaf();
+E
+cat > app.blsx <<'E'
+extern module \"./ext.js\" { fn label() -> str }
+export view App() { <p>{label()}</p> }
+E
+cat > main.bls <<'E'
+export fn main() { print(\"SRV1\") }
+E
+node - <<'JS'
+const fs = require(\"fs\");
+const cp = require(\"child_process\");
+const bls = process.env.BLS;
+const run = (args) => cp.spawnSync(bls, args, { encoding: \"utf8\" });
+const must = (args) => {
+  const r = run(args);
+  if (r.status !== 0) throw new Error(args.join(\" \") + \" failed: \" + r.stdout + r.stderr);
+  return r;
+};
+const mtime = (p) => fs.statSync(p, { bigint: true }).mtimeNs;
+const assert = (c, m) => { if (!c) throw new Error(\"FAIL: \" + m); };
+
+// 1. Cold build creates manifest and bundles everything.
+must([\"build\"]);
+const stageDir = \".bls/stage/\" + fs.readdirSync(\".bls/stage\").find((n) => !n.endsWith(\".idx\"));
+const manifestPath = stageDir + \"/bundle.manifest\";
+assert(fs.existsSync(manifestPath), \"bundle.manifest not created\");
+let appText = fs.readFileSync(\"out/app.js\", \"utf8\");
+assert(appText.includes(\"PKG1:LEAF1\") || (appText.includes(\"PKG1\") && appText.includes(\"LEAF1\")), \"initial bundle missing values\");
+const appM1 = mtime(\"out/app.js\");
+const mainM1 = mtime(\"out/main.js\");
+const modMainM1 = mtime(\"out/modules/main.js\");
+
+// 2. Unchanged build skips bundling.
+must([\"build\"]);
+assert(mtime(\"out/app.js\") === appM1, \"unchanged build rewrote out/app.js\");
+
+// 3. Server-only edit (main.bls) skips browser bundling.
+fs.writeFileSync(\"main.bls\", 'export fn main() { print(\"SRV2\") }\\n');
+must([\"build\"]);
+assert(mtime(\"out/app.js\") === appM1, \"server-only edit re-bundled out/app.js\");
+assert(mtime(\"out/modules/main.js\") !== modMainM1, \"server-only edit did not update out/modules/main.js\");
+
+// 4. Browser-only edit (app.blsx) leaves server main.js untouched.
+const modMainM2 = mtime(\"out/modules/main.js\");
+fs.writeFileSync(\"app.blsx\", 'extern module \"./ext.js\" { fn label() -> str }\\nexport view App() { <div>{label()}</div> }\\n');
+must([\"build\"]);
+assert(mtime(\"out/app.js\") !== appM1, \"browser edit did not re-bundle out/app.js\");
+assert(mtime(\"out/main.js\") === mainM1, \"browser-only edit rewrote out/main.js\");
+assert(mtime(\"out/modules/main.js\") === modMainM2, \"browser-only edit rewrote out/modules/main.js\");
+
+// 5. Transitive relative JS edit (leaf.js) re-bundles.
+fs.writeFileSync(\"leaf.js\", 'export const leaf = () => \"LEAF2\";\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"LEAF2\"), \"transitive leaf.js edit missed\");
+
+// 6. node_modules JS edit re-bundles.
+fs.writeFileSync(\"node_modules/dep/index.js\", 'export const pkg = () => \"PKG2\";\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"PKG2\"), \"node_modules JS edit missed\");
+
+// 7. node_modules package.json change (main -> alt.js) re-bundles.
+fs.writeFileSync(\"node_modules/dep/package.json\", '{\"name\":\"dep\",\"type\":\"module\",\"main\":\"alt.js\"}\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"PKG_ALT\"), \"package.json main change missed\");
+
+// 8. Project root package.json added -> re-bundles (check stage/bundle/app.js because output bytes match).
+const stBundlePath = stageDir + \"/bundle/app.js\";
+const stBeforePkg = mtime(stBundlePath);
+fs.writeFileSync(\"package.json\", '{\"name\":\"root-app\",\"type\":\"module\"}\\n');
+must([\"build\"]);
+assert(mtime(stBundlePath) !== stBeforePkg, \"root package.json creation did not re-bundle\");
+
+// 9. Deleting a tracked stage bundle output or composed map -> re-bundles.
+fs.unlinkSync(stBundlePath);
+must([\"build\"]);
+assert(fs.existsSync(stBundlePath), \"deleted stage bundle not rebuilt\");
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"PKG_ALT\"), \"rebuilt bundle wrong\");
+
+const origStageMap = fs.readFileSync(stageDir + \"/bundle/app.js.composed.map\", \"utf8\");
+fs.writeFileSync(stageDir + \"/bundle/app.js.composed.map\", origStageMap.replace(\"v\", \"x\"));
+must([\"build\"]);
+assert(fs.readFileSync(stageDir + \"/bundle/app.js.composed.map\", \"utf8\") === origStageMap, \"tampered composed map not rebuilt\");
+
+// 10. Manifest invalidation: bun version, options hash, compiler hash, corrupt/missing manifest.
+const goodManifest = fs.readFileSync(manifestPath, \"utf8\");
+const head = goodManifest.split(\"\\n\")[0].split(\"\\t\");
+const mutateHead = (idx, val, label) => {
+  const before = mtime(stBundlePath);
+  const lines = goodManifest.split(\"\\n\");
+  const h = head.slice();
+  h[idx] = val;
+  lines[0] = h.join(\"\\t\");
+  fs.writeFileSync(manifestPath, lines.join(\"\\n\"));
+  must([\"build\"]);
+  assert(mtime(stBundlePath) !== before, label + \" did not re-bundle\");
+};
+mutateHead(1, \"old-compiler\", \"compiler hash change\");
+mutateHead(2, \"0.0.0+fake\", \"bundler version change\");
+mutateHead(3, \"bad-options-hash\", \"options hash change\");
+
+const beforeCorrupt = mtime(stBundlePath);
+fs.writeFileSync(manifestPath, \"corrupt\\n\");
+must([\"build\"]);
+assert(mtime(stBundlePath) !== beforeCorrupt, \"corrupt manifest did not re-bundle\");
+
+const beforeMissing = mtime(stBundlePath);
+fs.unlinkSync(manifestPath);
+must([\"build\"]);
+assert(mtime(stBundlePath) !== beforeMissing, \"missing manifest did not re-bundle\");
+
+// 11. Deleted input (leaf.js) must re-bundle and fail rather than skip with stale bundle.
+fs.unlinkSync(\"leaf.js\");
+const delRes = run([\"build\"]);
+assert(delRes.status !== 0, \"deleted leaf.js should fail build, not skip with stale bundle\");
+
+// 12. Renamed input (leaf.js -> leaf2.js) updates bundle cleanly.
+fs.writeFileSync(\"leaf2.js\", 'export const leaf = () => \"LEAF_RENAMED\";\\n');
+fs.writeFileSync(\"mid.js\", 'export { leaf } from \"./leaf2.js\";\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"LEAF_RENAMED\"), \"renamed leaf2.js missed\");
+
+// 13. Extra stray file in stage/bundle triggers rebuild.
+fs.writeFileSync(stageDir + \"/bundle/stray.txt\", \"x\");
+must([\"build\"]);
+assert(!fs.existsSync(stageDir + \"/bundle/stray.txt\"), \"stray file in stage/bundle not cleaned by rebuild\");
+
+// 14. Shadowing inside node_modules/dep/lib/x: new file x.js wins over x/index.js.
+fs.mkdirSync(\"node_modules/dep/lib/x\", { recursive: true });
+fs.writeFileSync(\"node_modules/dep/lib/x/index.js\", 'export const g = () => \"OLD_X_DIR\";\\n');
+fs.writeFileSync(\"node_modules/dep/package.json\", '{\"name\":\"dep\",\"type\":\"module\",\"main\":\"index.js\"}\\n');
+fs.writeFileSync(\"node_modules/dep/index.js\", 'export { g } from \"./lib/x\";\\n');
+fs.writeFileSync(\"ext.js\", 'import { g } from \"dep\";\\nexport const label = () => g();\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"OLD_X_DIR\"), \"expected OLD_X_DIR\");
+fs.writeFileSync(\"node_modules/dep/lib/x.js\", 'export const g = () => \"NEW_X_FILE\";\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"NEW_X_FILE\"), \"new node_modules/dep/lib/x.js did not shadow x/index.js\");
+
+// 15. Nearer node_modules inside node_modules/outer shadows further-up root package.
+fs.mkdirSync(\"node_modules/outer\", { recursive: true });
+fs.writeFileSync(\"node_modules/outer/package.json\", '{\"name\":\"outer\",\"type\":\"module\",\"main\":\"index.js\"}\\n');
+fs.writeFileSync(\"node_modules/outer/index.js\", 'export { g } from \"dep\";\\n');
+fs.writeFileSync(\"ext.js\", 'import { g } from \"outer\";\\nexport const label = () => g();\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"NEW_X_FILE\"), \"expected root dep\");
+fs.mkdirSync(\"node_modules/outer/node_modules/dep\", { recursive: true });
+fs.writeFileSync(\"node_modules/outer/node_modules/dep/package.json\", '{\"name\":\"dep\",\"type\":\"module\",\"main\":\"index.js\"}\\n');
+fs.writeFileSync(\"node_modules/outer/node_modules/dep/index.js\", 'export const g = () => \"NEARER_DEP\";\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"NEARER_DEP\"), \"nearer node_modules/outer/node_modules/dep did not shadow root dep\");
+
+// 16. Editor temp files and main.bls edits do not trigger re-bundle.
+const stBeforeTmp = mtime(stBundlePath);
+fs.writeFileSync(\"main.bls\", 'export fn main() { print(\"SRV3\") }\\n');
+fs.writeFileSync(\"main.bls.swp\", \"swap\");
+fs.writeFileSync(\".#main.bls\", \"lock\");
+fs.writeFileSync(\"notes.tmp\", \"tmp\");
+must([\"build\"]);
+assert(mtime(stBundlePath) === stBeforeTmp, \"main.bls or editor temp file triggered re-bundle\");
+
+// 17. Deterministic mid-build race: bun wrapper modifies node_modules/outer/index.js right after real bun finishes.
+const realBun = cp.execFileSync(\"which\", [\"bun\"], { encoding: \"utf8\" }).trim();
+fs.mkdirSync(\"fakebin\", { recursive: true });
+const wrapper = \"fakebin/bun\";
+fs.writeFileSync(wrapper, \"#!/bin/sh\\n\\\"\" + realBun + \"\\\" \\\"$$@\\\"\\nstatus=$$?\\nif [ \\\"$$1\\\" = \\\"build\\\" ]; then\\n  printf 'import { g as rg } from \\\"dep\\\";\\\\nexport const g = () => \\\"RACE_NEW:\\\" + rg();\\\\n' > node_modules/outer/index.js\\nfi\\nexit $$status\\n\", { mode: 0o755 });
+fs.writeFileSync(\"node_modules/outer/index.js\", 'import { g as rg } from \"dep\";\\nexport const g = () => \"RACE_OLD:\" + rg();\\n');
+fs.unlinkSync(manifestPath);
+const raceEnv = Object.assign({}, process.env, { PATH: process.cwd() + \"/fakebin:\" + process.env.PATH });
+const raceRes = cp.spawnSync(bls, [\"build\"], { encoding: \"utf8\", env: raceEnv });
+assert(raceRes.status === 0, \"race build failed: \" + raceRes.stdout + raceRes.stderr);
+assert(!fs.existsSync(manifestPath), \"manifest was saved despite file changing during bun build\");
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"RACE_NEW:\"), \"next build did not pick up change made during bun build\");
+
+// 18. Custom --out directory is excluded from resolution dir snapshots like out/.
+fs.rmSync(\"custom_out\", { recursive: true, force: true });
+must([\"build\", \"--out\", \"custom_out\"]);
+const stBeforeCustomOut = mtime(stBundlePath);
+must([\"build\", \"--out\", \"custom_out\"]);
+assert(mtime(stBundlePath) === stBeforeCustomOut, \"custom --out dir creation triggered re-bundle\");
+
+// 19. Shadowing file removed again re-bundles and restores directory index.
+fs.writeFileSync(\"ext.js\", 'import { g } from \"dep\";\\nexport const label = () => g();\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"NEW_X_FILE\"), \"expected NEW_X_FILE before unlink\");
+fs.unlinkSync(\"node_modules/dep/lib/x.js\");
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"OLD_X_DIR\"), \"removing shadowing x.js did not restore x/index.js\");
+
+console.log(\"all buildskip checks ok\");
+JS
+"
+        let got = cli_run("buildskip", "BLS=$$bls\nexport BLS\n$script")?
+        assert got == "all buildskip checks ok\n"
+    }
+}
+
 /// Regression tests for incremental `bls dev-compile` bugs found by differential fuzzing.
 test "t22_dev_compile_fuzz_regressions" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
