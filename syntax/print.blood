@@ -495,6 +495,13 @@ priv fn print_effects_parts(mut out: std.bytes.Bytes, needs: EffectSet, fails: O
     }
 }
 
+/// Format a parsed type as canonical BloodScript source.
+pub fn print_type(ty: Type) -> str {
+    let out = std.bytes.Bytes.new()
+    print_type_kind(mut out, ty.kind)
+    out.to_str() ?? ""
+}
+
 priv fn print_type_kind(mut out: std.bytes.Bytes, kind: TypeKind) {
     match kind {
         .Named { path, args } => {

@@ -66,3 +66,22 @@ test "t4_env_methods_and_externs" {
     assert env.lookup(mut cx, "raw") is .Some(.ExternFn { info }) && info.trusted
     assert cx.asked.contains(Question { kind: "sig", key: "a.blsx#extern m" })
 }
+
+test "t4_env_unknown_type_hints" {
+    let cases = [
+        ("fn f(x: string) { }\n", "write `str`"),
+        ("fn f(x: String) { }\n", "write `str`"),
+        ("fn f(x: number) { }\n", "write `i32` or `f64`"),
+        ("fn f(x: boolean) { }\n", "write `bool`"),
+        ("fn f(x: Vec<i32>) { }\n", "write `List`"),
+    ]
+    for c in cases {
+        let ds = env_test_build(c.0).diags
+        assert ds.len() == 1
+        assert ds[0].diag.code == "E_UNKNOWN_TYPE"
+        assert ds[0].diag.message.contains(c.1)
+    }
+    assert env_test_build("fn f(x: Option<i32>) { }\n").diags.is_empty()
+    let nope = env_test_build("fn f(x: Nope) { }\n").diags
+    assert nope.len() == 1 && nope[0].diag.message == "unknown type `Nope`"
+}

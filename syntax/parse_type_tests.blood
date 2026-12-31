@@ -107,3 +107,39 @@ test "t2_parse_type_errors_and_depth" {
     }
     assert saw_too_deep
 }
+
+test "t2_parse_type_lowercase_fn_recovery" {
+    let cases = [
+        ("fn f(raw: str, ok: fn(str) -> bool) -> bool { ok(raw) }", "Fn(str) -> bool", 19u64, 21u64),
+        ("fn f() -> fn(str) -> bool { fn(s) { true } }", "Fn(str) -> bool", 10u64, 12u64),
+        ("struct S { cb: fn(str) -> bool, x: i32 }", "Fn(str) -> bool", 15u64, 17u64),
+        ("fn f(xs: List<fn(str) -> bool>) {}", "Fn(str) -> bool", 14u64, 16u64),
+        ("fn f(cb: async fn(str) -> bool) -> bool { true }", "async Fn(str) -> bool", 15u64, 17u64),
+    ]
+    for c in cases {
+        let r = parse(c.0, false)
+        assert r.diags.len() == 1
+        assert r.diags[0].code == "E_EXPECTED"
+        assert r.diags[0].message.contains(c.1)
+        assert r.diags[0].span.start == c.2 && r.diags[0].span.end == c.3
+    }
+}
+
+test "t2_parse_type_ts_and_rust_recovery" {
+    let cases = [
+        ("fn f(x: i32[]) -> i32 { 1 }", "List<i32>"),
+        ("struct S { items: str[], count: i32 }", "List<str>"),
+        ("fn f(x: &str) -> i32 { 1 }", "`str`"),
+        ("fn f(x: &mut str) -> i32 { 1 }", "`str`"),
+        ("fn f(cb: () => i32) -> i32 { 1 }", "Fn() -> i32"),
+        ("fn f(cb: (str) => bool) -> i32 { 1 }", "Fn(str) -> bool"),
+        ("fn f(cb: (str, i32) => bool) -> i32 { 1 }", "Fn(str, i32) -> bool"),
+        ("fn f(cb: (x: str) => bool) -> i32 { 1 }", "Fn(str) -> bool"),
+    ]
+    for c in cases {
+        let r = parse(c.0, false)
+        assert r.diags.len() == 1
+        assert r.diags[0].code == "E_EXPECTED"
+        assert r.diags[0].message.contains(c.1)
+    }
+}
