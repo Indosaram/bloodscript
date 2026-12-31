@@ -135,3 +135,17 @@ export view RichList(rows: List<Item>, bad_id: i32) {
         }}</For>
     </ul>
 }
+
+view TextRow(item: Item) { <tr class="c" data-id={item.id} style="height:32px"><td style="padding:0">{item.text}</td><td style="padding:0"><input/></td></tr> }
+
+export view ComponentTable(rows: List<Item>) {
+    <table style="border-collapse:collapse"><tbody>
+        <For each={rows} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{fn(r: Item) -> ViewNode { let item = r
+            <TextRow item={item}/> }}</For>
+    </tbody></table>
+}
+
+export view FunctionTable(rows: List<Item>) {
+    let row = fn(r: Item) -> ViewNode { <tr class="c" data-id={r.id} style="height:32px"><td style="padding:0">{r.text}</td><td style="padding:0"><input/></td></tr> }
+    <table style="border-collapse:collapse"><tbody><For each={rows} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{row}</For></tbody></table>
+}

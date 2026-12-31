@@ -460,5 +460,36 @@ export default async function () {
     mmBox.remove();
   }
 
+  // 12. Rows that start with a comment, a page whose body has overflow, and a focused row that is not live.
+  const frames = async (n) => { for (let i = 0; i < n; i++) await new Promise((r) => requestAnimationFrame(r)); };
+  const pageBox = document.createElement("div"), root = document.documentElement, was = [root.style.cssText, document.body.style.cssText];
+  root.style.height = "100%";
+  document.body.style.cssText += ";height:100%;overflow-x:hidden";
+  document.body.prepend(pageBox);
+  stop = $.renderTo(pageBox, browserMod.ComponentTable, ctx, { rows: makeItems(5000) });
+  await frames(3);
+  const kept = pageBox.querySelector('tr[data-id="0"]');
+  await frames(4);
+  check("component rows stay in the page", kept !== null && kept.isConnected);
+  const bodyTop = pageBox.getBoundingClientRect().top + window.scrollY;
+  await new Promise((r) => { document.addEventListener("scroll", r, { once: true }); window.scrollTo(0, bodyTop + 3000 * 32); });
+  await frames(2);
+  const shown = pageBox.querySelector('tr[data-id="3005"]')?.getBoundingClientRect();
+  check("body overflow does not hide the rows", shown !== undefined && Math.abs(shown.top - 5 * 32) <= 1, String(shown?.top));
+  stop();
+  pageBox.remove();
+  [root.style.cssText, document.body.style.cssText] = was;
+  window.scrollTo(0, 0);
+
+  const fnBox = document.createElement("div"), fnRows = $.signal(makeItems(1000, 0, "old"));
+  fnBox.style.cssText = "height:320px;overflow-y:auto";
+  document.body.append(fnBox);
+  stop = $.renderTo(fnBox, browserMod.FunctionTable, ctx, { get rows() { return fnRows.get(); } });
+  fnBox.querySelector('tr[data-id="3"] input').focus();
+  fnRows.set(makeItems(1000, 0, "new"));
+  check("focused row shows its new item", fnBox.querySelector('tr[data-id="3"]').textContent === "new-3", fnBox.querySelector('tr[data-id="3"]')?.textContent);
+  stop();
+  fnBox.remove();
+
   return out;
 }

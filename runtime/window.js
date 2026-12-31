@@ -85,8 +85,10 @@ function setSpacer(el, kind, h) {
 }
 
 function clippingAncestors(parent) {
-  const out = [];
-  for (let cur = parent; cur && cur !== document.documentElement; cur = cur.parentElement) {
+  const out = [], root = document.documentElement;
+  for (let cur = parent; cur && cur !== root; cur = cur.parentElement) {
+    // The overflow of body belongs to the window unless html has its own.
+    if (cur === document.body && getComputedStyle(root).overflowY === "visible") continue;
     if (getComputedStyle(cur).overflowY !== "visible") out.push(cur);
   }
   return out;
@@ -270,10 +272,10 @@ export function eachWindow(el, start, list, key, body, live, rowHeight) {
 
   function getListTop() {
     if (kind !== "tr" || topH > 0) return topSpacer.getBoundingClientRect().top;
-    for (let i = 0; i < rendered.length; i++) {
-      const r = rendered[i];
-      if (r.first && r.first.nodeType === 1) {
-        return r.first.getBoundingClientRect().top - r.idx * h;
+    // A row can start with a comment, for example when a component draws it.
+    for (const r of rendered) {
+      for (let n = r.first; n; n = n === r.last ? null : n.nextSibling) {
+        if (n.nodeType === 1) return n.getBoundingClientRect().top - r.idx * h;
       }
     }
     if (botH > 0) return bottomSpacer.getBoundingClientRect().top;
@@ -326,6 +328,8 @@ export function eachWindow(el, start, list, key, body, live, rowHeight) {
 
   function reconcile(s, e, pin, forceUpdate) {
     const n = items.length;
+    // A row that is not live is made again for a new item, also when it has the focus.
+    if (forceUpdate && !live && pin >= 0 && mounted.get(keys[pin]).item !== items[pin]) pin = -1;
     const pinAbove = pin >= 0 && pin < s;
     const pinBelow = pin >= e && pin < n;
     const pinInside = pin >= s && pin < e;
