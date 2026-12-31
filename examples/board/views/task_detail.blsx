@@ -1,5 +1,5 @@
 import { Dom, Event, Http } from "std/web"
-import { Comment, State, Task } from "../model.bls"
+import { Comment, State, Task, check_comment } from "../model.bls"
 
 view ConfirmDelete(
     task: Task,
@@ -53,15 +53,17 @@ export view TaskDetailView(
     }
 
     let submit_comment = async fn() {
-        let trimmed = comment_text.trim()
-        if trimmed == "" {
-            comment_error = "Write a comment before posting."
-            return
+        match check_comment(comment_text) {
+            Some(msg) => {
+                comment_error = msg
+                return
+            }
+            None => {}
         }
         if posting { return }
         comment_error = ""
         posting = true
-        let err = await on_add_comment(task, trimmed)
+        let err = await on_add_comment(task, comment_text.trim())
         posting = false
         if err != "" {
             comment_error = err

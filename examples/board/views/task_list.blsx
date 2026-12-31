@@ -18,6 +18,14 @@ export view TaskListView(
     on_dismiss_error: Fn() -> (),
 ) client needs { Dom, Http } {
     signal q_input = search_q
+    signal last_prop_q = search_q
+
+    effect {
+        if search_q != last_prop_q {
+            last_prop_q = search_q
+            q_input = search_q
+        }
+    }
 
     let state_value = fn(s: State) -> str {
         match s {
