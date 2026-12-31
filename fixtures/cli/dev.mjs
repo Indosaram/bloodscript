@@ -1,5 +1,5 @@
-// End-to-end browser test for `bls dev` (and `--fake` against fixtures/cli/dev_fake.mjs).
-// Usage: node fixtures/cli/dev.mjs [--bls PATH] [--fake] [--browser chromium|webkit|firefox|all]
+// End-to-end browser test for `bls dev`.
+// Usage: node fixtures/cli/dev.mjs [--bls PATH] [--browser chromium|webkit|firefox|all]
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { cp, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
@@ -12,15 +12,12 @@ import { launch } from "../../scripts/browser.mjs";
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "../..");
 const fixtureDir = join(repoRoot, "fixtures/dev");
-const fakeServerPath = join(here, "dev_fake.mjs");
 
 const argv = process.argv.slice(2);
-let fake = false;
 let blsBin = process.env.BLS_BIN ?? join(repoRoot, "out/test-bls");
 let browserArg = process.env.BLS_BROWSER ?? "all";
 for (let i = 0; i < argv.length; i++) {
-  if (argv[i] === "--fake") fake = true;
-  else if (argv[i] === "--bls" && argv[i + 1]) blsBin = resolve(argv[++i]);
+  if (argv[i] === "--bls" && argv[i + 1]) blsBin = resolve(argv[++i]);
   else if (argv[i] === "--browser" && argv[i + 1]) browserArg = argv[++i];
 }
 const browsers = browserArg === "all" ? ["chromium", "webkit", "firefox"] : [browserArg];
@@ -37,11 +34,7 @@ function freePort() {
 }
 
 function startServer(cwd, port) {
-  const cmd = fake ? process.execPath : blsBin;
-  const args = fake
-    ? [fakeServerPath, "--host", "127.0.0.1", "--port", String(port)]
-    : ["dev", "--host", "127.0.0.1", "--port", String(port)];
-  const child = spawn(cmd, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(blsBin, ["dev", "--host", "127.0.0.1", "--port", String(port)], { cwd, stdio: ["ignore", "pipe", "pipe"] });
   let stderr = "";
   let stdout = "";
   child.stderr.on("data", (d) => { stderr += d; });

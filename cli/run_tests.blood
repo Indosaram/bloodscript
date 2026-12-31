@@ -1007,3 +1007,21 @@ test "t22_dev_compile_differential_fuzz" {
         assert got.starts_with("ok seeds=4 steps=104 ")
     }
 }
+
+/// `bls dev` with a real browser: `file` in fixtures/cli edits a project and looks at the page.
+priv fn dev_browser(file: str, browser: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let got = cli_run("dev-$file-$browser", "node $$root/fixtures/cli/$file.mjs --bls $$bls --browser $browser; echo $$?")?
+    assert got.ends_with("ALL PASS ($browser)\n0\n")
+}
+
+test "t22_dev_in_chromium" { provide { std.sys.SystemProcess, std.sys.SystemFs } { dev_browser("dev", "chromium")? } }
+
+test "t22_dev_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { dev_browser("dev", "webkit")? } }
+
+test "t22_dev_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { dev_browser("dev", "firefox")? } }
+
+test "t22_dev_keeps_state_in_chromium" { provide { std.sys.SystemProcess, std.sys.SystemFs } { dev_browser("dev_hot_browser", "chromium")? } }
+
+test "t22_dev_keeps_state_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { dev_browser("dev_hot_browser", "webkit")? } }
+
+test "t22_dev_keeps_state_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { dev_browser("dev_hot_browser", "firefox")? } }
