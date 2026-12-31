@@ -1,0 +1,98 @@
+no mistakes in 36 definitions (12 unchanged)
+ok   recipes.bs: amounts are rounded to what a scale is good for
+ok   recipes.bs: every word has to be found
+2 passed, 0 failed, 0 unchanged
+wrote out/site (pages: 6, islands: 3)
+./site.files
+./site/404.html
+./site/index.html
+./site/islands/0-HASH.js
+./site/islands/0-HASH.js.map
+./site/islands/1-HASH.js
+./site/islands/1-HASH.js.map
+./site/islands/2-HASH.js
+./site/islands/2-HASH.js.map
+./site/islands/pages_recipes_slug.gc.wasm
+./site/islands/pages_recipes_slug.wasm
+./site/islands/start-HASH.js
+./site/islands/start-HASH.js
+./site/islands/start-HASH.js.map
+./site/islands/start-HASH.js.map
+./site/islands/start.js
+./site/islands/start.js.map
+./site/lab/index.html
+./site/recipes/flatbread/index.html
+./site/recipes/focaccia/index.html
+./site/recipes/rye-loaf/index.html
+./site/style.css
+build only: 0
+== /
+loaded: /islands/0-HASH.js /islands/start-HASH.js /islands/start-HASH.js /islands/start.js
+found: Focaccia
+Focaccia
+== /recipes/rye-loaf/
+before it is seen: /islands/start-HASH.js /islands/start.js
+then: /islands/2-HASH.js /islands/start-HASH.js /islands/start-HASH.js /islands/start.js, changes: 0
+Rye flour 565 g
+== /recipes/focaccia/?changed
+console: could not take over an island, so it is shown again
+made again: 1 0
+== /nowhere
+Nothing here, scripts: 0, loaded: 
+== /lab/
+islands: lab.bsx#Lab load, lab.bsx#Lab idle, lab.bsx#Lab visible
+changes: 0, loads in the browser: 0
+1againfirst from the buildbig 3 9007199254740993nested
+2againfirst from the browserbig 3 9007199254740993nested
+the other one: a note <b>
+
+1againa note <b> from the buildsmall 9007199254740993nested
+no javascript: a note <b>
+== a page that is gone
+wrote out/site (pages: 4, islands: 2)
+./404.html
+./index.html
+./mine.txt
+./recipes/focaccia/index.html
+./recipes/rye-loaf/index.html
+./style.css
+== mistakes
+pages/bad.bsx:1:45: E_STATIC this only runs in the browser, but the static page `pages/bad.bsx` shows `Button` outside <Island>
+  view Button(on_press: Fn() -> ()) { <button on:click={on_press}>x</button> }
+                                              ^^^^^^^^^^^^^^^^^^^
+1 mistake
+pages/bad.bsx:4:45: E_TYPE Island 'on' must be "load", "idle", or "visible"
+  export view App() needs { Db } { <p><Island on="hover"><Save done={fn() { }}/></Island><Island><Row/></Island><Island><b/></Island></p> }
+                                              ^^^^^^^^^^
+pages/bad.bsx:4:96: E_ISLAND_SERVICE `Row` needs `Db`, which the browser does not provide; load it outside and pass the result
+  export view App() needs { Db } { <p><Island on="hover"><Save done={fn() { }}/></Island><Island><Row/></Island><Island><b/></Island></p> }
+                                                                                                 ^^^^^^
+pages/bad.bsx:4:111: E_CHILD_TYPE Island requires exactly one view as its child
+  export view App() needs { Db } { <p><Island on="hover"><Save done={fn() { }}/></Island><Island><Row/></Island><Island><b/></Island></p> }
+                                                                                                                ^^^^^^^^^^^^^^^^^^^^^
+3 mistakes
+pages/bad.bsx:3:32: E_ISLAND_PROP `children` is sent to the browser with the page, so it must be data, not ViewNode
+  export view App() { <p><Island><Save data={Data { more: [], n: 1 }}>text</Save></Island></p> }
+                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+1 mistake
+pages/bad.bsx:3:44: E_ISLAND_PROP `data` is sent to the browser with the page, so it must be data, not Data
+  export view App() { <p><Island><Save data={Data { more: [], n: 1 }}>text</Save></Island></p> }
+                                             ^^^^^^^^^^^^^^^^^^^^^^^
+pages/bad.bsx:3:32: E_ISLAND_PROP `children` is sent to the browser with the page, so it must be data, not ViewNode
+  export view App() { <p><Island><Save data={Data { more: [], n: 1 }}>text</Save></Island></p> }
+                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+2 mistakes
+bs: a page could not be made
+pages/bad.bsx: failed with 'no data'
+
+pages/bad.bsx:1:1: E_START `App` of a static page has no props, unless its file is named after one, like [slug].bsx
+1 mistake
+pages/[x].bsx:1:1: E_START this page needs `export view App(x: str)`
+1 mistake
+bs: a page could not be made
+pages/[x].bsx: Error: paths() gave "../up", which cannot be part of a URL
+bs: a page could not be made
+pages/recipes/[slug].bsx: Error: pages/[x].bsx makes recipes/focaccia/index.html too
+bs: public/index.html and a page both make index.html
+bs: the pages of a site are built together; run `bs build` without a file
+nothing was written

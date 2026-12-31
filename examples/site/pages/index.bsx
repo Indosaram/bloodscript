@@ -1,0 +1,12 @@
+import { all_recipes } from "../content.bs"
+import { Find } from "../find.bsx"
+import { Layout } from "../layout.bsx"
+import { Entry } from "../recipes.bs"
+
+export view App() {
+    resource recipes = all_recipes()
+    <Layout title="Bread book" about="Three breads and what they weigh.">
+        <h1>Bread book</h1>
+        <Island on="idle"><Find entries={(recipes.get() ?? []).map(fn(r) { Entry { slug: r.slug, title: r.title, about: r.about } })}/></Island>
+    </Layout>
+}
