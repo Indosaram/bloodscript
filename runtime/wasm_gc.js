@@ -218,6 +218,7 @@ export const gcImports = (io) => ({
       return out;
     } catch { return null; }
   },
+  index_of: (s, part, from) => s.indexOf(part, from),
 });
 
 // For engines that have the objects but not these functions, which replace them when they are there.
