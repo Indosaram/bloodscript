@@ -244,8 +244,7 @@ export function each(el, start, list, key, body, live) {
         return k;
       };
       if (!old.length) {
-        const keys = items.map(add);
-        rows = items.map((x, i) => create(keys[i], x, at.before));
+        rows = items.map(add).map((k, i) => create(k, items[i], at.before));
         return;
       }
       const next = new Array(n);
@@ -260,7 +259,7 @@ export function each(el, start, list, key, body, live) {
       }
       for (let i = head; i < oh; i++) if (!seen.has(old[i].k)) remove(old[i]);
       let before = next[hi]?.first ?? at.before;
-      const olds = [...seen.values()];
+      const olds = keys.map((k) => seen.get(k));
       let [keep, prev] = longest(olds);
       for (let i = hi - 1; i >= head; i--) {
         const o = olds[i - head];
@@ -290,7 +289,7 @@ function longest(xs) {
     let lo = 0, hi = ends.length;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (xs[ends[mid]] < xs[i]) lo = mid + 1; else hi = mid;
+      xs[ends[mid]] < xs[i] ? (lo = mid + 1) : (hi = mid);
     }
     prev[i] = ends[lo - 1];
     ends[lo] = i;
