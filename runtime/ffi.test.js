@@ -93,3 +93,49 @@ test("primitive lists copy elements, read each once, and report the first failin
   );
   assert.equal(reads, 1);
 });
+
+test("enum lookup checks variant kind, rejects bad and prototype names, and reads tag at most once", () => {
+  const shape = $.jsEnum("Shape", [
+    ["Dot", []],
+    ["Line", [["_0", "_0", () => $.jsI32]]],
+    ["Rect", [["w", "w", () => $.jsF64], ["h", "h", () => $.jsF64]]],
+    ["Circle", [["_0", "_0", () => $.jsF64]]],
+  ]);
+  assert.deepEqual(shape.in("Dot", "m f()"), { tag: 0 });
+  assert.deepEqual(shape.in({ tag: "Rect", h: 4, w: 3 }, "m f()"), { tag: 2, w: 3, h: 4 });
+  assert.deepEqual(Object.keys(shape.in({ tag: "Rect", h: 4, w: 3 }, "m f()")), ["tag", "w", "h"]);
+  assert.deepEqual(shape.in({ tag: "Circle", _0: 2.5 }, "m f()"), { tag: 3, _0: 2.5 });
+
+  for (const [value, got] of [
+    ["Circle", "string"],
+    [{ tag: "Dot" }, "object"],
+    ["Unknown", "string"],
+    [{ tag: "Unknown" }, "object"],
+    ["constructor", "string"],
+    ["__proto__", "string"],
+    ["toString", "string"],
+    [{ tag: "constructor" }, "object"],
+    [null, "null"],
+    [undefined, "undefined"],
+    [0, "number 0"],
+    [42, "number 42"],
+    [[], "an array"],
+    [{ tag: 1 }, "object"],
+  ]) {
+    assert.throws(
+      () => shape.in(value, "m f()"),
+      (e) => e instanceof $.BoundaryError && e.code === "boundary" && e.where === "m f()" && e.expected === "Shape" && e.got === got,
+      String(value),
+    );
+  }
+
+  let reads = 0;
+  const counted = { get tag() { reads++; return "Circle"; }, _0: 5 };
+  assert.deepEqual(shape.in(counted, "m f()"), { tag: 3, _0: 5 });
+  assert.equal(reads, 1);
+
+  reads = 0;
+  const missing = { get tag() { reads++; return "Missing"; } };
+  assert.throws(() => shape.in(missing, "m f()"), $.BoundaryError);
+  assert.equal(reads, 1);
+});
