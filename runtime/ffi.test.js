@@ -45,3 +45,51 @@ test("a trap inside a callback comes back as itself, and callback arguments are 
   assert.throws(() => call(() => {}, (f) => f("1")), $.BoundaryError);
   assert.throws(() => call(() => { throw new Fail("why"); }, (f) => { try { f(1); } catch (e) { throw e + "!"; } }), (e) => e instanceof Fail && e.value === "why!");
 });
+
+test("primitive lists copy elements, read each once, and report the first failing index", () => {
+  const empty = [];
+  const emptyOut = make(empty, $.jsList($.jsI32))($);
+  assert.deepEqual(emptyOut, []);
+  assert.notEqual(emptyOut, empty);
+
+  const nums = [-0, 1, -2];
+  const numsOut = make(nums, $.jsList($.jsI32))($);
+  assert.deepEqual(numsOut, [0, 1, -2]);
+  assert.ok(Object.is(numsOut[0], 0) && numsOut !== nums);
+  assert.deepEqual(make(["ok", "a\ud800"], $.jsList($.jsStr))($), ["ok", "a\ufffd"]);
+  const floats = make([-0, NaN, 1.5], $.jsList($.jsF64))($);
+  assert.ok(Object.is(floats[0], -0) && Number.isNaN(floats[1]) && floats[2] === 1.5);
+
+  const nested = [[1, -0], [3]];
+  const nestedOut = make(nested, $.jsList($.jsList($.jsI32)))($);
+  assert.deepEqual(nestedOut, [[1, 0], [3]]);
+  assert.ok(Object.is(nestedOut[0][1], 0) && nestedOut !== nested && nestedOut[0] !== nested[0]);
+
+  for (const [value, type, where, expected, got] of [
+    [[1, "a", 2.5], $.jsList($.jsI32), "m f()[1]", "i32", "string"],
+    [new Array(2), $.jsList($.jsI32), "m f()[0]", "i32", "undefined"],
+    [[{}, null], $.jsList($.jsObject), "m f()[1]", "an object", "null"],
+    [[[1, 2], [3, "x"]], $.jsList($.jsList($.jsI32)), "m f()[1][1]", "i32", "string"],
+  ]) {
+    assert.throws(
+      () => make(value, type)($),
+      (e) => e instanceof $.BoundaryError && e.where === where && e.expected === expected && e.got === got && e.message === "boundary: " + where + ": expected " + expected + ", got " + got,
+      where,
+    );
+  }
+
+  let reads = 0;
+  const getterList = [10, 0, 30];
+  Object.defineProperty(getterList, 1, {
+    enumerable: true,
+    get() {
+      reads++;
+      return reads === 1 ? "bad" : 20;
+    },
+  });
+  assert.throws(
+    () => make(getterList, $.jsList($.jsI32))($),
+    (e) => e instanceof $.BoundaryError && e.where === "m f()[1]" && e.expected === "i32" && e.got === "string",
+  );
+  assert.equal(reads, 1);
+});

@@ -22,6 +22,8 @@ const prim = (expected, take) => ({
     return x;
   },
   out: same,
+  expected,
+  take,
 });
 export const jsRaw = { in: same, out: same };
 export const jsUnit = { in: () => undefined, out: same };
@@ -44,7 +46,16 @@ export const jsOption = (c) => ({
 export const jsList = (c) => ({
   in(v, where) {
     if (!Array.isArray(v)) throw new BoundaryError(where, "an array", v);
-    return Array.from(v, (x, i) => c.in(x, where + "[" + i + "]"));
+    // Primitives skip per-element path strings until one fails.
+    const take = c.take;
+    if (!take) return Array.from(v, (x, i) => c.in(x, where + "[" + i + "]"));
+    const n = v.length, out = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const raw = v[i], x = take(raw);
+      if (x === undefined) throw new BoundaryError(where + "[" + i + "]", c.expected, raw);
+      out[i] = x;
+    }
+    return out;
   },
   out: (v, ctx) => v.map((x) => c.out(x, ctx)),
 });
