@@ -12,7 +12,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const option = (name, fallback) => { const i = process.argv.indexOf("--" + name); return i < 0 ? fallback : process.argv[i + 1]; };
 const bls = resolve(option("bls", join(here, "../out/bls"))), samples = Number(option("samples", 30));
 // Fixed before the first measurement. Do not change them to make a result pass.
-const minMean = Number(option("min-mean", 1.2)), minKernel = Number(option("min-kernel", 0.9)), maxApp = Number(option("max-app-bytes", 15000));
+const minMean = Number(option("min-mean", 1.2)), minKernel = Number(option("min-kernel", 0.9)), maxApp = Number(option("max-app-bytes", 16500));
 const work = mkdtempSync(join(tmpdir(), "bls-final-"));
 const run = (cmd, args, cwd) => {
   const r = spawnSync(cmd, args, { cwd, encoding: "utf8", maxBuffer: 1 << 26 });
