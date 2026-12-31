@@ -808,3 +808,21 @@ export async fn main() needs { Db, Server } fails ServerError {
         assert check_test_codes(src).starts_with("E_FIELD_UNKNOWN")
     }
 }
+
+test "t_url_type" {
+    let ok = """
+fn inspect(raw: str) -> str {
+    let u = Url.parse(raw)
+    let one: Option<str> = u.param("tab")
+    let all: List<str> = u.params("x")
+    let built1 = Url.build(u.path)
+    let built2 = Url.build(u.path, u.query)
+    let built3 = Url.build(u.path, u.query, u.hash)
+    let copy = Url { path: u.path, segments: u.segments, query: u.query, hash: u.hash }
+    assert_eq(u, copy)
+    "$${u.path}:$${u.segments.len()}:$${one ?? ""}:$${all.len()}:$${built1}:$${built2}:$${built3}:$${u}"
+}
+"""
+    assert check_test_codes(ok) == ""
+}
+

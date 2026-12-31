@@ -1,5 +1,6 @@
 // What compiled programs import as `$`.
 export * from "./core.js";
+export * from "./url.js";
 export * from "./collections.js";
 export * from "./ffi.js";
 export * from "./json.js";
