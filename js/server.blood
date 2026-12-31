@@ -60,6 +60,7 @@ priv fn server_element(
     let class: Option<types.TExpr> = .None
     for a in attrs {
         let is_value = a.name == "value" && a.space is .Plain | .Bind
+        if a.space is .On | .Bind { view_browser_only(mut g, a.span) }
         if a.space is .On | .Class { continue }
         if a.space == .Plain && a.name == "class" && !toggles.is_empty() { class = .Some(a.value.clone()); continue }
         // A textarea shows its content and a select its chosen option.
@@ -111,6 +112,7 @@ priv fn server_fixed_text(e: types.TExpr) -> str {
 }
 
 priv fn server_content(env: types.Env, mut g: Gen, mut p: Page, tag: str, items: Vec<types.TMarkup>, span: syntax.Span) {
+    for i in items { if !(i is .Element { .. }) { view_inside_rules(mut g, tag, i) } }
     let changes = false
     for i in items { if view_changes(i) { changes = true } }
     if !view_content_rules(mut g, tag, items, changes, span) { return }
@@ -154,8 +156,15 @@ priv fn server_part(env: types.Env, mut g: Gen, mut p: Page, n: types.TMarkup) {
             g.line("$$.putOut(out, ${v.code});")
         }
         .View { id, props, .. } => {
+            g.uses.shown.push(id.clone())
             let call = view_call(env, mut g, id, props)
             g.line("$call(out);")
+        }
+        .Island { on, view } => {
+            let .View { id, props, .. } = view.view() else { return }
+            if !g.uses.islands.contains(id) { g.uses.islands.push(id.clone()) }
+            let values = view_props(env, mut g, props)
+            g.line("$$.islandOut(out, ${gen_quote(types.def_key(id))}, ${gen_quote(on)}, ${g.item(id.module, id.name)}, ${g.ctx}, $values);")
         }
         .Show { when, fallback, children } => {
             let cond = expr(env, mut g, when)
@@ -177,7 +186,8 @@ priv fn server_part(env: types.Env, mut g: Gen, mut p: Page, n: types.TMarkup) {
                 call = "${dict_expr(env, mut g, sig.view().ret, types.std_id("Key"))}.key($call)"
             }
             let row = g.keep(vals[2])
-            g.line("$$.eachOut(out, ${vals[0].code}, (x) => $call, (x) => $row(${g.ctx}, x));")
+            let marks = if view_row(body) is .Some(r) && r.changes { ", true" } else { "" }
+            g.line("$$.eachOut(out, ${vals[0].code}, (x) => $call, (x) => $row(${g.ctx}, x)$marks);")
         }
         .Suspense { fallback, error, children } => {
             let content = server_block(env, mut g, children)
@@ -186,6 +196,7 @@ priv fn server_part(env: types.Env, mut g: Gen, mut p: Page, n: types.TMarkup) {
             g.line("$$.suspenseOut(out, $content, $waiting$failed);")
         }
         // The browser fills portals.
+        .Portal { target, .. } => view_browser_only(mut g, target.span),
         _ => {}
     }
 }

@@ -1,0 +1,28 @@
+// What the pages and the islands share.
+export struct Item { name: str, grams: f64 }
+export struct Recipe { slug: str, title: str, about: str, serves: i32, items: List<Item>, steps: List<str> }
+/// What the list of recipes needs, which is all of them that the browser gets there.
+export struct Entry { slug: str, title: str, about: str }
+
+/// 312.5 grams as "315 g": nobody weighs flour closer than that. Small amounts keep their gram.
+export fn show_grams(grams: f64) -> str {
+    let step = if grams < 20.0 { 1.0 } else { 5.0 }
+    "${((grams / step + 0.5).floor() * step).to_i32()} g"
+}
+
+export fn matches(entry: Entry, words: str) -> bool {
+    let text = "${entry.title} ${entry.about}".to_lower()
+    words.to_lower().split(" ").all(fn(w) { text.contains(w) })
+}
+
+test "amounts are rounded to what a scale is good for" {
+    assert_eq(show_grams(312.5), "315 g")
+    assert_eq(show_grams(7.4), "7 g")
+}
+
+test "every word has to be found" {
+    let entry = Entry { slug: "a", title: "Rye loaf", about: "Slow and dark" }
+    assert(matches(entry, "DARK rye"))
+    assert(!matches(entry, "rye white"))
+    assert(matches(entry, ""))
+}
