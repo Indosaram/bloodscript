@@ -23,19 +23,28 @@ export default async function run() {
   root.querySelector("#hbtn").click();
   out.push(`handler click1=${root.querySelector("#hbtn").textContent} ticks=${t("handler")}`);
 
-  // Non-Eq function prop.
+  // Markup props with if/match keep their DOM nodes and view state while the same branch stays chosen.
+  const ifEl = root.querySelector("#if_f");
+  const mEl = root.querySelector("#m_some");
+  ifEl.click();
+  mEl.click();
+
+  // Signal update: many and handler each recompute once; if/match props keep nodes and state.
+  root.querySelector("#inc").click();
+  out.push(`after inc many=${root.querySelector("#many").textContent} ticks=${t("many")}`);
+  out.push(`if keep=${root.querySelector("#if_f") === ifEl} text=${root.querySelector("#if_f").textContent} ticks=${t("if_slot")}`);
+  out.push(`match keep=${root.querySelector("#m_some") === mEl} text=${root.querySelector("#m_some").textContent} ticks=${t("m_slot")}`);
+  root.querySelector("#hbtn").click();
+  out.push(`handler click2=${root.querySelector("#hbtn").textContent} ticks=${t("handler")}`);
+
+  // Non-Eq function prop and switching if/match branches.
   root.querySelector("#fbtn").click();
   const f1 = root.querySelector("#fbtn").textContent;
   root.querySelector("#flip").click();
   root.querySelector("#fbtn").click();
   const f2 = root.querySelector("#fbtn").textContent;
   out.push(`fn=${f1}->${f2}`);
-
-  // Signal update: many and handler each recompute once.
-  root.querySelector("#inc").click();
-  out.push(`after inc many=${root.querySelector("#many").textContent} ticks=${t("many")}`);
-  root.querySelector("#hbtn").click();
-  out.push(`handler click2=${root.querySelector("#hbtn").textContent} ticks=${t("handler")}`);
+  out.push(`after flip if=${root.querySelector("#if_t")?.textContent ?? "none"} match=${root.querySelector("#m_none")?.textContent ?? "none"}`);
 
   // Resource resolves inside child's <Suspense>.
   const revealed = new Promise((resolve) => {

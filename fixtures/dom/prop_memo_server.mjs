@@ -5,12 +5,12 @@ import * as H from "../../runtime/html.js";
 
 const ctx = { std$Clock: { now_ms: () => 0 } };
 
-// 1. renderToString: ReadMany computes once, Unused does not trap, Branch depth 20 computes 20 times.
+// 1. renderToString: ReadMany computes once, Unused does not trap, Branch depth 22 computes 22 times.
 globalThis.__ticks = {};
 globalThis.slow = async () => "OK";
-const html = H.renderToString(ServerPage, ctx, { depth: 20 });
+const html = H.renderToString(ServerPage, ctx, { depth: 22 });
 assert.equal(globalThis.__ticks.many, 1, `expected many=1, got ${globalThis.__ticks.many}`);
-assert.equal(globalThis.__ticks.tree, 20, `expected tree=20, got ${globalThis.__ticks.tree}`);
+assert.equal(globalThis.__ticks.tree, 22, `expected tree=22, got ${globalThis.__ticks.tree}`);
 assert.ok(html.replace(/<!--.*?-->/g, "").includes('<b id="many">6:6:6</b>'));
 assert.ok(html.includes('<i id="unused">ok</i>'));
 

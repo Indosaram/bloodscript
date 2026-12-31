@@ -5,7 +5,10 @@ namespace js
 fn pattern_prepare(mut g: Gen, p: types.TPattern) {
     let ids: Vec<u64> = []
     pattern_or_locals(p, false, mut ids)
-    for id in ids { g.line("let ${g.local(id)};") }
+    for id in ids {
+        g.bind(id)
+        g.line("let ${g.local(id)};")
+    }
 }
 
 /// Whether running the test is what binds some of the names.
@@ -69,6 +72,7 @@ priv fn pattern_add(mut parts: Vec<str>, when: str) { if !when.is_empty() { part
 fn pattern_bind(mut g: Gen, p: types.TPattern, path: str) {
     match p.kind {
         .Bind { local } => {
+            g.bind(local)
             let word = if g.locals[local].kind == .Var { "let" } else { "const" }
             g.line("$word ${g.local(local)} = $path;")
         }

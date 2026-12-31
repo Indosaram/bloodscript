@@ -22,6 +22,12 @@ view FnProp(f: Fn() -> i32) {
     <button id="fbtn" on:click={fn() { out = f() }}>{out}</button>
 }
 view CheapChild(item: Item, label: str) { <span class="cheap">{item.id}:{label}</span> }
+view Counter(id: str, label: str) {
+    signal c = 0
+    <button id={id} on:click={fn() { c = c + 1 }}>{c}:{label}</button>
+}
+view Slot(children: ViewNode) { <div class="slot">{children}</div> }
+view MatchBox(body: ViewNode) { <div class="mbox">{body}</div> }
 view SuspChild(data: str) {
     <Suspense fallback={<em id="swait">wait</em>}><q id="sval">{data}</q></Suspense>
 }
@@ -36,6 +42,7 @@ export view App() {
     signal flip = false
     signal xs: List<i32> = [1]
     signal items: List<Item> = [Item { id: 1, label: "a" }]
+    derived opt: Option<i32> = if flip { None } else { Some(n) }
     resource res = slow("ok")
     <main>
         <button id="inc" on:click={fn() { n = n + 1 }}>inc</button>
@@ -44,11 +51,16 @@ export view App() {
         <Unused bad={xs[99]}/>
         <HandlerOnly val={tick("handler", n * 10)}/>
         <FnProp f={if flip { fn() -> i32 { 1 } } else { fn() -> i32 { 2 } }}/>
+        <Slot>{if flip { <Counter id="if_t" label={tick_str("if_slot", "t${n}")}/> } else { <Counter id="if_f" label={tick_str("if_slot", "f${n}")}/> }}</Slot>
+        <MatchBox body={match opt {
+            Some(v) => <Counter id="m_some" label={tick_str("m_slot", "s${v}")}/>
+            None => <em id="m_none">none</em>
+        }}/>
         <For each={items} key={fn(i: Item) -> i32 { i.id }}>{fn(i: Item) -> ViewNode {
             <CheapChild item={i} label={i.label}/>
         }}</For>
         <SuspChild data={tick_str("susp", res.get() ?? "none")}/>
-        <ul><Branch node={chain(20)} path=""/></ul>
+        <ul><Branch node={chain(22)} path=""/></ul>
     </main>
 }
 
