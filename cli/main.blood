@@ -8,6 +8,7 @@ priv const USAGE: str = "usage:
   bls new DIR                      start a project
   bls check [FILE] [options]       report mistakes
   bls build [FILE] [options]       check, then write JavaScript
+  bls serve [DIR] [options]        serve a finished build (default: out)
   bls test [FILE...] [options]     run the tests that a change can affect
   bls lsp                          run the language server for an editor
   bls --version
@@ -22,6 +23,9 @@ options:
   --engine node|bun               what runs the tests (default: node)
   --seed N                        try properties with these values only
   --all                           also run tests that nothing has changed for
+  --port N                        port for bls serve (default: 4173)
+  --host H                        host for bls serve (default: 127.0.0.1)
+  --ssr                           render / with app.server.js in bls serve
 "
 
 struct Options { files: Vec<str>, target: Option<types.Target>, out: str, json: bool, engine: str, seed: str, all: bool }
@@ -51,6 +55,7 @@ priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             return 0
         }
         "lsp" => { return lsp.serve(SOURCE_HASH)? }
+        "serve" => { return serve_command(args)? }
         "check" | "build" | "test" => {}
         other => { return main_failed("unknown command `$other`\n${USAGE}") }
     }
