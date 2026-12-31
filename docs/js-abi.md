@@ -57,8 +57,13 @@ For the server, the same view compiles to `(out) => void`, which adds HTML text 
 
 In the browser, `hydrate(view, ctx, { id })` runs the browser build over those nodes without changing them. During this first run `Clock` returns the time of rendering. Text typed before the page was ready is kept. If `#<id>-state` is missing (for example on a static view rendered without `script`), `hydrate` throws a clear error. If the page does not match the view, an error is logged and the view is shown from scratch. Props must be data: functions cannot be sent.
 
+## Static pages and islands
+`renderToStatic(view, ctx, props, { title, script })` renders a whole document again and again until nothing it reads is missing. A view that does not start with `<html>` gets a head with `title`. For the server, an island is `$.islandOut(out, "module#Name", on, view, ctx, props)`: on a static page it puts `<!--island:ID-->` and `<!--]-->` around the view, anywhere else it only renders it. The page ends with a JSON script `bs-islands`, `{ now, islands: [{ id, name, on, props, data }] }` where `data` has the results of the island's resources, and one linked script, both left out when there are no islands. No inline script is written, so `script-src 'self'` is enough.
+
+In the browser, `takeIslands(views, ctx)` gets a function for each name that imports the view, and runs it over the island's nodes like `hydrate` does over a page.
+
 ## What `bs build` writes
-`main.bs` gives `main.js` for Node and Bun. `app.bsx` gives `app.js` (one minified file), `app.html` that loads it, and `app.server.js`, whose `render(props, { services, id, nonce, script })` returns HTML that `app.js` takes over, and `stream` with the same arguments a `ReadableStream` of it. `services` goes to `serverServices`. `modules/` and `runtime/` belong to the server files. Browser builds need Bun installed. If anything is wrong, no file is written. Results of checks are kept in `.bs/cache.db`.
+`main.bs` gives `main.js` for Node and Bun. `app.bsx` gives `app.js` (one minified file), `app.html` that loads it, and `app.server.js`, whose `render(props, { services, id, nonce, script })` returns HTML that `app.js` takes over, and `stream` with the same arguments a `ReadableStream` of it. `services` goes to `serverServices`. `modules/` and `runtime/` belong to the server files. `pages/` gives `site/`, which is all that a static host needs: the HTML files, the files of `public/`, and `islands/` with `start.js` and a file for each island. It has to be served from the root of a domain. `site.files` lists them, so that the next build can take away what is gone; it is not part of the site. Browser builds and pages need Bun installed. If anything is wrong, no file is written. Results of checks are kept in `.bs/cache.db`.
 
 After changing `runtime/*.js`, run `scripts/embed-runtime.sh`: `bs` carries a copy.
 

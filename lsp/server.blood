@@ -211,8 +211,7 @@ priv fn server_refresh(mut s: Server) needs { std.sys.Fs } {
         for p in s.programs { if find_module(p, entry).is_some() { known = true } }
         if known { continue }
         let graph = hir.load_open(s.root, entry, s.open)
-        let target: types.Target = if entry.ends_with(".bsx") { .Browser } else { .Server }
-        let r = driver.check_types(graph, mut s.store, "", s.compiler, target, entry)
+        let r = driver.check_types(graph, mut s.store, "", s.compiler, types.target_of(entry), entry)
         for d in r.diags { if !s.diags.contains(d) { s.diags.push(d.clone()) } }
         let driver.CheckResult { env, .. } = move r
         s.programs.push(Program { entry: entry.clone(), graph, env })

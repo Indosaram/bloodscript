@@ -2,7 +2,7 @@
 namespace js
 
 /// `code` still has position marks, see `render_marked`. `imports` are module paths in the project.
-pub struct JsModule { pub path: str, pub code: str, pub imports: Vec<str>, pub diags: Vec<syntax.Diag> }
+pub struct JsModule { pub path: str, pub code: str, pub imports: Vec<str>, pub diags: Vec<syntax.Diag>, pub views: Vec<ViewUse> }
 
 /// `a/b.bs` as `a/b.js`.
 pub fn output_path(module: str) -> str {
@@ -27,9 +27,9 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
     g.open()
     for d in defs {
         if d.bodies.len() == 1 && module_kind(m, d) == .Const {
-            g.cur_use = ViewUse { refs: [], dynamic: false }
+            g.uses = view_use(m.path, d.id.name)
             module_const(env, mut g, d)
-            if g.server { uses.insert(types.def_key(d.id), g.cur_use.clone()) }
+            if g.server { uses.insert(types.def_key(d.id), g.uses.clone()) }
         }
     }
     for item in m.file.items { if item.kind is .Extern { source, members } { extern_module(env, mut g, source, members) } }
@@ -40,7 +40,7 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
             if c.built.exports.lookup(types.def_key(d.id)) is .Some(name) {
                 if env.meanings.get_view(types.def_key(d.id)) is .Some(x) { if x.to_owned() is .Fn { info } { glue_fn(env, mut g, c, gen_ident(d.id.name), info, name) } }
                 g.uses_wasm = true
-                if g.server { uses.insert(types.def_key(d.id), ViewUse { refs: [], dynamic: false }) }
+                if g.server { uses.insert(types.def_key(d.id), view_use(m.path, d.id.name)) }
                 continue
             }
         }
@@ -61,7 +61,7 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
         head.push("import * as $$m$i from ${gen_quote(module_relative(m.path, output_path(g.imports[i])))};\n")
     }
     for i in 0..g.externs.len() { head.push("import * as $$j$i from ${gen_quote(g.externs[i])};\n") }
-    JsModule { path: output_path(m.path), code: "$head${g.templates}$types_code${g.maker_code}${g.shared_code}$consts$functions", imports: g.imports.clone(), diags: g.diags.clone() }
+    JsModule { path: output_path(m.path), code: "$head${g.templates}$types_code${g.maker_code}${g.shared_code}$consts$functions", imports: g.imports.clone(), diags: g.diags.clone(), views: g.views.clone() }
 }
 
 /// The mistakes in one definition that only show when it is turned into JavaScript.
@@ -177,9 +177,9 @@ priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.Typed
         .Fn => {
             let .Some(m) = env.meanings.get_view(types.def_key(d.id)) else { return }
             if m.to_owned() is .Fn { info } {
-                g.cur_use = ViewUse { refs: [], dynamic: false }
+                g.uses = view_use(g.module, d.id.name)
                 for b in d.bodies { module_fn(env, mut g, gen_ident(d.id.name), call_takes_ctx(info), [], info.bounds, b) }
-                if g.server { uses.insert(types.def_key(d.id), g.cur_use.clone()) }
+                if g.server { uses.insert(types.def_key(d.id), g.uses.clone()) }
             }
         }
         .Impl => {
@@ -188,9 +188,9 @@ priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.Typed
                 for i in 0..d.bodies.len() {
                     for m in imp.methods {
                         if m.name != d.bodies[i].name { continue }
-                        g.cur_use = ViewUse { refs: [], dynamic: false }
+                        g.uses = view_use(g.module, m.name)
                         module_fn(env, mut g, "${gen_impl_name(imp)}$$${m.name}", call_method_takes_ctx(env, imp, m), imp.bounds, m.bounds, d.bodies[i])
-                        if g.server { uses.insert("${types.def_key(imp.id)}.${m.name}", g.cur_use.clone()) }
+                        if g.server { uses.insert("${types.def_key(imp.id)}.${m.name}", g.uses.clone()) }
                     }
                 }
             }
@@ -221,9 +221,8 @@ priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.Typed
             g.tests = .Some(list)
         }
         .View => {
-            g.cur_use = ViewUse { refs: [], dynamic: false }
             for b in d.bodies { view_fn(env, mut g, b, gen_ident(d.id.name)) }
-            if g.server { uses.insert(types.def_key(d.id), g.cur_use.clone()) }
+            if g.server { uses.insert(types.def_key(d.id), g.uses.clone()) }
         }
         _ => {}
     }
@@ -259,7 +258,7 @@ priv fn module_fn(
     g.line("${gen_mark(b.body.span)}$word $name(${std.text.join(params, ", ")}) {")
     block(env, mut g, b.body, if b.sig.ret == .Unit { Dest.Discard } else { Dest.Return })
     g.line("}")
-    // The program starts by calling `main`, which cannot be asked for its type at run time.
-    if name == "main" && takes_ctx { g.line("main.takesServices = true;") }
+    // These are called from outside the program, where their types are not known.
+    if name is "main" | "paths" && takes_ctx { g.line("$name.takesServices = true;") }
     g.dicts = []
 }

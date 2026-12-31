@@ -147,7 +147,7 @@ priv fn dict_maker(env: types.Env, mut g: Gen, id: hir.DefId, trait_id: hir.DefI
     }
     // Named before its fields are visited, so that a type may contain itself.
     let name = dict_reserve(mut g, key)
-    let before = g.cur_use.refs.len()
+    let before = g.uses.refs.len()
     let meaning: Option<types.Meaning> = if env.meanings.get_view(types.def_key(id)) is .Some(m) { Option.Some(m.to_owned()) } else { Option<types.Meaning>.None }
     let outer = g.dicts.clone()
     let generics: Vec<str> = match meaning {
@@ -179,7 +179,7 @@ priv fn dict_maker(env: types.Env, mut g: Gen, id: hir.DefId, trait_id: hir.DefI
     }
     g.dicts = outer
     let added: Vec<str> = []
-    for i in before..g.cur_use.refs.len() { added.push(g.cur_use.refs[i].clone()) }
+    for i in before..g.uses.refs.len() { added.push(g.uses.refs[i].clone()) }
     g.maker_uses.insert(key, move added)
     if params.is_empty() {
         g.maker_code.push("const $name = /*#__PURE__*/ $body;\n")
