@@ -529,7 +529,7 @@ test("renderToStatic runs sibling loads via stream.load under limit and matches 
   assert.match(html, /<!--island:0\.20--><a>ia<\/a><b>ib<\/b><!--\]-->/);
 
   // Verify the island's serialized data keys match client takeIsland (withPart(..., boundary=true) + partFn).
-  const m = html.match(/<script type="application\/json" id="bs-islands">([\s\S]*?)<\/script>/);
+  const m = html.match(/<script type="application\/json" id="bls-islands">([\s\S]*?)<\/script>/);
   assert.ok(m);
   const { islands } = stateIn(m[1]);
   assert.equal(islands.length, 1);

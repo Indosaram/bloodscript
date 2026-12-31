@@ -3,7 +3,7 @@
 The emitter (`js/`), the runtime (`runtime/*.js`), and JavaScript imports all follow this file. Meaning comes from `semantics.md`.
 
 ## Modules
-- `a/b.bs` becomes the ES module `a/b.js`. Every item is exported. Other modules are read through `import * as` aliases; the runtime is `import * as $ from ` the relative path of its `index.js`.
+- `a/b.bls` becomes the ES module `a/b.js`. Every item is exported. Other modules are read through `import * as` aliases; the runtime is `import * as $ from ` the relative path of its `index.js`.
 - An item keeps its name. JavaScript reserved words get a trailing `$`. A local is `name$N`, where N is its number in the body. Names the emitter makes up start with `$`, so nothing written in BloodScript can meet them. A method is `Type$method` for `impl Type` and `Type$Trait$method` for `impl Trait for Type`.
 
 ## Values
@@ -25,7 +25,7 @@ The emitter (`js/`), the runtime (`runtime/*.js`), and JavaScript imports all fo
 
 ## Calls
 Arguments come in this order: services, dictionaries, then the written arguments.
-1. **Services.** `__bs_ctx` is the first argument of a function that has `needs` or an `effect` parameter, and of **every** function value (closures, function references, and callbacks given to the runtime), used or not. A caller without services passes `$.noCtx`. The object is frozen: `provide` makes a new one. A service is the property `std$Clock`, or `module path with non-letters as _` + `$Name` for services written by users.
+1. **Services.** `__bls_ctx` is the first argument of a function that has `needs` or an `effect` parameter, and of **every** function value (closures, function references, and callbacks given to the runtime), used or not. A caller without services passes `$.noCtx`. The object is frozen: `provide` makes a new one. A service is the property `std$Clock`, or `module path with non-letters as _` + `$Name` for services written by users.
 2. **Dictionaries.** One per trait in each type parameter's bounds, in order; an impl's bounds come before a method's own.
 3. The receiver, then the other arguments.
 
@@ -44,10 +44,10 @@ Dictionaries: `eqPrim` (`===`), `ordNum`, `ordStr`, `showInt` (i32, u32, i64, u6
 
 Functions of the prelude keep their names: `print(text)`, `panic(message)`, `assert(condition)`, `assert_eq(dEq, dShow, actual, expected)`, `spawn(promise)`. A `Fail` or `Trap` in a spawned promise is reported once through `$.onTaskError(error)`, which can be replaced with `$.setTaskErrorHandler(f)`.
 
-A built-in method is `Type_method`: `str_len(s)`, `i32_to_u32(x)`, `i64_wrapping_add(a, b)`, `List_push(xs, v)`, `List_new()`, `Option_is_some(o)`. If it has an `effect` parameter, `__bs_ctx` comes first and is passed to the callback: `List_map(ctx, xs, f)` calls `f(ctx, x)`. Methods of `Map` and `Set` take the key dictionary first: `Map_get(dKey, m, k)`. `index(xs, i)` and `setIndex(xs, i, v)` work on lists, bytes, and float arrays and trap when out of range; `Bytes` elements are `u32` and storing more than 255 traps with `convert`. Iterating a `Map` yields `[key, value]` arrays, a `Set` its values, both in insertion order.
+A built-in method is `Type_method`: `str_len(s)`, `i32_to_u32(x)`, `i64_wrapping_add(a, b)`, `List_push(xs, v)`, `List_new()`, `Option_is_some(o)`. If it has an `effect` parameter, `__bls_ctx` comes first and is passed to the callback: `List_map(ctx, xs, f)` calls `f(ctx, x)`. Methods of `Map` and `Set` take the key dictionary first: `Map_get(dKey, m, k)`. `index(xs, i)` and `setIndex(xs, i, v)` work on lists, bytes, and float arrays and trap when out of range; `Bytes` elements are `u32` and storing more than 255 traps with `convert`. Iterating a `Map` yields `[key, value]` arrays, a `Set` its values, both in insertion order.
 
 ## Services
-`browserServices()` from the runtime and `serverServices({ db, fetch })` from `runtime/server.js` return a frozen context. Each service is an object whose methods take the written arguments (preceded by `__bs_ctx` if that method has needs; no built-in one does). Their failures are `Fail` with a value of the declared enum, for example `{ tag: 0, _0: "message" }` for `HttpError.Network`.
+`browserServices()` from the runtime and `serverServices({ db, fetch })` from `runtime/server.js` return a frozen context. Each service is an object whose methods take the written arguments (preceded by `__bls_ctx` if that method has needs; no built-in one does). Their failures are `Fail` with a value of the declared enum, for example `{ tag: 0, _0: "message" }` for `HttpError.Network`.
 
 ## Views
 A view is `(ctx, props) => block`; props that can change are getters. A block is `(parent, before) => first node` and always starts and ends with a node that stays. Its static HTML is a template; `<!--[-->` and `<!--]-->` enclose each part whose nodes can change, unless the part is all an element contains. `$.renderTo(element, view, ctx, props)` shows a view and returns a function that removes it.
@@ -58,17 +58,17 @@ For the server, the same view compiles to `(out) => void`, which adds HTML text 
 In the browser, `hydrate(view, ctx, { id })` runs the browser build over those nodes without changing them. During this first run `Clock` returns the time of rendering. Text typed before the page was ready is kept. If the page does not match the view, an error is logged and the view is shown from scratch. Props must be data: functions cannot be sent. Inside a `<Suspense>`, each sibling component and `<For>` row runs in a numbered sub-part (`$.partOut` on the server, `$.partFn` in the browser) so server and browser keep matching resource and boundary IDs even when a sibling stops early.
 
 ## Static pages and islands
-`renderToStatic(view, ctx, props, { title, script })` renders a whole document again and again until nothing it reads is missing. A view that does not start with `<html>` gets a head with `title`. For the server, an island is `$.islandOut(out, "module#Name", on, view, ctx, props)`: on a static page it puts `<!--island:ID-->` and `<!--]-->` around the view, anywhere else it only renders it. The page ends with a JSON script `bs-islands`, `{ now, islands: [{ id, name, on, props, data }] }` where `data` has the results of the island's resources, and one linked script, both left out when there are no islands. No inline script is written, so `script-src 'self'` is enough.
+`renderToStatic(view, ctx, props, { title, script })` renders a whole document again and again until nothing it reads is missing. A view that does not start with `<html>` gets a head with `title`. For the server, an island is `$.islandOut(out, "module#Name", on, view, ctx, props)`: on a static page it puts `<!--island:ID-->` and `<!--]-->` around the view, anywhere else it only renders it. The page ends with a JSON script `bls-islands`, `{ now, islands: [{ id, name, on, props, data }] }` where `data` has the results of the island's resources, and one linked script, both left out when there are no islands. No inline script is written, so `script-src 'self'` is enough.
 
 In the browser, `takeIslands(views, ctx)` gets a function for each name that imports the view, and runs it over the island's nodes like `hydrate` does over a page.
 
-## What `bs build` writes
-`main.bs` gives `main.js` for Node and Bun. `app.bsx` gives `app.js` (one minified file), `app.html` that loads it, and `app.server.js`, whose `render(props, { services, id, nonce, script })` returns HTML that `app.js` takes over, and `stream` with the same arguments a `ReadableStream` of it. `services` goes to `serverServices`. `modules/` and `runtime/` belong to the server files. `pages/` gives `site/`, which is all that a static host needs: the HTML files, the files of `public/`, and `islands/` with `start.js` and a file for each island. It has to be served from the root of a domain. `site.files` lists them, so that the next build can take away what is gone; it is not part of the site. Browser builds and pages need Bun installed. If anything is wrong, no file is written. Results of checks are kept in `.bs/cache.db`.
+## What `bls build` writes
+`main.bls` gives `main.js` for Node and Bun. `app.blsx` gives `app.js` (one minified file), `app.html` that loads it, and `app.server.js`, whose `render(props, { services, id, nonce, script })` returns HTML that `app.js` takes over, and `stream` with the same arguments a `ReadableStream` of it. `services` goes to `serverServices`. `modules/` and `runtime/` belong to the server files. `pages/` gives `site/`, which is all that a static host needs: the HTML files, the files of `public/`, and `islands/` with `start.js` and a file for each island. It has to be served from the root of a domain. `site.files` lists them, so that the next build can take away what is gone; it is not part of the site. Browser builds and pages need Bun installed. If anything is wrong, no file is written. Results of checks are kept in `.bls/cache.db`.
 
-After changing `runtime/*.js`, run `scripts/embed-runtime.sh`: `bs` carries a copy.
+After changing `runtime/*.js`, run `scripts/embed-runtime.sh`: `bls` carries a copy.
 
 ## Imports
-An imported function is a constant made by `$.importSync` or `$.importAsync` from the place it lives and one converter per parameter, result, and failure. It always takes `__bs_ctx` first, passes it to callbacks, and never to JavaScript. Converters are `{ in(value, where), out(value, ctx) }` objects in `runtime/ffi.js`; results go through `__bs_marshal_in`.
+An imported function is a constant made by `$.importSync` or `$.importAsync` from the place it lives and one converter per parameter, result, and failure. It always takes `__bls_ctx` first, passes it to callbacks, and never to JavaScript. Converters are `{ in(value, where), out(value, ctx) }` objects in `runtime/ffi.js`; results go through `__bls_marshal_in`.
 
 ## Source maps
-The emitter marks a position with U+0001, the decimal byte offset in the `.bs` source, and U+0002, directly before the token it belongs to. These two characters never appear otherwise: string literals escape them.
+The emitter marks a position with U+0001, the decimal byte offset in the `.bls` source, and U+0002, directly before the token it belongs to. These two characters never appear otherwise: string literals escape them.

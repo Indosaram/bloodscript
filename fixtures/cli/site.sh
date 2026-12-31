@@ -1,7 +1,7 @@
 exec 2>&1
 # examples/site from nothing: checks, tests, builds, and is used in a browser. Then what a site may not contain.
 cp -R "$root"/examples/site/* .
-cat > lab.bsx <<'E'
+cat > lab.blsx <<'E'
 import { Clock, Dom } from "std/web"
 extern module "./tools.js" { async fn load(name: str) -> str
  fn ready() }
@@ -32,10 +32,10 @@ export const load = async (name) => {
 };
 export const ready = () => { const d = document.documentElement.dataset; d.ready = Number(d.ready ?? 0) + 1; };
 E
-cat > pages/lab.bsx <<'E'
+cat > pages/lab.blsx <<'E'
 import { Fs } from "std/server"
 import { Clock } from "std/shared"
-import { Kind, Lab } from "../lab.bsx"
+import { Kind, Lab } from "../lab.blsx"
 async fn read() -> str needs { Fs } fails str { try { await Fs.read_text("note.txt")? } catch { _ => { fail "no note" } } }
 export view App() needs { Clock, Fs } client needs { Clock } {
     resource note = read()
@@ -50,21 +50,21 @@ export view App() needs { Clock, Fs } client needs { Clock } {
 }
 E
 printf 'a note <b>' > note.txt
-"$bs" check
-"$bs" test
-"$bs" build
+"$bls" check
+"$bls" test
+"$bls" build
 (cd out && find . -type f | sed -E 's/-[a-z0-9]{8}[.]/-HASH./' | LC_ALL=C sort)
 echo "build only: $(grep -rl 'readdir' out/site | wc -l | tr -d ' ')"
 node "$root/fixtures/cli/site.mjs" 2>&1
 
 echo "== a page that is gone"
-rm pages/lab.bsx content/flatbread.json; echo mine > out/site/mine.txt
-"$bs" build
+rm pages/lab.blsx content/flatbread.json; echo mine > out/site/mine.txt
+"$bls" build
 (cd out/site && find . -type f -not -path './islands/*' | LC_ALL=C sort)
 
 echo "== mistakes"
 rm -r out
-page() { cat > pages/bad.bsx; "$bs" build 2>&1 | grep -v '^ \{4,\}at ' ; }
+page() { cat > pages/bad.blsx; "$bls" build 2>&1 | grep -v '^ \{4,\}at ' ; }
 page <<'E'
 view Button(on_press: Fn() -> ()) { <button on:click={on_press}>x</button> }
 export view App() { <p><Button on_press={fn() { }}/></p> }
@@ -81,7 +81,7 @@ struct Data { more: List<Data>, n: i32 }
 view Save(data: Data, children: ViewNode) { <b>{data.n}{children}</b> }
 export view App() { <p><Island><Save data={Data { more: [], n: 1 }}>text</Save></Island></p> }
 E
-sed 's/n: i32/n: i32, f: Option<Fn() -> ()> = None/' pages/bad.bsx > x; page < x
+sed 's/n: i32/n: i32, f: Option<Fn() -> ()> = None/' pages/bad.blsx > x; page < x
 page <<'E'
 async fn load() -> str fails str { fail "no data" }
 export view App() { resource r = load()
@@ -90,10 +90,10 @@ E
 page <<'E'
 export view App(name: str) { <p>{name}</p> }
 E
-rm pages/bad.bsx
-printf 'export view App() { <p/> }' > 'pages/[x].bsx'; "$bs" check
-printf 'export fn paths() -> List<str> { ["../up"] }\nexport view App(x: str) { <p>{x}</p> }' > 'pages/[x].bsx'; "$bs" build 2>&1 | head -2
-printf 'export fn paths() -> List<str> { ["recipes/focaccia"] }\nexport view App(x: str) { <p>{x}</p> }' > 'pages/[x].bsx'; "$bs" build 2>&1 | head -2
-rm 'pages/[x].bsx'; echo x > public/index.html; "$bs" build
-"$bs" build pages/index.bsx
+rm pages/bad.blsx
+printf 'export view App() { <p/> }' > 'pages/[x].blsx'; "$bls" check
+printf 'export fn paths() -> List<str> { ["../up"] }\nexport view App(x: str) { <p>{x}</p> }' > 'pages/[x].blsx'; "$bls" build 2>&1 | head -2
+printf 'export fn paths() -> List<str> { ["recipes/focaccia"] }\nexport view App(x: str) { <p>{x}</p> }' > 'pages/[x].blsx'; "$bls" build 2>&1 | head -2
+rm 'pages/[x].blsx'; echo x > public/index.html; "$bls" build
+"$bls" build pages/index.blsx
 [ -e out ] || echo "nothing was written"

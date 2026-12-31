@@ -1,0 +1,8 @@
+fn read_port(text: str) -> i32 fails str {
+    text.parse_i32() ?? { fail "not a port: ${text}" }
+}
+
+export fn main() {
+    let port = read_port("80a")
+    print("listening on ${port}")
+}
