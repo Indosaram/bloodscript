@@ -1,0 +1,119 @@
+import { Dom, Event, Http } from "std/web"
+import { Login, User, check_login } from "../model.bls"
+
+export view AuthView(
+    mode: str,
+    on_switch: Fn(str) -> () needs { Dom },
+    on_authed: Fn(User) -> () needs { Dom, Http },
+) client needs { Dom, Http } {
+    signal name = ""
+    signal password = ""
+    signal saving = false
+    signal wrong = ""
+
+    derived is_signup = mode == "signup"
+    derived heading = if is_signup { "Create an account" } else { "Sign in" }
+    derived submit_label = if is_signup { "Sign up" } else { "Log in" }
+    derived endpoint = if is_signup { "/api/signup" } else { "/api/login" }
+
+    let submit = async fn() {
+        let login = Login { name: name.trim(), password }
+        match check_login(login) {
+            Some(msg) => {
+                wrong = msg
+                return
+            }
+            None => {}
+        }
+        if saving { return }
+        wrong = ""
+        saving = true
+        let r = try { await Http.post(endpoint, Json.text(login))? } catch {
+            Network(_) => {
+                saving = false
+                wrong = "Could not reach the server. Try again."
+                return
+            }
+            Timeout => {
+                saving = false
+                wrong = "The server took too long to answer. Try again."
+                return
+            }
+        }
+        saving = false
+        if r.status != 200 {
+            wrong = if r.body.trim() != "" { r.body } else if r.status == 409 { "That name is already taken." } else if r.status == 401 { "Wrong name or password." } else { "Could not sign in. Try again." }
+            return
+        }
+        let user = try { Json.parse<User>(r.body)? } catch {
+            _ => {
+                wrong = "The server sent an unexpected answer."
+                return
+            }
+        }
+        password = ""
+        on_authed(user)
+    }
+
+    <section class="auth-card" aria-labelledby="auth-title">
+        <div class="auth-brand">
+            <svg class="logo-mark" viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="3" y="4" width="5" height="16" rx="1.5"/>
+                <rect x="10" y="4" width="5" height="11" rx="1.5"/>
+                <rect x="17" y="4" width="4" height="7" rx="1.5"/>
+            </svg>
+            <span>Team board</span>
+        </div>
+        <h1 id="auth-title">{heading}</h1>
+        <p class="auth-lead">{if is_signup { "Join the team board to track tasks and discuss work." } else { "Enter your name and password to continue to the board." }}</p>
+        <form class="auth-form" novalidate={true} on:submit={fn(e: Event) {
+            e.prevent_default()
+            spawn(submit())
+        }}>
+            <div class="field">
+                <label for="auth-name">Name</label>
+                <input
+                    id="auth-name"
+                    name="name"
+                    type="text"
+                    autocomplete="username"
+                    maxlength="40"
+                    aria-invalid={wrong != ""}
+                    aria-describedby={if wrong != "" { Some("auth-error") } else { None }}
+                    bind:value={name}
+                />
+            </div>
+            <div class="field">
+                <label for="auth-password">Password</label>
+                <input
+                    id="auth-password"
+                    name="password"
+                    type="password"
+                    autocomplete={if is_signup { "new-password" } else { "current-password" }}
+                    aria-invalid={wrong != ""}
+                    aria-describedby={if wrong != "" { Some("auth-error") } else { None }}
+                    bind:value={password}
+                />
+            </div>
+            <button class="btn primary full" type="submit" aria-disabled={saving}>
+                {if saving { "Please wait…" } else { submit_label }}
+            </button>
+            <Show when={wrong != ""}>
+                <p id="auth-error" class="alert error" role="alert">{wrong}</p>
+            </Show>
+        </form>
+        <div class="auth-switch">
+            <Show when={is_signup} fallback={
+                <p>New here? <button class="link-btn" type="button" on:click={fn() {
+                    wrong = ""
+                    on_switch("signup")
+                }}>Create an account</button></p>
+            }>
+                <p>Already have an account? <button class="link-btn" type="button" on:click={fn() {
+                    wrong = ""
+                    on_switch("login")
+                }}>Log in</button></p>
+            </Show>
+        </div>
+    </section>
+}

@@ -1,0 +1,115 @@
+import { Dom, Event, Http } from "std/web"
+import { NewTask, Task, User, check_task } from "../model.bls"
+
+export view TaskFormView(
+    users: List<User>,
+    on_created: Fn(Task) -> () needs { Dom, Http },
+    on_cancel: Fn() -> () needs { Dom },
+) client needs { Dom, Http } {
+    signal title = ""
+    signal text = ""
+    signal assignee_id = ""
+    signal saving = false
+    signal wrong = ""
+
+    effect { Dom.focus("task-title") }
+
+    let submit = async fn() {
+        let parsed_assignee = if assignee_id == "" { None } else { assignee_id.parse_i32() }
+        let payload = NewTask { title: title.trim(), text: text.trim(), assignee: parsed_assignee }
+        match check_task(payload) {
+            Some(msg) => {
+                wrong = msg
+                Dom.focus("task-title")
+                return
+            }
+            None => {}
+        }
+        if saving { return }
+        wrong = ""
+        saving = true
+        let r = try { await Http.post("/api/tasks", Json.text(payload))? } catch {
+            Network(_) => {
+                saving = false
+                wrong = "Could not reach the server. Try again."
+                return
+            }
+            Timeout => {
+                saving = false
+                wrong = "The server took too long to answer. Try again."
+                return
+            }
+        }
+        saving = false
+        if r.status != 201 && r.status != 200 {
+            wrong = if r.body.trim() != "" { r.body } else { "The task could not be created." }
+            return
+        }
+        let created = try { Json.parse<Task>(r.body)? } catch {
+            _ => {
+                wrong = "The server returned an unreadable task."
+                return
+            }
+        }
+        on_created(created)
+    }
+
+    <section class="panel form-panel" aria-labelledby="new-task-heading">
+        <div class="section-head">
+            <div>
+                <button class="back-link" type="button" on:click={fn() { on_cancel() }}>
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+                    Back to tasks
+                </button>
+                <h1 id="new-task-heading">New task</h1>
+            </div>
+        </div>
+        <form class="task-form" novalidate={true} on:submit={fn(e: Event) {
+            e.prevent_default()
+            spawn(submit())
+        }}>
+            <div class="field">
+                <label for="task-title">Title</label>
+                <input
+                    id="task-title"
+                    name="title"
+                    type="text"
+                    maxlength="120"
+                    placeholder="Short, clear summary"
+                    aria-invalid={wrong != ""}
+                    aria-describedby={if wrong != "" { Some("task-form-error") } else { None }}
+                    bind:value={title}
+                />
+            </div>
+            <div class="field">
+                <label for="task-text">Description <small>optional</small></label>
+                <textarea
+                    id="task-text"
+                    name="text"
+                    rows="5"
+                    maxlength="4000"
+                    placeholder="Add context, links, or acceptance notes…"
+                    bind:value={text}
+                ></textarea>
+            </div>
+            <div class="field">
+                <label for="task-assignee">Assignee <small>optional</small></label>
+                <select id="task-assignee" name="assignee" bind:value={assignee_id}>
+                    <option value="">Unassigned</option>
+                    <For each={users} key={fn(u) { u.id }}>{fn(u) {
+                        <option value={"${u.id}"}>{u.name}</option>
+                    }}</For>
+                </select>
+            </div>
+            <Show when={wrong != ""}>
+                <p id="task-form-error" class="alert error" role="alert">{wrong}</p>
+            </Show>
+            <div class="form-actions">
+                <button class="btn" type="button" on:click={fn() { on_cancel() }}>Cancel</button>
+                <button class="btn primary" type="submit" aria-disabled={saving}>
+                    {if saving { "Creating…" } else { "Create task" }}
+                </button>
+            </div>
+        </form>
+    </section>
+}
