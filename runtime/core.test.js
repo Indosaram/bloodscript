@@ -37,16 +37,16 @@ test("a failed task is reported once and a caught trap is thrown again", async (
   assert.throws(() => $.failValue(new $.Trap("index")), $.Trap);
 });
 
-// Minimal module importing bs.index_of: (externref, externref, i32) -> i32 and re-exporting it as "find".
+// Minimal module importing bls.index_of: (externref, externref, i32) -> i32 and re-exporting it as "find".
 const FIND_MOD = new Uint8Array([
   0, 97, 115, 109, 1, 0, 0, 0,
   1, 8, 1, 96, 3, 111, 111, 127, 1, 127,
-  2, 15, 1, 2, 98, 115, 8, 105, 110, 100, 101, 120, 95, 111, 102, 0, 0,
+  2, 16, 1, 3, 98, 108, 115, 8, 105, 110, 100, 101, 120, 95, 111, 102, 0, 0,
   7, 8, 1, 4, 102, 105, 110, 100, 0, 0,
 ]);
 
 test("wasm_gc index_of import matches String.indexOf with and without js-string builtins", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "bs-gc-find-"));
+  const dir = mkdtempSync(join(tmpdir(), "bls-gc-find-"));
   const url = pathToFileURL(join(dir, "find.wasm"));
   writeFileSync(url, FIND_MOD);
   const orig = WebAssembly.instantiate;

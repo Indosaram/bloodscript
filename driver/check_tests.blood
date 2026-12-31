@@ -3,11 +3,11 @@ namespace driver
 /// Check a two-module project against the shared store: "checked names | codes at positions".
 priv fn check_round(a: str, b: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/p")?
-    std.sys.Fs.write("/p/a.bs", std.bytes.of_str(a))?
-    std.sys.Fs.write("/p/b.bs", std.bytes.of_str(b))?
-    let g = hir.load("/p", "b.bs")
+    std.sys.Fs.write("/p/a.bls", std.bytes.of_str(a))?
+    std.sys.Fs.write("/p/b.bls", std.bytes.of_str(b))?
+    let g = hir.load("/p", "b.bls")
     let store = cache.Store.open("/c/cache.db")?
-    let r = check_types(g, mut store, "p", "build1", .Browser, "b.bs")
+    let r = check_types(g, mut store, "p", "build1", .Browser, "b.bls")
     let names: Vec<str> = []
     for c in r.checked { names.push(c.name.clone()) }
     let codes: Vec<str> = []
@@ -27,8 +27,8 @@ test "t4_generics_cross_modules_with_a_warm_cache" {
         // A new bound rechecks the callers, and only the one that breaks it is wrong.
         let bound = "export trait Num { fn n(self: Self) -> i32 }\nimpl Num for i32 { fn n(self: i32) -> i32 { self } }\nexport struct Wrap<T> { inner: T }\nexport fn unwrap<T: Num>(w: Wrap<T>) -> T { w.inner }\n"
         let found = check_round(bound, check_user())?
-        assert found.starts_with("Num impl Num for i32 unwrap one two|b.bs:E_BOUND@")
-        assert !found.contains(" b.bs:")
+        assert found.starts_with("Num impl Num for i32 unwrap one two|b.bls:E_BOUND@")
+        assert !found.contains(" b.bls:")
         assert check_round(a, check_user())? == "one two|"
     }
 }
@@ -39,7 +39,7 @@ test "t4_impl_changes_reach_other_modules" {
         let without = "export trait Named { fn name(self: Self) -> str }\nexport struct Cat { }\n"
         let user = "import { Cat } from \"./a\"\nfn f() -> str { Cat { }.name() }\nfn g() -> i32 { 1 }\n"
         assert check_round(with_impl, user)? == "Named Cat impl Named for Cat f g|"
-        assert check_round(without, user)?.contains("b.bs:E_")
+        assert check_round(without, user)?.contains("b.bls:E_")
         assert check_round(with_impl, user)? == "f|"
     }
 }
@@ -47,8 +47,8 @@ test "t4_impl_changes_reach_other_modules" {
 test "t4_cached_mistakes_move_with_their_definition" {
     provide { std.sys.MemFs } {
         let a = "export fn x() -> i32 { 1 }\n"
-        assert check_round(a, "fn f() -> i32 { nope }\n")? == "f|b.bs:E_UNKNOWN_NAME@16"
-        assert check_round(a, "// hi\nfn f() -> i32 { nope }\n")? == "|b.bs:E_UNKNOWN_NAME@22"
+        assert check_round(a, "fn f() -> i32 { nope }\n")? == "f|b.bls:E_UNKNOWN_NAME@16"
+        assert check_round(a, "// hi\nfn f() -> i32 { nope }\n")? == "|b.bls:E_UNKNOWN_NAME@22"
     }
 }
 
@@ -66,8 +66,8 @@ test "t5_service_changes_reach_callers_through_a_warm_cache" {
         let user = "import { now } from \"./a\"\nfn f() -> f64 { let g = fn() { now() }\n g() }\nfn other() -> i32 { 1 }\n"
         assert check_round(plain, user)? == "now f other|"
         let found = check_round(timed, user)?
-        assert found.starts_with("now f|b.bs:E_NEEDS@") && !found.contains(" b.bs")
-        assert check_round(timed, user)?.starts_with("|b.bs:E_NEEDS@")
+        assert found.starts_with("now f|b.bls:E_NEEDS@") && !found.contains(" b.bls")
+        assert check_round(timed, user)?.starts_with("|b.bls:E_NEEDS@")
         assert check_round(plain, user)? == "f|"
     }
 }
@@ -75,6 +75,6 @@ test "t5_service_changes_reach_callers_through_a_warm_cache" {
 test "t5_server_modules_stay_out_of_the_browser" {
     provide { std.sys.MemFs } {
         let db = "import { Db, DbError } from \"std/server\"\nexport async fn count() -> i32 needs { Db } fails DbError { await Db.execute(\"x\", [])? }\n"
-        assert check_round(db, "import { count } from \"./a\"\nfn f() { }\n")?.contains("a.bs:E_TARGET@0")
+        assert check_round(db, "import { count } from \"./a\"\nfn f() { }\n")?.contains("a.bls:E_TARGET@0")
     }
 }

@@ -1,23 +1,23 @@
 namespace cli
 
 pub fn version_text() -> str {
-    "bs 0.1.0 $SOURCE_HASH\n"
+    "bls 0.1.0 $SOURCE_HASH\n"
 }
 
 priv const USAGE: str = "usage:
-  bs new DIR                      start a project
-  bs check [FILE] [options]       report mistakes
-  bs build [FILE] [options]       check, then write JavaScript
-  bs test [FILE...] [options]     run the tests that a change can affect
-  bs lsp                          run the language server for an editor
-  bs --version
+  bls new DIR                      start a project
+  bls check [FILE] [options]       report mistakes
+  bls build [FILE] [options]       check, then write JavaScript
+  bls test [FILE...] [options]     run the tests that a change can affect
+  bls lsp                          run the language server for an editor
+  bls --version
 
-Without FILE, main.bs (a program for Node and Bun), app.bsx (a page), and every .bsx file below pages/ (static pages,
+Without FILE, main.bls (a program for Node and Bun), app.blsx (a page), and every .blsx file below pages/ (static pages,
 written to site/ with the files of public/) are used if they exist.
 
 options:
-  --target browser|server|shared  where the code runs; .bsx files default to browser, others to server
-  --out DIR                       where bs build writes (default: out)
+  --target browser|server|shared  where the code runs; .blsx files default to browser, others to server
+  --out DIR                       where bls build writes (default: out)
   --format text|json              how to report
   --engine node|bun               what runs the tests (default: node)
   --seed N                        try properties with these values only
@@ -34,7 +34,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
 }
 
 priv fn main_failed(why: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bs: $why")
+    std.sys.Stdio.eprintln("bls: $why")
     2
 }
 
@@ -44,10 +44,10 @@ priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         "--version" => { std.sys.Stdio.write_out(version_text())?; return 0 }
         "--help" | "-h" | "help" => { std.sys.Stdio.write_out(USAGE)?; return 0 }
         "new" => {
-            if args.len() != 2 || args[1].starts_with("-") { return main_failed("bs new takes one directory") }
+            if args.len() != 2 || args[1].starts_with("-") { return main_failed("bls new takes one directory") }
             let problem = new_project(args[1])?
             if !problem.is_empty() { return main_failed(problem) }
-            std.sys.Stdio.write_out("created ${args[1]}\n\n  cd ${args[1]}\n  bs build\n  node out/main.js\n")?
+            std.sys.Stdio.write_out("created ${args[1]}\n\n  cd ${args[1]}\n  bls build\n  node out/main.js\n")?
             return 0
         }
         "lsp" => { return lsp.serve(SOURCE_HASH)? }
@@ -59,11 +59,11 @@ priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     if !problem.is_empty() { return main_failed(problem) }
     if args[0] == "test" { return test_command(options)? }
     if options.files.is_empty() {
-        for f in ["main.bs", "app.bsx"] { if std.sys.Fs.exists(f)? { options.files.push(f.clone()) } }
+        for f in ["main.bls", "app.blsx"] { if std.sys.Fs.exists(f)? { options.files.push(f.clone()) } }
         for f in site_pages()? { options.files.push(f.clone()) }
-        if options.files.is_empty() { return main_failed("there is no main.bs, app.bsx, or page below pages/ here; name a file") }
+        if options.files.is_empty() { return main_failed("there is no main.bls, app.blsx, or page below pages/ here; name a file") }
     } else if args[0] == "build" && types.is_static_page(std.path.normalize(options.files[0])) {
-        return main_failed("the pages of a site are built together; run `bs build` without a file")
+        return main_failed("the pages of a site are built together; run `bls build` without a file")
     }
     if args[0] == "check" { check_command(options)? } else { build_command(options)? }
 }
@@ -76,11 +76,11 @@ priv fn main_options(args: Vec<str>, mut o: Options) -> str {
         i += 1
         if !a.starts_with("-") {
             if !o.files.is_empty() && args[0] != "test" { return "only one file can be named" }
-            if !(a.ends_with(".bs") || a.ends_with(".bsx")) { return "`$a` is not a .bs or .bsx file" }
+            if !(a.ends_with(".bls") || a.ends_with(".blsx")) { return "`$a` is not a .bls or .blsx file" }
             o.files.push(a)
             continue
         }
-        if a == "--all" || a == "--engine" || a == "--seed" { if args[0] != "test" { return "`$a` is only for bs test" } }
+        if a == "--all" || a == "--engine" || a == "--seed" { if args[0] != "test" { return "`$a` is only for bls test" } }
         if a == "--all" { o.all = true; continue }
         if !(a == "--engine" || a == "--seed" || a == "--target" || a == "--out" || a == "--format") { return "unknown option `$a`" }
         if i == args.len() { return "`$a` needs a value" }
@@ -111,5 +111,5 @@ priv fn main_options(args: Vec<str>, mut o: Options) -> str {
 }
 
 test "t1_version_names_the_tool" {
-    assert version_text().starts_with("bs 0.1.0 ")
+    assert version_text().starts_with("bls 0.1.0 ")
 }
