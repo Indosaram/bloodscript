@@ -56,13 +56,14 @@ export class Io {
   share(value, at, codec) { this.known.set(at, value); this.sent.set(value, [at, codec]); }
 }
 
-const plain = (wasm, put, take) => ({ wasm, put, take, plain: true });
+// `id` marks codecs whose JavaScript and Wasm values are already the same.
+const plain = (wasm, put, take, id = false) => ({ wasm, put, take, plain: true, id });
 export const bool = plain("i32", (io, x) => (x ? 1 : 0), (io, r) => r !== 0);
-export const i32 = plain("i32", (io, x) => x, (io, r) => r);
+export const i32 = plain("i32", (io, x) => x, (io, r) => r, true);
 export const u32 = plain("i32", (io, x) => x | 0, (io, r) => r >>> 0);
-export const i64 = plain("i64", (io, x) => x, (io, r) => r);
+export const i64 = plain("i64", (io, x) => x, (io, r) => r, true);
 export const u64 = plain("i64", (io, x) => BigInt.asIntN(64, x), (io, r) => BigInt.asUintN(64, r));
-export const f64 = plain("f64", (io, x) => x, (io, r) => r);
+export const f64 = plain("f64", (io, x) => x, (io, r) => r, true);
 export const unit = plain("i32", () => 0, () => undefined);
 
 export const str = {
@@ -204,6 +205,27 @@ export function tried(run) { try { run(); return true; } catch { return false; }
 export function wrap(io, name, params, ret, fail) {
   const f = io.x[name];
   if (!fail && ret.plain && params.every((p) => p.plain)) {
+    const allId = ret.id && params.every((p) => p.id);
+    if (io.noHeapClear) {
+      if (allId) return f;
+      const [p0, p1, p2] = params;
+      if (params.length === 0) return () => ret.take(io, f());
+      if (params.length === 1) return (a) => ret.take(io, f(p0.put(io, a)));
+      if (params.length === 2) return (a, b) => ret.take(io, f(p0.put(io, a), p1.put(io, b)));
+      if (params.length === 3) return (a, b, c) => ret.take(io, f(p0.put(io, a), p1.put(io, b), p2.put(io, c)));
+      return (...args) => {
+        for (let i = 0; i < args.length; i++) args[i] = params[i].put(io, args[i]);
+        return ret.take(io, f(...args));
+      };
+    }
+    if (allId) {
+      switch (params.length) {
+        case 0: return () => { if (io.depth === 0) io.clear(); return f(); };
+        case 1: return (a) => { if (io.depth === 0) io.clear(); return f(a); };
+        case 2: return (a, b) => { if (io.depth === 0) io.clear(); return f(a, b); };
+        case 3: return (a, b, c) => { if (io.depth === 0) io.clear(); return f(a, b, c); };
+      }
+    }
     return (...args) => {
       if (io.depth === 0) io.clear();
       for (let i = 0; i < args.length; i++) args[i] = params[i].put(io, args[i]);
