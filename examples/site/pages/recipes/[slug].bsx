@@ -1,0 +1,17 @@
+import { Amounts } from "../../amounts.bsx"
+import { all_recipes, find_recipe } from "../../content.bs"
+import { Layout } from "../../layout.bsx"
+import { Recipe } from "../../recipes.bs"
+
+export async fn paths() -> List<str> fails str { (await all_recipes()?).map(fn(r) { r.slug }) }
+
+export view App(slug: str) {
+    resource recipe = find_recipe(slug)
+    let r = recipe.get() ?? Recipe { slug, title: "", about: "", serves: 1, items: [], steps: [] }
+    <Layout title={r.title} about={r.about}>
+        <h1>{r.title}</h1>
+        <p class="lead">{r.about}</p>
+        <ol class="steps"><For each={r.steps} key={fn(s) { s }}>{fn(s) { <li>{s}</li> }}</For></ol>
+        <Island on="visible"><Amounts serves={r.serves} items={r.items}/></Island>
+    </Layout>
+}
