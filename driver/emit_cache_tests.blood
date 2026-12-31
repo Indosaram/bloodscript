@@ -102,13 +102,11 @@ priv fn next_rng(mut seed: u64) -> u64 {
 priv fn diff_check_both(root: str, compiler: str) needs { std.sys.Fs, std.tasks.Tasks } {
     let g = hir.load(root, "app.blsx")
     let env = types.Env.build(g)
-    let tb = EmitTiming { env_ns: 0, check_def_ns: 0, emit_ns: 0, render_map_ns: 0 }
-    let cached_b = emit_all_cached(g, env, "browser", "../runtime", .Browser, EmitOpts { hot: false, need_maps: true }, compiler, "$root/.bls/emit-browser.bin", mut tb)
+    let cached_b = emit_all_cached(g, env, "browser", "../runtime", .Browser, EmitOpts { hot: false, need_maps: true }, compiler, "$root/.bls/emit-browser.bin")
     let fresh_b = emit_all(g, "browser", "../runtime", .Browser, false)
     assert_emitted_eq(cached_b, fresh_b)
 
-    let ts = EmitTiming { env_ns: 0, check_def_ns: 0, emit_ns: 0, render_map_ns: 0 }
-    let cached_s = emit_all_cached(g, env, "server", "../runtime", .Server, EmitOpts { hot: false, need_maps: false }, compiler, "$root/.bls/emit-server.bin", mut ts)
+    let cached_s = emit_all_cached(g, env, "server", "../runtime", .Server, EmitOpts { hot: false, need_maps: false }, compiler, "$root/.bls/emit-server.bin")
     let fresh_s = emit_all(g, "server", "../runtime", .Server, false)
     assert_emitted_eq(cached_s, fresh_s)
 }
