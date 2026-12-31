@@ -5,12 +5,6 @@ import { TaskDetailView } from "./views/task_detail.blsx"
 import { TaskFormView } from "./views/task_form.blsx"
 import { TaskListView } from "./views/task_list.blsx"
 
-extern module "./nav.js" {
-    fn push_url(url: str)
-    fn replace_url(url: str)
-    fn listen_popstate(cb: Fn(str) -> ())
-}
-
 enum AuthOverride {
     FromServer,
     SignedIn(User),
@@ -25,77 +19,21 @@ fn state_param(s: State) -> str {
     }
 }
 
-fn hex_digit(code: i32) -> i32? {
-    if code >= 48 && code <= 57 { return Some(code - 48) }
-    if code >= 65 && code <= 70 { return Some(code - 55) }
-    if code >= 97 && code <= 102 { return Some(code - 87) }
-    None
-}
-
-fn decode_url(input: str) -> str {
-    let raw: List<u32> = []
-    var i = 0
-    let n = input.len()
-    while i < n {
-        let ch = input.code_unit(i)
-        if ch == 43 {
-            raw.push(32u32)
-            i += 1
-        } else if ch == 37 && i + 2 < n {
-            match (hex_digit(input.code_unit(i + 1)), hex_digit(input.code_unit(i + 2))) {
-                (Some(hi), Some(lo)) => {
-                    raw.push((hi * 16 + lo).to_u32())
-                    i += 3
-                }
-                _ => {
-                    raw.push(ch.to_u32())
-                    i += 1
-                }
-            }
-        } else if ch >= 55296 && ch <= 56319 && i + 1 < n {
-            let piece = Bytes.from_text(input.slice(i, i + 2))
-            for j in 0..piece.len() { raw.push(piece[j]) }
-            i += 2
-        } else {
-            let piece = Bytes.from_text(input.slice(i, i + 1))
-            for j in 0..piece.len() { raw.push(piece[j]) }
-            i += 1
-        }
-    }
-    let buf = Bytes.new(raw.len())
-    for k in 0..raw.len() { buf[k] = raw[k] }
-    buf.to_text() ?? input
-}
-
-fn strip_origin(loc: str) -> str {
-    let rest = if loc.starts_with("https://") {
-        loc.slice(8, loc.len())
-    } else if loc.starts_with("http://") {
-        loc.slice(7, loc.len())
-    } else {
-        return loc
-    }
-    match rest.index_of("/") {
-        Some(i) => rest.slice(i, rest.len())
-        None => "/"
-    }
-}
-
 fn url_path(raw: str) -> str {
-    let clean = strip_origin(raw)
-    match clean.index_of("?") {
-        Some(i) => clean.slice(0, i)
-        None => clean
+    match raw.index_of("?") {
+        Some(i) => raw.slice(0, i)
+        None => raw
     }
 }
 
 fn url_query(raw: str) -> str {
-    let clean = strip_origin(raw)
-    match clean.index_of("?") {
-        Some(i) => clean.slice(i + 1, clean.len())
+    match raw.index_of("?") {
+        Some(i) => raw.slice(i + 1, raw.len())
         None => ""
     }
 }
+
+fn decode(part: str) -> str { part.replace("+", " ").decode_url() ?? part }
 
 fn query_param(query: str, key: str) -> str {
     if query == "" { return "" }
@@ -103,8 +41,8 @@ fn query_param(query: str, key: str) -> str {
         if pair == "" { continue }
         match pair.index_of("=") {
             Some(at) => {
-                if decode_url(pair.slice(0, at)) == key {
-                    return decode_url(pair.slice(at + 1, pair.len()))
+                if decode(pair.slice(0, at)) == key {
+                    return decode(pair.slice(at + 1, pair.len()))
                 }
             }
             None => {}
@@ -139,7 +77,7 @@ fn route_from_url(raw: str) -> str {
     if path == "/login" { return "login" }
     if path == "/tasks/new" { return "new" }
     if task_id_from_path(path).is_some() { return "detail" }
-    "list"
+    if path == "/" { "list" } else { "missing" }
 }
 
 fn authed_route_from_url(raw: str) -> str {
@@ -515,45 +453,45 @@ view AuthedShell(
     effect {
         let p = url_path(Dom.location())
         if p == "/login" || p == "/signup" {
-            replace_url("/")
+            Dom.replace_url("/")
         }
-        listen_popstate(sync_from_url)
+        Dom.on_url(sync_from_url)
     }
 
     let go_list = fn() {
         route = "list"
         detail_id = None
-        push_url(list_url(filter_state, search_q))
+        Dom.push_url(list_url(filter_state, search_q))
         Dom.set_title("Team board")
     }
 
     let go_new = fn() {
         route = "new"
         detail_id = None
-        push_url("/tasks/new")
+        Dom.push_url("/tasks/new")
         Dom.set_title("New task — Team board")
     }
 
     let go_task = fn(t: Task) {
         detail_id = Some(t.id)
         route = "detail"
-        push_url("/tasks/${t.id}")
+        Dom.push_url("/tasks/${t.id}")
         Dom.set_title("${t.title} — Team board")
     }
 
     let on_filter = fn(st: str) {
         filter_state = st
-        push_url(list_url(st, search_q))
+        Dom.push_url(list_url(st, search_q))
     }
 
     let on_search = fn(q: str) {
         search_q = q
-        push_url(list_url(filter_state, q))
+        Dom.push_url(list_url(filter_state, q))
     }
 
     let logout = async fn() {
         let _ = await post_json("/api/logout", "")
-        push_url("/login")
+        Dom.push_url("/login")
         Dom.set_title("Sign in — Team board")
         on_logout()
     }
@@ -567,7 +505,7 @@ view AuthedShell(
                     search_q = ""
                     route = "list"
                     detail_id = None
-                    push_url("/")
+                    Dom.push_url("/")
                     Dom.set_title("Team board")
                 }}>
                     <svg class="logo-mark" viewBox="0 0 24 24" aria-hidden="true">
@@ -586,6 +524,10 @@ view AuthedShell(
 
         <main id="main-content" class="main-wrap" tabindex="-1">
             {match route {
+                "missing" => <section class="panel">
+                    <h1>There is nothing here</h1>
+                    <p class="muted">Check the address, or go to the <a href="/">tasks</a>.</p>
+                </section>
                 "new" => <NewTaskPage on_created={go_task} on_cancel={go_list}/>
                 "detail" => match detail_id {
                     Some(tid) => <DetailPage task_id={tid} on_back={go_list} on_deleted={go_list}/>
@@ -611,14 +553,15 @@ view AuthedShell(
     </div>
 }
 
-export view App(initial_url: str = "/") needs { Http } client needs { Dom, Http } {
+export view App(url: str) needs { Http } client needs { Dom, Http } {
+    if route_from_url(url) == "missing" { Page.not_found() }
     resource initial_me = fetch_me()
     signal auth_override: AuthOverride = AuthOverride.FromServer
-    signal auth_mode = if route_from_url(initial_url) == "signup" { "signup" } else { "login" }
-    signal authed_start_url = initial_url
+    signal auth_mode = if route_from_url(url) == "signup" { "signup" } else { "login" }
+    signal authed_start_url = url
 
     effect {
-        listen_popstate(fn(raw: str) {
+        Dom.on_url(fn(raw: str) {
             let r = route_from_url(raw)
             if r == "signup" { auth_mode = "signup" } else if r == "login" { auth_mode = "login" }
         })
@@ -659,15 +602,15 @@ export view App(initial_url: str = "/") needs { Http } client needs { Dom, Http 
                         mode={auth_mode}
                         on_switch={fn(next) {
                             auth_mode = next
-                            push_url("/${next}")
+                            Dom.push_url("/${next}")
                         }}
                         on_authed={fn(user: User) {
                             let cur_r = route_from_url(authed_start_url)
                             if cur_r == "login" || cur_r == "signup" {
                                 authed_start_url = "/"
-                                push_url("/")
+                                Dom.push_url("/")
                             } else {
-                                push_url(authed_start_url)
+                                Dom.push_url(authed_start_url)
                             }
                             Dom.set_title("Team board")
                             auth_override = AuthOverride.SignedIn(user)
@@ -737,7 +680,7 @@ provide UnauthedHttp for Http {
 
 test "unauthenticated visit shows login form and validates input" {
     provide UnauthedHttp, FakeDom {
-        let p = Page.open(<App/>)
+        let p = Page.open(<App url="/"/>)
         await p.settle()
         assert_eq(p.text("#auth-title"), "Sign in")
         p.click("button[type=\"submit\"]")
@@ -750,7 +693,7 @@ test "unauthenticated visit shows login form and validates input" {
 
 test "authenticated board loads total count from API" {
     provide AuthedHttp, FakeDom {
-        let p = Page.open(<App/>)
+        let p = Page.open(<App url="/"/>)
         await p.settle()
         assert_eq(p.text("#board-heading"), "Tasks")
         assert_eq(p.text(".board-meta"), "1 of 1 tasks shown")
@@ -759,9 +702,10 @@ test "authenticated board loads total count from API" {
 
 test "new task form validates and submits to detail view" {
     provide AuthedHttp, FakeDom {
-        let p = Page.open(<App/>)
+        let p = Page.open(<App url="/"/>)
         await p.settle()
         p.click("#new-task-btn")
+        await p.settle()
         assert_eq(p.text("#new-task-heading"), "New task")
         p.click(".task-form button[type=\"submit\"]")
         assert(p.text("#task-form-error").len() > 0)

@@ -58,7 +58,7 @@ pub fn parse_block(mut p: Parser) -> Block {
     Block { stmts: move stmts, tail: move tail, span: p.span_from(start) }
 }
 
-priv fn parse_stmt_one(mut p: Parser) -> Stmt {
+fn parse_stmt_one(mut p: Parser) -> Stmt {
     let start = p.tok.span.start
     if p.at_word("let") {
         return parse_stmt_let(mut p, false)

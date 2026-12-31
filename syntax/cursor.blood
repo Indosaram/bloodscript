@@ -79,8 +79,22 @@ pub fn Parser.expect_name(mut p: Parser) -> Name {
         p.bump()
         return Name { text: move text, span }
     }
+    if p.at_keyword_name() {
+        let text = p.tok.text.clone()
+        p.error("E_EXPECTED", span, "`$text` is a keyword and cannot be a name")
+        p.bump()
+        return Name { text: move text, span }
+    }
     p.error("E_EXPECTED", span, "expected a name")
     Name { text: "", span }
+}
+
+/// Whether a keyword stands where a name should, as in `let match = 1`. One that starts a line or comes before a word
+/// starts something else, and the name is missing.
+pub fn Parser.at_keyword_name(p: Parser) -> bool {
+    if !(p.tok.kind is .Keyword) { return false }
+    let next = p.peek()
+    next.kind is .Punct && (!p.tok.newline_before || next.text == ":")
 }
 
 pub fn Parser.span_from(p: Parser, start: u64) -> Span {

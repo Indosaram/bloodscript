@@ -538,7 +538,8 @@ priv fn parse_expr_primary(mut p: Parser) -> Expr {
         return Expr { span: Span { start, end }, kind: .Path { segments } }
     }
     let span = p.tok.span
-    p.error("E_EXPECTED", span, "expected expression")
+    // The lexer has already said what is wrong with its own error.
+    if !(p.tok.kind is .Error) { p.error("E_EXPECTED", span, "expected expression") }
     if !p.at_eof() {
         p.bump()
     }

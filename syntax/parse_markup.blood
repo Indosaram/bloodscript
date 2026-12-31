@@ -159,7 +159,9 @@ priv fn parse_markup_element_inner(mut p: Parser, start: u64) -> Element {
         } else if p.at_punct("{") {
             let expr_start = p.tok.span.start
             p.bump()
-            let expr = parse_expr(mut p)
+            let expr = if p.at_word("let") || p.at_word("var") || p.at_word("for") || p.at_word("while") {
+                parse_markup_statements(mut p)
+            } else { parse_expr(mut p) }
             let next_pos = if p.at_punct("}") {
                 let end = p.tok.span.end
                 p.prev_end = end
@@ -335,6 +337,18 @@ priv fn parse_markup_str_to_attr_value(move expr: Expr) -> AttrValue {
         return .Text { value: move out }
     }
     .Expr { value: move expr }
+}
+
+/// Statements inside `{...}`, which takes an expression. They are read up to the `}` so that this is one mistake.
+priv fn parse_markup_statements(mut p: Parser) -> Expr {
+    let first = p.tok.span
+    p.error("E_EXPECTED", first, "markup takes an expression here; put statements in a block of their own: `{{ ${p.tok.text} ... }}`")
+    while !p.at_eof() && !p.at_punct("}") {
+        let before = p.tok.span.start
+        let _ = parse_stmt_one(mut p)
+        if p.tok.span.start == before { p.bump() }
+    }
+    Expr { kind: .Error, span: p.span_from(first.start) }
 }
 
 priv fn parse_markup_at_close_tag(p: Parser) -> bool {

@@ -474,6 +474,10 @@ priv fn parse_type_pat_atom(mut p: Parser) -> Pattern {
         return Pattern { kind: .Bind { name: move name }, span }
     }
     let span = p.tok.span
+    if p.at_keyword_name() {
+        let name = p.expect_name()
+        return Pattern { kind: .Bind { name: move name }, span }
+    }
     p.error("E_EXPECTED", span, "expected a pattern")
     Pattern { kind: .Error, span }
 }

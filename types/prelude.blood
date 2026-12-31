@@ -285,6 +285,9 @@ export trait Dom {
     fn focus(id: str)
     fn location() -> str
     fn navigate(url: str)
+    fn push_url(url: str)
+    fn replace_url(url: str)
+    fn on_url(f: Fn(str) -> ())
 }
 export trait Db {
     async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError

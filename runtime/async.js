@@ -52,7 +52,7 @@ export function resource(load, track) {
     const mine = ++turn;
     loading.set(true);
     failed.set(false);
-    load().then((v) => { if (mine === turn) finish({ tag: 1, _0: v }); }, (e) => { if (mine === turn) finish(); onTaskError(e, true); });
+    load().then((v) => { if (mine === turn) finish({ tag: 1, _0: v }); }, (e) => { if (mine === turn) { finish(); onTaskError(e, true); } });
   });
   const read = (s, first) => {
     if (waiting && !waiting.done && !waiting.has(r)) { waiting.add(r); waiting.grown.set(waiting.size); }

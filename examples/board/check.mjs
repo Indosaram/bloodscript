@@ -11,11 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "../..");
-const PW_BASE = process.env.BLS_PLAYWRIGHT || "/Users/indo/code/project/bloodscript/bench";
-const require = createRequire(join(PW_BASE, "package.json"));
-let pw;
-try { pw = require("playwright"); } catch { pw = require("playwright-core"); }
-const { chromium, webkit, firefox } = pw;
+const { chromium, webkit, firefox } = createRequire(process.env.BLS_PLAYWRIGHT ?? process.cwd() + "/")("playwright-core");
 
 const BLS_BIN = process.env.BLS_BIN || join(REPO_ROOT, "out/test-bls");
 
@@ -35,10 +31,10 @@ async function startServer(runtimeCmd, buildDir, dbPath, port = 0) {
     const timer = setTimeout(() => rejectUrl(new Error(`Server start timeout (${runtimeCmd}): ${stderr}`)), 15_000);
     child.stdout.on("data", (d) => {
       out += d.toString();
-      const m = out.match(/http:\/\/127\.0\.0\.1:(\d+)\/?/);
+      const m = out.match(/http:\/\/[^/\s]+:\d+/);
       if (m) {
         clearTimeout(timer);
-        resolveUrl(`http://127.0.0.1:${m[1]}`);
+        resolveUrl(m[0]);
       }
     });
     child.once("exit", (code) => {
@@ -166,6 +162,10 @@ async function checkSsrHtml(baseUrl, cookie, sampleTaskId) {
 
   const authFilter = await (await fetch(`${baseUrl}/?state=doing&q=Seed+Task+999`, { headers: { cookie } })).text();
   assert.ok(authFilter.includes("Seed Task 9997") || authFilter.includes("Seed Task 999"), "SSR filtered URL should render matching tasks");
+
+  const missing = await fetch(`${baseUrl}/no/such/page`, { headers: { cookie } });
+  assert.equal(missing.status, 404);
+  assert.ok((await missing.text()).includes("There is nothing here"));
 
   const authDetail = await (await fetch(`${baseUrl}/tasks/${sampleTaskId}`, { headers: { cookie } })).text();
   assert.ok(authDetail.includes(`Task #${sampleTaskId}`), "SSR /tasks/ID should render task detail");

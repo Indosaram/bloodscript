@@ -214,14 +214,17 @@ priv fn module_types(env: types.Env, mut g: Gen, d: types.TypedDef) {
         .Trait { info } => { if !info.is_service { module_dyn(mut g, info) } }
         .Layer { info } => {
             let parts: Vec<str> = []
-            let has_request = false
+            let written: Set<str> = Set.new()
             for f in info.methods {
-                if f.name == "request" { has_request = true }
+                written.insert(f.name.clone())
                 parts.push("${gen_prop(f.name)}: ${info.id.name}$$${f.name}")
             }
-            if info.service == types.std_id("Http") && !has_request {
+            if info.service == types.std_id("Http") && !written.contains("request") {
                 let n = info.id.name
                 parts.push("request: async (method, url, headers, body) => { const m = method.toUpperCase(); if (m === \"GET\") return $n$$get(url); if (m === \"POST\") return $n$$post(url, body); throw new $$.Fail({ tag: 0, _0: \"Http.request not implemented by layer\" }); }")
+            }
+            if info.service == types.std_id("Dom") {
+                for name in ["push_url", "replace_url", "on_url"] { if !written.contains(name) { parts.push("$name: () => {}") } }
             }
             g.line("export const ${gen_ident(info.id.name)} = /*#__PURE__*/ Object.freeze({ ${std.text.join(parts, ", ")} });")
         }

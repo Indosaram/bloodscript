@@ -339,6 +339,16 @@ pub fn lex_code(src: str, at: u64, mut comments: Vec<Token>, mut diags: Vec<Diag
 
     // Unknown byte/character
     let end = lex_next_char_end(src, pos)
+    if src.byte(pos) == 92 && end < src.len() && src.byte(end) == 34 {
+        // \"text\" where code is, mostly inside ${...}: one mistake, not one for each character.
+        end += 1
+        let close = pos + 2
+        while close < src.len() && src.byte(close) != 10 && src.byte(close) != 34 { close += 1 }
+        if close < src.len() && src.byte(close) == 34 { end = close + 1 }
+        let span = Span { start: pos, end }
+        diags.push(Diag { code: "E_LEX_CHAR", span, message: "write `\"` without `\\` here, also inside `$${...}`" })
+        return Token { kind: .Error, text: lex_slice(src, pos, end), span, newline_before }
+    }
     let span = Span { start: pos, end }
     diags.push(Diag { code: "E_LEX_CHAR", span, message: "unexpected character" })
     Token { kind: .Error, text: lex_slice(src, pos, end), span, newline_before }

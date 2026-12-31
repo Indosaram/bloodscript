@@ -120,7 +120,8 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
             let .Some(.Layer { info }) = env.get(mut cx, d.id) else { return }
             check_method_names(mut cx, methods)
             if env.get(mut cx, info.service) is .Some(.Trait { info: of }) && !service.is_empty() {
-                let optional: Vec<str> = if info.service == std_id("Http") { ["request"] } else { [] }
+                // What a layer may leave out, so that tests write only what they need. js/module.blood fills it in.
+                let optional: Vec<str> = if info.service == std_id("Http") { ["request"] } else if info.service == std_id("Dom") { ["push_url", "replace_url", "on_url"] } else { [] }
                 check_conforms(env, mut cx, of.methods, info.methods, methods, Map.new(), optional, service[0].span)
             }
             check_methods(env, mut cx, info.methods, methods, mut bodies)

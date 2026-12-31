@@ -1,5 +1,6 @@
 // Services that work wherever fetch and timers do, and the browser's own.
 import { Fail, None, trap } from "./core.js";
+import { adopt, batch } from "./ui.js";
 
 export const message = (e) => String(e?.message ?? e);
 // Internal symbols so renderToStream can abort open GET/HEAD requests without changing std$Http's shape.
@@ -45,11 +46,21 @@ export function checkUrl(url) {
 }
 
 export function stdDom() {
+  const here = () => location.pathname + location.search + location.hash;
   return {
     set_title: (title) => { document.title = title; },
     focus: (id) => { document.getElementById(id)?.focus(); },
     location: () => location.href,
     navigate: (url) => { location.assign(checkUrl(url)); },
+    // The page stays. An address that is there already makes no second entry for Back.
+    push_url: (url) => { if (new URL(url, location.href).href !== location.href) history.pushState(null, "", url); },
+    replace_url: (url) => { history.replaceState(null, "", url); },
+    // Back and Forward. f needs no services, so it gets none. Ends with the view or the effect that called it.
+    on_url: (f) => {
+      const go = () => { batch(() => f(undefined, here())); };
+      addEventListener("popstate", go);
+      adopt(() => removeEventListener("popstate", go));
+    },
   };
 }
 

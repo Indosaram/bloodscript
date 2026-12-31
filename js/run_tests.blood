@@ -381,8 +381,8 @@ test "t7_boundary_tests_pass" {
 
 test "t8_html_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 61\n")
-        assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 61 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 65\n")
+        assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 65 pass")
     }
 }
 
@@ -409,8 +409,8 @@ test "t8_dev_client_tests_pass" {
 
 test "t9_html_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 61\n")
-        assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 61 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 65\n")
+        assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 65 pass")
     }
 }
 
