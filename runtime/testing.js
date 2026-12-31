@@ -1,4 +1,4 @@
-// Runs tests for "bs test". A property is tried with random values; the same seed always makes the same values.
+// Runs tests for "bls test". A property is tried with random values; the same seed always makes the same values.
 import { writeFileSync } from "node:fs";
 import { Fail, None, setTaskErrorHandler } from "./core.js";
 
@@ -89,7 +89,7 @@ export function show(type, v) {
 
 function explain(e) {
   if (e instanceof Fail) return "failed with " + JSON.stringify(e.value, (k, v) => (typeof v === "bigint" ? String(v) : v));
-  const at = /[^\s()]*\.bsx?:\d+:\d+/.exec(e?.stack ?? "")?.[0].replace(/^.*\/modules\//, "");
+  const at = /[^\s()]*\.blsx?:\d+:\d+/.exec(e?.stack ?? "")?.[0].replace(/^.*\/modules\//, "");
   return (e?.message ?? String(e)) + (at ? "\n    at " + at : "");
 }
 
@@ -126,7 +126,7 @@ export async function runTests(tests, services, { file, seed, cases = 100 }) {
               if (b) { args = x; bad = b; found = true; break; }
             }
           }
-          note = "\n    with " + t.names.map((n, k) => n + " = " + show(t.types[k], args[k])).join(", ") + "\n    again: bs test --seed " + s;
+          note = "\n    with " + t.names.map((n, k) => n + " = " + show(t.types[k], args[k])).join(", ") + "\n    again: bls test --seed " + s;
           break search;
         }
       }

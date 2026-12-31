@@ -267,7 +267,7 @@ test("reveal isolates multiple apps on one page and preserves CSP nonces", async
   assert.equal(s1.every((s) => s.nonce === "n1"), true);
   assert.equal(s2.every((s) => s.nonce === "n2"), true);
 
-  // Resolve app2 first, then app1, after both shells have defined $bs.
+  // Resolve app2 first, then app1, after both shells have defined $bls.
   g2.open("2");
   for (;;) {
     const c = await r2.read();
