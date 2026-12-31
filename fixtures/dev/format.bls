@@ -1,0 +1,9 @@
+import { Item } from "./types.bls"
+
+export fn format_tag(label: str) -> str {
+    "fmt:${label}"
+}
+
+export fn format_item(item: Item) -> str {
+    "#${item.id} ${item.name}"
+}

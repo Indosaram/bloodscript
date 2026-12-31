@@ -1,0 +1,11 @@
+import { Item } from "./types.bls"
+import { format_item } from "./format.bls"
+
+export view RowItem(item: Item) {
+    signal clicks = 0
+    <li data-key={item.id}>
+        <span class="row-label">{format_item(item)}</span>
+        <span class="row-count">{clicks}</span>
+        <button class="row-inc" on:click={fn() { clicks = clicks + 1 }}>+row</button>
+    </li>
+}

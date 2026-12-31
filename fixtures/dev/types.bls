@@ -1,0 +1,4 @@
+export struct Item {
+    id: i32,
+    name: str,
+}
