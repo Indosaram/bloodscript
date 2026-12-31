@@ -1,7 +1,7 @@
 namespace types
 
 test "t4_unify_int_and_float_lits" {
-    let cx = Cx.new("m.bs")
+    let cx = Cx.new("m.bls")
     let iv = cx.fresh(.Int)
     assert cx.infer.unify(iv, .F64) == false
     assert cx.infer.unify(iv, .I64) == true
@@ -14,7 +14,7 @@ test "t4_unify_int_and_float_lits" {
 }
 
 test "t4_unify_vars_keep_stricter_kind" {
-    let cx = Cx.new("m.bs")
+    let cx = Cx.new("m.bls")
     let a = cx.fresh(.Any)
     let b = cx.fresh(.Int)
     assert cx.infer.unify(a, b) == true
@@ -29,14 +29,14 @@ test "t4_unify_vars_keep_stricter_kind" {
 }
 
 test "t4_unify_occurs_check" {
-    let cx = Cx.new("m.bs")
+    let cx = Cx.new("m.bls")
     let v = cx.fresh(.Any)
     let wrapped = std_ty("List", [v.clone()])
     assert cx.infer.unify(v, wrapped) == false
 }
 
 test "t4_unify_fn_and_named" {
-    let cx = Cx.new("m.bs")
+    let cx = Cx.new("m.bls")
     let v = cx.fresh(.Any)
     let f1: Ty = .Fn {
         sig: Box.new(FnTy {
@@ -77,7 +77,7 @@ test "t4_unify_fn_and_named" {
 }
 
 test "t4_unify_error_and_never" {
-    let cx = Cx.new("m.bs")
+    let cx = Cx.new("m.bls")
     assert cx.infer.unify(.Error, .I32) == true
     assert cx.infer.unify(.Str, .Error) == true
     assert cx.infer.unify(.Never, .Bool) == true
@@ -89,7 +89,7 @@ test "t4_show_ty_formats" {
     assert show_ty(.Unit) == "()"
     assert show_ty(.Var { id: 0 }) == "_"
     assert show_ty(std_ty("Option", [.I32])) == "Option<i32>"
-    let other: Ty = .Named { id: hir.DefId { module: "app/todo.bs", name: "Todo" }, args: [] }
+    let other: Ty = .Named { id: hir.DefId { module: "app/todo.bls", name: "Todo" }, args: [] }
     assert show_ty(other) == "Todo"
     assert show_ty(.Tuple { items: [.I32, .Str] }) == "(i32, str)"
     let fn_ty: Ty = .Fn {
@@ -130,7 +130,7 @@ test "t4_needs_union_and_subst" {
 }
 
 test "t4_head_and_resolve_out_of_bounds" {
-    let cx = Cx.new("m.bs")
+    let cx = Cx.new("m.bls")
     let bad: Ty = .Var { id: 99 }
     assert cx.infer.head(bad) == bad
     assert cx.infer.resolve(bad) == bad
