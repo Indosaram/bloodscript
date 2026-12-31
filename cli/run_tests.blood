@@ -221,7 +221,7 @@ if (mode === \"args\") {
   const blsOk = bi >= 0 && args[bi + 1] === process.env.EXPECT_BLS;
   const rootOk = ri >= 0 && args[ri + 1] === process.env.EXPECT_ROOT;
   const rest = args.filter((_, i) => i !== bi && i !== bi + 1 && i !== ri && i !== ri + 1);
-  console.log(\"bls=\" + blsOk + \" root=\" + rootOk + \" pkg=\" + existsSync(new URL(\"./package.json\", import.meta.url)) + \" idx=\" + existsSync(new URL(\"./index.js\", import.meta.url)) + \" rest=\" + rest.join(\" \"));
+  console.log(\"bls=\" + blsOk + \" root=\" + rootOk + \" pkg=\" + existsSync(new URL(\"./package.json\", import.meta.url)) + \" hot=\" + existsSync(new URL(\"./hot.js\", import.meta.url)) + \" rest=\" + rest.join(\" \"));
   if (process.env.ERR_MSG) console.error(process.env.ERR_MSG);
   process.exit(Number(process.env.EXIT_CODE || 0));
 } else if (mode === \"sigint\") {
@@ -268,9 +268,9 @@ if kill -0 \"$$sub_pid2\" 2>/dev/null; then echo \"LEAKED_2\"; kill -9 \"$$sub_p
 2
 2
 2
-bls=true root=true pkg=true idx=true rest=--host 127.0.0.1
+bls=true root=true pkg=true hot=true rest=--host 127.0.0.1
 0
-bls=true root=true pkg=true idx=true rest=--host 0.0.0.0 --port 4321 app.blsx
+bls=true root=true pkg=true hot=true rest=--host 0.0.0.0 --port 4321 app.blsx
 7
 sig_exit=0
 GOT_SIGINT
