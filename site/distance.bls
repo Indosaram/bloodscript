@@ -1,0 +1,42 @@
+// One function, compiled twice: `distance_js` runs it as JavaScript, `distance_wasm` as WebAssembly.
+
+/// How many letters have to be changed, added, or removed to make one text the other.
+fn distance(a: str, b: str) -> i32 {
+    let row: List<i32> = []
+    for j in 0..=b.len() { row.push(j) }
+    for i in 0..a.len() {
+        var corner = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let change = if a.code_unit(i) == b.code_unit(j) { corner } else { corner + 1 }
+            corner = row[j + 1]
+            let step = (if row[j] < corner { row[j] } else { corner }) + 1
+            row[j + 1] = if step < change { step } else { change }
+        }
+    }
+    row[b.len()]
+}
+
+export fn distance_js(a: str, b: str) -> i32 { distance(a, b) }
+
+@wasm(mode = "linear")
+export fn distance_wasm(a: str, b: str) -> i32 { distance(a, b) }
+
+/// `n` random letters, always the same ones for the same seed.
+export fn sample(seed: i32, n: i32) -> str {
+    let letters = ["a", "b", "c", "d"]
+    let out: List<str> = []
+    var at = seed
+    for _ in 0..n {
+        at = (at * 171 + 11213) % 53125
+        out.push(letters[at / 7 % 4])
+    }
+    "".join(out)
+}
+
+test "both versions find the same distance" {
+    assert_eq(distance_js("kitten", "sitting"), 3)
+    let a = sample(1, 200)
+    let b = sample(2, 200)
+    assert_eq(distance_wasm(a, b), distance_js(a, b))
+}

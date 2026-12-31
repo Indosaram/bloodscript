@@ -1,6 +1,6 @@
 namespace cli
 
-/// Run a shell script in an empty directory below out/test-cli. `$bs` is the program under test, which scripts/ci.sh
+/// Run a shell script in an empty directory below out/test-cli. `$bls` is the program under test, which scripts/ci.sh
 /// builds. Returns everything printed.
 priv fn cli_run(name: str, script: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let dir = "out/test-cli/$name"
@@ -8,7 +8,7 @@ priv fn cli_run(name: str, script: str) -> str needs { std.sys.Fs, std.sys.Proce
     std.sys.Fs.make_dir_all(dir)?
     let cmd = std.sys.command("bash")
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "root=$$PWD; bs=$$root/out/test-bs; cd $dir\n$script")
+    std.sys.arg(mut cmd, "root=$$PWD; bls=$$root/out/test-bls; cd $dir\n$script")
     cmd.timeout_ns = 120_000_000_000
     let r = std.sys.Process.run_status(cmd)?
     "${r.stdout}${r.stderr}"
@@ -17,7 +17,7 @@ priv fn cli_run(name: str, script: str) -> str needs { std.sys.Fs, std.sys.Proce
 /// An editor's session: every method, unsaved text, broken programs, and broken requests.
 test "t17_editor_session" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
-        let got = cli_run("lsp", "node $$root/fixtures/lsp/session.mjs $$bs project")?
+        let got = cli_run("lsp", "node $$root/fixtures/lsp/session.mjs $$bls project")?
         assert got == std.sys.Fs.read_text("fixtures/lsp/session.out")?
     }
 }
@@ -37,6 +37,14 @@ test "t18_web_app" {
     }
 }
 
+/// The example site and pages made to be difficult, in a browser, and what a site may not contain.
+test "t21_static_site" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("site", std.sys.Fs.read_text("fixtures/cli/site.sh")?)?
+        assert got == std.sys.Fs.read_text("fixtures/cli/site.out")?
+    }
+}
+
 test "t19_four_runtimes" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
         let got = cli_run("four-runtimes", std.sys.Fs.read_text("fixtures/cli/four_runtimes.sh")?)?
@@ -48,7 +56,7 @@ test "t19_four_runtimes" {
 /// an error. Speed itself is measured by hand, on a machine that does nothing else.
 test "t20_final_benchmark" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
-        let got = cli_run("final", "node $$root/bench/final.mjs --bs $$bs --samples 1 --min-mean 0 --min-kernel 0 --max-app-bytes 1 2>&1 >/dev/null | cut -d: -f1 | cut -d' ' -f1-6; echo $${PIPESTATUS[0]}")?
+        let got = cli_run("final", "node $$root/bench/final.mjs --bls $$bls --samples 1 --min-mean 0 --min-kernel 0 --max-app-bytes 1 2>&1 >/dev/null | cut -d: -f1 | cut -d' ' -f1-6; echo $${PIPESTATUS[0]}")?
         assert got == std.sys.Fs.read_text("fixtures/cli/final.out")?
     }
 }
@@ -70,8 +78,8 @@ test "t16_properties" {
 
 test "t10_new_project_builds_and_runs" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
-        let got = cli_run("new", "$$bs new demo && cd demo && $$bs check && $$bs build && node out/main.js && bun out/main.js && ls out && find . -name \"*.js\" ! -perm 644
-$$bs new ../demo; echo $$?
+        let got = cli_run("new", "$$bls new demo && cd demo && $$bls check && $$bls build && node out/main.js && bun out/main.js && ls out && find . -name \"*.js\" ! -perm 644
+$$bls new ../demo; echo $$?
 cp $$root/fixtures/dom/new_project.js out/page.js
 cd $$root && node scripts/dom.mjs out/test-cli/new/demo/out/page.js out/test-cli/new/demo/out/app.html
 cd - >/dev/null && node -e 'import(\"./out/app.server.js\").then((m) => require(\"fs\").writeFileSync(\"out/ssr.html\", \"<!doctype html>\" + m.render({}, { nonce: \"n\" })))'
@@ -81,7 +89,7 @@ cd $$root && node scripts/dom.mjs out/test-cli/new/demo/out/page.js out/test-cli
         assert got == "created demo
 
   cd demo
-  bs build
+  bls build
   node out/main.js
 no mistakes in 3 definitions (0 unchanged)
 wrote out/package.json
@@ -102,22 +110,22 @@ package.json
 runtime
 2
 ${page}1
-${page}bs: `../demo` is not empty
+${page}bls: `../demo` is not empty
 "
     }
 }
 
 test "t10_only_affected_definitions_are_checked_again" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
-        let got = cli_run("edit", "$$bs new . >/dev/null; rm app.bsx
-$$bs check --format json
-$$bs check --format json
-sed -i.bak 's/Hello/Goodbye/' main.bs; $$bs check --format json
-sed -i.bak 's/name: str) -> str/name: str, n: i32 = 1) -> str/' main.bs; $$bs check --format json")?
-        let all = "\"main.bs#greeting\",\"main.bs#main\""
+        let got = cli_run("edit", "$$bls new . >/dev/null; rm app.blsx
+$$bls check --format json
+$$bls check --format json
+sed -i.bak 's/Hello/Goodbye/' main.bls; $$bls check --format json
+sed -i.bak 's/name: str) -> str/name: str, n: i32 = 1) -> str/' main.bls; $$bls check --format json")?
+        let all = "\"main.bls#greeting\",\"main.bls#main\""
         assert got == "{\"diagnostics\":[],\"checked\":[$all],\"reused\":0,\"written\":[]}
 {\"diagnostics\":[],\"checked\":[],\"reused\":2,\"written\":[]}
-{\"diagnostics\":[],\"checked\":[\"main.bs#greeting\"],\"reused\":1,\"written\":[]}
+{\"diagnostics\":[],\"checked\":[\"main.bls#greeting\"],\"reused\":1,\"written\":[]}
 {\"diagnostics\":[],\"checked\":[$all],\"reused\":0,\"written\":[]}
 "
     }
@@ -125,19 +133,21 @@ sed -i.bak 's/name: str) -> str/name: str, n: i32 = 1) -> str/' main.bs; $$bs ch
 
 test "t10_mistakes_write_nothing" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
-        let got = cli_run("denied", "$$bs new . >/dev/null
-cat > main.bs <<'END'
+        let got = cli_run("denied", "$$bls new . >/dev/null
+cat > main.bls <<'END'
 import { Dom } from \"std/web\"
 export fn main() needs { Dom } { }
 END
-$$bs build --format json; echo $$?
-$$bs build; echo $$?
-printf 'export view App() { <p><div>x</div></p> }' > app.bsx
-$$bs check app.bsx --format json; echo $$?
-printf 'fn helper() { }' > main.bs
-$$bs build main.bs --format json; echo $$?
-$$bs build missing.bs; echo $$?
-$$bs build --target; echo $$?
+$$bls build --format json; echo $$?
+$$bls build; echo $$?
+printf 'export view App() { <p><div>x</div></p> }' > app.blsx
+$$bls check app.blsx --format json; echo $$?
+printf 'export view App() { <table><For each={[1]} key={fn(x: i32) -> i32 { x }}>{fn(x: i32) -> ViewNode { <tr><td>{x}</td></tr> }}</For></table> }' > app.blsx
+$$bls check app.blsx --format json; echo $$?
+printf 'fn helper() { }' > main.bls
+$$bls build main.bls --format json; echo $$?
+$$bls build missing.bls; echo $$?
+$$bls build --target; echo $$?
 ls -A")?
         assert got == std.sys.Fs.read_text("fixtures/cli/denied.out")?
     }
@@ -146,12 +156,12 @@ ls -A")?
 /// Many processes share one cache file. None fails, and nothing one of them stored is lost.
 test "t10_processes_share_the_cache" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
-        let got = cli_run("share", "$$bs new . >/dev/null
-for i in $$(seq 1 40); do echo \"export fn f$$i(x: i32) -> i32 { x + $$i }\"; done >> main.bs
-for i in $$(seq 1 12); do ($$bs check --format json > $$i.json 2>&1; echo $$? > $$i.code) & done; wait
+        let got = cli_run("share", "$$bls new . >/dev/null
+for i in $$(seq 1 40); do echo \"export fn f$$i(x: i32) -> i32 { x + $$i }\"; done >> main.bls
+for i in $$(seq 1 12); do ($$bls check --format json > $$i.json 2>&1; echo $$? > $$i.code) & done; wait
 cat *.code | sort | uniq -c | tr -s ' '
 grep -L '\"diagnostics\":\\[\\]' *.json
-$$bs check --format json")?
+$$bls check --format json")?
         assert got == " 12 0\n{\"diagnostics\":[],\"checked\":[],\"reused\":43,\"written\":[]}\n"
     }
 }
@@ -159,7 +169,7 @@ $$bs check --format json")?
 /// The gate itself is bench/gate.mjs and runs on the owner's Mac. These are its parts that do not depend on speed.
 test "t11_ten_thousand_rows_are_taken_over" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
-        let got = cli_run("rows", "cp $$root/bench/app.bsx . && $$bs build >/dev/null && cp $$root/bench/hydrate.js out/
+        let got = cli_run("rows", "cp $$root/bench/app.blsx . && $$bls build >/dev/null && cp $$root/bench/hydrate.js out/
 node -e 'import(\"./out/app.server.js\").then((m) => require(\"fs\").writeFileSync(\"out/ssr.html\", \"<!doctype html>\" + m.render().replace(/<script type=.module.*/, \"\")))'
 cd $$root && node scripts/dom.mjs out/test-cli/rows/out/hydrate.js out/test-cli/rows/out/ssr.html")?
         assert got == "rows 10000\nmutations 0\nsame true\nerrors 0\nclick 1 1\n"
@@ -168,12 +178,12 @@ cd $$root && node scripts/dom.mjs out/test-cli/rows/out/hydrate.js out/test-cli/
 
 test "t11_edit_in_500_modules_checks_one_definition" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
-        let got = cli_run("many", "for i in $$(seq 1 499); do printf 'import { f%d } from \"./m%d.bs\"\\nexport fn f%d(n: i32) -> i32 { f%d(n) + 1 }\\n' $$((i-1)) $$((i-1)) $$i $$i > m$$i.bs; sed -i.bak \"s/{ f$$i(n)/{ f$$((i-1))(n)/\" m$$i.bs; done
-echo 'export fn f0(n: i32) -> i32 { n }' > m0.bs
-$$bs check m499.bs --target shared
-sed -i.bak 's/+ 1/+ 2/' m250.bs; $$bs check m499.bs --target shared --format json")?
+        let got = cli_run("many", "for i in $$(seq 1 499); do printf 'import { f%d } from \"./m%d.bls\"\\nexport fn f%d(n: i32) -> i32 { f%d(n) + 1 }\\n' $$((i-1)) $$((i-1)) $$i $$i > m$$i.bls; sed -i.bak \"s/{ f$$i(n)/{ f$$((i-1))(n)/\" m$$i.bls; done
+echo 'export fn f0(n: i32) -> i32 { n }' > m0.bls
+$$bls check m499.bls --target shared
+sed -i.bak 's/+ 1/+ 2/' m250.bls; $$bls check m499.bls --target shared --format json")?
         assert got == "no mistakes in 500 definitions (0 unchanged)
-{\"diagnostics\":[],\"checked\":[\"m250.bs#f250\"],\"reused\":499,\"written\":[]}
+{\"diagnostics\":[],\"checked\":[\"m250.bls#f250\"],\"reused\":499,\"written\":[]}
 "
     }
 }

@@ -1,6 +1,6 @@
 # BloodScript grammar
 
-This file is the contract for the lexer, parser, and printer. `.bs` and `.bsx` use the same grammar; `view` items and markup are accepted only in `.bsx`. BloodScript is garbage collected, so there is no ownership syntax.
+This file is the contract for the lexer, parser, and printer. `.bls` and `.blsx` use the same grammar; `view` items and markup are accepted only in `.blsx`. BloodScript is garbage collected, so there is no ownership syntax.
 
 ## Lexical rules
 - Source is UTF-8. Spans are byte offsets, `start` inclusive and `end` exclusive. Lines and columns are derived from spans and start at 1; columns count bytes.
@@ -68,7 +68,7 @@ tag     = lowercase IDENT { "-" IDENT } | uppercase IDENT
 mattr   = mname [ "=" ( STRING | "{" expr "}" ) ]       mname = IDENT { "-" IDENT } | "on" ":" IDENT | "bind" ":" IDENT | "class" ":" IDENT
 child   = TEXT | "{" expr "}" | markup
 ```
-Markup starts where an expression may start and `<` is followed directly by a letter. `<For>`, `<Show>`, `<Suspense>`, and `<Portal>` are ordinary uppercase tags given meaning by the checker. Runs of whitespace that contain a newline collapse away; other whitespace is text. Void HTML elements must use `/>`.
+Markup starts where an expression may start and `<` is followed directly by a letter. `<For>`, `<Show>`, `<Suspense>`, `<Portal>`, and `<Island>` are ordinary uppercase tags given meaning by the checker. Runs of whitespace that contain a newline collapse away; other whitespace is text. Void HTML elements must use `/>`.
 
 ## Diagnostics and recovery
 Every diagnostic has a stable code, a span, and a message. Codes: `E_LEX_CHAR`, `E_LEX_STRING`, `E_LEX_NUMBER`, `E_EXPECTED`, `E_UNCLOSED`, `E_TAG_MISMATCH`, `E_VIEW_FILE`, `E_CHAINED_OP`, `E_TOO_DEEP`. After an error the parser skips to the next statement, item keyword, or matching closer. Nesting deeper than 256 reports `E_TOO_DEEP`. The parser never traps.

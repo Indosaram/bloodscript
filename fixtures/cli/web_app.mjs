@@ -36,7 +36,7 @@ try {
   page.on("console", (m) => console.log("console: " + m.text()));
   page.on("response", (r) => loaded.push(new URL(r.url()).pathname));
   // An old engine, for which the page has the other WebAssembly file.
-  if (process.env.BS_NO_GC) await page.addInitScript(() => { WebAssembly.validate = () => false; });
+  if (process.env.BLS_NO_GC) await page.addInitScript(() => { WebAssembly.validate = () => false; });
   await page.addInitScript(() => {
     const focus = HTMLElement.prototype.focus;
     HTMLElement.prototype.focus = function () { window.trace = new Error().stack; return focus.call(this); };
@@ -73,7 +73,7 @@ try {
   await page.waitForFunction(() => document.activeElement.id === "keep");
   console.log("dialog: " + (await page.evaluate(() => [document.querySelector("#dialog").contains(document.activeElement), document.querySelector("main").inert].join())));
   const map = new SourceMap(JSON.parse(await readFile("out/app.js.map", "utf8")));
-  const from = [...(await page.evaluate(() => window.trace)).matchAll(/app\.js:(\d+):(\d+)/g)].map(([, line, column]) => map.findEntry(line - 1, column - 1)).filter((e) => /\.bsx?$/.test(e.originalSource));
+  const from = [...(await page.evaluate(() => window.trace)).matchAll(/app\.js:(\d+):(\d+)/g)].map(([, line, column]) => map.findEntry(line - 1, column - 1)).filter((e) => /\.blsx?$/.test(e.originalSource));
   const [file, line] = [from[0].originalSource.split("/").pop(), from[0].originalLine];
   console.log("focused by " + file + ": " + (await readFile(file, "utf8")).split("\n")[line].trim());
   await page.keyboard.press("Escape");

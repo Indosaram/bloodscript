@@ -1,0 +1,47 @@
+[
+  {
+    "slug": "json",
+    "name": "Wrong JSON",
+    "ts": "Hello undefined",
+    "ts_after": "A wrong value reached the user.",
+    "stop": "boundary",
+    "bls": "Trap: boundary: global:JSON parse().name: expected str, got undefined",
+    "bls_after": "Stopped where the data came in, with the field named."
+  },
+  {
+    "slug": "await",
+    "name": "Lost await",
+    "ts": "Thanks for your order\nError: Order 42 was not stored",
+    "ts_after": "The customer was thanked. The order was lost.",
+    "stop": "check",
+    "bls": "main.bls:6:5: E_UNHANDLED_FAILURE unhandled failure of type `str`; handle it with `?`, `??`, or `try`\nmain.bls:6:5: E_PROMISE_DROPPED unused Promise<i32>; use await or spawn",
+    "bls_after": "Stopped before the program could run."
+  },
+  {
+    "slug": "failure",
+    "name": "Unhandled failure",
+    "ts": "Error: not a port: 80a",
+    "ts_after": "The type said number. The program crashed.",
+    "stop": "check",
+    "bls": "main.bls:6:16: E_UNHANDLED_FAILURE unhandled failure of type `str`; handle it with `?`, `??`, or `try`",
+    "bls_after": "Stopped before the program could run."
+  },
+  {
+    "slug": "case",
+    "name": "Missing case",
+    "ts": "",
+    "ts_after": "No output. The refund went unnoticed.",
+    "stop": "check",
+    "bls": "main.bls:4:5: E_MATCH_MISSING match does not cover `Refunded`",
+    "bls_after": "Stopped before the program could run."
+  },
+  {
+    "slug": "key",
+    "name": "Object as map key",
+    "ts": "free",
+    "ts_after": "The seat is taken, and is about to be sold again.",
+    "stop": "none",
+    "bls": "Kim",
+    "bls_after": "Keys are compared by content, so there is no bug to stop."
+  }
+]
