@@ -98,7 +98,7 @@ field may be missing only if it has a default, and `T?` is the value or `null`. 
 other names, write `@json("name")` before the field or the variant. Limits such as "not negative" are yours to check. `i64` is not allowed in JSON.
 
 ## Services
-Input and output go through services: `Clock`, `Http`, and `Random` from `"std/shared"`; also `Dom` from `"std/web"`, and `Db` and `Fs` from
+Input and output go through services: `Clock`, `Http`, and `Random` from `"std/shared"`; also `Dom` from `"std/web"`, and `Crypto`, `Db`, `Env`, `Fs`, and `Sqlite` from
 `"std/server"`. Whoever calls a function lists its services too, up to `main`. Tests replace them:
 
 ```bls
