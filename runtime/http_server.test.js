@@ -8,6 +8,7 @@ import { request as httpRequest } from "node:http";
 import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { BsMap, Map_get } from "./collections.js";
 import { keyPrim } from "./core.js";
@@ -215,8 +216,6 @@ async function startFixtureServer({ maxBodyBytes = 1024, requestTimeoutMs = 3000
 }
 
 const origCwd = process.cwd();
-const tests = [];
-const test = (name, fn) => tests.push([name, fn]);
 
 test("1. request parsing, repeated headers, repeated cookies, default security headers", async () => {
   const s = await startFixtureServer();
@@ -551,7 +550,7 @@ await srv.serve({}, async () => ({ status: 200, body: "ok", headers: [] }), {
   tag: 1, _0: { port: { tag: 1, _0: 0 }, host: "127.0.0.1", page_routes: ["/"] }
 });
 `);
-  const runtimeBin = typeof Bun !== "undefined" ? process.execPath : process.execPath;
+  const runtimeBin = process.execPath;
   const child = spawn(runtimeBin, [scriptPath], { stdio: ["ignore", "pipe", "pipe"] });
   let stderr = "";
   child.stderr.on("data", (d) => { stderr += d; });
@@ -581,11 +580,26 @@ await srv.serve({}, async () => ({ status: 200, body: "ok", headers: [] }), {
   }
 });
 
-const rt = typeof Bun !== "undefined" ? `Bun ${Bun.version}` : `Node ${process.version}`;
-let passed = 0;
-for (const [name, fn] of tests) {
-  await fn();
-  passed++;
-  console.log(`  OK ${name}`);
-}
-console.log(`ALL ${passed} TESTS PASSED on ${rt}`);
+test("12. a request that is being answered when the server stops gets its answer", async () => {
+  const stop = new AbortController();
+  let port, release, running;
+  const started = new Promise((r) => { running = r; });
+  const wait = new Promise((r) => { release = r; });
+  let listening;
+  const ready = new Promise((r) => { listening = r; });
+  const service = createServerService({ signal: stop.signal, quiet: true, onListening: (at) => { port = at.port; listening(); } });
+  const stopped = service.serve({}, async () => {
+    running();
+    await wait;
+    return { status: 201, body: "saved", headers: [] };
+  }, { port: { tag: 1, _0: 0 } });
+  await ready;
+  const answer = rawHttp({ port, method: "POST", path: "/api/save", body: "x" });
+  await started;
+  stop.abort();
+  release();
+  const r = await answer;
+  assert.equal(r.status, 201);
+  assert.equal(r.body, "saved");
+  await stopped;
+});
