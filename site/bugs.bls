@@ -1,0 +1,5 @@
+// What the page and the demo share.
+export struct Part { n: i32, kind: str, text: str }
+export struct Line { n: i32, parts: List<Part> }
+/// `stop` is where BloodScript stops it: "check", "boundary", or "none" when it cannot happen.
+export struct Bug { slug: str, name: str, ts: str, ts_after: str, ts_code: List<Line>, stop: str, bls: str, bls_after: str, bls_code: List<Line> }

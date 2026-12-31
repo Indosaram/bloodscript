@@ -49,11 +49,11 @@ priv fn needs_missing(actual: Needs, allowed: Needs) -> Needs {
 /// Where a build runs. `Shared` code runs in both.
 @derive(Copy, Eq, Show) pub enum Target { Browser, Server, Shared }
 
-/// The pages of a static site are the .bsx files below pages/.
-pub fn is_static_page(path: str) -> bool { path.starts_with("pages/") && path.ends_with(".bsx") }
+/// The pages of a static site are the .blsx files below pages/.
+pub fn is_static_page(path: str) -> bool { path.starts_with("pages/") && path.ends_with(".blsx") }
 
 /// Where an entry runs when nothing else is said. A static page is rendered by the build, which can do what a server can.
-pub fn target_of(path: str) -> Target { if path.ends_with(".bsx") && !is_static_page(path) { .Browser } else { .Server } }
+pub fn target_of(path: str) -> Target { if path.ends_with(".blsx") && !is_static_page(path) { .Browser } else { .Server } }
 
 /// The services a target provides by itself.
 pub fn Target.services(t: Target) -> Vec<str> {
