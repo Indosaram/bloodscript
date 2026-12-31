@@ -163,7 +163,7 @@ fn Gen.new(gc: bool) -> Gen {
         for x in more { imports.push(x.clone()) }
     } else { imports.push(("from_text", [t], true, r)); imports.push(("to_text", [r], true, t)) }
     Gen {
-        out: Binary { gc, imports, funcs: [], results: [], table: [], data: [], exports: [], types: Map.new(), type_bytes: [] },
+        out: Binary { gc, stage: false, imports, funcs: [], results: [], table: [], data: [], exports: [], types: Map.new(), type_bytes: [] },
         jobs: [], made: Map.new(), texts: [], typed: Map.new(), changed: Set.new(), sites: [], diags: [], writing: no_function(), calls: Map.new(), changes: Map.new(),
     }
 }
