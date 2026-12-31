@@ -259,6 +259,19 @@ priv fn traits_auto_struct_or_enum(
     }
 }
 
+/// Whether a method takes another value of the same type, as `Eq` and `Ord` do. Two values known only by such a trait may
+/// have different types, so the trait's own type does not implement it.
+priv fn traits_needs_same_type(env: Env, mut cx: Cx, trait_id: hir.DefId) -> bool {
+    let .Some(.Trait { info }) = env.get(mut cx, trait_id) else { return false }
+    let other: Map<str, Ty> = Map.new()
+    other.insert("Self", .Unit)
+    let effects: Map<str, Needs> = Map.new()
+    for m in info.methods {
+        for i in 1..m.sig.params.len() { if subst(m.sig.params[i], other, effects) != m.sig.params[i] { return true } }
+    }
+    false
+}
+
 priv fn traits_implements_rec(
     env: Env,
     mut cx: Cx,
@@ -277,7 +290,7 @@ priv fn traits_implements_rec(
             cx.infer.pending.push(Pending { ty: rty.clone(), trait_id: trait_id.clone(), span: cx.infer.at })
             return true
         }
-        .Named { id, .. } => { if id == trait_id { return true } }
+        .Named { id, .. } => { if id == trait_id { return !traits_needs_same_type(env, mut cx, id) } }
         .Param { name } => {
             for b in cx.bounds {
                 if b.param == name {
@@ -365,6 +378,7 @@ pub fn find_method(env: Env, mut cx: Cx, ty: Ty, name: str, span: syntax.Span) -
                             if traits_lookup_trait_method(env, mut cx, tr_id.clone(), name) is .Some((m, tr_gens)) {
                                 seen_traits.push(tr_id.clone())
                                 let types = zip_types(tr_gens, tr_args)
+                                types.insert("Self", rty.clone())
                                 matches.push(MethodMatch {
                                     callee: .Bound { owner: tr_id.clone(), name: name.clone(), self_ty: rty.clone(), type_args: tr_args.clone() },
                                     info: m.clone(),
@@ -431,11 +445,13 @@ pub fn find_method(env: Env, mut cx: Cx, ty: Ty, name: str, span: syntax.Span) -
             if traits_auto_implements(env, mut cx, rty, auto_tr, 0, mut auto_visited) {
                 if traits_lookup_trait_method(env, mut cx, auto_tr, name) is .Some((m, _)) {
                     let snap = cx.infer.snapshot()
+                    let types: Map<str, Ty> = Map.new()
+                    types.insert("Self", rty.clone())
                     candidates.push(MethodCandidate {
                         result: MethodMatch {
                             callee: .Bound { owner: auto_tr, name: name.clone(), self_ty: rty.clone(), type_args: [] },
                             info: m.clone(),
-                            types: Map.new(),
+                            types,
                         },
                         infer: snap,
                     })

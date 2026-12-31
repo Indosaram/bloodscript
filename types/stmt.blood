@@ -150,6 +150,7 @@ priv fn stmt_check_let(env: Env, mut cx: Cx, mutable: bool, pattern: syntax.Patt
     }
     stmt_check_shadow_pat(mut cx, pattern)
     let t_pat = check_pattern(env, mut cx, pattern, pat_ty, mutable)
+    if pattern.kind is .Wild && holds_promise(cx, pat_ty) { stmt_promise_dropped(mut cx, pat_ty, value.span) }
     if otherwise.is_none() && t_pat.kind != .Error && !stmt_is_error(cx, pat_ty) {
         if !is_irrefutable(env, mut cx, t_pat) {
             cx.error("E_LET_REFUTABLE", pattern.span, "refutable pattern in let binding requires an else block")
@@ -432,11 +433,31 @@ priv fn stmt_iter_elem(mut cx: Cx, iter_ty: Ty, span: syntax.Span) -> Ty {
     }
 }
 
+priv fn stmt_promise_dropped(mut cx: Cx, ty: Ty, span: syntax.Span) {
+    let shown = show_ty(cx.infer.resolve(ty))
+    cx.error("E_PROMISE_DROPPED", span, "unused $shown; use await or spawn")
+}
+
+/// A promise, or a list, tuple, or other generic type with one in it.
+fn holds_promise(cx: Cx, ty: Ty) -> bool {
+    match cx.infer.head(ty) {
+        .Named { id, args } => {
+            if id == std_id("Promise") { return true }
+            for a in args { if holds_promise(cx, a) { return true } }
+            false
+        }
+        .Tuple { items } => {
+            for t in items { if holds_promise(cx, t) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Values that are always meant to be used.
 priv fn stmt_check_dropped(mut cx: Cx, ty: Ty, span: syntax.Span) {
-    if stmt_unwrap_std1(cx, ty, "Promise").is_some() {
-        let shown = show_ty(cx.infer.resolve(ty))
-        cx.error("E_PROMISE_DROPPED", span, "unused $shown; use await or spawn")
+    if holds_promise(cx, ty) {
+        stmt_promise_dropped(mut cx, ty, span)
     } else if cx.infer.head(ty) is .Named { id, .. } && id.module == "std" && id.name == "ViewNode" {
         cx.error("E_MARKUP_DROPPED", span, "this markup is not shown; only the last expression of a block is, so put both in one element")
     }

@@ -50,7 +50,7 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - `e?` on `Option` returns `None` and on `Result` returns the error from the enclosing function, whose return type must match. Calling a function with `fails E` requires `?`, `??`, or `try`.
 - `match` must cover every case. An unreachable arm is an error.
 - A trap stops the current task and cannot be caught by `try`. It reports a code and source position.
-- `await` is allowed only in async functions and closures. An async call starts immediately; dropping it without `await` or `spawn(...)` is an error.
+- `await` is allowed only in async functions and closures. An async call starts immediately; dropping it without `await` or `spawn(...)` is an error, also with `let _ =` or inside a list, tuple, or `Option` that is never read.
 
 - Parameter and field defaults are literals, `None`, `()`, or `[]`.
 - `?` on a call to an async function that `fails` must be directly under `await`, where the failure appears. `spawn` takes only calls that cannot fail.
@@ -60,7 +60,7 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - In a trait, `Self` is the implementing type. A trait with a method whose first parameter is `Self` is an ordinary trait. A trait without one is a service: it can appear in `needs` and is called as `Db.query(...)`.
 - In `impl T`, a function whose first parameter has type `T` is called as `x.f()`; any other is called as `T.f()`.
 - Type parameters are invariant. Calls are specialized for Wasm and shared for JavaScript, with identical results.
-- A trait used as a type, `dyn`-free, is dynamic dispatch: `let x: Show = todo`. The impl must be in the module of the trait or of the type, so there is only ever one, and it names a type: `impl<T> Show for T` is an error.
+- A trait used as a type, `dyn`-free, is dynamic dispatch: `let x: Show = todo`. The impl must be in the module of the trait or of the type, so there is only ever one, and it names a type: `impl<T> Show for T` is an error. Two such values may have different types, so a trait whose methods take a second `Self`, such as `Eq` and `Ord`, does not implement itself: `==` and `<` need a type or a bounded type parameter.
 - Function types compare parameters exactly, except that a function needing fewer services may be used where more are allowed.
 
 ## Services
@@ -77,11 +77,11 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - Text in markup is shown as it is written: `&amp;` is not read as `&`. Tables need their `<tbody>`, or `E_HTML_NESTING`.
 - `if` and `match` in markup or as the last expression of a view keep their nodes, and the state of the views in them, while the same branch is chosen. Names bound by the pattern stay current. A branch that declares a `var` or a signal of its own is made again. Two equal keys trap with `duplicate_key`.
 - `false` and `None` leave an attribute out; `aria-*`, `contenteditable`, `draggable`, and `spellcheck` write `true` or `false`. `bind:value` on a number ignores text that is not one.
-- `<Suspense fallback={..} error={..}>` shows its content when every resource read in it has arrived, or `error` if one failed. A `resource` may call a function that `fails`, without `?`. Without `error`, a failed resource stays `None`. Once shown, content stays: when a later load fails, the last value remains. A resource read outside any `<Suspense>` starts as `None`.
+- `<Suspense fallback={..} error={..}>` shows its content when every resource read in it has arrived, including those that only start once another has, or `error` if one failed. A `resource` may call a function that `fails`, without `?`. Without `error`, a failed resource stays `None`. Once shown, content stays: when a later load fails, the last value remains. A resource read outside any `<Suspense>` starts as `None`.
 - When streaming, each sibling component and `<For>` row inside a `<Suspense>` runs in its own sub-part: at a missing resource it discards that part's output, records what is missing, and goes on to the next sibling so independent loads start together. Dependent reads within a view still wait.
 - `<Portal target="#id">` adds its content to the end of that element, in the browser only. A missing target is a `portal_target` trap.
 - `<Island on="load">` holds one view and matters on static pages, see below. On any other page it is that view and nothing more.
-- `javascript:`, `data:`, and `vbscript:` URLs are refused, at compile time when written out (`E_URL`). Markup that a parser would rearrange is `E_HTML_NESTING`.
+- `javascript:`, `data:`, and `vbscript:` URLs are refused, at compile time when written out (`E_URL`). Markup that a parser would rearrange is `E_HTML_NESTING`, also when the elements come from different views; the call that puts them together is then marked.
 
 ## Static pages
 - Every `.blsx` file below `pages/` exports a view `App` and becomes an HTML file when `bls build` runs: `pages/about.blsx` is `/about/`, `index.blsx` is its directory, and `404.blsx` is `404.html`. The files of `public/` are copied beside them. Views that are not pages belong outside `pages/`.
@@ -96,6 +96,7 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 ## Tests
 - `test "title" { .. }` passes unless it traps, fails, or something it spawned does. `property "title"(n: i32) { .. }` is tried with 100 sets of random values; a failure is reduced to simpler values and printed with its seed.
 - A test replaces a service with `provide Fake { .. }`. One that lists services in `needs` gets the real ones and runs every time.
+- `Page.open(<App/>)` in a test shows a view without a browser, closing the page before it. `click`, `fill` (text fields and selects), and `press` do what a person would and send the same events; `text`, `texts`, `value`, `is_checked`, `is_disabled`, and `attr` read the page, and text comes without the spaces around it. They take a CSS selector, and all but `texts` need exactly one match (a `page` trap otherwise). `await page.settle()` waits for everything that does not wait for a clock or the network. Nothing has a size or a style, so a `<For row_height={..}>` list shows only its first rows. A resource that fails does not fail the test, because the view shows it; a trap in one does.
 - `bls test` skips a test that passed when nothing it can reach has changed: definitions, impls of the types and traits they use, all constants, the compiler, the engine, imported JavaScript files, and package lock files. What imported JavaScript reads while running is not seen; use `--all` for that.
 
 ## WebAssembly

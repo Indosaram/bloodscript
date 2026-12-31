@@ -21,6 +21,13 @@ pub fn Facts.new(g: hir.Graph) -> Facts {
             }
         }
     }
+    // An import answers for the name it brings in, so a name that starts or stops resolving is checked again.
+    for m in g.modules {
+        for i in m.imports {
+            let key = "${m.path}#${i.name.text}"
+            if sigs.get_view(key).is_none() { sigs.insert(key, "import ${i.target.module}#${i.target.name}") }
+        }
+    }
     Facts { sigs, bodies, impls }
 }
 

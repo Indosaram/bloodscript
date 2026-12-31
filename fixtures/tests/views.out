@@ -1,0 +1,20 @@
+exit 1
+ok   app.blsx: loads, saves, and goes back
+ok   app.blsx: says when loading fails
+ok   app.blsx: fills in a form
+ok   app.blsx: long lists
+FAIL app.blsx: FAILS a trap in a resource
+    panic: in a resource
+FAIL app.blsx: FAILS a trap in a handler
+    panic: on purpose
+FAIL app.blsx: FAILS nothing there
+    page: nothing matches "#nope"; the page has #turn #trap #all #some
+FAIL app.blsx: FAILS too many
+    page: 280 elements match "li"; it must be one
+FAIL app.blsx: FAILS disabled
+    page: "#send" is disabled
+FAIL app.blsx: FAILS no option
+    page: "#color" has no option "green"; it has "red", "blue"
+4 passed, 6 failed, 0 unchanged
+the same on Bun
+0

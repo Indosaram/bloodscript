@@ -67,8 +67,11 @@ describe("browserServices", () => {
     assert.equal(capturedDelay, 25);
   });
 
-  it("handles Http success, non-2xx, network error, and timeout", async () => {
+  it("handles Http success, non-2xx, network error, and timeout", async (t) => {
     const ctx = browserServices({ httpTimeoutMs: 50 });
+    // Node may exit while only the timer of AbortSignal.timeout is left.
+    const alive = setInterval(() => {}, 1000);
+    t.after(() => clearInterval(alive));
 
     await withGlobals(
       {

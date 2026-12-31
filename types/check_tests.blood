@@ -595,6 +595,21 @@ test "t4_for_row_height_checks" {
     assert check_test_codes("view V(xs: List<i32>, h: i64) { <div><For each={xs} key={fn(x) { x }} row_height={h}>{fn(x) { <div>{x}</div> }}</For></div> }\n").starts_with("E_TYPE")
 }
 
+test "t4_values_known_by_eq_or_ord_have_no_operators" {
+    assert check_test_codes("fn f(a: Eq, b: Eq) -> bool { a == b }\n").starts_with("E_NEEDS_EQ")
+    assert check_test_codes("fn f(a: List<Eq>, b: List<Eq>) -> bool { a == b }\n").starts_with("E_NEEDS_EQ")
+    assert check_test_codes("fn f(a: Ord, b: Ord) -> bool { a < b }\n").starts_with("E_OPERATOR")
+    assert check_test_codes("fn g<T: Eq>(a: T, b: T) -> bool { a == b }\nfn f(a: Eq, b: Eq) -> bool { g(a, b) }\n").starts_with("E_BOUND")
+    assert check_test_codes("fn s(x: Show) -> str { \"$${x}\" }\nfn e(x: Eq) -> Eq { x }\nfn f() -> Eq { e(1) }\n") == ""
+}
+
+test "t4_promises_are_not_dropped_inside_other_values" {
+    for bad in ["let _ = g()", "let p = [g(), g()]", "let p = (g(), 1)", "let _ = Some(g())"] {
+        assert check_test_codes("async fn g() { }\nfn f() { $bad }\n").starts_with("E_PROMISE_DROPPED")
+    }
+    assert check_test_codes("async fn g() -> i32 { 1 }\nasync fn f() { let all = [g(), g()]\n for p in all { let _ = await p } }\n") == ""
+}
+
 test "t4_constants_are_used_like_other_values" {
     assert check_test_codes("""
 struct P { x: i32, names: List<str> }
@@ -640,4 +655,19 @@ test "t4_json_names" {
     assert check_test_codes("struct A { @json(\"y\") x: i32, y: i32 }\n") == "E_DUPLICATE: `y` is already a name in JSON here"
     assert check_test_codes("enum S { @json(\"a\") A, @json(\"a\") B }\n") == "E_DUPLICATE: `a` is already a name in JSON here"
     assert check_test_codes("struct A { @json(\"y\") x: i32, @json(\"x\") y: i32 }\n") == ""
+}
+
+test "t4_cmp_on_simple_values" {
+    assert check_test_codes("fn f(a: str, b: str, c: i32) -> i32 { a.cmp(b) + c.cmp(2) + 1.cmp(c) + 1.5.cmp(2.0) }\nfn g<T: Ord>(a: T, b: T) -> i32 { a.cmp(b) }\nfn h(x: List<str>) -> List<str> { x.sort_by(fn(a, b) { a.cmp(b) }) }\n") == ""
+    assert check_test_codes("fn f(a: str) -> i32 { a.cmp(1) }\n").starts_with("E_TYPE: expected str")
+}
+
+test "t4_views_in_tests" {
+    let head = "import { Clock, Http, HttpError, Response } from \"std/shared\"\nview V() client needs { Clock } { <p>x</p> }\nprovide Fake for Clock { fn now_ms() -> f64 { 0.0 }\n async fn sleep_ms(ms: i32) { } }\n"
+    assert check_test_codes("${head}test \"a\" { provide Fake { Page.open(<V/>).click(\"p\") } }\n") == ""
+    assert !check_test_codes("${head}test \"a\" { Page.open(<V/>).click(\"p\") }\n").is_empty()
+    assert check_test_codes("${head}fn f(v: ViewNode) { Page.open(v).click(\"p\") }\n").starts_with("E_PAGE")
+    assert check_test_codes("${head}fn f() -> ViewNode { <p/> }\n").starts_with("E_MARKUP_OUTSIDE_VIEW")
+    assert check_test_codes("${head}test \"a\" { provide Clock { } }\n").contains("`Clock` is a service; write `provide Fake for Clock")
+    assert check_test_codes("fn f() { fn g(x: i32) -> i32 { x } }\n").starts_with("E_NESTED_FN")
 }

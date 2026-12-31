@@ -17,4 +17,5 @@ fn main() {
     print("${n_ok} ${n_bad} ${f_ok} ${f_bad}")
     print("${"".index_of("")} ${"abc".index_of("")} ${"a,b,".split(",")} ${"aaaaa".split("aa")} ${"aaaaa".replace("aa", "X")}")
     print("${"a🚀b🚀c".index_of("🚀")} ${"a🚀b🚀c".split("🚀")} ${"a🚀b🚀c".replace("🚀", "!")}")
+    print("${"a🚀b".replace("", "-")} ${"".replace("", "-")}")
 }

@@ -1,10 +1,10 @@
 // Data that arrives later, content that waits for it, and content shown elsewhere in the page.
 import { onTaskError, trap } from "./core.js";
-import { adopt, batch, derived, dispose, effect, nextNode, place, put, render, scope, signal, untrack, withCursor } from "./ui.js";
+import { adopt, batch, dispose, effect, nextNode, place, put, render, scope, signal, untrack, waiting, withCursor, withWaiting } from "./ui.js";
 
 // While taking over a streamed page: which part this is and how many resources and boundaries it has made so far.
-// Server and browser count alike, so the numbers name the same things. page is { read, waits, sameTime }.
-let part = null, reads = null;
+// Server and browser count alike, so the numbers name the same things. page is { read, waits, sameTime, late }.
+let part = null;
 const nextId = () => part && part.id + "." + part.next++;
 export function withPart(page, id, f, boundary = false) {
   const outer = part;
@@ -28,9 +28,9 @@ export function partFn(f) {
 
 // load starts the work. track only reads what load depends on; without it nothing can be taken from the server.
 export function resource(load, track) {
-  const value = signal({ tag: 0 }), loading = signal(true), failed = signal(false), again = signal(0);
+  const none = { tag: 0 }, value = signal(none), loading = signal(true), failed = signal(false), again = signal(0);
   const page = part?.page, id = "r" + nextId();
-  let turn = 0, held = page && track;
+  let early = null, turn = 0, held = page && track;
   const finish = (v) => batch(() => {
     if (v) value.set(v); else failed.set(true);
     loading.set(false);
@@ -39,7 +39,11 @@ export function resource(load, track) {
   if (held) {
     const take = (sent) => { if (turn) return; if (sent) finish(sent.v); else refetch(); };
     const sent = page.read(id);
-    if (sent) take(sent); else page.waits.set(id, () => take(page.read(id)));
+    if (sent) {
+      take(sent);
+      // The server made what is outside every boundary before the data came, so that starts without it here too.
+      if (page.late) page.late.push((early = signal(true)));
+    } else page.waits.set(id, () => take(page.read(id)));
   }
   adopt(() => { turn = -1; });
   render(() => {
@@ -48,17 +52,20 @@ export function resource(load, track) {
     const mine = ++turn;
     loading.set(true);
     failed.set(false);
-    load().then((v) => { if (mine === turn) finish({ tag: 1, _0: v }); }, (e) => { if (mine === turn) finish(); onTaskError(e); });
+    load().then((v) => { if (mine === turn) finish({ tag: 1, _0: v }); }, (e) => { if (mine === turn) finish(); onTaskError(e, true); });
   });
-  const read = (s) => { reads?.add(r); return s.get(); };
-  const r = { get: () => read(value), isLoading: () => read(loading), refetch, loading, failed };
+  const read = (s, first) => {
+    if (waiting && !waiting.done && !waiting.has(r)) { waiting.add(r); waiting.grown.set(waiting.size); }
+    return !part?.boundary && early?.get() ? first : s.get();
+  };
+  const r = { get: () => read(value, none), isLoading: () => read(loading, true), refetch, loading, failed };
   return r;
 }
 export const Resource_get = (r) => r.get();
 export const Resource_is_loading = (r) => r.isLoading();
 export const Resource_refetch = (r) => r.refetch();
 
-// Shows fallback until everything that content reads while it is first made has arrived, or error if one of those failed.
+// Shows fallback until everything that content reads before it is shown has arrived, or error if one of those failed.
 export function suspense(el, start, content, fallback, error) {
   const at = place(el, start), page = part?.page, id = nextId(), mark = nextNode();
   const make = () => put(content, at), view = (f) => untrack(() => put(f(), at));
@@ -94,32 +101,34 @@ export function suspense(el, start, content, fallback, error) {
 }
 // Make content out of sight and show it when it is ready. first is the fallback's first node if the server made it.
 function wait(at, content, fallback, error, first) {
-  const hidden = document.createDocumentFragment(), used = new Set(), outer = reads;
-  let made, state = 0, drawn = false;
-  reads = used;
-  try {
-    withCursor(undefined, () => withPart(null, "", () => scope((s) => {
-      made = s;
-      put(content, { parent: hidden, before: null });
-    })));
-  } finally { reads = outer; }
-  const now = derived(() => {
-    if (state) return state;
+  const hidden = document.createDocumentFragment(), used = new Set(), state = signal(0);
+  let made, drawn = false;
+  used.grown = signal(0);
+  withWaiting(used, () => withCursor(undefined, () => withPart(null, "", () => scope((s) => {
+    made = s;
+    put(content, { parent: hidden, before: null });
+  }))));
+  const settle = () => {
+    if (used.done) return;
+    used.grown.get();
     let s = 1;
     for (const r of used) {
-      if (error && r.failed.get()) return (state = 2);
+      if (error && r.failed.get()) { s = 2; break; }
       if (r.loading.get()) s = 0;
     }
-    return (state = s);
-  });
+    if (s) { used.done = true; state.set(s); }
+  };
+  untrack(settle);
   render(() => {
-    const s = now.get(), view = (f) => { const v = f(); untrack(() => put(v, at)); };
+    const s = state.get(), view = (f) => withWaiting(null, () => { const v = f(); untrack(() => put(v, at)); });
     if (drawn || (s && first)) at.empty();
     if (s === 1) at.parent.insertBefore(hidden, at.before);
     else if (s === 2) { dispose(made); view(error); }
     else withCursor(drawn ? undefined : first, () => view(fallback));
     drawn = true;
   });
+  // What arrives can make content that loads more, so this looks again only after that has been made.
+  if (!used.done) effect(settle, 1e15);
 }
 
 // Shows content at the end of the element that target selects. It is made once the page is up to date.

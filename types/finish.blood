@@ -24,7 +24,7 @@ pub fn finish_body(env: Env, mut cx: Cx, move body: TBody) -> TBody {
     }
     for i in 0..cx.locals.len() {
         let l = cx.locals[i].clone()
-        if l.kind is .Let | .Var && !cx.read.contains(i) && cx.infer.head(l.ty) is .Named { id, .. } && id == std_id("Promise") {
+        if l.kind is .Let | .Var && !cx.read.contains(i) && holds_promise(cx, l.ty) {
             cx.error("E_PROMISE_DROPPED", l.span, "`${l.name}` is never awaited; use await or spawn")
         }
     }
@@ -225,6 +225,7 @@ priv fn finish_callee(mut cx: Cx, mut f: Finish, c: Callee, span: syntax.Span) -
         .Method { owner, name, type_args } => .Method { owner: owner.clone(), name: name.clone(), type_args: finish_tys(mut cx, mut f, type_args, span) },
         .Builtin { ty, name, type_args } => {
             let args = finish_tys(mut cx, mut f, type_args, span)
+            if ty == "Page" && name == "open" && !cx.in_test { cx.error("E_PAGE", span, "`Page.open` can only be used directly in a test") }
             if ty == "Json" { for a in args { f.json.push((a.clone(), span)) } }
             .Builtin { ty: ty.clone(), name: name.clone(), type_args: args }
         }

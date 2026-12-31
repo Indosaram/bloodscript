@@ -1,0 +1,168 @@
+import { Clock, Dom, Http, HttpError, Response } from "std/web"
+
+struct Todo { id: i32, title: str, done: bool }
+struct Save { id: i32, done: bool }
+
+async fn load() -> List<Todo> needs { Http } fails str {
+    let r = try { await Http.get("/api/todos")? } catch { _ => { fail "unreachable" } }
+    if r.status != 200 { fail "status ${r.status}" }
+    Json.parse(r.body)?
+}
+async fn save(id: i32, done: bool) -> bool needs { Http } {
+    let r = try { await Http.post("/api/save", Json.text(Save { id, done }))? } catch { _ => { return false } }
+    r.status == 200
+}
+
+view Todos() needs { Http } client needs { Http } {
+    resource loaded = load()
+    signal wrong = ""
+    signal flipped: List<i32> = []
+    <section>
+        <Suspense fallback={<p id="wait">Loading</p>} error={<p id="bad">Could not load</p>}>
+            <ul id="todos">
+                <For each={loaded.get() ?? []} key={fn(t) { t.id }}>{fn(t) {
+                    <li><label><input type="checkbox" checked={t.done != flipped.any(fn(id) { id == t.id })} on:change={async fn(e) {
+                        let done = e.checked()
+                        flipped = if done == t.done { flipped.filter(fn(id) { id != t.id }) } else { flipped.concat([t.id]) }
+                        if !(await save(t.id, done)) {
+                            wrong = "not saved: ${t.title}"
+                            flipped = if done == t.done { flipped.concat([t.id]) } else { flipped.filter(fn(id) { id != t.id }) }
+                        }
+                    }}/>{t.title}</label></li>
+                }}</For>
+            </ul>
+        </Suspense>
+        <p id="wrong">{wrong}</p>
+    </section>
+}
+
+view Form() client needs { Dom } {
+    signal name = ""
+    signal age = 0
+    signal color = "red"
+    signal agree = false
+    signal sent = ""
+    signal tab = 1
+    <form id="form" on:submit={fn(e) {
+        e.prevent_default()
+        sent = "${name} ${age} ${color} ${agree}"
+        Dom.set_title(sent)
+    }}>
+        <input id="name" bind:value={name}/>
+        <input id="age" type="number" bind:value={age}/>
+        <select id="color" bind:value={color}><option value="red">Red</option><option value="blue">Blue</option></select>
+        <input id="agree" type="checkbox" bind:checked={agree}/>
+        <button id="send" disabled={name == ""} title={if tab == 1 { "one" } else { "two" }}>Send</button>
+        <button id="tab" type="button" class="tab" class:on={tab == 2} on:click={fn() { tab = 3 - tab }}>& {tab}</button>
+        <p id="sent">{sent}</p>
+        <Show when={tab == 2} fallback={<i>first</i>}><b>second</b></Show>
+        <input id="key" on:keydown={fn(e) { if e.key() == "Escape" { sent = "escaped" } }}/>
+    </form>
+}
+
+view Long() {
+    signal rows = range()
+    <main>
+        <button id="turn" on:click={fn() { rows = rows.reverse() }}>turn</button>
+        <button id="trap" on:click={fn() { panic("on purpose") }}>trap</button>
+        <ol id="all"><For each={rows} key={fn(n) { n }}>{fn(n) { <li>{n}</li> }}</For></ol>
+        <ul id="some"><For each={rows} key={fn(n) { n }} row_height={20}>{fn(n) { <li class="row">{n}</li> }}</For></ul>
+    </main>
+}
+fn range() -> List<i32> {
+    let out: List<i32> = []
+    for i in 0..200 { out.push(i) }
+    out
+}
+
+export view App() needs { Http } client needs { Http, Dom } { <main><Todos/><Form/><Long/></main> }
+
+let SENT: List<str> = []
+provide Server for Http {
+    async fn get(url: str) -> Response fails HttpError {
+        Response { status: 200, body: Json.text([Todo { id: 1, title: "Milk", done: false }, Todo { id: 2, title: "Eggs", done: true }]) }
+    }
+    async fn post(url: str, body: str) -> Response fails HttpError {
+        SENT.push(body)
+        Response { status: if body.contains("1") { 200 } else { 500 }, body: "" }
+    }
+}
+provide Broken for Http {
+    async fn get(url: str) -> Response fails HttpError { fail Timeout }
+    async fn post(url: str, body: str) -> Response fails HttpError { fail Timeout }
+}
+provide Quiet for Dom {
+    fn set_title(title: str) { SENT.push(title) }
+    fn focus(id: str) { }
+    fn location() -> str { "/" }
+    fn navigate(url: str) { }
+}
+
+test "loads, saves, and goes back" {
+    provide Server {
+        let page = Page.open(<Todos/>)
+        assert_eq(page.text("#wait"), "Loading")
+        await page.settle()
+        assert_eq(page.texts("#wait"), [])
+        assert_eq(page.texts("#todos li"), ["Milk", "Eggs"])
+        assert(page.is_checked("#todos li:nth-child(2) input"))
+        page.click("#todos li:first-child input")
+        assert(page.is_checked("#todos li:first-child input"))
+        await page.settle()
+        assert(page.is_checked("#todos li:first-child input"))
+        assert_eq(SENT, ["{\"id\":1,\"done\":true}"])
+        page.click("#todos li:nth-child(2) label")
+        assert(!page.is_checked("#todos li:nth-child(2) input"))
+        await page.settle()
+        assert(page.is_checked("#todos li:nth-child(2) input"))
+        assert_eq(page.text("#wrong"), "not saved: Eggs")
+    }
+}
+test "says when loading fails" {
+    provide Broken {
+        let page = Page.open(<Todos/>)
+        await page.settle()
+        assert_eq(page.text("#bad"), "Could not load")
+    }
+}
+test "fills in a form" {
+    provide Quiet {
+        let page = Page.open(<Form/>)
+        assert(page.is_disabled("#send"))
+        page.fill("#name", "Ann")
+        page.fill("#age", "41")
+        page.fill("#color", "blue")
+        page.click("#agree")
+        page.click("#send")
+        assert_eq(page.text("#sent"), "Ann 41 blue true")
+        page.fill("#name", "Bo")
+        page.press("#name", "Enter")
+        assert_eq(page.text("#sent"), "Bo 41 blue true")
+        assert_eq(page.value("#color"), "blue")
+        page.press("#key", "Escape")
+        assert_eq(page.text("#sent"), "escaped")
+        assert_eq(page.texts("i, b"), ["first"])
+        page.click("#tab")
+        assert_eq(page.texts("form > i, form > b"), ["second"])
+        assert_eq(page.text(".tab.on"), "& 2")
+        assert_eq(page.attr("#send", "title"), Some("two"))
+        assert_eq(page.attr("#send", "nope"), None)
+    }
+}
+test "long lists" {
+    let page = Page.open(<Long/>)
+    assert_eq(page.texts("#all li").len(), 200)
+    page.click("#turn")
+    assert_eq(page.texts("#all li")[0], "199")
+    assert(page.texts("#some .row").len() < 200)
+    assert_eq(page.texts("#some .row")[0], "199")
+}
+async fn broken() -> i32 { panic("in a resource") }
+view Trap() { resource n = broken()
+    <Suspense fallback={<i/>}><b>{n.get() ?? 0}</b></Suspense> }
+test "FAILS a trap in a resource" { await Page.open(<Trap/>).settle() }
+test "FAILS a trap in a handler" { Page.open(<Long/>).click("#trap") }
+test "FAILS nothing there" { Page.open(<Long/>).click("#nope") }
+test "FAILS too many" { let _ = Page.open(<Long/>).text("li") }
+test "FAILS disabled" { provide Quiet { Page.open(<Form/>).click("#send") } }
+test "FAILS no option" { provide Quiet { Page.open(<Form/>).fill("#color", "green") } }

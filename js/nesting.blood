@@ -1,0 +1,133 @@
+/// Markup that a parser would rearrange, across views. `html_misplaced` finds it inside one view.
+namespace js
+
+/// An element that is open around some markup. `view` is the call whose view wrote it, 0 for the view being checked.
+struct NestOpen { tag: str, view: u64 }
+/// The children given to a view, as the place that wrote them sees them. `outer` has what that place was given, if anything.
+struct NestChildren { module: str, view: u64, items: Vec<syntax.Child>, outer: Vec<NestChildren> }
+/// Where the markup being looked at is. `parent` is empty at the start of a view.
+struct NestAt { module: str, view: u64, parent: NestOpen, open: Vec<NestOpen>, given: Vec<NestChildren> }
+struct Nest { calls: u64, seen: Set<str>, found: Vec<str>, diags: Vec<hir.ModuleDiag> }
+
+pub fn check_nesting(g: hir.Graph) -> Vec<hir.ModuleDiag> {
+    let n = Nest { calls: 0, seen: Set.new(), found: [], diags: [] }
+    for m in g.modules {
+        for item in m.file.items {
+            let at = NestAt { module: m.path.clone(), view: 0, parent: NestOpen { tag: "", view: 0 }, open: [], given: [] }
+            match item.kind {
+                .View { body, .. } => nest_block(g, mut n, at, body),
+                _ => {}
+            }
+        }
+    }
+    n.diags
+}
+
+priv fn nest_block(g: hir.Graph, mut n: Nest, at: NestAt, b: syntax.Block) {
+    if b.tail is .Some(t) { nest_expr(g, mut n, at, t.view()) }
+}
+
+priv fn nest_expr(g: hir.Graph, mut n: Nest, at: NestAt, e: syntax.Expr) {
+    match e.kind {
+        .Markup { element } => nest_element(g, mut n, at, element.view()),
+        .Block { block } => nest_block(g, mut n, at, block),
+        .Closure { body, .. } => nest_block(g, mut n, at, body),
+        .If { then, otherwise, .. } => {
+            nest_block(g, mut n, at, then)
+            if otherwise is .Some(o) { nest_expr(g, mut n, at, o.view()) }
+        }
+        .Match { arms, .. } => { for a in arms { nest_expr(g, mut n, at, a.body) } }
+        .List { items } => { for x in items { nest_expr(g, mut n, at, x) } }
+        .Path { segments } => {
+            if segments.len() == 1 && segments[0].text == "children" && !at.given.is_empty() {
+                let c = at.given[0].clone()
+                let inner = NestAt { module: c.module.clone(), view: c.view, parent: at.parent.clone(), open: at.open.clone(), given: c.outer.clone() }
+                nest_children(g, mut n, inner, c.items)
+            }
+        }
+        .Call { args, .. } => { for a in args { nest_expr(g, mut n, at, a) } }
+        _ => {}
+    }
+}
+
+priv fn nest_children(g: hir.Graph, mut n: Nest, at: NestAt, items: Vec<syntax.Child>) {
+    for c in items {
+        match c {
+            .Text { .. } => {}
+            .Expr { value } => nest_expr(g, mut n, at, value),
+            .Element { element } => nest_element(g, mut n, at, element),
+        }
+    }
+}
+
+priv fn nest_element(g: hir.Graph, mut n: Nest, at: NestAt, el: syntax.Element) {
+    let tag = el.tag.text.clone()
+    let first = tag.byte(0)
+    if first >= 65 && first <= 90 {
+        // A portal's content goes somewhere else.
+        if tag == "Portal" { return }
+        if tag is "For" | "Show" | "Suspense" | "Island" {
+            for a in el.attrs { if a.name.text is "fallback" | "error" { if a.value is .Expr { value } { nest_expr(g, mut n, at, value) } } }
+            nest_children(g, mut n, at, el.children)
+            return
+        }
+        nest_call(g, mut n, at, tag, el.children, el.span)
+        return
+    }
+    nest_report(mut n, at, at.parent, html_misplaced(at.parent.tag, tag), el.span)
+    let inner = at.clone()
+    inner.parent = NestOpen { tag: tag.clone(), view: at.view }
+    inner.open = []
+    for o in at.open {
+        nest_report(mut n, at, o, html_closes(o.tag, tag), el.span)
+        if !html_shields(tag, o.tag) { inner.open.push(o.clone()) }
+    }
+    if html_may_close(tag) { inner.open.push(NestOpen { tag: tag.clone(), view: at.view }) }
+    nest_children(g, mut n, inner, el.children)
+}
+
+/// What a called view does wrong all by itself is reported in that view.
+priv fn nest_report(mut n: Nest, at: NestAt, around: NestOpen, why: str, span: syntax.Span) {
+    if why.is_empty() || (at.view != 0 && around.view == at.view) { return }
+    if n.calls > 0 { n.found.push(why.clone()); return }
+    if n.diags.len() > 0 { let last = n.diags[n.diags.len() - 1].diag.span; if last == span { return } }
+    n.diags.push(hir.ModuleDiag { module: at.module.clone(), diag: syntax.Diag { code: "E_HTML_NESTING", span, message: why.clone() } })
+}
+
+/// Look into the view `name` as if it were written here. Its mistakes are reported at the outermost call.
+priv fn nest_call(g: hir.Graph, mut n: Nest, at: NestAt, name: str, children: Vec<syntax.Child>, span: syntax.Span) {
+    if at.parent.tag.is_empty() && at.open.is_empty() && children.is_empty() { return }
+    let .Some((module, body)) = nest_find(g, at.module, name) else { return }
+    let around: Vec<str> = []
+    for o in at.open { around.push(o.tag.clone()) }
+    let key = "$module#$name ${at.parent.tag} ${std.text.join(around, ",")} ${children.len()} ${if children.is_empty() { 0u64 } else { span.start }}"
+    if n.seen.contains(key) { return }
+    let _ = n.seen.insert(key)
+    let outermost = n.calls == 0
+    n.calls += 1
+    let given: Vec<NestChildren> = if children.is_empty() { [] } else { [NestChildren { module: at.module.clone(), view: at.view, items: children.clone(), outer: at.given.clone() }] }
+    let inner = NestAt { module: module.clone(), view: n.calls, parent: at.parent.clone(), open: at.open.clone(), given }
+    nest_block(g, mut n, inner, body)
+    if !outermost { return }
+    if !n.found.is_empty() {
+        let why = "${n.found[0]}, which `$name` would do here"
+        n.diags.push(hir.ModuleDiag { module: at.module.clone(), diag: syntax.Diag { code: "E_HTML_NESTING", span, message: why } })
+    }
+    n.calls = 0
+    n.found = []
+    n.seen = Set.new()
+}
+
+priv fn nest_find(g: hir.Graph, module: str, name: str) -> Option<(str, syntax.Block)> {
+    for m in g.modules {
+        if m.path != module { continue }
+        for item in m.file.items {
+            match item.kind {
+                .View { name: own, body, .. } => { if own.text == name { return .Some((module.clone(), body.clone())) } }
+                _ => {}
+            }
+        }
+        for i in m.imports { if i.name.text == name { return nest_find(g, i.target.module, i.target.name) } }
+    }
+    .None
+}

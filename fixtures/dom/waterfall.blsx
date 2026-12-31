@@ -1,0 +1,16 @@
+extern module "./waterfall_load.js" { async fn load(name: str) -> str fails str }
+
+view Second(name: str, first: str) {
+    resource r = load(name)
+    <b>{first} {r.get() ?? "none"}</b>
+}
+view First(name: str, next: str) {
+    resource r = load(name)
+    <span>{match r.get() { Some(x) => <Second name={next} first={x}/>, None => <i>nothing</i> }}</span>
+}
+export view Page() {
+    <main>
+        <p><Suspense fallback={<i>wait</i>} error={<u>failed</u>}><First name="a" next="b"/></Suspense></p>
+        <p><Suspense fallback={<i>wait</i>} error={<u>failed</u>}><First name="a" next="bad"/></Suspense></p>
+    </main>
+}

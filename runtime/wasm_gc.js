@@ -1,7 +1,7 @@
 // The same as wasm.js for a module whose values are objects of the engine. Text passes as it is. Everything else is made
 // and read by functions that the module exports, named by what the parts are: see `export_access` in wasm/layout.blood.
-import { f64, i32, i64, imports, instantiate, Io as MemoryIo, shared } from "./wasm.js";
-export { bool, f64, i32, i64, map, set, u32, u64, unit, wrap } from "./wasm.js";
+import { f64, i32, i64, imports, instantiate, Io as MemoryIo, map as memoryMap, set as memorySet, shared } from "./wasm.js";
+export { bool, f64, i32, i64, u32, u64, unit, wrap } from "./wasm.js";
 
 const encoder = new TextEncoder();
 const STRICT = { fatal: true, ignoreBOM: true }, decoder = new TextDecoder("utf-8", STRICT);
@@ -160,6 +160,9 @@ export const list = (element, changes) => {
     wasm: "ref",
   };
 };
+
+export const map = (...parts) => ({ ...memoryMap(...parts), wasm: "ref" });
+export const set = (...parts) => ({ ...memorySet(...parts), wasm: "ref" });
 
 // Bulk copies go through the staging memory, 64 KiB at a time.
 const putAll = (io, of, view, xs, at) => {

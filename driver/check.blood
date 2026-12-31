@@ -29,6 +29,8 @@ pub fn check_types(
         }
         if c.reused { out.reused += 1 } else { out.checked.push(c.id.clone()) }
     }
+    // How views fit into each other is only known for the whole program too.
+    if out.diags.is_empty() { for d in js.check_nesting(g) { out.diags.push(d.clone()) } }
     // What a `@wasm` function reaches is only known for the whole program.
     if out.diags.is_empty() { if wasm.build_module(g, false) is .Some(built) { for d in built.diags { out.diags.push(d.clone()) } } }
     out

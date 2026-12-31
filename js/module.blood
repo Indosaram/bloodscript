@@ -50,7 +50,8 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
 
 priv fn emit_module_impl(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, mode: Mode, code: Option<WasmCode>, mut uses: Map<str, ViewUse>, hot: bool, emit_static: bool) -> JsModule {
     let g = Gen.new(m.path)
-    g.server = mode != .Browser
+    // Tests show views the way a browser does.
+    g.server = mode == .Server
     g.hot = hot && mode == .Browser
     g.wasm = code.clone()
     if mode == .Test { g.tests = .Some([]) }
@@ -89,7 +90,8 @@ priv fn emit_module_impl(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef
     if g.tests is .Some(list) { g.line("export const __bls_tests = [${std.text.join(list, ", ")}];") }
     if g.hot { g.line("$$hot.module(${gen_quote(m.path)}, { onlyViews: ${module_only_views(env, m)} });") }
     let functions = g.close()
-    let head = "import * as $$ from ${gen_quote(module_relative(m.path, runtime))};\n"
+    let main = if mode == .Test { runtime.replace("index.js", "testing_index.js") } else { runtime.clone() }
+    let head = "import * as $$ from ${gen_quote(module_relative(m.path, main))};\n"
     if g.hot { head.push("import * as $$hot from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "hot.js")))};\n") }
     if g.uses_window { head.push("import * as $$win from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "window.js")))};\n") }
     if code is .Some(c) { if g.uses_wasm { head.push("import * as $$w from ${gen_quote(module_relative(m.path, c.path))};\n") } }
