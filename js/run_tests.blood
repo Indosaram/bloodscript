@@ -359,6 +359,13 @@ test "t8_site_tests_pass" {
     }
 }
 
+test "t8_dev_client_tests_pass" {
+    provide { std.sys.SystemProcess } {
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_client.test.js"])?.contains("# pass 10\n")
+        assert run_program("bun", ["test", "runtime/dev_client.test.js"])?.contains(" 10 pass")
+    }
+}
+
 test "t9_html_tests_pass" {
     provide { std.sys.SystemProcess } {
         assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 61\n")
