@@ -264,14 +264,15 @@ test("follow coalesces 100 sibling loads resolving in the same turn into one ret
   assert.match(html, /<li>r0<\/li>.*<li>r99<\/li>/);
 });
 
-test("follow handles 100 sibling loads resolving one by one in separate turns", async () => {
+test("follow handles 100 sibling loads resolving one by one without quadratic retries", async () => {
   const n = 100;
   const gates = Array.from({ length: n }, deferred);
-  let attempts = 0;
+  let attempts = 0, rowRuns = 0;
   const items = Array.from({ length: n }, (_, i) => i);
   const view = () => (out) => suspenseOut(out, (o) => {
     attempts++;
     eachOut(o, items, (i) => i, (i) => (s) => {
+      rowRuns++;
       const v = resourceOut(() => gates[i].promise).get();
       s.push("<li>" + v._0 + "</li>");
     });
@@ -279,11 +280,196 @@ test("follow handles 100 sibling loads resolving one by one in separate turns", 
 
   const done = drain(renderToStream(view, ctx));
   await tick();
+  assert.equal(attempts, 1);
   for (let i = 0; i < n; i++) {
     gates[i].resolve("r" + i);
-    await new Promise((r) => setTimeout(r, 0));
+    await tick();
   }
   const html = await done;
-  assert.equal(attempts, n + 1);
+  assert.equal(attempts, 2);
+  assert.equal(rowRuns, 2 * n);
   assert.match(html, /<li>r0<\/li>.*<li>r99<\/li>/);
+});
+
+test("concurrency limit caps in-flight loads at 16 and starts queued loads in page order", async () => {
+  const n = 40;
+  const gates = Array.from({ length: n }, deferred);
+  const started = [];
+  let inFlight = 0, maxInFlight = 0;
+  let onStart = null;
+  const nextStart = () => new Promise((res) => { onStart = res; });
+  const items = Array.from({ length: n }, (_, i) => i);
+  const view = () => (out) => suspenseOut(out, (o) => {
+    eachOut(o, items, (i) => i, (i) => (s) => {
+      const v = resourceOut(async () => {
+        started.push(i);
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        if (onStart) { const w = onStart; onStart = null; w(i); }
+        try { return await gates[i].promise; } finally { inFlight--; }
+      }).get();
+      s.push("<li>" + v._0 + "</li>");
+    });
+  }, () => (o) => o.push("wait"));
+
+  const done = drain(renderToStream(view, ctx));
+  await tick();
+  assert.equal(started.length, 16);
+  assert.deepEqual(started, Array.from({ length: 16 }, (_, i) => i));
+  assert.equal(maxInFlight, 16);
+
+  // Resolving an out-of-order slot must still start the next queued load in page order (16).
+  const p16 = nextStart();
+  gates[3].resolve("r3");
+  assert.equal(await p16, 16);
+  assert.equal(maxInFlight, 16);
+
+  // Drain all remaining loads in reverse order of active slots.
+  for (let i = 0; i < n; i++) {
+    if (i !== 3) gates[i].resolve("r" + i);
+  }
+  const html = await done;
+  assert.equal(maxInFlight, 16);
+  assert.deepEqual(started, Array.from({ length: n }, (_, i) => i));
+  assert.match(html, /<li>r0<\/li><li>r1<\/li>.*<li>r39<\/li>/);
+});
+
+test("nested Suspense, dependent chains, and nested renderToStream never deadlock on the limit", async () => {
+  const n = 20;
+  const g1 = Array.from({ length: n }, deferred);
+  const g2 = Array.from({ length: n }, deferred);
+  const innerGates = [deferred(), deferred(), deferred(), deferred()];
+  const nestedStreamGate = deferred();
+  let inFlight = 0, maxInFlight = 0;
+  const track = (p) => async () => {
+    inFlight++;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    try { return await p; } finally { inFlight--; }
+  };
+  const view = () => (out) => suspenseOut(out, (o) => {
+    // 20 siblings (> 16 limit), each with a dependent second load.
+    eachOut(o, Array.from({ length: n }, (_, i) => i), (i) => i, (i) => (s) => {
+      const a = resourceOut(track(g1[i].promise)).get();
+      const b = resourceOut(track(g2[i].promise)).get();
+      s.push("<p>" + a._0 + ":" + b._0 + "</p>");
+    });
+    // 4 siblings with nested Suspense boundaries.
+    for (let j = 0; j < 4; j++) {
+      partOut(o, (s) => {
+        suspenseOut(s, (inner) => {
+          const v = resourceOut(track(innerGates[j].promise)).get();
+          inner.push("<i>" + v._0 + "</i>");
+        }, () => (f) => f.push("w"));
+      });
+    }
+    // Sibling whose load itself runs a nested renderToStream (must use its own per-render limit).
+    partOut(o, (s) => {
+      const v = resourceOut(async () => {
+        const subView = () => (so) => suspenseOut(so, (si) => {
+          const sv = resourceOut(() => nestedStreamGate.promise).get();
+          si.push("<em>" + sv._0 + "</em>");
+        }, () => (sf) => sf.push("sw"));
+        const p = drain(renderToStream(subView, ctx));
+        nestedStreamGate.resolve("sub");
+        return await p;
+      }).get();
+      s.push("<section>" + (v.tag && v._0.includes("<em>sub</em>") ? "ok" : "bad") + "</section>");
+    });
+  }, () => (o) => o.push("wait"));
+
+  const done = drain(renderToStream(view, ctx));
+  await tick();
+  assert.equal(maxInFlight, 16);
+  for (let i = 0; i < n; i++) g1[i].resolve("a" + i);
+  for (let i = 0; i < n; i++) g2[i].resolve("b" + i);
+  for (let j = 0; j < 4; j++) innerGates[j].resolve("in" + j);
+  const html = await done;
+  assert.ok(maxInFlight <= 16);
+  assert.match(html, /<p>a0:b0<\/p>.*<p>a19:b19<\/p>/);
+  assert.match(html, /<i>in0<\/i>.*<i>in3<\/i>/);
+  assert.match(html, /<section>ok<\/section>/);
+});
+
+test("cancelled stream never starts queued loads after reader disconnects", async () => {
+  const n = 50;
+  const gates = Array.from({ length: n }, deferred);
+  const started = [];
+  const items = Array.from({ length: n }, (_, i) => i);
+  const view = () => (out) => suspenseOut(out, (o) => {
+    eachOut(o, items, (i) => i, (i) => (s) => {
+      const v = resourceOut(() => { started.push(i); return gates[i].promise; }).get();
+      s.push("<li>" + v._0 + "</li>");
+    });
+  }, () => (o) => o.push("wait"));
+
+  const reader = renderToStream(view, ctx).getReader();
+  await reader.read();
+  await tick();
+  assert.equal(started.length, 16);
+
+  await reader.cancel();
+  for (let i = 0; i < 16; i++) gates[i].resolve("r" + i);
+  await tick();
+  await tick();
+  assert.equal(started.length, 16);
+});
+
+test("failing load beyond concurrency limit renders error fallback or None in exact slot", async () => {
+  const n = 25;
+  const gatesErr = Array.from({ length: n }, deferred);
+  const items = Array.from({ length: n }, (_, i) => i);
+  const viewErr = () => (out) => suspenseOut(out, (o) => {
+    eachOut(o, items, (i) => i, (i) => (s) => {
+      const v = resourceOut(() => gatesErr[i].promise).get();
+      s.push("<li>" + v._0 + "</li>");
+    });
+  }, () => (o) => o.push("wait"), () => (o) => o.push("err"));
+
+  const pErr = drain(renderToStream(viewErr, ctx));
+  await tick();
+  gatesErr[2].reject(new Error("boom-limit"));
+  for (let i = 0; i < n; i++) if (i !== 2) gatesErr[i].resolve("r" + i);
+  const htmlErr = await pErr;
+  assert.match(htmlErr, /data-bad>err<\/template>/);
+
+  const gatesNone = Array.from({ length: n }, deferred);
+  const viewNone = () => (out) => suspenseOut(out, (o) => {
+    eachOut(o, items, (i) => i, (i) => (s) => {
+      const v = resourceOut(() => gatesNone[i].promise).get();
+      s.push("<li>" + (v.tag ? v._0 : "none") + "</li>");
+    });
+  }, () => (o) => o.push("wait"));
+
+  const pNone = drain(renderToStream(viewNone, ctx));
+  await tick();
+  gatesNone[20].reject(new Error("boom-queued"));
+  for (let i = 0; i < n; i++) if (i !== 20) gatesNone[i].resolve("r" + i);
+  const htmlNone = await pNone;
+  assert.match(htmlNone, /<li>r19<\/li><li>none<\/li><li>r21<\/li>/);
+});
+
+test("nested partOut and direct resource in same boundary keep exact order and output", async () => {
+  const gA = deferred(), gB = deferred(), gDirect = deferred(), gAfter = deferred();
+  const view = () => (out) => suspenseOut(out, (o) => {
+    partOut(o, (parent) => {
+      partOut(parent, (c) => { const v = resourceOut(() => gA.promise).get(); c.push("<a>" + v._0 + "</a>"); });
+      partOut(parent, (c) => { const v = resourceOut(() => gB.promise).get(); c.push("<b>" + v._0 + "</b>"); });
+    });
+    const d = resourceOut(() => gDirect.promise).get();
+    o.push("<d>" + d._0 + "</d>");
+    partOut(o, (after) => {
+      const v = resourceOut(() => gAfter.promise).get();
+      after.push("<e>" + v._0 + "</e>");
+    });
+  }, () => (o) => o.push("wait"));
+
+  const p = drain(renderToStream(view, ctx));
+  await tick();
+  gDirect.resolve("D");
+  await tick();
+  gAfter.resolve("E");
+  gB.resolve("B");
+  gA.resolve("A");
+  const html = await p;
+  assert.match(html, /<template id="app-b0\.0"><a>A<\/a><b>B<\/b><d>D<\/d><e>E<\/e><\/template>/);
 });

@@ -163,8 +163,8 @@ test "t8_signal_tests_pass" {
 
 test "t8_html_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 9\n")
-        assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 9 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 14\n")
+        assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 14 pass")
     }
 }
 

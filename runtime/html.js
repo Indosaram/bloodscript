@@ -66,7 +66,9 @@ export const stateIn = (text) => decode(JSON.parse(text));
 // the start when that arrives, and the numbers in `log` find what was already begun.
 let part = null;
 const STOP = {}, FAILED = {};
-const newPart = (id, stream, boundary, catches) => ({ id, stream, boundary, catches, log: [], next: 0, waiting: [], missing: [] });
+// Caps concurrent resource loads per render so large pages do not fan out unboundedly.
+const MAX_LOADS = 16;
+const newPart = (id, stream, boundary, catches) => ({ id, stream, boundary, catches, log: [], next: 0, waiting: [], missing: [], pending: [] });
 function inPart(p, f) {
   const outer = part;
   part = p;
@@ -79,7 +81,7 @@ function logged(make) {
 
 export const resourceOut = (load) => logged((id) => {
   const { stream } = part, r = { value: None, state: 0, arrived: null, isLoading: () => (read(r), !r.state), get: () => (read(r), r.value) };
-  if (stream) r.arrived = stream.task(async () => {
+  if (stream) r.arrived = stream.load(async () => {
     try {
       r.value = { tag: 1, _0: await load() };
       stream.chunk("r" + id, stateOut({ v: r.value }));
@@ -97,21 +99,40 @@ function read(r) {
   if (part.boundary && !r.state) { part.missing.push(r); throw STOP; }
   if (part.catches && r.state === 2) throw FAILED;
 }
+function runPart(p, f, select) {
+  const sub = Object.assign([], { select: select.slice() });
+  p.next = 0;
+  p.waiting = [];
+  p.missing = [];
+  p.pending = [];
+  p.wait = null;
+  try {
+    inPart(p, () => f(sub));
+    if (p.pending.length) return null;
+    if (!p.waiting.length) { p.done = true; p.html = sub.join(""); }
+    return sub;
+  } catch (e) {
+    if (e !== STOP) throw e;
+    p.wait = p.missing[0];
+    return null;
+  }
+}
 // Runs a sibling view or row in its own sub-part so a missing resource discards only its output and lets siblings load together.
 export function partOut(out, f) {
   if (!part.boundary) return f(out);
   const p = logged((id) => newPart(id, part.stream, true, part.catches));
-  const sub = Object.assign([], { select: out.select.slice() });
-  p.next = 0;
-  p.waiting = [];
-  p.missing = [];
-  try {
-    inPart(p, () => f(sub));
-    for (let i = 0; i < sub.length; i++) out.push(sub[i]);
+  if (p.done) { out.push(p.html); return; }
+  if (p.wait && !p.wait.state) { part.pending.push(p); return; }
+  p.fn = f;
+  p.select = out.select.slice();
+  const sub = runPart(p, f, p.select);
+  if (sub) {
+    if (p.done) out.push(p.html);
+    else for (let i = 0; i < sub.length; i++) out.push(sub[i]);
     for (let i = 0; i < p.waiting.length; i++) part.waiting.push(p.waiting[i]);
-  } catch (e) {
-    if (e !== STOP) throw e;
-    for (let i = 0; i < p.missing.length; i++) part.missing.push(p.missing[i]);
+  } else {
+    if (p.wait) part.pending.push(p);
+    for (let i = 0; i < p.pending.length; i++) part.pending.push(p.pending[i]);
   }
 }
 const alone = (f) => { const out = newOut(); inPart(newPart("", null), () => putOut(out, f())); return out.join(""); };
@@ -136,9 +157,10 @@ function attempt(b) {
   b.next = 0;
   b.waiting = [];
   b.missing = [];
+  b.pending = [];
   try {
     inPart(b, () => putOut(out, b.content));
-    if (b.missing.length) { b.waiting = []; return null; }
+    if (b.missing.length || b.pending.length) { b.waiting = []; return null; }
     return { kind: "!", html: out.join("") };
   } catch (e) {
     b.waiting = [];
@@ -171,9 +193,17 @@ const reveal = "$bs=(a,k)=>{const e=document.getElementById(a),t=document.getEle
 // The page at once with fallbacks, then each boundary when its data is there. A ReadableStream of UTF-8.
 export function renderToStream(view, ctx, props = {}, options = {}) {
   const encoder = new TextEncoder();
-  let open = 0, closed = false, control, made;
+  const queue = [], wakes = new Set();
+  let open = 0, active = 0, head = 0, closed = false, control, made;
   const write = (text) => { if (!closed) control.enqueue(encoder.encode(text)); };
   const ran = (key) => "<script" + made.mark + ">$bs(" + JSON.stringify(made.id).replace(/</g, "\\u003c") + "," + JSON.stringify(key) + ")</script>";
+  const pump = () => {
+    while (!closed && active < MAX_LOADS && head < queue.length) {
+      const next = queue[head++];
+      if (head === queue.length) { queue.length = 0; head = 0; }
+      next();
+    }
+  };
   const stream = {
     // The stream stays open until every task has ended.
     task(f) {
@@ -183,31 +213,97 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
       work.then(() => { if (!--open && !closed) { closed = true; control.close(); } });
       return work;
     },
+    // Runs a resource load under the per-render concurrency limit, starting queued loads in page order.
+    load(f) {
+      open++;
+      let done;
+      const work = new Promise((res) => { done = res; });
+      const finish = () => {
+        done();
+        if (!--open && !closed) { closed = true; control.close(); }
+      };
+      const run = () => {
+        if (closed) { finish(); return; }
+        active++;
+        Promise.resolve().then(f).catch(onTaskError).then(() => {
+          active--;
+          pump();
+          finish();
+        });
+      };
+      if (active < MAX_LOADS) run();
+      else queue.push(run);
+      return work;
+    },
     chunk(key, json) {
       write('<script type="application/json"' + attrOut("id", made.id + "-" + key) + made.mark + ">" + json + "</script>" + ran(key));
     },
   };
   const follow = (boundaries) => {
     for (const b of boundaries) stream.task(async () => {
-      const seen = new Set();
-      let done = null, wake = null, queued = false;
+      const pending = new Set();
+      let ready = [], done = null, direct = null, directReady = false, wake = null, queued = false;
       const notify = () => {
         if (queued) return;
         queued = true;
-        queueMicrotask(() => { queued = false; if (wake) { const w = wake; wake = null; w(); } });
+        queueMicrotask(() => {
+          queued = false;
+          if (wake) { const w = wake; wake = null; wakes.delete(w); w(); }
+        });
       };
-      const waitAny = () => {
-        let ready = false;
-        for (const r of b.missing) {
-          if (r.state) ready = true;
-          else if (!seen.has(r)) { seen.add(r); r.arrived.then(notify); }
-        }
-        return ready ? Promise.resolve() : new Promise((res) => { wake = res; });
+      const watchPart = (p) => {
+        if (pending.has(p)) return;
+        pending.add(p);
+        const r = p.wait;
+        if (r.state) { ready.push(p); return; }
+        r.arrived.then(() => {
+          if (pending.has(p)) { ready.push(p); notify(); }
+        });
       };
+      const watchDirect = (r) => {
+        if (!r || r === direct) return;
+        direct = r;
+        if (r.state) { directReady = true; return; }
+        r.arrived.then(() => {
+          if (direct === r) { directReady = true; notify(); }
+        });
+      };
+      const collect = (list) => { for (let i = 0; i < list.length; i++) watchPart(list[i]); };
+      collect(b.pending);
+      watchDirect(b.missing[0]);
       while (!done && !closed) {
-        await waitAny();
-        if (closed) return;
-        done = attempt(b);
+        if (!ready.length && !directReady && (pending.size || direct)) {
+          await new Promise((res) => { wake = res; wakes.add(res); });
+          if (closed) return;
+        }
+        if (ready.length) {
+          const batch = ready;
+          ready = [];
+          for (let i = 0; i < batch.length; i++) {
+            const p = batch[i];
+            if (!pending.delete(p)) continue;
+            try {
+              const sub = runPart(p, p.fn, p.select);
+              if (!sub) {
+                if (p.wait) watchPart(p);
+                collect(p.pending);
+              }
+            } catch (e) {
+              if (e === FAILED) { done = { kind: "x", html: alone(b.error) }; break; }
+              throw e;
+            }
+          }
+        }
+        if (done || closed) break;
+        if (directReady || (!pending.size && !direct)) {
+          directReady = false;
+          direct = null;
+          done = attempt(b);
+          if (!done) {
+            collect(b.pending);
+            watchDirect(b.missing[0]);
+          }
+        }
       }
       if (closed) return;
       write("<template" + attrOut("id", made.id + "-b" + b.id) + (done.kind === "x" ? " data-bad" : "") + ">" + done.html + "</template>" + ran("b" + b.id));
@@ -221,6 +317,13 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
       write(made.html);
       stream.task(() => follow(made.page.waiting));
     },
-    cancel() { closed = true; },
+    cancel() {
+      closed = true;
+      while (head < queue.length) queue[head++]();
+      queue.length = 0;
+      head = 0;
+      for (const w of wakes) w();
+      wakes.clear();
+    },
   });
 }
