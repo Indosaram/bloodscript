@@ -50,7 +50,7 @@ fn test_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pro
     while i > 0 {
         i -= 1
         if r.sources.get_view(files[i]).is_some() { continue }
-        graphs.push(check_entry(o, files[i], mut r)?)
+        graphs.push(check_entry(o, files[i], mut r)?.graph.clone())
     }
     if !r.diags.is_empty() { return print_report(o, r, [])? }
     let store = cache.Store.open(".bls/cache.db")?

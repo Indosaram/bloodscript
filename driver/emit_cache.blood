@@ -1,0 +1,392 @@
+/// Persistent per-module JavaScript and source-map cache for `bls build`.
+namespace driver
+
+priv const EMIT_MAGIC: str = "BLSEMIT1"
+priv const EMIT_VERSION: u32 = 1
+priv const EMIT_MAX_ENTRIES: u64 = 16384
+
+pub struct CachedModule {
+    pub slot: str,
+    pub base_key: str,
+    pub full_key: str,
+    pub out_path: str,
+    pub js_text: str,
+    pub map_text: str,
+    pub mappings: Vec<js.Mapping>,
+    pub diags: Vec<syntax.Diag>,
+    pub views: Vec<js.ViewUse>,
+    pub uses_entries: Vec<(str, js.ViewUse)>,
+}
+
+pub struct EmitCache {
+    pub entries: Map<str, CachedModule>,
+    pub dirty: bool,
+}
+
+pub fn EmitCache.empty() -> EmitCache {
+    EmitCache { entries: Map.new(), dirty: false }
+}
+
+pub fn emit_mode_tag(mode: js.Mode) -> str {
+    match mode {
+        .Browser => "browser",
+        .Server => "server",
+        .Test => "test",
+    }
+}
+
+pub fn emit_slot_key(out_path: str, runtime: str, hot: bool) -> str {
+    let h = if hot { "1" } else { "0" }
+    "$out_path\n$runtime\n$h"
+}
+
+/// Unique direct imported module paths of `m`, sorted.
+pub fn emit_direct_imports(m: hir.Module) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for imp in m.imports {
+        let p = imp.target.module
+        if p != m.path && seen.insert(p.clone()) {
+            out.push(p.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Compute transitive signature hash for every module in topological order `0..g.modules.len()`.
+/// Covers every definition signature in `m` and in all modules transitively imported by `m`.
+pub fn emit_transitive_sig_hashes(g: hir.Graph) -> (Map<str, u64>, Vec<str>, Vec<str>) {
+    let mod_idx: Map<str, u64> = Map.new()
+    let trans_sigs: Vec<str> = []
+    let dep_sigs: Vec<str> = []
+    for i in 0..g.modules.len() {
+        let m = g.modules[i]
+        mod_idx.insert(m.path.clone(), i)
+        let imports = emit_direct_imports(m)
+        let dep_parts: Vec<str> = []
+        for p in imports {
+            dep_parts.push(p.clone())
+            if mod_idx.lookup(p) is .Some(j) {
+                dep_parts.push(trans_sigs[j].clone())
+            } else {
+                dep_parts.push("missing")
+            }
+        }
+        let dep_h = hir.hash_parts(dep_parts.view_of())
+        dep_sigs.push(dep_h.clone())
+        let self_parts: Vec<str> = [m.path.clone(), dep_h]
+        for d in m.defs {
+            self_parts.push(d.id.name.clone())
+            self_parts.push(d.sig_hash.clone())
+        }
+        trans_sigs.push(hir.hash_parts(self_parts.view_of()))
+    }
+    (mod_idx, trans_sigs, dep_sigs)
+}
+
+/// Hash of all WebAssembly codegen inputs that can affect emitted module JS.
+pub fn emit_wasm_hash(code: Option<js.WasmCode>) -> str {
+    let .Some(c) = code else { return "none" }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(c.path)
+    buf.push_byte(0)
+    buf.push_u64_le(c.built.bytes.len())
+    buf.push_bytes(c.built.bytes.view_of())
+    if c.gc is .Some(g) {
+        buf.push_byte(1)
+        buf.push_u64_le(g.bytes.len())
+        buf.push_bytes(g.bytes.view_of())
+    } else {
+        buf.push_byte(0)
+    }
+    let lin: Vec<str> = []
+    for k in c.linear.items_view() { lin.push(k.clone()) }
+    lin.sort()
+    buf.push_u64_le(lin.len())
+    for k in lin {
+        buf.push_u64_le(k.len())
+        buf.push_str(k)
+    }
+    std.enc.hex_str(std.crypto.sha256(buf.view_of()))
+}
+
+/// Deterministic hash of a module's server `ViewUse` entries.
+pub fn emit_uses_entries_hash(entries: Vec<(str, js.ViewUse)>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u64_le(entries.len())
+    for (k, u) in entries {
+        encode_str(mut buf, k)
+        encode_view_use(mut buf, u)
+    }
+    std.enc.hex_str(std.crypto.sha256(buf.view_of()))
+}
+
+/// Hash of `m`'s direct imports' transitive server `ViewUse` hashes.
+pub fn emit_dep_uses_hash(m: hir.Module, mod_idx: Map<str, u64>, trans_uses: Vec<str>) -> str {
+    let imports = emit_direct_imports(m)
+    let parts: Vec<str> = []
+    for p in imports {
+        parts.push(p.clone())
+        if mod_idx.lookup(p) is .Some(j) {
+            parts.push(trans_uses[j].clone())
+        } else {
+            parts.push("missing")
+        }
+    }
+    hir.hash_parts(parts.view_of())
+}
+
+/// Hash of everything `m`'s codegen depends on except `dep_uses_hash` (which only applies in Server/Test mode).
+pub fn emit_base_key_hash(
+    compiler: str,
+    mode: js.Mode,
+    hot: bool,
+    runtime: str,
+    m: hir.Module,
+    dep_sig_hash: str,
+    wasm_hash: str,
+) -> str {
+    let src_h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(m.source)))
+    let h = if hot { "1" } else { "0" }
+    hir.hash_parts([
+        "emit-v1",
+        compiler.clone(),
+        emit_mode_tag(mode),
+        h,
+        runtime.clone(),
+        m.path.clone(),
+        src_h,
+        dep_sig_hash.clone(),
+        wasm_hash.clone(),
+    ])
+}
+
+pub fn emit_full_key_hash(base_key: str, mode: js.Mode, dep_uses_hash: str) -> str {
+    if mode == .Browser {
+        base_key.clone()
+    } else {
+        hir.hash_parts([base_key.clone(), dep_uses_hash.clone()])
+    }
+}
+
+priv fn encode_str(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_u32_le(s.len().to_u32())
+    buf.push_str(s)
+}
+
+priv fn decode_str(mut r: std.bytes.Reader) -> Option<str> {
+    let .Some(n) = r.u32_le() else { return .None }
+    let .Some(slice) = r.take(n.to_u64()) else { return .None }
+    try { .Some(std.text.from_utf8_slice(slice)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn encode_def_id(mut buf: std.bytes.Bytes, id: hir.DefId) {
+    encode_str(mut buf, id.module)
+    encode_str(mut buf, id.name)
+}
+
+priv fn decode_def_id(mut r: std.bytes.Reader) -> Option<hir.DefId> {
+    let .Some(module) = decode_str(mut r) else { return .None }
+    let .Some(name) = decode_str(mut r) else { return .None }
+    .Some(hir.DefId { module, name })
+}
+
+priv fn encode_view_use(mut buf: std.bytes.Bytes, u: js.ViewUse) {
+    encode_def_id(mut buf, u.id)
+    buf.push_u32_le(u.shown.len().to_u32())
+    for s in u.shown { encode_def_id(mut buf, s) }
+    buf.push_u32_le(u.islands.len().to_u32())
+    for i in u.islands { encode_def_id(mut buf, i) }
+    buf.push_u32_le(u.refs.len().to_u32())
+    for rf in u.refs { encode_str(mut buf, rf) }
+    if u.browser_only is .Some(sp) {
+        buf.push_byte(1)
+        buf.push_u64_le(sp.start)
+        buf.push_u64_le(sp.end)
+    } else {
+        buf.push_byte(0)
+    }
+    buf.push_byte(if u.dynamic { 1 } else { 0 })
+}
+
+priv fn decode_view_use(mut r: std.bytes.Reader) -> Option<js.ViewUse> {
+    let .Some(id) = decode_def_id(mut r) else { return .None }
+    let .Some(shown_n) = r.u32_le() else { return .None }
+    let shown: Vec<hir.DefId> = []
+    for _ in 0..shown_n.to_u64() {
+        let .Some(s) = decode_def_id(mut r) else { return .None }
+        shown.push(s)
+    }
+    let .Some(islands_n) = r.u32_le() else { return .None }
+    let islands: Vec<hir.DefId> = []
+    for _ in 0..islands_n.to_u64() {
+        let .Some(i) = decode_def_id(mut r) else { return .None }
+        islands.push(i)
+    }
+    let .Some(refs_n) = r.u32_le() else { return .None }
+    let refs: Vec<str> = []
+    for _ in 0..refs_n.to_u64() {
+        let .Some(rf) = decode_str(mut r) else { return .None }
+        refs.push(rf)
+    }
+    let .Some(has_bo) = r.u8() else { return .None }
+    let browser_only: Option<syntax.Span> = if has_bo == 1 {
+        let .Some(start) = r.u64_le() else { return .None }
+        let .Some(end) = r.u64_le() else { return .None }
+        .Some(syntax.Span { start, end })
+    } else if has_bo == 0 {
+        .None
+    } else {
+        return .None
+    }
+    let .Some(dyn_b) = r.u8() else { return .None }
+    if dyn_b > 1 { return .None }
+    .Some(js.ViewUse { id, shown, islands, refs, browser_only, dynamic: dyn_b == 1 })
+}
+
+priv fn decode_entry(mut r: std.bytes.Reader) -> Option<CachedModule> {
+    let .Some(slot) = decode_str(mut r) else { return .None }
+    let .Some(base_key) = decode_str(mut r) else { return .None }
+    let .Some(full_key) = decode_str(mut r) else { return .None }
+    let .Some(out_path) = decode_str(mut r) else { return .None }
+    let .Some(js_text) = decode_str(mut r) else { return .None }
+    let .Some(map_text) = decode_str(mut r) else { return .None }
+    let .Some(map_n) = r.u32_le() else { return .None }
+    let mappings: Vec<js.Mapping> = []
+    for _ in 0..map_n.to_u64() {
+        let .Some(line) = r.u32_le() else { return .None }
+        let .Some(column) = r.u32_le() else { return .None }
+        let .Some(source_line) = r.u32_le() else { return .None }
+        let .Some(source_column) = r.u32_le() else { return .None }
+        mappings.push(js.Mapping {
+            line: line.to_u64(),
+            column: column.to_u64(),
+            source: 0,
+            source_line: source_line.to_u64(),
+            source_column: source_column.to_u64(),
+        })
+    }
+    let .Some(diag_n) = r.u32_le() else { return .None }
+    let diags: Vec<syntax.Diag> = []
+    for _ in 0..diag_n.to_u64() {
+        let .Some(code) = decode_str(mut r) else { return .None }
+        let .Some(start) = r.u64_le() else { return .None }
+        let .Some(end) = r.u64_le() else { return .None }
+        let .Some(message) = decode_str(mut r) else { return .None }
+        diags.push(syntax.Diag { code, span: syntax.Span { start, end }, message })
+    }
+    let .Some(views_n) = r.u32_le() else { return .None }
+    let views: Vec<js.ViewUse> = []
+    for _ in 0..views_n.to_u64() {
+        let .Some(v) = decode_view_use(mut r) else { return .None }
+        views.push(v)
+    }
+    let .Some(uses_n) = r.u32_le() else { return .None }
+    let uses_entries: Vec<(str, js.ViewUse)> = []
+    for _ in 0..uses_n.to_u64() {
+        let .Some(k) = decode_str(mut r) else { return .None }
+        let .Some(v) = decode_view_use(mut r) else { return .None }
+        uses_entries.push((k, v))
+    }
+    .Some(CachedModule { slot, base_key, full_key, out_path, js_text, map_text, mappings, diags, views, uses_entries })
+}
+
+priv fn encode_entry(mut buf: std.bytes.Bytes, e: CachedModule) {
+    encode_str(mut buf, e.slot)
+    encode_str(mut buf, e.base_key)
+    encode_str(mut buf, e.full_key)
+    encode_str(mut buf, e.out_path)
+    encode_str(mut buf, e.js_text)
+    encode_str(mut buf, e.map_text)
+    buf.push_u32_le(e.mappings.len().to_u32())
+    for m in e.mappings {
+        buf.push_u32_le(m.line.to_u32())
+        buf.push_u32_le(m.column.to_u32())
+        buf.push_u32_le(m.source_line.to_u32())
+        buf.push_u32_le(m.source_column.to_u32())
+    }
+    buf.push_u32_le(e.diags.len().to_u32())
+    for d in e.diags {
+        encode_str(mut buf, d.code)
+        buf.push_u64_le(d.span.start)
+        buf.push_u64_le(d.span.end)
+        encode_str(mut buf, d.message)
+    }
+    buf.push_u32_le(e.views.len().to_u32())
+    for v in e.views { encode_view_use(mut buf, v) }
+    buf.push_u32_le(e.uses_entries.len().to_u32())
+    for (k, v) in e.uses_entries {
+        encode_str(mut buf, k)
+        encode_view_use(mut buf, v)
+    }
+}
+
+/// Load a binary emit cache from `path`. Any missing, damaged, truncated, or mismatched-compiler file
+/// yields an empty cache (never a wrong build).
+pub fn EmitCache.load(path: str, compiler: str) -> EmitCache needs { std.sys.Fs } {
+    if path.is_empty() { return EmitCache.empty() }
+    let data = try {
+        if !std.sys.Fs.exists(path)? { return EmitCache { entries: Map.new(), dirty: true } }
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return EmitCache { entries: Map.new(), dirty: true }
+    }
+    let view = data.view_of()
+    if view.len() < 28 { return EmitCache { entries: Map.new(), dirty: true } }
+    let r = std.bytes.Reader.new(view)
+    let .Some(magic_bytes) = r.take(8) else { return EmitCache { entries: Map.new(), dirty: true } }
+    let magic = try { std.text.from_utf8_slice(magic_bytes)? } catch { std.Malformed { .. } => return EmitCache { entries: Map.new(), dirty: true } }
+    if magic != EMIT_MAGIC { return EmitCache { entries: Map.new(), dirty: true } }
+    let .Some(ver) = r.u32_le() else { return EmitCache { entries: Map.new(), dirty: true } }
+    if ver != EMIT_VERSION { return EmitCache { entries: Map.new(), dirty: true } }
+    let .Some(h1) = r.u64_le() else { return EmitCache { entries: Map.new(), dirty: true } }
+    let .Some(h2) = r.u64_le() else { return EmitCache { entries: Map.new(), dirty: true } }
+    let payload = view[28..view.len()]
+    if std.hash.wyhash(payload, 0u64) != h1 || std.hash.wyhash(payload, 0x9e37_79b9_7f4a_7c15u64) != h2 {
+        return EmitCache { entries: Map.new(), dirty: true }
+    }
+    let .Some(saved_compiler) = decode_str(mut r) else { return EmitCache { entries: Map.new(), dirty: true } }
+    if saved_compiler != compiler { return EmitCache { entries: Map.new(), dirty: true } }
+    let .Some(count) = r.u32_le() else { return EmitCache { entries: Map.new(), dirty: true } }
+    let entries: Map<str, CachedModule> = Map.new()
+    for _ in 0..count.to_u64() {
+        let .Some(e) = decode_entry(mut r) else { return EmitCache { entries: Map.new(), dirty: true } }
+        entries.insert(e.slot.clone(), e)
+    }
+    if r.remaining() != 0 { return EmitCache { entries: Map.new(), dirty: true } }
+    EmitCache { entries, dirty: false }
+}
+
+/// Atomically persist the emit cache when changed. Returns false on best-effort I/O failure.
+pub fn EmitCache.save(cache: EmitCache, path: str, compiler: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || !cache.dirty { return true }
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    buf.push_str(EMIT_MAGIC)
+    buf.push_u32_le(EMIT_VERSION)
+    buf.push_u64_le(0u64)
+    buf.push_u64_le(0u64)
+    encode_str(mut buf, compiler)
+    let keys: Vec<str> = []
+    for k in cache.entries.keys_view() { keys.push(k.clone()) }
+    buf.push_u32_le(keys.len().to_u32())
+    for k in keys {
+        if cache.entries.get_view(k) is .Some(e) {
+            encode_entry(mut buf, e.to_owned())
+        }
+    }
+    let all = buf.view_of()
+    let payload = all[28..all.len()]
+    let h1 = std.hash.wyhash(payload, 0u64)
+    let h2 = std.hash.wyhash(payload, 0x9e37_79b9_7f4a_7c15u64)
+    buf.put_u64_le(12, h1)
+    buf.put_u64_le(20, h2)
+    try {
+        let parent = std.path.parent(path) ?? ""
+        if !parent.is_empty() && parent != "." { std.sys.Fs.make_dir_all(parent)? }
+        std.sys.Fs.write_atomic(path, buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

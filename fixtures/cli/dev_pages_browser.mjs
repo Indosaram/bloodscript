@@ -21,6 +21,14 @@ const option = (name, otherwise) => { const i = argv.indexOf(name); return i < 0
 const bls = resolve(option("--bls", "out/test-bls"));
 const engine = process.env.BLS_BROWSER = option("--browser", "chromium");
 
+// A reload that a former step caused may come late and stop this navigation; then it starts again.
+async function visit(page, url) {
+  for (let left = 5; ; left--) {
+    try { return await page.goto(url); }
+    catch (e) { if (left === 0 || !/ERR_ABORTED|NS_BINDING_ABORTED|interrupted by another navigation/.test(e.message)) throw e; }
+  }
+}
+
 function startDev(cwd) {
   return new Promise((res, rej) => {
     const child = spawn(bls, ["dev"], { cwd, stdio: ["ignore", "pipe", "pipe"] });
@@ -145,7 +153,7 @@ try {
     page.on("pageerror", (e) => pageErrors.push(e.message));
     page.on("request", (req) => requests.push(new URL(req.url()).pathname));
 
-    await page.goto(srv1.url + "/");
+    await visit(page, srv1.url + "/");
     await waitForText(page, "h1", "Home v1");
     await waitForText(page, ".banner", "hello-v1");
     await waitForText(page, "#inc", "count: 0");
@@ -253,7 +261,7 @@ try {
       "",
     ].join("\n"));
     await navRuntimeErr;
-    const boomResp = await page.goto(srv1.url + "/boom");
+    const boomResp = await visit(page, srv1.url + "/boom");
     assert.equal(boomResp.status(), 500);
     await page.waitForFunction(() => document.body.textContent.includes("kaboom"), null, { timeout: 10000 });
     const navBoomFix = page.waitForNavigation({ timeout: 15000 });
@@ -263,9 +271,9 @@ try {
     unlinkSync(join(p1, "pages", "boom.blsx"));
 
     // 5. Data file read by paths()
-    await page.goto(srv1.url + "/posts/alpha");
+    await visit(page, srv1.url + "/posts/alpha");
     await waitForText(page, "h1", "Post: alpha");
-    const missingResp = await page.goto(srv1.url + "/posts/gamma");
+    const missingResp = await visit(page, srv1.url + "/posts/gamma");
     assert.equal(missingResp.status(), 404);
     await waitForText(page, "h1", "Not Found");
     const navData = page.waitForNavigation({ timeout: 15000 });
@@ -274,7 +282,7 @@ try {
     await waitForText(page, "h1", "Post: gamma");
 
     // 6. Add and delete a page
-    const beforeAdd = await page.goto(srv1.url + "/added");
+    const beforeAdd = await visit(page, srv1.url + "/added");
     assert.equal(beforeAdd.status(), 404);
     await waitForText(page, "h1", "Not Found");
     const navAdd = page.waitForNavigation({ timeout: 15000 });
@@ -303,17 +311,17 @@ try {
   try {
     const page = await browser.newPage();
     page.setDefaultTimeout(10000); // below the limit of the whole test, so that a failure names its line
-    await page.goto(srv2.url + "/");
+    await visit(page, srv2.url + "/");
     await waitForText(page, "h1", "SPA App");
-    await page.goto(srv2.url + "/about");
+    await visit(page, srv2.url + "/about");
     await waitForText(page, "h1", "Static About");
     // Also when pages/index.blsx exists, / serves pages/index.blsx and /app.html serves app.blsx
     const navIdx = page.waitForNavigation({ timeout: 15000 });
     writeFileSync(join(p2, "pages", "index.blsx"), "export view App() { <main><h1>Static Home</h1></main> }\n");
     await navIdx;
-    await page.goto(srv2.url + "/");
+    await visit(page, srv2.url + "/");
     await waitForText(page, "h1", "Static Home");
-    await page.goto(srv2.url + "/app.html");
+    await visit(page, srv2.url + "/app.html");
     await waitForText(page, "h1", "SPA App");
     await page.close();
   } finally {
@@ -342,7 +350,7 @@ try {
   try {
     const page = await browser.newPage();
     page.setDefaultTimeout(10000); // below the limit of the whole test, so that a failure names its line
-    await page.goto(srv3.url + "/p001");
+    await visit(page, srv3.url + "/p001");
     await waitForText(page, "h1", "p001 v1");
     const initialRenders = readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean);
     assert.deepEqual(initialRenders, ["p001"], `expected only p001 to render initially, got ${initialRenders.length}`);

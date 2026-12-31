@@ -76,10 +76,117 @@ priv fn store_get_all(path: str, keys: Vec<Key>) -> Vec<Option<Entry>> needs { s
     let db = bsqlite.Database.open(path)?
     defer bsqlite.Database.close(move db)
     let out: Vec<Option<Entry>> = []
-    // One transaction, so that the file is locked and looked at once.
+    if keys.is_empty() { return out }
+    if keys.len() <= 16 {
+        // One transaction, so that the file is locked and looked at once.
+        let _ = db.exec("BEGIN")?
+        for k in keys { out.push(store_read(mut db, k)?) }
+        let _ = db.exec("COMMIT")?
+        return out
+    }
+    let hashes: Vec<str> = []
+    let unique: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for k in keys {
+        let kh = store_key_hash(k)
+        if !seen.contains(kh) {
+            seen.insert(kh.clone(), true)
+            unique.push(kh.clone())
+        }
+        hashes.push(kh)
+    }
+    let vals: Map<str, str> = Map.new()
+    let reads_map: Map<str, Vec<Read>> = Map.new()
     let _ = db.exec("BEGIN")?
-    for k in keys { out.push(store_read(mut db, k)?) }
+    let count_rows = db.query("SELECT COUNT(*) FROM entries")?
+    let total_entries: u64 = if !count_rows.is_empty() {
+        if count_rows.cell(0, 0) is .Some(c) {
+            if c.as_i64() is .Some(n) { if n > 0 { n.to_u64() } else { 0 } } else { 0 }
+        } else { 0 }
+    } else { 0 }
+    if total_entries <= unique.len() * 4 && total_entries <= 20000 {
+        let val_rows = db.query("SELECT key_hash, value FROM entries")?
+        for i in 0..val_rows.len() {
+            let .Some(c0) = val_rows.cell(i, 0) else { continue }
+            let .Some(c1) = val_rows.cell(i, 1) else { continue }
+            let .Some(kh) = c0.as_str() else { continue }
+            let .Some(v) = c1.as_str() else { continue }
+            if seen.contains(kh) { vals.insert(kh, v) }
+        }
+        let read_rows = db.query("SELECT key_hash, kind, rkey, answer FROM entry_reads ORDER BY key_hash, ord ASC")?
+        let cur_kh = ""
+        let cur_reads: Vec<Read> = []
+        for i in 0..read_rows.len() {
+            let .Some(c0) = read_rows.cell(i, 0) else { continue }
+            let .Some(c1) = read_rows.cell(i, 1) else { continue }
+            let .Some(c2) = read_rows.cell(i, 2) else { continue }
+            let .Some(c3) = read_rows.cell(i, 3) else { continue }
+            let .Some(kh) = c0.as_str() else { continue }
+            if !seen.contains(kh) { continue }
+            let .Some(kind) = c1.as_str() else { continue }
+            let .Some(rkey) = c2.as_str() else { continue }
+            let .Some(answer) = c3.as_str() else { continue }
+            if !cur_kh.is_empty() && kh != cur_kh {
+                reads_map.insert(cur_kh, cur_reads)
+                cur_reads = []
+            }
+            cur_kh = kh
+            cur_reads.push(Read { kind, key: rkey, answer })
+        }
+        if !cur_kh.is_empty() { reads_map.insert(cur_kh, cur_reads) }
+    } else {
+        let chunk: u64 = 500
+        let start: u64 = 0
+        while start < unique.len() {
+            let end = start + chunk
+            if end > unique.len() { end = unique.len() }
+            let params: Vec<bsqlite.OwnedVal> = []
+            let marks: Vec<str> = []
+            for i in start..end {
+                params.push(bsqlite.OwnedVal.text(unique[i].clone()))
+                marks.push("?")
+            }
+            let ph = std.text.join(marks, ",")
+            let val_rows = db.query_params("SELECT key_hash, value FROM entries WHERE key_hash IN ($ph)", params.view_of())?
+            for i in 0..val_rows.len() {
+                let .Some(c0) = val_rows.cell(i, 0) else { continue }
+                let .Some(c1) = val_rows.cell(i, 1) else { continue }
+                let .Some(kh) = c0.as_str() else { continue }
+                let .Some(v) = c1.as_str() else { continue }
+                vals.insert(kh, v)
+            }
+            let read_rows = db.query_params("SELECT key_hash, kind, rkey, answer FROM entry_reads WHERE key_hash IN ($ph) ORDER BY key_hash, ord ASC", params.view_of())?
+            let cur_kh = ""
+            let cur_reads: Vec<Read> = []
+            for i in 0..read_rows.len() {
+                let .Some(c0) = read_rows.cell(i, 0) else { continue }
+                let .Some(c1) = read_rows.cell(i, 1) else { continue }
+                let .Some(c2) = read_rows.cell(i, 2) else { continue }
+                let .Some(c3) = read_rows.cell(i, 3) else { continue }
+                let .Some(kh) = c0.as_str() else { continue }
+                let .Some(kind) = c1.as_str() else { continue }
+                let .Some(rkey) = c2.as_str() else { continue }
+                let .Some(answer) = c3.as_str() else { continue }
+                if !cur_kh.is_empty() && kh != cur_kh {
+                    reads_map.insert(cur_kh, cur_reads)
+                    cur_reads = []
+                }
+                cur_kh = kh
+                cur_reads.push(Read { kind, key: rkey, answer })
+            }
+            if !cur_kh.is_empty() { reads_map.insert(cur_kh, cur_reads) }
+            start = end
+        }
+    }
     let _ = db.exec("COMMIT")?
+    for kh in hashes {
+        if vals.get_view(kh) is .Some(v) {
+            let reads = if reads_map.get_view(kh) is .Some(rs) { rs.to_owned() } else { [] }
+            out.push(.Some(Entry { reads, value: v.to_owned() }))
+        } else {
+            out.push(.None)
+        }
+    }
     out
 }
 

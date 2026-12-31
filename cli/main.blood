@@ -34,7 +34,9 @@ struct Options { files: Vec<str>, target: Option<types.Target>, out: str, json: 
 /// Exit codes: 0 fine, 1 mistakes in the program, 2 the command could not run.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let args = std.os.args()
-    let result = try { main_run(args)? } catch { std.sys.IoError { path, .. } => main_failed("cannot read or write `$path`") }
+    let result = provide { std.tasks.PoolTasks } {
+        try { main_run(args)? } catch { std.sys.IoError { path, .. } => main_failed("cannot read or write `$path`") }
+    }
     result
 }
 
@@ -43,7 +45,7 @@ priv fn main_failed(why: str) -> u8 needs { std.sys.Stdio } {
     2
 }
 
-priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     if args.is_empty() { return main_failed("no command\n${USAGE}") }
     match args[0] {
         "--version" => { std.sys.Stdio.write_out(version_text())?; return 0 }

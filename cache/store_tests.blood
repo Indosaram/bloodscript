@@ -172,3 +172,82 @@ test "t3_store_parent_dirs_and_miss" {
         assert s.get(key) == .Some(empty_entry)
     }
 }
+
+test "t3_store_get_all_chunked_with_old_and_duplicate_keys" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/cache/chunked.db")?
+        assert s.warning.is_none()
+        let base = store_test_base_key()
+        let items: Vec<(Key, Entry)> = []
+        let asked: Vec<Key> = []
+        for i in 0..520 {
+            let k = Key {
+                space: base.space.clone(),
+                project: base.project.clone(),
+                compiler: base.compiler.clone(),
+                target: base.target.clone(),
+                options: base.options.clone(),
+                module: "m$i.bls",
+                name: "f$i",
+                sig_hash: "s$i",
+                body_hash: "b$i",
+            }
+            let e = Entry {
+                reads: [
+                    Read { kind: "sig", key: "k$i-0", answer: "a$i-0" },
+                    Read { kind: "body", key: "k$i-1", answer: "a$i-1" },
+                ],
+                value: "v$i",
+            }
+            items.push((k.clone(), e))
+            asked.push(k)
+        }
+        // Extra stale entries that must not break or leak into results.
+        for i in 0..100 {
+            let k = Key {
+                space: base.space.clone(),
+                project: base.project.clone(),
+                compiler: base.compiler.clone(),
+                target: base.target.clone(),
+                options: base.options.clone(),
+                module: "old$i.bls",
+                name: "old$i",
+                sig_hash: "os$i",
+                body_hash: "ob$i",
+            }
+            items.push((k, Entry { reads: [Read { kind: "old", key: "ok$i", answer: "oa$i" }], value: "ov$i" }))
+        }
+        assert s.put_all(items)
+        // Interleave a missing key and duplicate keys (first and last) across chunk boundary.
+        let missing = Key {
+            space: base.space.clone(),
+            project: base.project.clone(),
+            compiler: base.compiler.clone(),
+            target: base.target.clone(),
+            options: base.options.clone(),
+            module: "missing.bls",
+            name: "missing",
+            sig_hash: "ms",
+            body_hash: "mb",
+        }
+        let query = asked.clone()
+        query.push(missing)
+        query.push(asked[0].clone())
+        query.push(asked[519].clone())
+        let got = s.get_all(query)
+        assert got.len() == 523
+        for i in 0..520 {
+            let expected = Entry {
+                reads: [
+                    Read { kind: "sig", key: "k$i-0", answer: "a$i-0" },
+                    Read { kind: "body", key: "k$i-1", answer: "a$i-1" },
+                ],
+                value: "v$i",
+            }
+            assert got[i] == .Some(expected)
+        }
+        assert got[520].is_none()
+        assert got[521] == got[0]
+        assert got[522] == got[519]
+    }
+}
