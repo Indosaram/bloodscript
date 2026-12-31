@@ -1,12 +1,10 @@
 import { Dom, Http, HttpError, Response } from "std/web"
-import { Comment, State, Task, User } from "./model.bls"
+import { TaskPage, Comment, State, Task, User } from "./model.bls"
 import { AuthView } from "./views/auth.blsx"
 import { TaskDetailView } from "./views/task_detail.blsx"
 import { TaskFormView } from "./views/task_form.blsx"
 import { TaskListView } from "./views/task_list.blsx"
 
-// Avoids shadowing the prelude `Page` test helper with `model.bls`'s `Page`.
-struct TaskPage { tasks: List<Task>, total: i32 }
 
 fn state_param(s: State) -> str {
     match s {

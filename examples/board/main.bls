@@ -1,0 +1,736 @@
+// Server for the team board: routing, auth, validation, and SQL live here.
+import { Clock } from "std/shared"
+import { Db, DbError } from "std/server"
+import { Comment, Login, NewTask, Page, State, Task, User, check_login, check_task } from "./model.bls"
+
+struct Req {
+    method: str,
+    path: str,
+    query: str,
+    body: str,
+    cookie: str,
+    sec_fetch_site: str,
+    origin: str,
+    host: str,
+}
+
+struct Reply {
+    status: i32,
+    content_type: str,
+    body: str,
+    set_cookie: str?,
+}
+
+struct NewComment { text: str }
+
+trait AuthCrypto {
+    async fn hash_password(password: str) -> str
+    async fn verify_password(password: str, stored: str) -> bool
+    fn new_token() -> str
+    fn hash_token(token: str) -> str
+}
+
+extern module "./db.js" {
+    async fn select(sql: str, args: List<str>) -> List<Map<str, str>> fails str
+    async fn change(sql: str, args: List<str>) -> i32 fails str
+}
+
+extern module "./host.js" {
+    async fn hash_password(password: str) -> str
+    async fn verify_password(password: str, stored: str) -> bool
+    fn new_token() -> str
+    fn hash_token(token: str) -> str
+    async fn serve(answer: async Fn(Req) -> Reply needs { Db, Clock, AuthCrypto }) needs { Db, Clock, AuthCrypto }
+}
+
+provide SqliteDb for Db {
+    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError {
+        try { await select(sql, args)? } catch { why => { fail DbError.Failed(why) } }
+    }
+    async fn execute(sql: str, args: List<str>) -> i32 fails DbError {
+        try { await change(sql, args)? } catch { why => { fail DbError.Failed(why) } }
+    }
+}
+
+provide NodeCrypto for AuthCrypto {
+    async fn hash_password(password: str) -> str { await hash_password(password) }
+    async fn verify_password(password: str, stored: str) -> bool { await verify_password(password, stored) }
+    fn new_token() -> str { new_token() }
+    fn hash_token(token: str) -> str { hash_token(token) }
+}
+
+fn json_reply(status: i32, body: str, set_cookie: str? = None) -> Reply {
+    Reply { status, content_type: "application/json; charset=utf-8", body, set_cookie }
+}
+
+fn text_reply(status: i32, body: str, set_cookie: str? = None) -> Reply {
+    Reply { status, content_type: "text/plain; charset=utf-8", body, set_cookie }
+}
+
+fn empty_reply(status: i32, set_cookie: str? = None) -> Reply {
+    Reply { status, content_type: "", body: "", set_cookie }
+}
+
+fn make_cookie(token: str) -> str {
+    "sid=${token}; HttpOnly; SameSite=Lax; Path=/"
+}
+
+fn clear_cookie() -> str {
+    "sid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+}
+
+fn session_cookie(header: str) -> str? {
+    for part in header.split(";") {
+        let trimmed = part.trim()
+        if trimmed.starts_with("sid=") {
+            let value = trimmed.slice(4, trimmed.len()).trim()
+            if value != "" { return Some(value) }
+        }
+    }
+    None
+}
+
+fn is_cross_site(req: Req) -> bool {
+    if req.method == "GET" || req.method == "HEAD" || req.method == "OPTIONS" {
+        return false
+    }
+    if req.sec_fetch_site != "" && req.sec_fetch_site != "same-origin" {
+        return true
+    }
+    if req.origin != "" && req.host != "" {
+        if req.origin != "http://${req.host}" && req.origin != "https://${req.host}" {
+            return true
+        }
+    }
+    false
+}
+
+fn hex_digit(code: i32) -> i32? {
+    if code >= 48 && code <= 57 { return Some(code - 48) }
+    if code >= 65 && code <= 70 { return Some(code - 55) }
+    if code >= 97 && code <= 102 { return Some(code - 87) }
+    None
+}
+
+fn decode_url(input: str) -> str {
+    let raw: List<u32> = []
+    var i = 0
+    let n = input.len()
+    while i < n {
+        let ch = input.code_unit(i)
+        if ch == 43 {
+            raw.push(32u32)
+            i += 1
+        } else if ch == 37 && i + 2 < n {
+            match (hex_digit(input.code_unit(i + 1)), hex_digit(input.code_unit(i + 2))) {
+                (Some(hi), Some(lo)) => {
+                    raw.push((hi * 16 + lo).to_u32())
+                    i += 3
+                }
+                _ => {
+                    raw.push(ch.to_u32())
+                    i += 1
+                }
+            }
+        } else if ch >= 55296 && ch <= 56319 && i + 1 < n {
+            let piece = Bytes.from_text(input.slice(i, i + 2))
+            for j in 0..piece.len() { raw.push(piece[j]) }
+            i += 2
+        } else {
+            let piece = Bytes.from_text(input.slice(i, i + 1))
+            for j in 0..piece.len() { raw.push(piece[j]) }
+            i += 1
+        }
+    }
+    let buf = Bytes.new(raw.len())
+    for k in 0..raw.len() { buf[k] = raw[k] }
+    buf.to_text() ?? input
+}
+
+fn parse_query(query: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if query == "" { return out }
+    for pair in query.split("&") {
+        if pair == "" { continue }
+        match pair.index_of("=") {
+            Some(at) => {
+                let k = decode_url(pair.slice(0, at))
+                let v = decode_url(pair.slice(at + 1, pair.len()))
+                out.set(k, v)
+            }
+            None => out.set(decode_url(pair), "")
+        }
+    }
+    out
+}
+
+fn escape_like(s: str) -> str {
+    s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+}
+
+fn col_str(row: Map<str, str>, name: str) -> str { row.get(name) ?? "" }
+fn col_i32(row: Map<str, str>, name: str) -> i32 { (row.get(name) ?? "").parse_i32() ?? 0 }
+fn col_f64(row: Map<str, str>, name: str) -> f64 { (row.get(name) ?? "").parse_f64() ?? 0.0 }
+
+fn state_to_db(s: State) -> str {
+    match s {
+        Todo => "Todo"
+        Doing => "Doing"
+        Done => "Done"
+    }
+}
+
+fn state_from_db(s: str) -> State {
+    match s {
+        "Doing" => State.Doing
+        "Done" => State.Done
+        _ => State.Todo
+    }
+}
+
+fn parse_state_filter(raw: str) -> State? {
+    match raw.trim().to_lower() {
+        "todo" => Some(State.Todo)
+        "doing" => Some(State.Doing)
+        "done" => Some(State.Done)
+        _ => None
+    }
+}
+
+fn row_to_task(r: Map<str, str>) -> Task {
+    let assignee: User? = match r.get("assignee_id") {
+        Some(id_str) => match id_str.parse_i32() {
+            Some(uid) => Some(User { id: uid, name: col_str(r, "assignee_name") })
+            None => None
+        }
+        None => None
+    }
+    Task {
+        id: col_i32(r, "id"),
+        title: col_str(r, "title"),
+        text: col_str(r, "text"),
+        state: state_from_db(col_str(r, "state")),
+        assignee,
+        comments: col_i32(r, "comment_count"),
+        changed_ms: col_f64(r, "changed_ms"),
+    }
+}
+
+fn row_to_comment(r: Map<str, str>) -> Comment {
+    Comment {
+        id: col_i32(r, "id"),
+        author: User { id: col_i32(r, "author_id"), name: col_str(r, "author_name") },
+        text: col_str(r, "text"),
+        at_ms: col_f64(r, "at_ms"),
+    }
+}
+
+async fn current_user(req: Req) -> User? needs { Db, AuthCrypto } fails DbError {
+    let Some(token) = session_cookie(req.cookie) else { return None }
+    let hashed = AuthCrypto.hash_token(token)
+    let rows = await Db.query(
+        "SELECT u.id, u.name FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
+        [hashed]
+    )?
+    match rows.get(0) {
+        Some(r) => Some(User { id: col_i32(r, "id"), name: col_str(r, "name") })
+        None => None
+    }
+}
+
+async fn create_session(user_id: i32) -> str needs { Db, Clock, AuthCrypto } fails DbError {
+    let token = AuthCrypto.new_token()
+    let hashed = AuthCrypto.hash_token(token)
+    let now = Clock.now_ms()
+    let _ = await Db.execute(
+        "INSERT INTO sessions (token_hash, user_id, created_ms) VALUES (?, ?, ?)",
+        [hashed, "${user_id}", "${now}"]
+    )?
+    token
+}
+
+async fn fetch_task(id: i32) -> Task? needs { Db } fails DbError {
+    let rows = await Db.query(
+        "SELECT t.id, t.title, t.text, t.state, t.assignee_id, u.name AS assignee_name, t.comment_count, t.changed_ms FROM tasks t LEFT JOIN users u ON u.id = t.assignee_id WHERE t.id = ?",
+        ["${id}"]
+    )?
+    match rows.get(0) {
+        Some(r) => Some(row_to_task(r))
+        None => None
+    }
+}
+
+async fn handle_signup(body: str) -> Reply needs { Db, Clock, AuthCrypto } fails DbError {
+    let login = try { Json.parse<Login>(body)? } catch { _ => {
+        return text_reply(400, "Enter a name and password as JSON.")
+    } }
+    if let Some(why) = check_login(login) {
+        return text_reply(400, why)
+    }
+    let name = login.name.trim()
+    let pass_hash = await AuthCrypto.hash_password(login.password)
+    let rows = try {
+        await Db.query(
+            "INSERT INTO users (name, password_hash) VALUES (?, ?) RETURNING id, name",
+            [name, pass_hash]
+        )?
+    } catch {
+        Failed(why) => {
+            if why.contains("UNIQUE") {
+                return text_reply(409, "That name is already taken.")
+            }
+            fail DbError.Failed(why)
+        }
+    }
+    let Some(r) = rows.get(0) else { fail DbError.Failed("insert user returned no row") }
+    let user = User { id: col_i32(r, "id"), name: col_str(r, "name") }
+    let token = await create_session(user.id)?
+    json_reply(200, Json.text(user), Some(make_cookie(token)))
+}
+
+async fn handle_login(body: str) -> Reply needs { Db, Clock, AuthCrypto } fails DbError {
+    let login = try { Json.parse<Login>(body)? } catch { _ => {
+        return text_reply(400, "Enter a name and password as JSON.")
+    } }
+    if let Some(why) = check_login(login) {
+        return text_reply(400, why)
+    }
+    let name = login.name.trim()
+    let rows = await Db.query(
+        "SELECT id, name, password_hash FROM users WHERE name = ?",
+        [name]
+    )?
+    let Some(r) = rows.get(0) else {
+        return text_reply(401, "Wrong name or password.")
+    }
+    let ok = await AuthCrypto.verify_password(login.password, col_str(r, "password_hash"))
+    if !ok {
+        return text_reply(401, "Wrong name or password.")
+    }
+    let user = User { id: col_i32(r, "id"), name: col_str(r, "name") }
+    let token = await create_session(user.id)?
+    json_reply(200, Json.text(user), Some(make_cookie(token)))
+}
+
+async fn handle_logout(req: Req) -> Reply needs { Db, AuthCrypto } fails DbError {
+    let Some(token) = session_cookie(req.cookie) else {
+        return text_reply(401, "Please log in to continue.")
+    }
+    let hashed = AuthCrypto.hash_token(token)
+    let _ = await Db.execute("DELETE FROM sessions WHERE token_hash = ?", [hashed])?
+    empty_reply(204, Some(clear_cookie()))
+}
+
+async fn handle_users() -> Reply needs { Db } fails DbError {
+    let rows = await Db.query("SELECT id, name FROM users ORDER BY name ASC, id ASC", [])?
+    let users = rows.map(fn(r) { User { id: col_i32(r, "id"), name: col_str(r, "name") } })
+    json_reply(200, Json.text(users))
+}
+
+async fn handle_list_tasks(query_str: str) -> Reply needs { Db } fails DbError {
+    let params = parse_query(query_str)
+    let state_param = (params.get("state") ?? "").trim()
+    var state_db = ""
+    if state_param != "" {
+        match parse_state_filter(state_param) {
+            Some(s) => { state_db = state_to_db(s) }
+            None => { return text_reply(400, "State must be todo, doing, or done.") }
+        }
+    }
+    let q_param = (params.get("q") ?? "").trim()
+    let from_param = (params.get("from") ?? "").trim()
+    var offset = 0
+    if from_param != "" {
+        match from_param.parse_i32() {
+            Some(n) if n >= 0 => { offset = n }
+            _ => { return text_reply(400, "The from parameter must be a non-negative integer.") }
+        }
+    }
+    let count_param = (params.get("count") ?? "").trim()
+    var limit = 50
+    if count_param != "" {
+        match count_param.parse_i32() {
+            Some(n) if n >= 0 => { limit = if n > 100 { 100 } else { n } }
+            _ => { return text_reply(400, "The count parameter must be a non-negative integer.") }
+        }
+    }
+
+    let where_parts: List<str> = []
+    let filter_args: List<str> = []
+    if state_db != "" {
+        where_parts.push("t.state = ?")
+        filter_args.push(state_db)
+    }
+    if q_param != "" {
+        let pat = "%${escape_like(q_param)}%"
+        where_parts.push("(t.title LIKE ? ESCAPE '\\' OR t.text LIKE ? ESCAPE '\\')")
+        filter_args.push(pat)
+        filter_args.push(pat)
+    }
+    let joined = " AND ".join(where_parts)
+    let where_sql = if where_parts.is_empty() { "" } else { " WHERE ${joined}" }
+
+    let count_rows = await Db.query("SELECT COUNT(*) AS total FROM tasks t${where_sql}", filter_args)?
+    let total = match count_rows.get(0) {
+        Some(r) => col_i32(r, "total")
+        None => 0
+    }
+    if limit == 0 {
+        return json_reply(200, Json.text(Page { tasks: [], total }))
+    }
+    let list_args = filter_args.concat(["${limit}", "${offset}"])
+    let task_rows = await Db.query(
+        "SELECT t.id, t.title, t.text, t.state, t.assignee_id, u.name AS assignee_name, t.comment_count, t.changed_ms FROM tasks t LEFT JOIN users u ON u.id = t.assignee_id${where_sql} ORDER BY t.changed_ms DESC, t.id DESC LIMIT ? OFFSET ?",
+        list_args
+    )?
+    let tasks = task_rows.map(row_to_task)
+    json_reply(200, Json.text(Page { tasks, total }))
+}
+
+async fn handle_create_task(body: str) -> Reply needs { Db, Clock } fails DbError {
+    let input = try { Json.parse<NewTask>(body)? } catch { _ => {
+        return text_reply(400, "Task data could not be read as JSON.")
+    } }
+    if let Some(why) = check_task(input) {
+        return text_reply(400, why)
+    }
+    let assignee_str = match input.assignee {
+        Some(uid) => {
+            let found = await Db.query("SELECT id FROM users WHERE id = ?", ["${uid}"])?
+            if found.is_empty() {
+                return text_reply(400, "The selected assignee does not exist.")
+            }
+            "${uid}"
+        }
+        None => ""
+    }
+    let now = Clock.now_ms()
+    let rows = await Db.query(
+        "INSERT INTO tasks (title, text, state, assignee_id, comment_count, changed_ms) VALUES (?, ?, 'Todo', CAST(NULLIF(?, '') AS INTEGER), 0, ?) RETURNING id",
+        [input.title.trim(), input.text, assignee_str, "${now}"]
+    )?
+    let Some(r) = rows.get(0) else { fail DbError.Failed("insert task returned no row") }
+    let id = col_i32(r, "id")
+    let Some(task) = await fetch_task(id)? else { fail DbError.Failed("created task missing") }
+    json_reply(201, Json.text(task))
+}
+
+async fn handle_task_state(id: i32, body: str) -> Reply needs { Db, Clock } fails DbError {
+    let next_state = try { Json.parse<State>(body)? } catch { _ => {
+        return text_reply(400, "State must be Todo, Doing, or Done.")
+    } }
+    let now = Clock.now_ms()
+    let changed = await Db.execute(
+        "UPDATE tasks SET state = ?, changed_ms = ? WHERE id = ?",
+        [state_to_db(next_state), "${now}", "${id}"]
+    )?
+    if changed == 0 {
+        return text_reply(404, "Task not found.")
+    }
+    let Some(task) = await fetch_task(id)? else { return text_reply(404, "Task not found.") }
+    json_reply(200, Json.text(task))
+}
+
+async fn handle_task_delete(id: i32) -> Reply needs { Db } fails DbError {
+    let changed = await Db.execute("DELETE FROM tasks WHERE id = ?", ["${id}"])?
+    if changed == 0 {
+        return text_reply(404, "Task not found.")
+    }
+    empty_reply(204)
+}
+
+async fn handle_list_comments(id: i32) -> Reply needs { Db } fails DbError {
+    let exists = await Db.query("SELECT id FROM tasks WHERE id = ?", ["${id}"])?
+    if exists.is_empty() {
+        return text_reply(404, "Task not found.")
+    }
+    let rows = await Db.query(
+        "SELECT c.id, c.author_id, u.name AS author_name, c.text, c.at_ms FROM comments c JOIN users u ON u.id = c.author_id WHERE c.task_id = ? ORDER BY c.at_ms ASC, c.id ASC",
+        ["${id}"]
+    )?
+    let comments = rows.map(row_to_comment)
+    json_reply(200, Json.text(comments))
+}
+
+fn parse_comment_text(body: str) -> str? {
+    let obj_text: str? = try { Some(Json.parse<NewComment>(body)?.text) } catch { _ => None }
+    match obj_text {
+        Some(t) => Some(t)
+        None => try { Some(Json.parse<str>(body)?) } catch { _ => None }
+    }
+}
+
+async fn handle_create_comment(id: i32, author: User, body: str) -> Reply needs { Db, Clock } fails DbError {
+    let Some(raw_text) = parse_comment_text(body) else {
+        return text_reply(400, "Enter a comment as JSON.")
+    }
+    let text = raw_text.trim()
+    if text == "" {
+        return text_reply(400, "Comment cannot be empty.")
+    }
+    if text.len() > 2000 {
+        return text_reply(400, "Comment can have at most 2000 characters.")
+    }
+    let exists = await Db.query("SELECT id FROM tasks WHERE id = ?", ["${id}"])?
+    if exists.is_empty() {
+        return text_reply(404, "Task not found.")
+    }
+    let now = Clock.now_ms()
+    let rows = await Db.query(
+        "INSERT INTO comments (task_id, author_id, text, at_ms) VALUES (?, ?, ?, ?) RETURNING id",
+        ["${id}", "${author.id}", text, "${now}"]
+    )?
+    let Some(r) = rows.get(0) else { fail DbError.Failed("insert comment returned no row") }
+    let comment = Comment { id: col_i32(r, "id"), author, text, at_ms: now }
+    json_reply(201, Json.text(comment))
+}
+
+fn parse_task_subroute(path: str) -> (i32, str)? {
+    if !path.starts_with("/api/tasks/") { return None }
+    let rest = path.slice(11, path.len())
+    let parts = rest.split("/")
+    if parts.len() != 2 { return None }
+    let id = parts[0].parse_i32()?
+    if id <= 0 { return None }
+    Some((id, parts[1]))
+}
+
+async fn route(req: Req) -> Reply needs { Db, Clock, AuthCrypto } fails DbError {
+    if is_cross_site(req) {
+        return text_reply(403, "Cross-site requests are not allowed.")
+    }
+    if req.path == "/api/signup" {
+        if req.method != "POST" { return text_reply(405, "Method not allowed.") }
+        return await handle_signup(req.body)?
+    }
+    if req.path == "/api/login" {
+        if req.method != "POST" { return text_reply(405, "Method not allowed.") }
+        return await handle_login(req.body)?
+    }
+    if req.path == "/api/me" {
+        if req.method != "GET" { return text_reply(405, "Method not allowed.") }
+        return match await current_user(req)? {
+            Some(user) => json_reply(200, Json.text(user))
+            None => text_reply(401, "You are not logged in.")
+        }
+    }
+
+    let Some(user) = await current_user(req)? else {
+        return text_reply(401, "Please log in to continue.")
+    }
+
+    if req.path == "/api/logout" {
+        if req.method != "POST" { return text_reply(405, "Method not allowed.") }
+        return await handle_logout(req)?
+    }
+    if req.path == "/api/users" {
+        if req.method != "GET" { return text_reply(405, "Method not allowed.") }
+        return await handle_users()?
+    }
+    if req.path == "/api/tasks" {
+        if req.method == "GET" { return await handle_list_tasks(req.query)? }
+        if req.method == "POST" { return await handle_create_task(req.body)? }
+        return text_reply(405, "Method not allowed.")
+    }
+    if let Some((id, sub)) = parse_task_subroute(req.path) {
+        if sub == "state" {
+            if req.method != "POST" { return text_reply(405, "Method not allowed.") }
+            return await handle_task_state(id, req.body)?
+        }
+        if sub == "delete" {
+            if req.method != "POST" { return text_reply(405, "Method not allowed.") }
+            return await handle_task_delete(id)?
+        }
+        if sub == "comments" {
+            if req.method == "GET" { return await handle_list_comments(id)? }
+            if req.method == "POST" { return await handle_create_comment(id, user, req.body)? }
+            return text_reply(405, "Method not allowed.")
+        }
+    }
+    text_reply(404, "There is nothing here.")
+}
+
+async fn answer(req: Req) -> Reply needs { Db, Clock, AuthCrypto } {
+    try {
+        await route(req)?
+    } catch {
+        Failed(why) => {
+            print("database: ${why}")
+            text_reply(500, "Something went wrong on the server.")
+        }
+    }
+}
+
+export async fn main() needs { Clock } {
+    provide SqliteDb, NodeCrypto {
+        await serve(answer)
+    }
+}
+
+// --- Unit tests (run with `bls test`) ---
+
+provide FixedClock for Clock {
+    fn now_ms() -> f64 { 1700000000000.0 }
+    async fn sleep_ms(ms: i32) { }
+}
+
+provide BrokenDb for Db {
+    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError { fail DbError.Failed("sqlite internal secret") }
+    async fn execute(sql: str, args: List<str>) -> i32 fails DbError { fail DbError.Failed("sqlite internal secret") }
+}
+
+provide FakeCrypto for AuthCrypto {
+    async fn hash_password(password: str) -> str { "fake:${password}" }
+    async fn verify_password(password: str, stored: str) -> bool { stored == "fake:${password}" }
+    fn new_token() -> str { "tok_test_123" }
+    fn hash_token(token: str) -> str { "h_${token}" }
+}
+
+fn req(method: str, path: str, body: str = "", cookie: str = "", query: str = "", sec_fetch_site: str = "", origin: str = "", host: str = "127.0.0.1:3000") -> Req {
+    Req { method, path, query, body, cookie, sec_fetch_site, origin, host }
+}
+
+test "a broken database returns 500 and never says why" {
+    provide BrokenDb, FixedClock, FakeCrypto {
+        let r = await answer(req("POST", "/api/signup", "{\"name\":\"alice\",\"password\":\"password123\"}"))
+        assert_eq(r.status, 500)
+        assert(!r.body.contains("sqlite"))
+        assert(!r.body.contains("secret"))
+        assert_eq(r.content_type, "text/plain; charset=utf-8")
+    }
+}
+
+test "cross-site mutating requests are refused with 403" {
+    provide BrokenDb, FixedClock, FakeCrypto {
+        let r1 = await answer(req("POST", "/api/signup", "{}", "", "", "cross-site"))
+        assert_eq(r1.status, 403)
+        let r2 = await answer(req("POST", "/api/tasks", "{}", "", "", "", "https://evil.example", "127.0.0.1:3000"))
+        assert_eq(r2.status, 403)
+    }
+}
+
+test "url decoding handles percent-encoding and plus" {
+    assert_eq(decode_url("hello+world%21"), "hello world!")
+    assert_eq(decode_url("a%20b%2Fc"), "a b/c")
+    assert_eq(decode_url("caf%C3%A9"), "café")
+    assert_eq(decode_url("hi+%F0%9F%9A%80"), "hi 🚀")
+}
+
+test "query validation and task edge cases" {
+    provide SqliteDb, FixedClock, NodeCrypto {
+        let s = await answer(req("POST", "/api/signup", "{\"name\":\"bob\",\"password\":\"password123\"}"))
+        assert_eq(s.status, 200)
+        let cookie = (s.set_cookie ?? "").split(";")[0]
+
+        // Method not allowed and unknown path
+        assert_eq((await answer(req("GET", "/api/signup", "", cookie))).status, 405)
+        assert_eq((await answer(req("GET", "/api/unknown", "", cookie))).status, 404)
+
+        // Bad query parameters
+        assert_eq((await answer(req("GET", "/api/tasks", "", cookie, "state=invalid"))).status, 400)
+        assert_eq((await answer(req("GET", "/api/tasks", "", cookie, "from=-1"))).status, 400)
+        assert_eq((await answer(req("GET", "/api/tasks", "", cookie, "count=abc"))).status, 400)
+
+        // Task with no assignee and nonexistent assignee
+        let no_assignee = await answer(req("POST", "/api/tasks", "{\"title\":\"Unassigned\",\"text\":\"Body\",\"assignee\":null}", cookie))
+        assert_eq(no_assignee.status, 201)
+        let t = try { Json.parse<Task>(no_assignee.body)? } catch { _ => panic("bad task") }
+        assert(t.assignee.is_none())
+
+        let bad_assignee = await answer(req("POST", "/api/tasks", "{\"title\":\"Bad\",\"text\":\"Body\",\"assignee\":999999}", cookie))
+        assert_eq(bad_assignee.status, 400)
+
+        // Bad state JSON and missing task
+        assert_eq((await answer(req("POST", "/api/tasks/${t.id}/state", "\"Bogus\"", cookie))).status, 400)
+        assert_eq((await answer(req("POST", "/api/tasks/999999/state", "\"Done\"", cookie))).status, 404)
+        assert_eq((await answer(req("GET", "/api/tasks/999999/comments", "", cookie))).status, 404)
+        assert_eq((await answer(req("POST", "/api/tasks/999999/comments", "{\"text\":\"hi\"}", cookie))).status, 404)
+
+        // Bare JSON string comment also accepted, empty rejected
+        assert_eq((await answer(req("POST", "/api/tasks/${t.id}/comments", "\"Bare string comment\"", cookie))).status, 201)
+        assert_eq((await answer(req("POST", "/api/tasks/${t.id}/comments", "{\"text\":\"   \"}", cookie))).status, 400)
+    }
+}
+
+test "session cookie extraction" {
+    assert_eq(session_cookie("a=1; sid=abc123; b=2"), Some("abc123"))
+    assert_eq(session_cookie("a=1; b=2"), None)
+    assert_eq(session_cookie(""), None)
+}
+
+test "full api flow against sqlite" {
+    provide SqliteDb, FixedClock, NodeCrypto {
+        // Unauthenticated requests to protected endpoints return 401
+        assert_eq((await answer(req("GET", "/api/me"))).status, 401)
+        assert_eq((await answer(req("GET", "/api/users"))).status, 401)
+        assert_eq((await answer(req("GET", "/api/tasks"))).status, 401)
+        assert_eq((await answer(req("POST", "/api/logout"))).status, 401)
+
+        // Bad signup returns 400
+        assert_eq((await answer(req("POST", "/api/signup", "{"))).status, 400)
+        assert_eq((await answer(req("POST", "/api/signup", "{\"name\":\"a\",\"password\":\"short\"}"))).status, 400)
+
+        // Valid signup returns 200 User + cookie
+        let s1 = await answer(req("POST", "/api/signup", "{\"name\":\"alice\",\"password\":\"password123\"}"))
+        assert_eq(s1.status, 200)
+        let set_c = s1.set_cookie ?? ""
+        assert(set_c.starts_with("sid="))
+        assert(set_c.contains("HttpOnly"))
+        assert(set_c.contains("SameSite=Lax"))
+        assert(set_c.contains("Path=/"))
+        let cookie = set_c.split(";")[0]
+
+        // Duplicate signup returns 409
+        let s2 = await answer(req("POST", "/api/signup", "{\"name\":\"alice\",\"password\":\"password123\"}"))
+        assert_eq(s2.status, 409)
+
+        // Bad password login returns 401
+        let bad_login = await answer(req("POST", "/api/login", "{\"name\":\"alice\",\"password\":\"wrongpass123\"}"))
+        assert_eq(bad_login.status, 401)
+
+        // GET /api/me and /api/users with cookie
+        let me = await answer(req("GET", "/api/me", "", cookie))
+        assert_eq(me.status, 200)
+        let u = try { Json.parse<User>(me.body)? } catch { _ => User { id: 0, name: "" } }
+        assert_eq(u.name, "alice")
+
+        let users = await answer(req("GET", "/api/users", "", cookie))
+        assert_eq(users.status, 200)
+
+        // Create task -> 201
+        let t1 = await answer(req("POST", "/api/tasks", "{\"title\":\"First task\",\"text\":\"Details here\",\"assignee\":${u.id}}", cookie))
+        assert_eq(t1.status, 201)
+        let task = try { Json.parse<Task>(t1.body)? } catch { _ => panic("bad task json") }
+        assert_eq(task.title, "First task")
+        assert_eq(task.state, State.Todo)
+
+        // Update state -> 200
+        let upd = await answer(req("POST", "/api/tasks/${task.id}/state", "\"Doing\"", cookie))
+        assert_eq(upd.status, 200)
+        let task2 = try { Json.parse<Task>(upd.body)? } catch { _ => panic("bad task json") }
+        assert_eq(task2.state, State.Doing)
+
+        // Comments -> 201 and 200
+        let c1 = await answer(req("POST", "/api/tasks/${task.id}/comments", "{\"text\":\"Nice work\"}", cookie))
+        assert_eq(c1.status, 201)
+        let cs = await answer(req("GET", "/api/tasks/${task.id}/comments", "", cookie))
+        assert_eq(cs.status, 200)
+        assert(cs.body.contains("Nice work"))
+
+        // List tasks with filter -> 200 Page
+        let list = await answer(req("GET", "/api/tasks", "", cookie, "state=doing&q=First&from=0&count=10"))
+        assert_eq(list.status, 200)
+        let page = try { Json.parse<Page>(list.body)? } catch { _ => panic("bad page json") }
+        assert_eq(page.total, 1)
+        assert_eq(page.tasks.len(), 1)
+        assert_eq(page.tasks[0].comments, 1)
+
+        // Delete task -> 204, second delete -> 404
+        assert_eq((await answer(req("POST", "/api/tasks/${task.id}/delete", "", cookie))).status, 204)
+        assert_eq((await answer(req("POST", "/api/tasks/${task.id}/delete", "", cookie))).status, 404)
+
+        // Logout -> 204, then /api/me -> 401
+        assert_eq((await answer(req("POST", "/api/logout", "", cookie))).status, 204)
+        assert_eq((await answer(req("GET", "/api/me", "", cookie))).status, 401)
+    }
+}
