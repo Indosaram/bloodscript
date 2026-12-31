@@ -2,6 +2,7 @@ Package {
     name: "driver"
     version: "0.1.0"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    test_caps: [.Scheduler]
     deps: [
         Dep { name: "js", caps: [.Env, .Fs, .Process] },
         Dep { name: "cache", caps: [.Clock, .Env, .Fs, .Random, .Stdio] },

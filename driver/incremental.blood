@@ -37,6 +37,8 @@ pub fn Facts.answer(f: Facts, kind: str, key: str) -> str {
 
 @derive(Eq, Show) pub struct Checked { pub id: hir.DefId, pub value: str, pub reused: bool }
 
+@derive(Copy) pub struct CheckTiming { pub cache_read_ns: u64, pub check_body_ns: u64, pub cache_write_ns: u64 }
+
 /// `run` checks one definition, records every question it asks, and returns the text to store.
 pub fn check_all(
     g: hir.Graph,
@@ -47,6 +49,21 @@ pub fn check_all(
     target: str,
     run: |hir.Module, hir.Def, mut cache.Recorder| -> str,
 ) -> Vec<Checked> needs { std.sys.Fs } {
+    let ct = CheckTiming { cache_read_ns: 0, check_body_ns: 0, cache_write_ns: 0 }
+    check_all_timed(g, facts, mut store, project, compiler, target, mut ct, run)
+}
+
+pub fn check_all_timed(
+    g: hir.Graph,
+    facts: Facts,
+    mut store: cache.Store,
+    project: str,
+    compiler: str,
+    target: str,
+    mut timing: CheckTiming,
+    run: |hir.Module, hir.Def, mut cache.Recorder| -> str,
+) -> Vec<Checked> needs { std.sys.Fs } {
+    let t0 = std.perf.now_ns()
     let keys: Vec<cache.Key> = []
     for m in g.modules {
         for d in m.defs {
@@ -58,6 +75,8 @@ pub fn check_all(
         }
     }
     let stored = store.get_all(keys)
+    let t1 = std.perf.now_ns()
+    timing.cache_read_ns += t1 - t0
     let out: Vec<Checked> = []
     let fresh: Vec<(cache.Key, cache.Entry)> = []
     let i: u64 = 0
@@ -81,7 +100,10 @@ pub fn check_all(
             out.push(Checked { id: d.id.clone(), value, reused: false })
         }
     }
+    let t2 = std.perf.now_ns()
+    timing.check_body_ns += t2 - t1
     // A failed save only costs a recheck next time.
     if !fresh.is_empty() { let _ = store.put_all(fresh) }
+    timing.cache_write_ns += std.perf.now_ns() - t2
     out
 }

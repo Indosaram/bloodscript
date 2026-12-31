@@ -1,0 +1,214 @@
+namespace driver
+
+priv struct DiffState {
+    leaf_pad: u64,
+    rec_extra: bool,
+    rec_rev: bool,
+    rec_show: bool,
+    rec_eq: bool,
+    st_rev: bool,
+    st_pending: bool,
+    leaf_const: u64,
+    leaf_add: u64,
+    leaf_alt: bool,
+    mid_pad: u64,
+    mid_mul: u64,
+    mid_dyn: bool,
+    mid_title: u64,
+    math_wasm: bool,
+    math_bias: u64,
+    app_pad: u64,
+    app_dyn: bool,
+    app_label: u64,
+}
+
+priv fn diff_pad(n: u64) -> str {
+    let out = ""
+    for _i in 0..n { out = "${out}// pad\n" }
+    out
+}
+
+priv fn diff_write_project(root: str, s: DiffState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    let fields = if s.rec_rev {
+        if s.rec_extra { "b: str, a: i32, c: i32" } else { "b: str, a: i32" }
+    } else {
+        if s.rec_extra { "a: i32, b: str, c: i32" } else { "a: i32, b: str" }
+    }
+    let variants = if s.st_rev {
+        if s.st_pending { "Err, Ok, Pending(i32)" } else { "Err, Ok" }
+    } else {
+        if s.st_pending { "Ok, Err, Pending(i32)" } else { "Ok, Err" }
+    }
+    let show_impl = if s.rec_show {
+        "impl Show for Record {\n    fn show(self: Record) -> str { \"Rec($${self.a},$${self.b})\" }\n}\n"
+    } else { "" }
+    let eq_impl = if s.rec_eq {
+        "impl Eq for Record {\n    fn eq(self: Record, other: Record) -> bool { self.a == other.a && self.b == other.b }\n}\n"
+    } else { "" }
+    let leaf_body = if s.leaf_alt {
+        "let t = n * 2\n    t + ${s.leaf_add}"
+    } else {
+        "n + ${s.leaf_add}"
+    }
+    let leaf = "${diff_pad(s.leaf_pad)}export struct Record { $fields }\nexport enum Status { $variants }\n${show_impl}${eq_impl}export let LEAF_CONST: i32 = ${s.leaf_const}\nexport fn leaf_fn(n: i32) -> i32 {\n    $leaf_body\n}\n"
+
+    let rec_lit = if s.rec_extra {
+        "Record { a: n, b: \"r$${n}\", c: n + 1 }"
+    } else {
+        "Record { a: n, b: \"r$${n}\" }"
+    }
+    let mid_view = if s.mid_dyn {
+        "    signal count = 0\n    <div class=\"m\"><span on:click={fn() { count = count + 1 }}>{label} {count} t${s.mid_title}</span></div>"
+    } else {
+        "    <div class=\"m\"><span>{label} t${s.mid_title}</span></div>"
+    }
+    let mid = "${diff_pad(s.mid_pad)}import { Record, Status, LEAF_CONST, leaf_fn } from \"./leaf.bls\"\nexport struct Boxed { rec: Record, st: Status }\nexport fn make_record(n: i32) -> Record { $rec_lit }\nexport fn make_status(flag: bool) -> Status { if flag { Status.Ok } else { Status.Err } }\nexport fn make_boxed(n: i32) -> Boxed { Boxed { rec: make_record(n), st: make_status(n > 0) } }\nexport fn mid_helper(n: i32) -> i32 { leaf_fn(n) * ${s.mid_mul} + LEAF_CONST }\nexport view MidView(label: str) {\n$mid_view\n}\n"
+
+    let wasm_attr = if s.math_wasm { "@wasm\n" } else { "" }
+    let math = "${wasm_attr}export fn compute(n: i32) -> i32 {\n    var acc: i32 = ${s.math_bias}\n    for i in 0..n { acc = acc + i }\n    acc\n}\n"
+
+    let app_sig = if s.app_dyn { "    signal clicks = 0\n" } else { "" }
+    let app_btn = if s.app_dyn { "        <button on:click={fn() { clicks = clicks + 1 }}>{clicks}</button>\n" } else { "" }
+    let app = "${diff_pad(s.app_pad)}import { Boxed, make_record, make_status, make_boxed, mid_helper, MidView } from \"./mid.blsx\"\nimport { compute } from \"./math.bls\"\nexport view App() {\n${app_sig}    let r1 = make_record(5)\n    let r2 = make_record(5)\n    let st = make_status(true)\n    let bx = make_boxed(3)\n    let same = if r1 == r2 { \"yes\" } else { \"no\" }\n    let s1 = r1.show()\n    let s2 = st.show()\n    let s3 = bx.show()\n    let v = mid_helper(4) + compute(6)\n    <main>\n        <h1>app ${s.app_label} {v} {same} {s1} {s2} {s3}</h1>\n${app_btn}        <MidView label={r1.b}/>\n    </main>\n}\n"
+
+    std.sys.Fs.write("$root/leaf.bls", std.bytes.of_str(leaf))?
+    std.sys.Fs.write("$root/mid.blsx", std.bytes.of_str(mid))?
+    std.sys.Fs.write("$root/math.bls", std.bytes.of_str(math))?
+    std.sys.Fs.write("$root/app.blsx", std.bytes.of_str(app))?
+}
+
+priv fn assert_emitted_eq(a: Emitted, b: Emitted) {
+    assert a.files.len() == b.files.len()
+    for i in 0..a.files.len() {
+        assert a.files[i].path == b.files[i].path
+        assert a.files[i].text == b.files[i].text
+        assert a.files[i].data == b.files[i].data
+    }
+    assert a.diags.len() == b.diags.len()
+    assert a.views.len() == b.views.len()
+    for i in 0..a.views.len() {
+        assert a.views[i].id == b.views[i].id
+        assert a.views[i].shown == b.views[i].shown
+        assert a.views[i].islands == b.views[i].islands
+    }
+}
+
+priv fn next_rng(mut seed: u64) -> u64 {
+    seed = (seed * 48271) % 2147483647
+    seed
+}
+
+priv fn diff_check_both(root: str, compiler: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    let g = hir.load(root, "app.blsx")
+    let env = types.Env.build(g)
+    let tb = EmitTiming { env_ns: 0, check_def_ns: 0, emit_ns: 0, render_map_ns: 0 }
+    let cached_b = emit_all_cached(g, env, "browser", "../runtime", .Browser, EmitOpts { hot: false, need_maps: true }, compiler, "$root/.bls/emit-browser.bin", mut tb)
+    let fresh_b = emit_all(g, "browser", "../runtime", .Browser, false)
+    assert_emitted_eq(cached_b, fresh_b)
+
+    let ts = EmitTiming { env_ns: 0, check_def_ns: 0, emit_ns: 0, render_map_ns: 0 }
+    let cached_s = emit_all_cached(g, env, "server", "../runtime", .Server, EmitOpts { hot: false, need_maps: false }, compiler, "$root/.bls/emit-server.bin", mut ts)
+    let fresh_s = emit_all(g, "server", "../runtime", .Server, false)
+    assert_emitted_eq(cached_s, fresh_s)
+}
+
+test "t3_emit_cache_diff_seeded" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let root = "/diff"
+        std.sys.Fs.make_dir_all("$root/.bls")?
+        let s = DiffState {
+            leaf_pad: 0, rec_extra: false, rec_rev: false, rec_show: false, rec_eq: false,
+            st_rev: false, st_pending: false, leaf_const: 10, leaf_add: 1, leaf_alt: false,
+            mid_pad: 0, mid_mul: 2, mid_dyn: false, mid_title: 0,
+            math_wasm: false, math_bias: 3, app_pad: 0, app_dyn: false, app_label: 0,
+        }
+        diff_write_project(root, s)?
+        diff_check_both(root, "test-compiler-v1")
+        let seed: u64 = 20261231
+        for _step in 0..40 {
+            let op = next_rng(mut seed) % 17
+            if op == 0 { s.leaf_pad = next_rng(mut seed) % 4 }
+            else if op == 1 { s.rec_extra = !s.rec_extra }
+            else if op == 2 { s.rec_rev = !s.rec_rev }
+            else if op == 3 { s.rec_show = !s.rec_show }
+            else if op == 4 { s.rec_eq = !s.rec_eq }
+            else if op == 5 { s.st_rev = !s.st_rev }
+            else if op == 6 { s.st_pending = !s.st_pending }
+            else if op == 7 { s.leaf_const = next_rng(mut seed) % 500 }
+            else if op == 8 { s.leaf_add = next_rng(mut seed) % 30 }
+            else if op == 9 { s.leaf_alt = !s.leaf_alt }
+            else if op == 10 { s.mid_pad = next_rng(mut seed) % 4 }
+            else if op == 11 { s.mid_mul = 1 + (next_rng(mut seed) % 7) }
+            else if op == 12 { s.mid_dyn = !s.mid_dyn }
+            else if op == 13 { s.mid_title = next_rng(mut seed) % 500 }
+            else if op == 14 { s.math_wasm = !s.math_wasm }
+            else if op == 15 { s.math_bias = next_rng(mut seed) % 30 }
+            else {
+                if (next_rng(mut seed) % 2) == 0 { s.app_dyn = !s.app_dyn }
+                else {
+                    s.app_pad = next_rng(mut seed) % 4
+                    s.app_label = next_rng(mut seed) % 500
+                }
+            }
+            diff_write_project(root, s)?
+            diff_check_both(root, "test-compiler-v1")
+        }
+    }
+}
+
+test "t3_emit_cache_damaged_and_old_never_wrong" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let root = "/dmg"
+        std.sys.Fs.make_dir_all("$root/.bls")?
+        let s = DiffState {
+            leaf_pad: 0, rec_extra: false, rec_rev: false, rec_show: true, rec_eq: true,
+            st_rev: false, st_pending: true, leaf_const: 10, leaf_add: 1, leaf_alt: false,
+            mid_pad: 0, mid_mul: 2, mid_dyn: false, mid_title: 0,
+            math_wasm: false, math_bias: 3, app_pad: 0, app_dyn: false, app_label: 0,
+        }
+        diff_write_project(root, s)?
+        diff_check_both(root, "comp-v1")
+
+        let bpath = "$root/.bls/emit-browser.bin"
+        let spath = "$root/.bls/emit-server.bin"
+
+        // 1. Garbage bytes.
+        std.sys.Fs.write(bpath, std.bytes.of_str("corrupted-garbage"))?
+        std.sys.Fs.write(spath, std.bytes.of_str("corrupted-garbage"))?
+        diff_check_both(root, "comp-v1")
+
+        // 2. Truncated cache.
+        let orig = std.sys.Fs.read(bpath)?
+        let half: Vec<u8> = []
+        for i in 0..(orig.len() / 2) { half.push(orig[i]) }
+        std.sys.Fs.write(bpath, half)?
+        diff_check_both(root, "comp-v1")
+
+        // 3. Flipped payload byte (checksum must reject).
+        let flipped: Vec<u8> = []
+        for b in orig { flipped.push(b) }
+        flipped[flipped.len() - 3] = flipped[flipped.len() - 3] ^ 0xff
+        std.sys.Fs.write(bpath, flipped)?
+        diff_check_both(root, "comp-v1")
+
+        // 4. Trailing extra byte (strict EOF check must reject).
+        let extra: Vec<u8> = []
+        for b in orig { extra.push(b) }
+        extra.push(0x42)
+        std.sys.Fs.write(bpath, extra)?
+        diff_check_both(root, "comp-v1")
+
+        // 5. Old/future version header.
+        let bad_ver: Vec<u8> = []
+        for b in orig { bad_ver.push(b) }
+        bad_ver[8] = 99
+        std.sys.Fs.write(bpath, bad_ver)?
+        diff_check_both(root, "comp-v1")
+
+        // 6. Compiler SOURCE_HASH mismatch (old compiler cache must be ignored).
+        s.leaf_const = 999
+        diff_write_project(root, s)?
+        diff_check_both(root, "comp-v2")
+    }
+}

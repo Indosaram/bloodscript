@@ -16,7 +16,39 @@ pub fn output_path(module: str) -> str {
 /// What the code is for. `Test` is server code that also exports the tests.
 @derive(Copy, Eq, Show) pub enum Mode { Browser, Server, Test }
 
+pub struct EmittedBody { pub module: JsModule, pub uses: Vec<(str, ViewUse)> }
+
+/// Emit a single module without resolving cross-module `view_is_static` flags in Server mode.
+/// Returns the emitted module and all `ViewUse` entries produced by this module's definitions.
+pub fn emit_module_body(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, mode: Mode, code: Option<WasmCode>, hot: bool) -> EmittedBody {
+    let mod_uses: Map<str, ViewUse> = Map.new()
+    let made = emit_module_impl(env, m, defs, runtime, mode, code, mut mod_uses, hot, false)
+    let keys: Vec<str> = []
+    for k in mod_uses.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let entries: Vec<(str, ViewUse)> = []
+    for k in keys {
+        if mod_uses.lookup(k) is .Some(v) { entries.push((k.clone(), v)) }
+    }
+    EmittedBody { module: made, uses: entries }
+}
+
+/// Trailing `.static = true;` lines for static views in Server mode, matching `emit_module`.
+pub fn static_view_lines(env: types.Env, m: hir.Module, uses: Map<str, ViewUse>) -> str {
+    let out = ""
+    for d in m.defs {
+        if d.kind == .View && view_is_static(env, uses, d.id) {
+            out.push("${gen_ident(d.id.name)}.static = true;\n")
+        }
+    }
+    out
+}
+
 pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, mode: Mode, code: Option<WasmCode>, mut uses: Map<str, ViewUse>, hot: bool) -> JsModule {
+    emit_module_impl(env, m, defs, runtime, mode, code, mut uses, hot, true)
+}
+
+priv fn emit_module_impl(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, mode: Mode, code: Option<WasmCode>, mut uses: Map<str, ViewUse>, hot: bool, emit_static: bool) -> JsModule {
     let g = Gen.new(m.path)
     g.server = mode != .Browser
     g.hot = hot && mode == .Browser
@@ -47,7 +79,7 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
         }
         module_def(env, mut g, module_kind(m, d), d, mut uses)
     }
-    if g.server {
+    if g.server && emit_static {
         for d in defs {
             if module_kind(m, d) == .View && view_is_static(env, uses, d.id) {
                 g.line("${gen_ident(d.id.name)}.static = true;")

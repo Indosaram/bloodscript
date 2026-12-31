@@ -2,14 +2,17 @@
 namespace driver
 
 /// Every mistake found in the project. `reused` counts definitions answered from the cache.
-pub struct CheckResult { pub diags: Vec<hir.ModuleDiag>, pub checked: Vec<hir.DefId>, pub reused: u64, pub env: types.Env }
+pub struct CheckResult { pub diags: Vec<hir.ModuleDiag>, pub checked: Vec<hir.DefId>, pub reused: u64, pub env: types.Env, pub timing: CheckTiming, pub env_ns: u64, pub post_ns: u64 }
 
 pub fn check_types(
     g: hir.Graph, mut store: cache.Store, project: str, compiler: str, target: types.Target, entry: str,
 ) -> CheckResult needs { std.sys.Fs } {
+    let t0 = std.perf.now_ns()
     let env = types.Env.build(g)
     let facts = Facts.new(g)
-    let done = check_all(g, facts, mut store, project, compiler, "any", |m, d, rec| {
+    let t1 = std.perf.now_ns()
+    let ct = CheckTiming { cache_read_ns: 0, check_body_ns: 0, cache_write_ns: 0 }
+    let done = check_all_timed(g, facts, mut store, project, compiler, "any", mut ct, |m, d, rec| {
         let t = types.check_def(env, m, d)
         for q in t.asked { rec.note(q.kind, q.key, facts.answer(q.kind, q.key)) }
         let diags = t.diags.clone()
@@ -17,12 +20,13 @@ pub fn check_types(
         if diags.is_empty() { diags = js.check_emit(env, m, d, t) }
         check_encode(diags, d.start)
     })
+    let t2 = std.perf.now_ns()
     let starts: Map<str, u64> = Map.new()
     for m in g.modules { for d in m.defs { starts.insert(types.def_key(d.id), d.start) } }
     let diags = g.diags.clone()
     for d in env.diags { diags.push(d.clone()) }
     for d in types.check_target(g, env, target, entry) { diags.push(d.clone()) }
-    let out = CheckResult { diags, checked: [], reused: 0, env }
+    let out = CheckResult { diags, checked: [], reused: 0, env, timing: ct, env_ns: t1 - t0, post_ns: 0 }
     for c in done {
         for d in check_decode(c.value, starts.get(types.def_key(c.id)) ?? 0) {
             out.diags.push(hir.ModuleDiag { module: c.id.module.clone(), diag: d.clone() })
@@ -31,6 +35,7 @@ pub fn check_types(
     }
     // What a `@wasm` function reaches is only known for the whole program.
     if out.diags.is_empty() { if wasm.build_module(g, false) is .Some(built) { for d in built.diags { out.diags.push(d.clone()) } } }
+    out.post_ns = std.perf.now_ns() - t2
     out
 }
 

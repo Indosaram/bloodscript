@@ -35,16 +35,81 @@ priv fn entry_target(o: Options, file: str) -> types.Target {
     types.target_of(path)
 }
 
+struct BuildProf {
+    enabled: bool,
+    load_ns: u64,
+    cache_open_ns: u64,
+    cache_read_ns: u64,
+    check_env_ns: u64,
+    check_body_ns: u64,
+    cache_write_ns: u64,
+    check_post_ns: u64,
+    emit_browser_env_ns: u64,
+    emit_browser_check_ns: u64,
+    emit_browser_gen_ns: u64,
+    emit_browser_map_ns: u64,
+    emit_server_env_ns: u64,
+    emit_server_check_ns: u64,
+    emit_server_gen_ns: u64,
+    emit_server_map_ns: u64,
+    sync_stage_ns: u64,
+    bun_ns: u64,
+    compose_map_ns: u64,
+    sync_out_ns: u64,
+}
+
+priv fn prof_new() -> BuildProf needs { std.sys.Env } {
+    BuildProf {
+        enabled: std.sys.Env.var("BLS_BUILD_TIMING") == .Some("1"),
+        load_ns: 0, cache_open_ns: 0, cache_read_ns: 0,
+        check_env_ns: 0, check_body_ns: 0, cache_write_ns: 0, check_post_ns: 0,
+        emit_browser_env_ns: 0, emit_browser_check_ns: 0, emit_browser_gen_ns: 0, emit_browser_map_ns: 0,
+        emit_server_env_ns: 0, emit_server_check_ns: 0, emit_server_gen_ns: 0, emit_server_map_ns: 0,
+        sync_stage_ns: 0, bun_ns: 0, compose_map_ns: 0, sync_out_ns: 0,
+    }
+}
+
+priv fn prof_ms(ns: u64) -> str {
+    let tenths = (ns + 50_000) / 100_000
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac"
+}
+
+struct CheckedGraph { graph: hir.Graph, env: types.Env }
+
 fn check_entry(o: Options, file: str, mut r: Report) -> hir.Graph needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prof = BuildProf {
+        enabled: false,
+        load_ns: 0, cache_open_ns: 0, cache_read_ns: 0,
+        check_env_ns: 0, check_body_ns: 0, cache_write_ns: 0, check_post_ns: 0,
+        emit_browser_env_ns: 0, emit_browser_check_ns: 0, emit_browser_gen_ns: 0, emit_browser_map_ns: 0,
+        emit_server_env_ns: 0, emit_server_check_ns: 0, emit_server_gen_ns: 0, emit_server_map_ns: 0,
+        sync_stage_ns: 0, bun_ns: 0, compose_map_ns: 0, sync_out_ns: 0,
+    }
+    check_entry_timed(o, file, mut r, mut prof)?.graph
+}
+
+fn check_entry_timed(o: Options, file: str, mut r: Report, mut prof: BuildProf) -> CheckedGraph needs { std.sys.Fs } fails { std.sys.IoError } {
+    let t0 = std.perf.now_ns()
     let g = hir.load(".", file)
+    let t1 = std.perf.now_ns()
     let store = cache.Store.open(".bls/cache.db")?
+    let t2 = std.perf.now_ns()
     if store.warning is .Some(w) { r.warning = w.clone() }
     let result = driver.check_types(g, mut store, "", SOURCE_HASH, entry_target(o, file), hir_path(g, file))
+    prof.load_ns += t1 - t0
+    prof.cache_open_ns += t2 - t1
+    prof.cache_read_ns += result.timing.cache_read_ns
+    prof.check_env_ns += result.env_ns
+    prof.check_body_ns += result.timing.check_body_ns
+    prof.cache_write_ns += result.timing.cache_write_ns
+    prof.check_post_ns += result.post_ns
     for m in g.modules { r.sources.insert(m.path.clone(), m.source.clone()) }
     for d in result.diags { if !r.diags.contains(d) { r.diags.push(d.clone()) } }
     for id in result.checked { r.checked.push("${id.module}#${id.name}") }
     r.reused += result.reused
-    g
+    CheckedGraph { graph: g, env: result.env }
 }
 
 /// The entry as the graph names it, without a leading "./".
@@ -52,22 +117,27 @@ priv fn hir_path(g: hir.Graph, file: str) -> str {
     if g.modules.is_empty() { file.clone() } else { g.modules[g.modules.len() - 1].path.clone() }
 }
 
-fn check_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+fn check_command(o: Options) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let prof = prof_new()
     let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
     let graphs: Vec<hir.Graph> = []
-    for f in o.files { graphs.push(check_entry(o, f, mut r)?) }
+    for f in o.files { graphs.push(check_entry_timed(o, f, mut r, mut prof)?.graph.clone()) }
     if r.diags.is_empty() { let _ = site_plan(graphs, mut r) }
     print_report(o, r, [])?
 }
 
-fn build_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+fn build_command(o: Options) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t_total = std.perf.now_ns()
+    let prof = prof_new()
     let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
+    let checked: Vec<CheckedGraph> = []
     let graphs: Vec<hir.Graph> = []
     for f in o.files {
         if entry_target(o, f) == .Shared { return main_failed("bls build needs --target browser or --target server") }
-        let g = check_entry(o, f, mut r)?
-        build_find_start(g, mut r)
-        graphs.push(g)
+        let cg = check_entry_timed(o, f, mut r, mut prof)?
+        build_find_start(cg.graph, mut r)
+        graphs.push(cg.graph.clone())
+        checked.push(cg)
     }
     let site = if r.diags.is_empty() { site_plan(graphs, mut r) } else { Option<Site>.None }
     if !r.diags.is_empty() { return print_report(o, r, [])? }
@@ -76,7 +146,7 @@ fn build_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pr
     defer std.sys.Fs.Lock.release(move lock)
     let files: Vec<driver.OutFile> = []
     let problem = try {
-        let found = build_files(o, graphs, mut files)?
+        let found = build_files(o, checked, mut files, mut prof)?
         if found.is_empty() { if site is .Some(s) { found = site_files(s, mut files)? } }
         found
     } catch {
@@ -101,7 +171,9 @@ fn build_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pr
     }
     if !wasm_stage.is_empty() && std.sys.Fs.exists(wasm_stage)? { std.sys.Fs.remove_tree(wasm_stage)? }
     let out_key = hash_key(std.path.normalize(o.out))
+    let ts0 = std.perf.now_ns()
     let _ = sync_dir(o.out, ".bls/out-$out_key.idx", files, SyncMode { verify_disk: true, clean_if_no_index: false })?
+    prof.sync_out_ns += std.perf.now_ns() - ts0
     if site.is_some() { site_clean(o.out, files)? }
     let written: Vec<str> = []
     for f in files { written.push("${o.out}/${f.path}") }
@@ -109,6 +181,10 @@ fn build_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pr
         let pages: u64 = 0
         for f in files { if f.path.starts_with("site/") && f.path.ends_with(".html") && f.data.is_empty() { pages += 1 } }
         r.site = "wrote ${o.out}/site (pages: $pages, islands: ${s.islands.len()})"
+    }
+    if prof.enabled {
+        let total_ns = std.perf.now_ns() - t_total
+        std.sys.Stdio.eprintln("TIMING total=${prof_ms(total_ns)}ms load=${prof_ms(prof.load_ns)}ms cache_open=${prof_ms(prof.cache_open_ns)}ms cache_read=${prof_ms(prof.cache_read_ns)}ms check_env=${prof_ms(prof.check_env_ns)}ms check_body=${prof_ms(prof.check_body_ns)}ms cache_write=${prof_ms(prof.cache_write_ns)}ms check_post=${prof_ms(prof.check_post_ns)}ms emit_b_env=${prof_ms(prof.emit_browser_env_ns)}ms emit_b_chk=${prof_ms(prof.emit_browser_check_ns)}ms emit_b_gen=${prof_ms(prof.emit_browser_gen_ns)}ms emit_b_map=${prof_ms(prof.emit_browser_map_ns)}ms emit_s_env=${prof_ms(prof.emit_server_env_ns)}ms emit_s_chk=${prof_ms(prof.emit_server_check_ns)}ms emit_s_gen=${prof_ms(prof.emit_server_gen_ns)}ms emit_s_map=${prof_ms(prof.emit_server_map_ns)}ms sync_stage=${prof_ms(prof.sync_stage_ns)}ms bun=${prof_ms(prof.bun_ns)}ms compose_map=${prof_ms(prof.compose_map_ns)}ms sync_out=${prof_ms(prof.sync_out_ns)}ms")
     }
     print_report(o, r, written)?
 }
@@ -173,10 +249,11 @@ priv fn build_find_start(g: hir.Graph, mut r: Report) {
 
 /// Make every file. Returns what went wrong, or "".
 priv fn build_files(
-    o: Options, graphs: Vec<hir.Graph>, mut files: Vec<driver.OutFile>,
-) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    for i in 0..graphs.len() {
-        let g = graphs[i]
+    o: Options, checked: Vec<CheckedGraph>, mut files: Vec<driver.OutFile>, mut prof: BuildProf,
+) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    for i in 0..checked.len() {
+        let g = checked[i].graph
+        let env = checked[i].env
         let entry = g.modules[g.modules.len() - 1].path.clone()
         if types.is_static_page(entry) { continue }
         if files.is_empty() {
@@ -186,11 +263,16 @@ priv fn build_files(
         let target = entry_target(o, entry)
         let page = build_is_page(entry)
         if target == .Browser {
-            let problem = build_app(g, entry, mut files)?
+            let problem = build_app(g, env, entry, mut files, mut prof)?
             if !problem.is_empty() { return problem }
         }
         if target == .Server || page {
-            let made = driver.emit_all(g, "modules", "../runtime/index.js", js.Mode.Server, false)
+            let et = driver.EmitTiming { env_ns: 0, check_def_ns: 0, emit_ns: 0, render_map_ns: 0 }
+            let made = driver.emit_all_cached(g, env, "modules", "../runtime/index.js", js.Mode.Server, driver.EmitOpts { hot: false, need_maps: false }, SOURCE_HASH, ".bls/emit-server.bin", mut et)
+            prof.emit_server_env_ns += et.env_ns
+            prof.emit_server_check_ns += et.check_def_ns
+            prof.emit_server_gen_ns += et.emit_ns
+            prof.emit_server_map_ns += et.render_map_ns
             for f in made.files { files.push(f.clone()) }
             for x in extern_files(g)? { files.push(driver.OutFile { path: "modules/$x", text: std.sys.Fs.read_text(x)? }) }
             let stem = build_stem(entry)
@@ -269,7 +351,16 @@ fn collect_stage_files(g: hir.Graph, made: driver.Emitted, mut out: Vec<driver.O
 fn build_bundle(
     stage: str, start: str, made: driver.Emitted, into: str, options: Vec<str>, run_bun: bool, mut files: Vec<driver.OutFile>,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let bun_ns: u64 = 0
+    let compose_ns: u64 = 0
+    build_bundle_timed(stage, start, made, into, options, run_bun, mut files, mut bun_ns, mut compose_ns)?
+}
+
+fn build_bundle_timed(
+    stage: str, start: str, made: driver.Emitted, into: str, options: Vec<str>, run_bun: bool, mut files: Vec<driver.OutFile>, mut bun_ns: u64, mut compose_ns: u64,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     if run_bun {
+        let tb0 = std.perf.now_ns()
         if std.sys.Fs.exists("$stage/bundle")? { std.sys.Fs.remove_tree("$stage/bundle")? }
         let cmd = std.sys.command("bun")
         for a in ["build", "$stage/$start", "--outdir=$stage/bundle", "--minify", "--sourcemap=linked", "--target=browser"] { std.sys.arg(mut cmd, a) }
@@ -277,6 +368,7 @@ fn build_bundle(
         let ran = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
         let .Some(r) = ran else { return "$BUN_MISSING" }
         if !(r.status is std.sys.Exit.Code { code: 0 }) { return "bun build failed\n${r.stderr}${r.stdout}" }
+        bun_ns += std.perf.now_ns() - tb0
     }
     // The bundle looks for WebAssembly beside itself.
     for f in made.files { if !f.data.is_empty() { files.push(driver.OutFile { path: "$into${f.path.replace("modules/", "")}", text: "", data: f.data.clone() }) } }
@@ -290,12 +382,14 @@ fn build_bundle(
         let map = if !run_bun && std.sys.Fs.exists(composed_path)? {
             std.sys.Fs.read_text(composed_path)?
         } else {
+            let tc0 = std.perf.now_ns()
             if !maps_ready {
                 for (path, m) in made.maps.entries() { maps.insert("../modules/$path", m.clone()) }
                 maps_ready = true
             }
             let .Some(m) = js.compose_bundle(name, std.sys.Fs.read_text("$stage/bundle/$name.map")?, maps) else { return "Bun wrote a source map that cannot be read" }
             write_shared(composed_path, m)?
+            compose_ns += std.perf.now_ns() - tc0
             m
         }
         files.push(driver.OutFile { path: "$into$name", text: std.sys.Fs.read_text("$stage/bundle/$name")? })
@@ -306,9 +400,14 @@ fn build_bundle(
 
 /// The one file of a page or program that the browser runs as a whole, and the HTML that loads it.
 priv fn build_app(
-    g: hir.Graph, entry: str, mut files: Vec<driver.OutFile>,
-) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    let made = driver.emit_all(g, "modules", "../runtime/index.js", js.Mode.Browser, false)
+    g: hir.Graph, env: types.Env, entry: str, mut files: Vec<driver.OutFile>, mut prof: BuildProf,
+) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let et = driver.EmitTiming { env_ns: 0, check_def_ns: 0, emit_ns: 0, render_map_ns: 0 }
+    let made = driver.emit_all_cached(g, env, "modules", "../runtime/index.js", js.Mode.Browser, driver.EmitOpts { hot: false, need_maps: true }, SOURCE_HASH, ".bls/emit-browser.bin", mut et)
+    prof.emit_browser_env_ns += et.env_ns
+    prof.emit_browser_check_ns += et.check_def_ns
+    prof.emit_browser_gen_ns += et.emit_ns
+    prof.emit_browser_map_ns += et.render_map_ns
     let stage_key = hash_key("app:$entry")
     let stage = ".bls/stage/$stage_key"
     let stage_idx = ".bls/stage/$stage_key.idx"
@@ -329,10 +428,12 @@ main(browserServices());
 "
     }
     stage_files.push(driver.OutFile { path: "$stem.js", text: start })
+    let ts0 = std.perf.now_ns()
     let synced = sync_dir(stage, stage_idx, stage_files, SyncMode { verify_disk: false, clean_if_no_index: true })?
+    prof.sync_stage_ns += std.perf.now_ns() - ts0
     // JavaScript of the program can import packages, which the stage does not hold.
     let need_bundle = !g.externs.is_empty() || synced.changed || !synced.index.bundle_ok || !std.sys.Fs.exists("$stage/bundle")?
-    let problem = build_bundle(stage, "$stem.js", made, "", [], need_bundle, mut files)?
+    let problem = build_bundle_timed(stage, "$stem.js", made, "", [], need_bundle, mut files, mut prof.bun_ns, mut prof.compose_map_ns)?
     if !problem.is_empty() { return problem }
     if need_bundle {
         let ok_idx = synced.index
