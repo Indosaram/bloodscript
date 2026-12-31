@@ -196,3 +196,37 @@ test "rootspeed_check_nesting_cached_matches_full_over_2500_random_edits" {
         }
     }
 }
+
+test "t5_edit_default_rechecks_users" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/definc")?
+        std.sys.Fs.write("/definc/a.bls", std.bytes.of_str("""
+export struct Cfg { n: i32 = 1 + 2 }
+export fn f(x: i32 = 10) -> i32 { x }
+"""))?
+        std.sys.Fs.write("/definc/b.bls", std.bytes.of_str("""
+import { Cfg, f } from "./a.bls"
+export fn use_cfg() -> i32 { Cfg {}.n }
+export fn use_fn() -> i32 { f() }
+export fn use_json(s: str) -> Cfg fails str { Json.parse<Cfg>(s)? }
+export fn unrelated() -> i32 { 99 }
+"""))?
+        let store = cache.Store.open("/definc/cache.db")?
+        let r1 = check_types(hir.load("/definc", "b.bls"), mut store, "p", "c1", .Server, "b.bls")
+        assert r1.diags.is_empty()
+
+        // Edit the defaults in a.bls; users of Cfg and f must be rechecked, unrelated must be reused.
+        std.sys.Fs.write("/definc/a.bls", std.bytes.of_str("""
+export struct Cfg { n: i32 = 3 + 4 }
+export fn f(x: i32 = 20) -> i32 { x }
+"""))?
+        let r2 = check_types(hir.load("/definc", "b.bls"), mut store, "p", "c1", .Server, "b.bls")
+        assert r2.diags.is_empty()
+        let checked_names: Vec<str> = []
+        for id in r2.checked { checked_names.push("${id.module}#${id.name}") }
+        assert checked_names.contains("b.bls#use_cfg")
+        assert checked_names.contains("b.bls#use_fn")
+        assert checked_names.contains("b.bls#use_json")
+        assert !checked_names.contains("b.bls#unrelated")
+    }
+}

@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { watch } from "node:fs";
-import { readdir, readFile, realpath, stat } from "node:fs/promises";
+import { readdir, readFile, realpath, stat, lstat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname, extname, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -236,30 +236,35 @@ export function parseModuleMeta(code, moduleUrl) {
   const m = ONLY_VIEWS_RE.exec(code);
   const onlyViews = m ? m[1] === "true" : false;
   const imports = new Set();
+  const specs = [];
   for (const tok of scanImports(code)) {
     const target = resolveImportUrl(moduleUrl, tok.value);
     if (target && target.startsWith("/modules/")) imports.add(target);
+    if (target && !target.startsWith("/runtime/")) {
+      const { base, hash } = splitSpec(tok.value);
+      specs.push({ start: tok.start, end: tok.end, quote: tok.quote, base, hash, target });
+    }
   }
-  return { onlyViews, imports };
+  return { onlyViews, imports, code, specs };
 }
 
-export function rewriteImports(code, moduleUrl, versions) {
-  const specs = scanImports(code);
+function rewriteFromSpecs(code, specs, versions) {
   if (specs.length === 0) return code;
   let out = "";
   let pos = 0;
   let changed = false;
-  for (const tok of specs) {
-    const target = resolveImportUrl(moduleUrl, tok.value);
-    if (!target || target.startsWith("/runtime/")) continue;
-    const v = versions.get(target) || 0;
+  for (const s of specs) {
+    const v = versions.get(s.target) || 0;
     if (v <= 0) continue;
-    const { base, hash } = splitSpec(tok.value);
-    out += code.slice(pos, tok.start) + tok.quote + base + "?v=" + v + hash + tok.quote;
-    pos = tok.end;
+    out += code.slice(pos, s.start) + s.quote + s.base + "?v=" + v + s.hash + s.quote;
+    pos = s.end;
     changed = true;
   }
   return changed ? out + code.slice(pos) : code;
+}
+
+export function rewriteImports(code, moduleUrl, versions) {
+  return rewriteFromSpecs(code, parseModuleMeta(code, moduleUrl).specs, versions);
 }
 
 function toModuleUrl(relPath) {
@@ -430,6 +435,12 @@ export function createModuleGraph() {
     return { action: "update", modules: updateModules, serverChanged };
   }
 
+  function getRewritten(url) {
+    const meta = modules.get(url);
+    if (!meta || meta.code === undefined) return null;
+    return rewriteFromSpecs(meta.code, meta.specs, versions);
+  }
+
   return {
     modules,
     importers,
@@ -437,6 +448,7 @@ export function createModuleGraph() {
     get entry() { return entry; },
     set entry(v) { entry = v; },
     applyCompile,
+    getRewritten,
   };
 }
 
@@ -608,7 +620,7 @@ export async function startDevServer(options = {}) {
   const hasExplicitPort = options.port !== undefined && options.port !== null;
   const requestedPort = hasExplicitPort ? Number(options.port) : 5173;
   const strictPort = options.strictPort !== undefined ? Boolean(options.strictPort) : hasExplicitPort;
-  const debounceMs = options.debounceMs ?? 8;
+  const debounceMs = options.debounceMs ?? 0;
   const emptyGraceMs = options.emptyGraceMs ?? 250;
   const missingGraceMs = options.missingGraceMs ?? 25;
   const keepaliveMs = options.keepaliveMs ?? 15000;
@@ -1036,9 +1048,12 @@ export async function startDevServer(options = {}) {
         if (closing) break;
         consecutiveCrashes = 0;
         updateWatchedSources(msg.sources);
-        if (!isInitial) await queueFilesSavedSince(useFull ? [...fileDigests.keys()] : changed);
-        await syncFileDigests(isInitial, sentAt);
-        scheduleLateCheck(useFull ? fileDigests.keys() : changed);
+        const digestTargets = useFull ? [...fileDigests.keys()] : changed;
+        const finishDigests = async () => {
+          if (!isInitial) await queueFilesSavedSince(digestTargets);
+          await syncFileDigests(isInitial, sentAt);
+          scheduleLateCheck(digestTargets);
+        };
 
         if (msg.ok) {
           const hadError = lastErrors !== null;
@@ -1079,6 +1094,7 @@ export async function startDevServer(options = {}) {
               await appServer.stop();
             }
             tellBrowsers();
+            await finishDigests();
           } else {
             lastServerEntry = nextServerEntry;
             const serverChanged = msg.serverChanged !== undefined ? Boolean(msg.serverChanged) : res.serverChanged;
@@ -1090,6 +1106,7 @@ export async function startDevServer(options = {}) {
                 hasCompletedInitial = true;
                 build++;
                 broadcast({ type: "update", build, modules: res.modules });
+                await finishDigests();
                 appServer.restart(scriptPath).then((st) => {
                   if (st.status === "crashed" && !closing && appServer.state === "crashed") {
                     build++;
@@ -1098,6 +1115,7 @@ export async function startDevServer(options = {}) {
                   }
                 });
               } else {
+                await finishDigests();
                 const st = await appServer.restart(scriptPath);
                 if (closing) break;
                 hasCompletedInitial = true;
@@ -1118,9 +1136,11 @@ export async function startDevServer(options = {}) {
               }
             } else {
               tellBrowsers();
+              await finishDigests();
             }
           }
         } else {
+          await finishDigests();
           if (typeof msg.serverEntry === "string" && msg.serverEntry) {
             lastServerEntry = msg.serverEntry;
           }
@@ -1438,14 +1458,26 @@ export async function startDevServer(options = {}) {
         if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
         const rel = pathname.slice("/modules/".length);
         if (!rel) { sendError(req, res, 404, "not found"); return; }
+        const ext = extname(pathname).toLowerCase();
+        if (ext === ".js" || ext === ".mjs") {
+          const cached = graph.getRewritten(pathname);
+          if (cached !== null) {
+            const st = await lstat(join(outDir, "modules", rel)).catch(() => null);
+            if (!st) { sendError(req, res, 404, "not found"); return; }
+            if (st.isFile()) {
+              sendWithEtag(req, res, 200, MIME[ext], cached);
+              return;
+            }
+          }
+        }
         const found = await resolveSafeFile(join(outDir, "modules"), rel);
         if (found.status !== 200) {
           sendError(req, res, found.status, found.status === 403 ? "forbidden" : "not found");
           return;
         }
-        const ext = extname(found.path).toLowerCase();
-        const ct = MIME[ext] || "application/octet-stream";
-        if (ext === ".js" || ext === ".mjs") {
+        const fileExt = extname(found.path).toLowerCase();
+        const ct = MIME[fileExt] || "application/octet-stream";
+        if (fileExt === ".js" || fileExt === ".mjs") {
           const rawCode = await readFile(found.path, "utf8");
           const rewritten = rewriteImports(rawCode, pathname, graph.versions);
           sendWithEtag(req, res, 200, ct, rewritten);

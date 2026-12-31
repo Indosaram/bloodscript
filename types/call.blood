@@ -273,30 +273,6 @@ pub fn check_field(env: Env, mut cx: Cx, target: syntax.Expr, name: syntax.Name,
     TExpr { kind: .Field { target: Box.new(move t), name: name.text.clone() }, ty: .Error, span }
 }
 
-/// A default value filled in at a use site. Mistakes in it are reported where it is declared.
-pub fn check_default(env: Env, mut cx: Cx, value: syntax.Expr, want: Ty) -> TExpr {
-    if !is_default(value) { return TExpr.error(value.span) }
-    let diags = cx.diags.clone()
-    let e = check_as(env, mut cx, value, want)
-    cx.diags = move diags
-    e
-}
-
-/// Defaults mean the same in every module: literals, `None`, `()`, and `[]`.
-pub fn is_default(e: syntax.Expr) -> bool {
-    match e.kind {
-        .Bool { .. } | .Int { .. } | .Float { .. } | .Unit => true,
-        .Str { parts } => {
-            for p in parts { if p is .Interp { .. } { return false } }
-            true
-        }
-        .List { items } => items.is_empty(),
-        .Path { segments } => segments.len() == 1 && segments[0].text == "None",
-        .Unary { op, inner } => op == .Neg && (inner.view().kind is .Int { .. } | .Float { .. }),
-        _ => false,
-    }
-}
-
 priv fn call_local_read_ty(kind: LocalKind, ty: Ty) -> Ty {
     match kind {
         .Signal => call_unwrap_std_one(ty, "Signal")
@@ -648,7 +624,10 @@ priv fn call_invoke_fn(
         } else {
             if pi < info.params.len() {
                 if info.params[pi].default is .Some(def_expr) {
-                    let da = check_default(env, mut cx, def_expr, pty)
+                    let (def_generics, def_bounds, def_self) = default_fn_context(env, info)
+                    let owner_key = if info.owner is .Some(own) { "${def_key(own)}.${info.name}" } else { def_key(info.id) }
+                    let def_module = if info.owner is .Some(own) { own.module.clone() } else { info.id.module.clone() }
+                    let da = check_default_use(env, mut cx, def_module, owner_key, info.params[pi].name, def_generics, def_bounds, def_self, tmap, def_expr, info.params[pi].ty, span)
                     targs.push(move da)
                 } else {
                     cx.error("E_ARG_COUNT", span, "expected $expected_count arguments, got ${args.len()}")
@@ -772,8 +751,8 @@ priv fn call_check_record_fields(
         for fdef in def_fields {
             if !seen.contains(fdef.name) {
                 if fdef.default is .Some(def_expr) {
-                    let fty = subst(fdef.ty, tmap, Map.new())
-                    let val = check_default(env, mut cx, def_expr, fty)
+                    let owner_key = if variant is .Some(v) { "${def_key(def_id)}.${v.1}" } else { def_key(def_id) }
+                    let val = check_default_use(env, mut cx, def_id.module, owner_key, fdef.name, generics, [], .None, tmap, def_expr, fdef.ty, span)
                     tfields.push(TField { name: fdef.name.clone(), value: move val })
                 } else {
                     cx.error("E_FIELD_MISSING", span, "missing field `${fdef.name}` in `${env.show_ty_in(cx.module, result_ty)}`")

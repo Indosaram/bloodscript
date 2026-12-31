@@ -4,8 +4,8 @@ import { adopt, batch } from "./ui.js";
 
 export const message = (e) => String(e?.message ?? e);
 // Internal symbols so renderToStream can abort open GET/HEAD requests without changing std$Http's shape.
-export const abortSignal = Symbol("bls.abortSignal");
-export const aborted = Symbol("bls.aborted");
+export const abortSignal = /*#__PURE__*/ Symbol("bls.abortSignal");
+export const aborted = /*#__PURE__*/ Symbol("bls.aborted");
 
 function readHeaders(headers) {
   const out = [];

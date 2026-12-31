@@ -1,13 +1,13 @@
 // The same as wasm.js for a module whose values are objects of the engine. Text passes as it is. Everything else is made
 // and read by functions that the module exports, named by what the parts are: see `export_access` in wasm/layout.blood.
-import { f64, i32, i64, imports, instantiate, Io as MemoryIo, map as memoryMap, set as memorySet, shared } from "./wasm.js";
+import { imports, instantiate, Io as MemoryIo, map as memoryMap, set as memorySet, shared } from "./wasm.js";
 export { bool, f64, i32, i64, u32, u64, unit, wrap } from "./wasm.js";
 
-const encoder = new TextEncoder();
-const STRICT = { fatal: true, ignoreBOM: true }, decoder = new TextDecoder("utf-8", STRICT);
+const encoder = /*#__PURE__*/ new TextEncoder();
+const STRICT = { fatal: true, ignoreBOM: true }, decoder = /*#__PURE__*/ new TextDecoder("utf-8", STRICT);
 
 // (type (struct (field i32))) (func (param i32) (result i32) (struct.get 0 0 (struct.new 0 (local.get 0))))
-const PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 10, 2, 95, 1, 127, 0, 96, 1, 127, 1, 127, 3, 2, 1, 1, 10, 13, 1, 11, 0, 32, 0, 251, 0, 0, 251, 2, 0, 0, 11]);
+const PROBE = /*#__PURE__*/ new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 10, 2, 95, 1, 127, 0, 96, 1, 127, 1, 127, 3, 2, 1, 1, 10, 13, 1, 11, 0, 32, 0, 251, 0, 0, 251, 2, 0, 0, 11]);
 export function supported() { try { return WebAssembly.validate(PROBE); } catch { return false; } }
 
 export class Io extends MemoryIo {
@@ -32,7 +32,7 @@ export class Io extends MemoryIo {
 
 export const str = { wasm: "text", plain: true, id: true, put: (io, s) => s, take: (io, s) => s };
 
-const isId = (c) => c === i32 || c === i64 || c === f64 || c === str;
+const isId = (c) => Boolean(c.id);
 const describe = (fields) => fields.map(([, , codec]) => codec.wasm).join(",");
 
 // Resolve exports once per module instance; fast 1-slot check with WeakMap fallback if shared across instances.
@@ -195,8 +195,8 @@ const bulkArray = (Type, of) => (changes) => ({
   wasm: "ref",
 });
 
-export const bytes = bulkArray(Uint8Array, "Bytes");
-export const floats = bulkArray(Float64Array, "F64Array");
+export const bytes = /*#__PURE__*/ bulkArray(Uint8Array, "Bytes");
+export const floats = /*#__PURE__*/ bulkArray(Float64Array, "F64Array");
 
 export const gcImports = (io) => ({
   ...imports(io, str),

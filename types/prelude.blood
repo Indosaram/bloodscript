@@ -18,7 +18,7 @@ pub fn prelude_exports(source: str) -> Option<Vec<str>> {
 /// Names that need no import. Primitive type names are handled by the type resolver.
 pub fn prelude_names() -> Vec<str> {
     ["Option", "Result", "List", "Map", "Set", "Bytes", "F64Array", "Promise", "Signal", "Derived", "Resource", "ViewNode",
-     "Json", "Page", "Range", "Eq", "Ord", "Show", "Key", "print", "panic", "assert", "assert_eq", "spawn"]
+     "Json", "Page", "Range", "Url", "Eq", "Ord", "Show", "Key", "print", "panic", "assert", "assert_eq", "spawn"]
 }
 
 /// Structs marked @builtin have no literal and no fields. `Never` is the type of an expression that does not finish.
@@ -124,6 +124,20 @@ impl str {
 impl Json {
     fn parse<T>(text: str) -> T fails str
     fn text<T>(value: T) -> str
+}
+// Url.parse splits a relative or full URL into decoded path, decoded non-empty segments, decoded query pairs ('+' -> space in query only), and hash without '#'. Malformed % codes never crash.
+// Url.build joins path with an encoded query (when non-empty) and optional hash.
+export struct Url {
+    path: str,
+    segments: List<str> = [],
+    query: List<(str, str)> = [],
+    hash: str = "",
+}
+impl Url {
+    fn parse(raw: str) -> Url
+    fn param(self: Url, name: str) -> Option<str>
+    fn params(self: Url, name: str) -> List<str>
+    fn build(path: str, query: List<(str, str)> = [], hash: str = "") -> str
 }
 impl Page {
     fn open(content: ViewNode) -> Page
@@ -290,8 +304,8 @@ export trait Dom {
     fn on_url(f: Fn(str) -> ())
 }
 export trait Db {
-    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError
-    async fn execute(sql: str, args: List<str>) -> i32 fails DbError
+    async fn query(sql: str, args: List<Option<str>>) -> List<Map<str, Option<str>>> fails DbError
+    async fn execute(sql: str, args: List<Option<str>>) -> i32 fails DbError
 }
 export trait Sqlite {
     async fn open(path: str) fails DbError

@@ -28,6 +28,8 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - `<` on text compares code units. Interpolation needs `Show`. `var` strings support `s += part` (binary `+` on `str` is a compile error; join text with interpolation instead).
 - `encode_url()` writes text as one part of a URL, like `encodeURIComponent`: spaces, `&`, `/`, and all but letters, digits, and `-_.!~*'()` are escaped.
 - `decode_url()` reverses `encode_url()` and returns `Option<str>`: `None` for broken percent codes or bytes that are not valid UTF-8. It does not turn `+` into a space.
+- `Url.parse(raw)` parses a relative or full URL into `Url { path: str, segments: List<str>, query: List<(str, str)>, hash: str }`: `path` is the decoded pathname, `segments` are its decoded non-empty `/`-separated parts, `query` holds all decoded `(name, value)` pairs in order, and `hash` is the fragment without `#`. `+` means a space in a query only; malformed percent codes stay literal and invalid UTF-8 bytes become U+FFFD, so `Url.parse` never crashes. `u.param(name)` returns the first matching value as `Option<str>`, and `u.params(name)` returns all values for `name` as `List<str>`.
+- `Url.build(path, query = [], hash = "")` returns `path` with `query` percent-encoded (omitted when empty) and `#hash` when `hash` is non-empty.
 
 ## JSON
 - `Json.parse(text)` fails with a `str` that names the place, such as `JSON[0].cents: expected i32, got string`. The type wanted must be known, from the context or as `Json.parse<List<Todo>>(text)`. `Json.text(value)` writes.
@@ -55,7 +57,7 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - A trap stops the current task and cannot be caught by `try`. It reports a code and source position.
 - `await` is allowed only in async functions and closures. An async call starts immediately; dropping it without `await` or `spawn(...)` is an error, also with `let _ =` or inside a list, tuple, or `Option` that is never read.
 
-- Parameter and field defaults are literals, `None`, `()`, or `[]`.
+- Parameter, prop, and field defaults may be any expression that needs no service, is not async, cannot fail, does not use `return`, and does not refer to other parameters, fields, or itself (`E_DEFAULT`). A default is evaluated anew each time it is used (including for a missing field in `Json.parse`), with names resolved in the module where it is written.
 - `?` on a call to an async function that `fails` must be directly under `await`, where the failure appears. `spawn` takes only calls that cannot fail.
 - Inside `try`, `?` and `fail` go to its `catch`, whose arms must cover the one error type raised in the body.
 
@@ -70,7 +72,7 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - A function lists the services it uses in `needs`. A closure needs what its body uses. Calling, passing, or storing a function never hides a service: it must be listed by the caller or given with `provide`.
 - A view's `needs` cover rendering, which cannot use `Dom` or `Random`. Event handlers, `effect`, bindings, and portal contents run only in the browser and use `client needs`. A view must list what the views inside it list.
 - Browser builds provide `Clock Dom Http Random UnsafeJs`, server builds `Clock Crypto Db Env Fs Http Random Server Sqlite UnsafeJs`, shared builds `Clock Http Random`, and `@wasm` functions none. Only the entry's `main` and exported views are compared with this. A browser build cannot contain a module that imports `std/server`.
-- `Sqlite.open(path)` opens a file or `":memory:"`, and `Db` then uses it too. All requests share this one connection, so a transaction must be one `Sqlite.exec` call: between two awaited calls another request can run its own SQL. `Crypto.hash_password` stores its settings in its result, so later versions can raise them and still verify old passwords.
+- `Sqlite.open(path)` opens a file or `":memory:"`, and `Db` then uses it too. Both `Db` and `Sqlite` take `List<Option<str>>` parameters (`None` binds SQL `NULL`) and return `List<Map<str, Option<str>>>` rows (`None` for SQL `NULL`, `Some("")` for empty text). All requests share this one connection, so a transaction must be one `Sqlite.exec` call: between two awaited calls another request can run its own SQL. `Crypto.hash_password` stores its settings in its result, so later versions can raise them and still verify old passwords.
 - `Dom.push_url(url)` and `Dom.replace_url(url)` change the address and leave the page as it is, and `Dom.on_url(f)` calls `f` with the new path and query on Back and Forward until the view or effect that called it ends. `Dom.navigate(url)` loads a page. A `provide` layer for `Dom` may omit these three; they then do nothing.
 - `Http` provides `get(url)`, `post(url, body)`, and `request(method, url, headers = [], body = "")`, all returning `Response { status, body, headers: List<(str, str)> = [], status_text: str = "" }` and failing with `HttpError`. `r.header(name)` returns the first header matching `name` ASCII case-insensitively, or `None`.
 - A `provide` layer for `Http` may omit `request`. When omitted, `Http.request` forwards `"GET"` (case-insensitive) to the layer's `get(url)` and `"POST"` to `post(url, body)` (ignoring `headers`), and fails with `HttpError.Network("Http.request not implemented by layer")` for any other method.
@@ -130,4 +132,4 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - Something thrown becomes the declared failure if it has that form; `fails str` takes any error's message. Everything else is a `js_error` trap. Constructors and properties need a small JavaScript helper.
 
 ## Names
-The prelude provides `Option Some None Result Ok Err List Map Set Json Eq Ord Show Key print assert spawn`. A variant is written `Enum.Name`, or just `Name` where the type is already known: from a declared type, a parameter, or the value being matched. Service modules come from `std/web` and `std/server`. A local name may shadow an outer local but not a parameter of the same function, an item, or an import.
+The prelude provides `Option Some None Result Ok Err List Map Set Json Url Eq Ord Show Key print assert spawn`. A variant is written `Enum.Name`, or just `Name` where the type is already known: from a declared type, a parameter, or the value being matched. Service modules come from `std/web` and `std/server`. A local name may shadow an outer local but not a parameter of the same function, an item, or an import.

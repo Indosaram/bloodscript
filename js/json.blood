@@ -20,11 +20,10 @@ fn json_type(env: types.Env, mut g: Gen, ty: types.Ty) -> str {
             // Named before its fields are visited, so that a type may contain itself.
             let name = dict_reserve(mut g, key)
             let make = match meaning.to_owned() {
-                .Struct { info } => "jsonStruct(${gen_quote(id.name)}, ${json_fields(env, mut g, info.fields, types.zip_types(info.generics, args), true)})",
+                .Struct { info } => "jsonStruct(${gen_quote(id.name)}, ${json_fields(env, mut g, id, info.generics, args, "", info.fields, true)})",
                 .Enum { info } => {
-                    let map = types.zip_types(info.generics, args)
                     let all: Vec<str> = []
-                    for v in info.variants { all.push("[${gen_quote(v.json ?? v.name)}, ${json_fields(env, mut g, v.fields, map, false)}]") }
+                    for v in info.variants { all.push("[${gen_quote(v.json ?? v.name)}, ${json_fields(env, mut g, id, info.generics, args, v.name, v.fields, false)}]") }
                     "jsonEnum(${gen_quote(id.name)}, [${std.text.join(all, ", ")}])"
                 }
                 _ => return "undefined",
@@ -37,33 +36,72 @@ fn json_type(env: types.Env, mut g: Gen, ty: types.Ty) -> str {
 }
 
 /// `[[name in JSON, our name, converter, default], ...]`. Only a field with a default may be missing.
-priv fn json_fields(env: types.Env, mut g: Gen, fields: Vec<types.FieldInfo>, map: Map<str, types.Ty>, plain: bool) -> str {
+priv fn json_fields(env: types.Env, mut g: Gen, id: hir.DefId, generics: Vec<str>, args: Vec<types.Ty>, variant: str, fields: Vec<types.FieldInfo>, plain: bool) -> str {
+    let map = types.zip_types(generics, args)
+    let owner_key = if variant.is_empty() { types.def_key(id) } else { "${types.def_key(id)}.$variant" }
     let out: Vec<str> = []
     for f in fields {
         let c = json_type(env, mut g, types.subst(f.ty, map, Map.new()))
         let ours = gen_quote(gen_prop(f.name))
-        let other = if f.default is .Some(d) { ", () => ${json_default(d)}" } else { "" }
+        let other = if f.default is .Some(d) { ", ${json_default(env, mut g, id.module, owner_key, f.name, generics, map, d, f.ty)}" } else { "" }
         let theirs = if f.json is .Some(n) { gen_quote(n) } else if plain { gen_quote(f.name) } else { ours.clone() }
         out.push("[$theirs, $ours, () => $c$other]")
     }
     "[${std.text.join(out, ", ")}]"
 }
 
-/// The code of a default, which is one of the forms that `types.is_default` lists.
-priv fn json_default(e: syntax.Expr) -> str {
-    match e.kind {
-        .Bool { value } => "$value",
-        .Int { text, .. } => types.int_digits(text),
-        .Float { text, .. } => types.float_digits(text),
-        .Str { parts } => {
-            let all = ""
-            for p in parts { if p is .Text { value } { all.push(value) } }
-            gen_quote(all)
-        }
-        .List { .. } => "[]",
-        .Path { .. } => "$$.None",
-        // An integer has no -0.
-        .Unary { inner, .. } => if inner.view().kind is .Int { .. } { "0 - ${json_default(inner.view())}" } else { "-${json_default(inner.view())}" },
-        _ => "undefined",
+/// A thunk that evaluates a field's default expression anew each time a field is missing in JSON.
+priv fn json_default(
+    env: types.Env,
+    mut g: Gen,
+    def_module: str,
+    owner_key: str,
+    field_name: str,
+    generics: Vec<str>,
+    tmap: Map<str, types.Ty>,
+    d: syntax.Expr,
+    decl_ty: types.Ty,
+) -> str {
+    let .Some((texpr, def_locals)) = types.eval_default_for_json(env, def_module, owner_key, field_name, generics, tmap, d, decl_ty) else {
+        return "() => undefined"
+    }
+    let saved_locals = g.locals.clone()
+    let saved_temps = g.temps
+    let saved_ctx = g.ctx.clone()
+    let saved_dicts = g.dicts.clone()
+    let saved_reads = g.reads.clone()
+    let saved_arms = g.arms.clone()
+    let saved_deps = g.deps.clone()
+    let saved_row = g.row_id
+    let saved_selectors = g.selectors.clone()
+
+    g.locals = def_locals
+    g.temps = 0
+    g.ctx = "$$.noCtx"
+    g.dicts = []
+    g.reads = Map.new()
+    g.arms = []
+    g.deps = []
+    g.row_id = .None
+    g.selectors = Map.new()
+
+    g.open()
+    let v = expr(env, mut g, texpr)
+    let stmts = g.close()
+
+    g.locals = saved_locals
+    g.temps = saved_temps
+    g.ctx = saved_ctx
+    g.dicts = saved_dicts
+    g.reads = saved_reads
+    g.arms = saved_arms
+    g.deps = saved_deps
+    g.row_id = saved_row
+    g.selectors = saved_selectors
+
+    if stmts.is_empty() {
+        if v.code.starts_with("{") { "() => (${v.code})" } else { "() => ${v.code}" }
+    } else {
+        "() => {\n${stmts}return ${v.code};\n}"
     }
 }

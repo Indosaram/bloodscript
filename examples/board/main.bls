@@ -89,9 +89,10 @@ fn escape_like(s: str) -> str {
     s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 }
 
-fn col_str(row: Map<str, str>, name: str) -> str { row.get(name) ?? "" }
-fn col_i32(row: Map<str, str>, name: str) -> i32 { (row.get(name) ?? "").parse_i32() ?? 0 }
-fn col_f64(row: Map<str, str>, name: str) -> f64 { (row.get(name) ?? "").parse_f64() ?? 0.0 }
+fn col_opt(row: Map<str, Option<str>>, name: str) -> Option<str> { row.get(name) ?? None }
+fn col_str(row: Map<str, Option<str>>, name: str) -> str { col_opt(row, name) ?? "" }
+fn col_i32(row: Map<str, Option<str>>, name: str) -> i32 { col_str(row, name).parse_i32() ?? 0 }
+fn col_f64(row: Map<str, Option<str>>, name: str) -> f64 { col_str(row, name).parse_f64() ?? 0.0 }
 
 fn state_to_db(s: State) -> str {
     match s {
@@ -118,8 +119,8 @@ fn parse_state_filter(raw: str) -> State? {
     }
 }
 
-fn row_to_task(r: Map<str, str>) -> Task {
-    let assignee: User? = match r.get("assignee_id") {
+fn row_to_task(r: Map<str, Option<str>>) -> Task {
+    let assignee: User? = match col_opt(r, "assignee_id") {
         Some(id_str) => match id_str.parse_i32() {
             Some(uid) => Some(User { id: uid, name: col_str(r, "assignee_name") })
             None => None
@@ -137,7 +138,7 @@ fn row_to_task(r: Map<str, str>) -> Task {
     }
 }
 
-fn row_to_comment(r: Map<str, str>) -> Comment {
+fn row_to_comment(r: Map<str, Option<str>>) -> Comment {
     Comment {
         id: col_i32(r, "id"),
         author: User { id: col_i32(r, "author_id"), name: col_str(r, "author_name") },
@@ -151,12 +152,12 @@ async fn current_user(req: Request) -> User? needs { Db, Clock, Crypto } fails D
     let hashed = Crypto.sha256_hex(token)
     let rows = await Db.query(
         "SELECT u.id, u.name, s.created_ms FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
-        [hashed]
+        [Some(hashed)]
     )?
     let Some(r) = rows.get(0) else { return None }
     let cutoff = Clock.now_ms() - SESSION_TTL_MS
     if col_f64(r, "created_ms") <= cutoff {
-        let _ = await Db.execute("DELETE FROM sessions WHERE token_hash = ?", [hashed])?
+        let _ = await Db.execute("DELETE FROM sessions WHERE token_hash = ?", [Some(hashed)])?
         return None
     }
     Some(User { id: col_i32(r, "id"), name: col_str(r, "name") })
@@ -167,10 +168,10 @@ async fn create_session(user_id: i32) -> str needs { Db, Clock, Crypto } fails D
     let hashed = Crypto.sha256_hex(token)
     let now = Clock.now_ms()
     let cutoff = now - SESSION_TTL_MS
-    let _ = await Db.execute("DELETE FROM sessions WHERE created_ms <= CAST(? AS REAL)", ["${cutoff}"])?
+    let _ = await Db.execute("DELETE FROM sessions WHERE created_ms <= CAST(? AS REAL)", [Some("${cutoff}")])?
     let _ = await Db.execute(
         "INSERT INTO sessions (token_hash, user_id, created_ms) VALUES (?, ?, ?)",
-        [hashed, "${user_id}", "${now}"]
+        [Some(hashed), Some("${user_id}"), Some("${now}")]
     )?
     token
 }
@@ -178,7 +179,7 @@ async fn create_session(user_id: i32) -> str needs { Db, Clock, Crypto } fails D
 async fn fetch_task(id: i32) -> Task? needs { Db } fails DbError {
     let rows = await Db.query(
         "SELECT t.id, t.title, t.text, t.state, t.assignee_id, u.name AS assignee_name, t.comment_count, t.changed_ms FROM tasks t LEFT JOIN users u ON u.id = t.assignee_id WHERE t.id = ?",
-        ["${id}"]
+        [Some("${id}")]
     )?
     match rows.get(0) {
         Some(r) => Some(row_to_task(r))
@@ -198,7 +199,7 @@ async fn handle_signup(body: str) -> Response needs { Db, Clock, Crypto } fails 
     let rows = try {
         await Db.query(
             "INSERT INTO users (name, password_hash) VALUES (?, ?) RETURNING id, name",
-            [name, pass_hash]
+            [Some(name), Some(pass_hash)]
         )?
     } catch {
         Failed(why) => {
@@ -217,7 +218,7 @@ async fn handle_signup(body: str) -> Response needs { Db, Clock, Crypto } fails 
 async fn record_login_fail(name: str, now: f64) needs { Db } fails DbError {
     let rows = await Db.query(
         "SELECT fails, window_start_ms FROM login_attempts WHERE name = ?",
-        [name]
+        [Some(name)]
     )?
     var attempts = 1
     var window_start = now
@@ -231,7 +232,7 @@ async fn record_login_fail(name: str, now: f64) needs { Db } fails DbError {
     let locked_until = if attempts >= MAX_LOGIN_FAILS { now + LOGIN_LOCK_MS } else { 0.0 }
     let _ = await Db.execute(
         "INSERT INTO login_attempts (name, fails, window_start_ms, locked_until_ms) VALUES (?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET fails = excluded.fails, window_start_ms = excluded.window_start_ms, locked_until_ms = excluded.locked_until_ms",
-        [name, "${attempts}", "${window_start}", "${locked_until}"]
+        [Some(name), Some("${attempts}"), Some("${window_start}"), Some("${locked_until}")]
     )?
 }
 
@@ -246,7 +247,7 @@ async fn handle_login(body: str) -> Response needs { Db, Clock, Crypto } fails D
     let now = Clock.now_ms()
     let lock_rows = await Db.query(
         "SELECT locked_until_ms FROM login_attempts WHERE name = ?",
-        [name]
+        [Some(name)]
     )?
     if let Some(lr) = lock_rows.get(0) {
         if col_f64(lr, "locked_until_ms") > now {
@@ -255,7 +256,7 @@ async fn handle_login(body: str) -> Response needs { Db, Clock, Crypto } fails D
     }
     let rows = await Db.query(
         "SELECT id, name, password_hash FROM users WHERE name = ?",
-        [name]
+        [Some(name)]
     )?
     let Some(r) = rows.get(0) else {
         // The same work as for a name that exists, so that the time does not tell which names do.
@@ -268,7 +269,7 @@ async fn handle_login(body: str) -> Response needs { Db, Clock, Crypto } fails D
         await record_login_fail(name, now)?
         return text_reply(401, "Wrong name or password.")
     }
-    let _ = await Db.execute("DELETE FROM login_attempts WHERE name = ?", [name])?
+    let _ = await Db.execute("DELETE FROM login_attempts WHERE name = ?", [Some(name)])?
     let user = User { id: col_i32(r, "id"), name: col_str(r, "name") }
     let token = await create_session(user.id)?
     signed_in(user, token)
@@ -279,7 +280,7 @@ async fn handle_logout(req: Request) -> Response needs { Db, Crypto } fails DbEr
         return text_reply(401, "Please log in to continue.")
     }
     let hashed = Crypto.sha256_hex(token)
-    let _ = await Db.execute("DELETE FROM sessions WHERE token_hash = ?", [hashed])?
+    let _ = await Db.execute("DELETE FROM sessions WHERE token_hash = ?", [Some(hashed)])?
     Response { status: 204, body: "", headers: [("set-cookie", clear_cookie())] }
 }
 
@@ -334,16 +335,16 @@ async fn handle_list_tasks(params: Map<str, str>) -> Response needs { Db } fails
     }
 
     let where_parts: List<str> = []
-    let filter_args: List<str> = []
+    let filter_args: List<Option<str>> = []
     if state_db != "" {
         where_parts.push("t.state = ?")
-        filter_args.push(state_db)
+        filter_args.push(Some(state_db))
     }
     if q_param != "" {
         let pat = "%${escape_like(q_param)}%"
         where_parts.push("(t.title LIKE ? ESCAPE '\\' OR t.text LIKE ? ESCAPE '\\')")
-        filter_args.push(pat)
-        filter_args.push(pat)
+        filter_args.push(Some(pat))
+        filter_args.push(Some(pat))
     }
     let joined = " AND ".join(where_parts)
     let where_sql = if where_parts.is_empty() { "" } else { " WHERE ${joined}" }
@@ -360,14 +361,14 @@ async fn handle_list_tasks(params: Map<str, str>) -> Response needs { Db } fails
         Some((ms, cid)) => {
             let page_parts = where_parts.concat(["(t.changed_ms < CAST(? AS REAL) OR (t.changed_ms = CAST(? AS REAL) AND t.id < CAST(? AS INTEGER)))"])
             let page_joined = " AND ".join(page_parts)
-            let page_args = filter_args.concat(["${ms}", "${ms}", "${cid}", "${limit}"])
+            let page_args = filter_args.concat([Some("${ms}"), Some("${ms}"), Some("${cid}"), Some("${limit}")])
             await Db.query(
                 "SELECT t.id, t.title, t.text, t.state, t.assignee_id, u.name AS assignee_name, t.comment_count, t.changed_ms FROM tasks t LEFT JOIN users u ON u.id = t.assignee_id WHERE ${page_joined} ORDER BY t.changed_ms DESC, t.id DESC LIMIT ?",
                 page_args
             )?
         }
         None => {
-            let list_args = filter_args.concat(["${limit}", "${offset}"])
+            let list_args = filter_args.concat([Some("${limit}"), Some("${offset}")])
             await Db.query(
                 "SELECT t.id, t.title, t.text, t.state, t.assignee_id, u.name AS assignee_name, t.comment_count, t.changed_ms FROM tasks t LEFT JOIN users u ON u.id = t.assignee_id${where_sql} ORDER BY t.changed_ms DESC, t.id DESC LIMIT ? OFFSET ?",
                 list_args
@@ -385,20 +386,20 @@ async fn handle_create_task(body: str) -> Response needs { Db, Clock } fails DbE
     if let Some(why) = check_task(input) {
         return text_reply(400, why)
     }
-    let assignee_str = match input.assignee {
+    let assignee_arg: Option<str> = match input.assignee {
         Some(uid) => {
-            let found = await Db.query("SELECT id FROM users WHERE id = ?", ["${uid}"])?
+            let found = await Db.query("SELECT id FROM users WHERE id = ?", [Some("${uid}")])?
             if found.is_empty() {
                 return text_reply(400, "The selected assignee does not exist.")
             }
-            "${uid}"
+            Some("${uid}")
         }
-        None => ""
+        None => None
     }
     let now = Clock.now_ms()
     let rows = await Db.query(
-        "INSERT INTO tasks (title, text, state, assignee_id, comment_count, changed_ms) VALUES (?, ?, 'Todo', CAST(NULLIF(?, '') AS INTEGER), 0, ?) RETURNING id",
-        [input.title.trim(), input.text, assignee_str, "${now}"]
+        "INSERT INTO tasks (title, text, state, assignee_id, comment_count, changed_ms) VALUES (?, ?, 'Todo', CAST(? AS INTEGER), 0, ?) RETURNING id",
+        [Some(input.title.trim()), Some(input.text), assignee_arg, Some("${now}")]
     )?
     let Some(r) = rows.get(0) else { fail DbError.Failed("insert task returned no row") }
     let id = col_i32(r, "id")
@@ -413,7 +414,7 @@ async fn handle_task_state(id: i32, body: str) -> Response needs { Db, Clock } f
     let now = Clock.now_ms()
     let changed = await Db.execute(
         "UPDATE tasks SET state = ?, changed_ms = ? WHERE id = ?",
-        [state_to_db(next_state), "${now}", "${id}"]
+        [Some(state_to_db(next_state)), Some("${now}"), Some("${id}")]
     )?
     if changed == 0 {
         return text_reply(404, "Task not found.")
@@ -423,7 +424,7 @@ async fn handle_task_state(id: i32, body: str) -> Response needs { Db, Clock } f
 }
 
 async fn handle_task_delete(id: i32) -> Response needs { Db } fails DbError {
-    let changed = await Db.execute("DELETE FROM tasks WHERE id = ?", ["${id}"])?
+    let changed = await Db.execute("DELETE FROM tasks WHERE id = ?", [Some("${id}")])?
     if changed == 0 {
         return text_reply(404, "Task not found.")
     }
@@ -431,13 +432,13 @@ async fn handle_task_delete(id: i32) -> Response needs { Db } fails DbError {
 }
 
 async fn handle_list_comments(id: i32) -> Response needs { Db } fails DbError {
-    let exists = await Db.query("SELECT id FROM tasks WHERE id = ?", ["${id}"])?
+    let exists = await Db.query("SELECT id FROM tasks WHERE id = ?", [Some("${id}")])?
     if exists.is_empty() {
         return text_reply(404, "Task not found.")
     }
     let rows = await Db.query(
         "SELECT c.id, c.author_id, u.name AS author_name, c.text, c.at_ms FROM comments c JOIN users u ON u.id = c.author_id WHERE c.task_id = ? ORDER BY c.at_ms ASC, c.id ASC",
-        ["${id}"]
+        [Some("${id}")]
     )?
     let comments = rows.map(row_to_comment)
     json_reply(200, Json.text(comments))
@@ -451,14 +452,14 @@ async fn handle_create_comment(id: i32, author: User, body: str) -> Response nee
         return text_reply(400, why)
     }
     let text = input.text.trim()
-    let exists = await Db.query("SELECT id FROM tasks WHERE id = ?", ["${id}"])?
+    let exists = await Db.query("SELECT id FROM tasks WHERE id = ?", [Some("${id}")])?
     if exists.is_empty() {
         return text_reply(404, "Task not found.")
     }
     let now = Clock.now_ms()
     let rows = await Db.query(
         "INSERT INTO comments (task_id, author_id, text, at_ms) VALUES (?, ?, ?, ?) RETURNING id",
-        ["${id}", "${author.id}", text, "${now}"]
+        [Some("${id}"), Some("${author.id}"), Some(text), Some("${now}")]
     )?
     let Some(r) = rows.get(0) else { fail DbError.Failed("insert comment returned no row") }
     let comment = Comment { id: col_i32(r, "id"), author, text, at_ms: now }
@@ -466,22 +467,19 @@ async fn handle_create_comment(id: i32, author: User, body: str) -> Response nee
 }
 
 fn parse_task_id(path: str) -> i32? {
-    if !path.starts_with("/api/tasks/") { return None }
-    let rest = path.slice(11, path.len())
-    if rest.contains("/") { return None }
-    let id = rest.parse_i32()?
+    let segs = Url.parse(path).segments
+    if segs.len() != 3 || segs[0] != "api" || segs[1] != "tasks" { return None }
+    let id = segs[2].parse_i32()?
     if id <= 0 { return None }
     Some(id)
 }
 
 fn parse_task_subroute(path: str) -> (i32, str)? {
-    if !path.starts_with("/api/tasks/") { return None }
-    let rest = path.slice(11, path.len())
-    let parts = rest.split("/")
-    if parts.len() != 2 { return None }
-    let id = parts[0].parse_i32()?
+    let segs = Url.parse(path).segments
+    if segs.len() != 4 || segs[0] != "api" || segs[1] != "tasks" { return None }
+    let id = segs[2].parse_i32()?
     if id <= 0 { return None }
-    Some((id, parts[1]))
+    Some((id, segs[3]))
 }
 
 async fn route(req: Request) -> Response needs { Db, Clock, Crypto } fails DbError {
@@ -579,8 +577,8 @@ provide FixedClock for Clock {
 }
 
 provide BrokenDb for Db {
-    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError { fail DbError.Failed("sqlite internal secret") }
-    async fn execute(sql: str, args: List<str>) -> i32 fails DbError { fail DbError.Failed("sqlite internal secret") }
+    async fn query(sql: str, args: List<Option<str>>) -> List<Map<str, Option<str>>> fails DbError { fail DbError.Failed("sqlite internal secret") }
+    async fn execute(sql: str, args: List<Option<str>>) -> i32 fails DbError { fail DbError.Failed("sqlite internal secret") }
 }
 
 provide FakeCrypto for Crypto {
@@ -598,14 +596,12 @@ async fn fresh() needs { Sqlite } {
     } catch { Failed(why) => panic(why) }
 }
 
-// A request as the server makes one. query is "name=value&..." without escapes.
+// A request as the server makes one.
 fn req(method: str, path: str, body: str = "", sid: str = "", query: str = "") -> Request {
     let cookies: Map<str, str> = Map.new()
     if sid != "" { cookies.set("sid", sid) }
     let params: Map<str, str> = Map.new()
-    for pair in query.split("&") {
-        if let Some(at) = pair.index_of("=") { params.set(pair.slice(0, at), pair.slice(at + 1, pair.len())) }
-    }
+    for (k, v) in Url.parse("?${query}").query { params.set(k, v) }
     Request { method, path, query: params, headers: Map.new(), cookies, body }
 }
 
