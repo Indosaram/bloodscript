@@ -4,8 +4,8 @@ namespace types
 priv fn check_test_diags(src: str) -> Vec<syntax.Diag> {
     let r = syntax.parse(src, true)
     let defs_diags: Vec<hir.ModuleDiag> = []
-    let defs = hir.module_defs("a.bsx", src, r.file, mut defs_diags)
-    let m = hir.Module { path: "a.bsx", source: src.clone(), file: r.file, imports: [], defs }
+    let defs = hir.module_defs("a.blsx", src, r.file, mut defs_diags)
+    let m = hir.Module { path: "a.blsx", source: src.clone(), file: r.file, imports: [], defs }
     let env = Env.build(hir.Graph { modules: [m.clone()], externs: [], diags: [] })
     let out = r.diags.clone()
     for d in env.diags { out.push(d.diag.clone()) }
@@ -473,6 +473,15 @@ test "t4_accepts_failing_resource" {
     let use = "\n <Suspense fallback={<i>wait</i>} error={<i>bad</i>}>{r.get() ?? 0}</Suspense> }\n"
     assert check_test_codes("${view}resource r = load(1)$use") == ""
     assert check_test_codes("${view}resource r: i32 = load(1)$use") == ""
+}
+
+test "t4_island_holds_one_view" {
+    let view = "view A(n: i32) { <i>{n}</i> }\nview V() { "
+    assert check_test_codes("${view}<p><Island><A n={1}/></Island><Island on=\"idle\"><A n={2}/></Island></p> }") == ""
+    assert check_test_codes("${view}<Island><i/></Island> }").starts_with("E_CHILD_TYPE")
+    assert check_test_codes("${view}<Island><A n={1}/><A n={2}/></Island> }").starts_with("E_CHILD_TYPE")
+    assert check_test_codes("${view}<Island on=\"never\"><A n={1}/></Island> }").starts_with("E_TYPE")
+    assert check_test_codes("${view}<Island when={true}><A n={1}/></Island> }").starts_with("E_PROP_UNKNOWN")
 }
 
 test "t4_rejects_dropped_markup" {

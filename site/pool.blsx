@@ -1,0 +1,39 @@
+import { distance_js, distance_wasm, sample } from "./distance.bls"
+import { step } from "./step.bls"
+
+extern module "./drops.js" {
+    fn flow(id: str, step: Fn(F64Array, f64, f64, f64, f64) -> ())
+    fn time(work: Fn() -> i32) -> f64
+}
+
+struct Times { js: f64, wasm: f64 }
+
+fn show(ms: f64) -> str {
+    let n = (ms * 10.0 + 0.5).floor().to_i32()
+    "${n / 10}.${n % 10}"
+}
+
+fn race() -> Times {
+    let a = sample(1, 1500)
+    let b = sample(2, 1500)
+    Times { js: time(fn() { distance_js(a, b) }), wasm: time(fn() { distance_wasm(a, b) }) }
+}
+
+export view Pool() {
+    signal times: Option<Times> = None
+    effect { flow("pool", step) }
+    <div class="pool">
+        <canvas id="pool" role="img" aria-label="Drops of blood that part around the pointer"/>
+        <div class="match">
+            <div>
+                <h3>Compare two texts</h3>
+                <p>1,500 letters each, one function, compiled both ways. It runs in your browser when you press the button.</p>
+            </div>
+            <dl>
+                <div><dt>JavaScript</dt><dd>{match times { Some(t) => "${show(t.js)} ms", None => "–" }}</dd></div>
+                <div><dt>@wasm</dt><dd>{match times { Some(t) => "${show(t.wasm)} ms", None => "–" }}</dd></div>
+            </dl>
+            <button class="button" type="button" on:click={fn() { times = Some(race()) }}>Run both</button>
+        </div>
+    </div>
+}

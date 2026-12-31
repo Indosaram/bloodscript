@@ -103,7 +103,7 @@ provide LiveClock for Clock {
     assert res.file.items[1].kind is .Layer { name, methods, .. } && name.text == "LiveClock" && methods.len() == 1
 }
 
-test "t2_parse_item_view_bsx_and_bs_error" {
+test "t2_parse_item_view_blsx_and_bls_error" {
     let src = """
 view Counter(start: i64) needs { Db } client needs { Dom } {
     <div>{start}</div>
@@ -151,7 +151,7 @@ fn recovered() -> i64 {
     assert res.file.items[1].kind is .Fn { decl } && decl.name.text == "recovered"
 }
 
-test "t2_parse_item_full_bsx_program" {
+test "t2_parse_item_full_blsx_program" {
     let src = """
 import { Db, Dom } from "std/web"
 

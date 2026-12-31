@@ -1,0 +1,95 @@
+extern module "./random_data.js" { async fn slow(n: i32) -> str }
+
+export enum Kind { Num(i32), Text(str), Pair(i32, bool), Empty }
+export struct Item { id: i32, kind: Kind, on: bool, tags: List<i32> }
+
+/// The state of the page. random.js works out from it what must be shown.
+export struct State { n: i32, on: bool, kind: Kind, items: List<Item> }
+
+/// Everything shown is one of these, so that one check covers text, order, typed text, and a view's own state.
+view Cell(at: str, text: str) {
+    signal count = 0
+    derived twice = count * 2
+    <span class="cell" data-at={at}><input/><button on:click={fn() { count = count + 1 }}>{count}/{twice}</button><b>{text}</b></span>
+}
+view Box(at: str, inner: ViewNode) { <section><Cell at={at} text="box"/>{inner}</section> }
+view Picked(at: str, item: Item) {
+    match item.kind {
+        Num(n) => <Cell at="${at}-num" text="${n}"/>
+        Text(s) => <Cell at="${at}-text" text={s}/>
+        Pair(n, _) => <Cell at="${at}-pair" text="${n}"/>
+        Empty => <i>nothing</i>
+    }
+}
+
+fn key(i: Item) -> i32 { i.id }
+
+export view Page(first: State) {
+    signal s = first
+    signal name = "ann"
+    signal size = 3
+    signal agreed = false
+    signal pick = "b"
+    signal note = ""
+    resource late = slow(s.n)
+    derived n = s.n
+    derived shown = s.items.filter(fn(i: Item) -> bool { i.on || s.on })
+    effect { watch(fn(next: State) { s = next }) }
+    signal last = ""
+    let yes = fn() { last = "yes" }
+    let no = fn() { last = "no" }
+    <main>
+        <div>{if n > 6 { <Cell at="if-high" text="${n}"/> } else if n > 2 {
+            let m = n * 2
+            if m > 8 { <Cell at="if-mid" text="${m}"/> } else { <Cell at="if-low" text="${m}"/> }
+        } else { <i>low {n}</i> }}</div>
+        <div>before {match s.kind {
+            Num(x) if x > 5 => <Cell at="match-big" text="${x}"/>
+            Num(x) => <Cell at="match-num" text="${x}"/>
+            Text(t) => <Cell at="match-text" text={t}/>
+            Pair(x, true) => <q><Cell at="match-yes" text="${x}"/> and {n}</q>
+            Pair(x, false) => <Cell at="match-no" text="${x + n}"/>
+            Empty => <i>empty</i>
+        }} after</div>
+        <Show when={s.on} fallback={if n % 2 == 0 { <Cell at="show-even" text="${n}"/> } else { <Cell at="show-odd" text="${n}"/> }}>
+            <Cell at="show" text="${n}"/>{if n > 4 { <Cell at="show-if" text="${n}"/> } else { <i/> }}
+        </Show>
+        <Box at="box" inner={if s.on { <Cell at="inner-on" text="${n}"/> } else { <Cell at="inner-off" text="${n}"/> }}/>
+        {if n == 5 { <i>no lists</i> } else { <div>
+            <For each={shown} key={key}>{fn(i: Item) -> ViewNode {
+                <p><Cell at="a${i.id}" text="${i.tags.len()} ${n}"/>{match i.kind {
+                    Num(x) => <Cell at="a${i.id}-num" text="${x}"/>
+                    Text(t) => <Cell at="a${i.id}-text" text={t}/>
+                    _ => <i/>
+                }}<For each={i.tags} key={fn(t: i32) -> i32 { t }}>{fn(t: i32) -> ViewNode { <Cell at="a${i.id}-t${t}" text="${t} ${i.id}"/> }}</For></p>
+            }}</For>
+            <hr/>
+            <For each={s.items} key={key}>{fn(i: Item) -> ViewNode {
+                let total = i.tags.len() + n
+                match i.kind {
+                    Num(x) if x > 5 => <q><Cell at="b${i.id}-big" text="${x} ${total}"/></q>
+                    Num(x) => <Cell at="b${i.id}-num" text="${x} ${total}"/>
+                    _ => if i.on { <Cell at="b${i.id}-on" text="${total}"/> } else { <i/> }
+                }
+            }}</For>
+            <For each={s.items} key={key}>{fn(i: Item) -> ViewNode { <Picked at="c${i.id}" item={i}/> }}</For>
+        </div> }}
+        <Suspense fallback={<i>waiting</i>}><Cell at="late" text={late.get() ?? "none"}/></Suspense>
+        {if s.on { <Portal target="#side"><Cell at="side" text="${n}"/><For each={shown} key={key}>{fn(i: Item) -> ViewNode { <Cell at="side${i.id}" text="${n}"/> }}</For></Portal> } else { <i/> }}
+        <form><input id="name" bind:value={name}/><input id="size" bind:value={size}/><input id="agreed" type="checkbox" bind:checked={agreed}/>
+            <select id="pick" bind:value={pick}><option value="a">a</option><option value="b">b</option><option value="c">c</option></select>
+            <textarea id="note" bind:value={note}/></form>
+        <p id="echo" class="x" class:on={s.on} class:many={n > 4} title={if s.on { Some(name) } else { None }} hidden={agreed}>{name}|{size}|{if agreed { "yes" } else { "no" }}|{pick}|{note}</p>
+        <button id="reset" type="button" on:click={fn() { name = ""
+            size = size + 1
+            agreed = !agreed
+            pick = "c"
+            note = "<&"
+        }}>reset</button>
+        <button id="choice" type="button" on:click={if s.on { yes } else { no }}>{last}</button>
+        <input id="maybe" type="checkbox" checked={if s.on { Some(n > 4) } else { None }}/>
+        <svg viewBox="0 0 9 9"><circle r={"${n}"}/>{if s.on { <rect width="${n}"/> } else { <linearGradient id="g"/> }}</svg>
+        <math>{if s.on { <mi>{n}</mi> } else { <mn>0</mn> }}</math>
+    </main>
+}
+extern module "./random_page.js" { fn watch(set: Fn(State) -> ()) }

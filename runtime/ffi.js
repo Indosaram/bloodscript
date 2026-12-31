@@ -12,7 +12,7 @@ export class BoundaryError extends Trap {
     this.got = got;
   }
 }
-export function __bs_marshal_in(type, value, where) { return type.in(value, where); }
+export function __bls_marshal_in(type, value, where) { return type.in(value, where); }
 
 const same = (v) => v;
 const prim = (expected, take) => ({
@@ -138,14 +138,14 @@ function syncCall(where, run, params, ret, fails) {
   return (ctx, ...args) => {
     let r;
     try { r = run(params.map((p, i) => p.out(args[i], ctx))); } catch (e) { throw thrown(e, where, fails); }
-    return __bs_marshal_in(ret, r, where);
+    return __bls_marshal_in(ret, r, where);
   };
 }
 function asyncCall(where, run, params, ret, fails) {
   return async (ctx, ...args) => {
     let r;
     try { r = await run(params.map((p, i) => p.out(args[i], ctx))); } catch (e) { throw thrown(e, where, fails); }
-    return __bs_marshal_in(ret, r, where);
+    return __bls_marshal_in(ret, r, where);
   };
 }
 const member = (where, target, name) => (args) => {

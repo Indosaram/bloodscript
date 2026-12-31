@@ -1,4 +1,4 @@
-// Compare each pair in ../../fixtures/js/wasm_loops.bs, and count how often JavaScript enters the module.
+// Compare each pair in ../../fixtures/js/wasm_loops.bls, and count how often JavaScript enters the module.
 import * as m from "./wasm_loops.js";
 import * as made from "./wasm_loops.wasm.js";
 import { Trap } from "../../runtime/index.js";

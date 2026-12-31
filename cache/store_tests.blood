@@ -7,7 +7,7 @@ priv fn store_test_base_key() -> Key {
         compiler: "0.1.0",
         target: "js",
         options: "strict",
-        module: "app/main.bs",
+        module: "app/main.bls",
         name: "main",
         sig_hash: "sig1",
         body_hash: "body1",
@@ -21,8 +21,8 @@ test "t3_store_round_trip" {
         let key = store_test_base_key()
         let entry = Entry {
             reads: [
-                Read { kind: "sig", key: "a.bs#f", answer: "h1" },
-                Read { kind: "name", key: "a.bs#g", answer: "missing" },
+                Read { kind: "sig", key: "a.bls#f", answer: "h1" },
+                Read { kind: "name", key: "a.bls#g", answer: "missing" },
             ],
             value: "ok-result",
         }
@@ -64,7 +64,7 @@ test "t3_store_key_fields_separate_entries" {
             Key { compiler: "0.2.0", ..base.clone() },
             Key { target: "wasm", ..base.clone() },
             Key { options: "fast", ..base.clone() },
-            Key { module: "app/other.bs", ..base.clone() },
+            Key { module: "app/other.bls", ..base.clone() },
             Key { name: "helper", ..base.clone() },
             Key { sig_hash: "sig2", ..base.clone() },
             Key { body_hash: "body2", ..base.clone() },
@@ -140,7 +140,7 @@ test "t3_store_special_characters" {
             compiler: "0.1.0",
             target: "js",
             options: "opt\t1\r\n2",
-            module: "dir/한글/mod.bs",
+            module: "dir/한글/mod.bls",
             name: "fn'DROP TABLE entries;--",
             sig_hash: "s1",
             body_hash: "b1",
