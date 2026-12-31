@@ -3,22 +3,22 @@ capabilities: positionEncoding,textDocumentSync,hoverProvider,definitionProvider
 open: []
 inc(1)
   "fn inc(n: i32) -> i32\n\nAdds one."
-  lib.bs:2:11-14
+  lib.bls:2:11-14
 Todo {
   "struct Todo { title: str, done: bool }"
-  lib.bs:3:15-19
+  lib.bls:3:15-19
 stamp(todo
   "fn stamp(name: str) -> str needs { Clock }"
-  main.bs:3:4-9
+  main.bls:3:4-9
 todo.flip
   "let todo: Todo"
-  main.bs:5:9-13
+  main.bls:5:9-13
 flip()
   "fn flip(self: Todo) -> Todo"
-  lib.bs:4:16-20
+  lib.bls:4:16-20
 .title)}
   "title: str"
-  lib.bs:3:22-27
+  lib.bls:3:22-27
 now_ms()
   "fn now_ms() -> f64"
   null
@@ -27,19 +27,19 @@ Clock }
   null
 Rgb(3)
   "Color.Rgb(i32)"
-  lib.bs:5:26-29
+  lib.bls:5:26-29
 total}
   "let total: i32"
-  main.bs:6:9-14
+  main.bls:6:9-14
 x + total
   "x: i32"
-  main.bs:16:26-27
+  main.bls:16:26-27
 map(fn
   "fn map<U, effect e>(self: List<T>, f: Fn(T) -> U needs { e }) -> List<U> needs { e }"
   null
 let total
   "let total: i32"
-  main.bs:6:9-14
+  main.bls:6:9-14
 "red"
   nothing
   null
@@ -53,11 +53,11 @@ Clock.: now_ms,sleep_ms
 list: len,is_empty,get,push,pop
 names: c,total,todo,stamp,main,inc,Todo,Color; hidden 
 in a string: 0
-mistakes: [{"range":{"start":{"line":5,"character":16},"end":{"line":5,"character":27}},"severity":1,"source":"bs","code":"E_ARG_COUNT","message":"expected at most 1 arguments, got 2"},{"range":{"start":{"line":5,"character":20},"end":{"line":5,"character":23}},"severity":1,"source":"bs","code":"E_TYPE","message":"expected i32, found str"},{"range":{"start":{"line":11,"character":22},"end":{"line":11,"character":25}},"severity":1,"source":"bs","code":"E_TYPE","message":"expected i32, found str"}]
+mistakes: [{"range":{"start":{"line":5,"character":16},"end":{"line":5,"character":27}},"severity":1,"source":"bls","code":"E_ARG_COUNT","message":"expected at most 1 arguments, got 2"},{"range":{"start":{"line":5,"character":20},"end":{"line":5,"character":23}},"severity":1,"source":"bls","code":"E_TYPE","message":"expected i32, found str"},{"range":{"start":{"line":11,"character":22},"end":{"line":11,"character":25}},"severity":1,"source":"bls","code":"E_TYPE","message":"expected i32, found str"}]
 broken: true
 hover in broken text: {"contents":{"kind":"markdown","value":"```bloodscript\nfn main(: _)\n```"},"range":{"start":{"line":0,"character":10},"end":{"line":0,"character":14}}}
 fixed: []
-unsaved change in another file: [{"range":{"start":{"line":5,"character":20},"end":{"line":5,"character":21}},"severity":1,"source":"bs","code":"E_TYPE","message":"expected str, found _"}]
+unsaved change in another file: [{"range":{"start":{"line":5,"character":20},"end":{"line":5,"character":21}},"severity":1,"source":"bls","code":"E_TYPE","message":"expected str, found _"}]
 closed without saving: []
 not JSON: {"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}
 unknown method: {"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found: textDocument/nothing"},"id":42}

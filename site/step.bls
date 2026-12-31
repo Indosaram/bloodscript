@@ -1,0 +1,64 @@
+/// Each drop has x, y, vx, and vy. The field is `width` by `height`, and the pointer at `px`, `py` pushes.
+@wasm(mode = "linear")
+export fn step(drops: F64Array, width: f64, height: f64, px: f64, py: f64) {
+    let n = drops.len() / 4
+    for i in 0..n {
+        let x = drops[i * 4]
+        let y = drops[i * 4 + 1]
+        let vx = drops[i * 4 + 2]
+        let vy = drops[i * 4 + 3]
+        var ax = 0.0
+        var ay = 0.0
+        var drag = 0.0
+        var dragged_x = 0.0
+        var dragged_y = 0.0
+        for j in 0..n {
+            let dx = x - drops[j * 4]
+            let dy = y - drops[j * 4 + 1]
+            let near = dx * dx + dy * dy
+            // Blood is thick: every drop pulls every other along, close ones most.
+            let pull = 1.0 / ((near + 300.0) * (near + 300.0))
+            drag += pull
+            dragged_x += (drops[j * 4 + 2] - vx) * pull
+            dragged_y += (drops[j * 4 + 3] - vy) * pull
+            if near < 1600.0 && near > 0.0 {
+                let push = (1600.0 - near) / 1600.0 / (near + 9.0).sqrt()
+                ax += dx * push
+                ay += dy * push
+            }
+        }
+        ax += dragged_x / drag * 0.12
+        ay += dragged_y / drag * 0.12
+        let mx = x - px
+        let my = y - py
+        let near = mx * mx + my * my
+        if near < 8100.0 {
+            let push = (8100.0 - near) / 8100.0 * 2.2 / (near + 25.0).sqrt()
+            ax += mx * push
+            ay += my * push
+        }
+        ax += (0.35 - vx) * 0.03
+        if y < 14.0 { ay += (14.0 - y) * 0.12 }
+        if y > height - 14.0 { ay -= (y - height + 14.0) * 0.12 }
+        drops[i * 4 + 2] = vx + ax * 0.5
+        drops[i * 4 + 3] = (vy + ay * 0.5) * 0.93
+    }
+    for i in 0..n {
+        let x = drops[i * 4] + drops[i * 4 + 2] * 0.5
+        drops[i * 4] = if x > width + 16.0 { x - width - 32.0 } else if x < -16.0 { x + width + 32.0 } else { x }
+        drops[i * 4 + 1] = drops[i * 4 + 1] + drops[i * 4 + 3] * 0.5
+    }
+}
+
+test "drops that touch move apart, and none leaves the field" {
+    let drops = F64Array.from_list([50.0, 30.0, 0.0, 0.0, 54.0, 32.0, 0.0, 0.0])
+    var n = 0
+    while n < 50 {
+        step(drops, 200.0, 60.0, -999.0, -999.0)
+        n += 1
+    }
+    let dx = drops[0] - drops[4]
+    let dy = drops[1] - drops[5]
+    assert(dx * dx + dy * dy > 100.0)
+    assert(drops[1] > 0.0 && drops[1] < 60.0 && drops[5] > 0.0 && drops[5] < 60.0)
+}
