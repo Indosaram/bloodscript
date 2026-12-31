@@ -334,6 +334,7 @@ priv fn finish_markup(mut cx: Cx, mut f: Finish, n: TMarkup) -> TMarkup {
             .Suspense { fallback: waiting, error: failed, children: finish_nodes(mut cx, mut f, children) }
         }
         .Portal { target, children } => .Portal { target: finish_expr(mut cx, mut f, target), children: finish_nodes(mut cx, mut f, children) },
+        .Island { on, view } => .Island { on: on.clone(), view: Box.new(finish_markup(mut cx, mut f, view.view())) },
     }
 }
 

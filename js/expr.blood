@@ -382,10 +382,12 @@ priv fn expr_closure(env: types.Env, mut g: Gen, params: Vec<u64>, is_async: boo
     g.row_id = .None
     let names: Vec<str> = ["__bs_ctx"]
     for p in params { names.push(g.local(p)) }
+    let arms = std.mem.take(mut g.arms)
     g.open()
     block(env, mut g, body, if is_unit { Dest.Discard } else { Dest.Return })
     let text = g.close()
     g.row_id = old_row
+    g.arms = move arms
     g.ctx = move outer
     gen_val("(${if is_async { "async " } else { "" }}(${std.text.join(names, ", ")}) => {\n$text})")
 }
