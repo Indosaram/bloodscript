@@ -1,0 +1,9 @@
+enum Payment { Paid, Failed, Refunded }
+
+fn notify(state: Payment) {
+    match state {
+        Paid => print("Order sent")
+        Failed => print("Card refused")
+    }
+}
+export fn main() { notify(Refunded) }

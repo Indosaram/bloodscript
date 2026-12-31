@@ -1,22 +1,22 @@
-{"diagnostics":[{"file":"main.bs","line":2,"column":1,"end_line":2,"end_column":35,"code":"E_TARGET","message":"`main` needs `Dom`, which a server build does not provide"}],"checked":["main.bs#main","app.bsx#App"],"reused":0,"written":[]}
+{"diagnostics":[{"file":"main.bls","line":2,"column":1,"end_line":2,"end_column":35,"code":"E_TARGET","message":"`main` needs `Dom`, which a server build does not provide"}],"checked":["main.bls#main","app.blsx#App"],"reused":0,"written":[]}
 1
 1
-{"diagnostics":[{"file":"app.bsx","line":1,"column":24,"end_line":1,"end_column":36,"code":"E_HTML_NESTING","message":"<div> cannot be inside <p>"}],"checked":["app.bsx#App"],"reused":0,"written":[]}
+{"diagnostics":[{"file":"app.blsx","line":1,"column":24,"end_line":1,"end_column":36,"code":"E_HTML_NESTING","message":"<div> cannot be inside <p>"}],"checked":["app.blsx#App"],"reused":0,"written":[]}
 1
-{"diagnostics":[{"file":"app.bsx","line":1,"column":100,"end_line":1,"end_column":121,"code":"E_HTML_NESTING","message":"<tr> belongs in thead, tbody, or tfoot"}],"checked":["app.bsx#App"],"reused":0,"written":[]}
+{"diagnostics":[{"file":"app.blsx","line":1,"column":100,"end_line":1,"end_column":121,"code":"E_HTML_NESTING","message":"<tr> belongs in thead, tbody, or tfoot"}],"checked":["app.blsx#App"],"reused":0,"written":[]}
 1
-{"diagnostics":[{"file":"main.bs","line":1,"column":1,"end_line":1,"end_column":1,"code":"E_START","message":"a program must have `export fn main`"}],"checked":["main.bs#helper"],"reused":0,"written":[]}
+{"diagnostics":[{"file":"main.bls","line":1,"column":1,"end_line":1,"end_column":1,"code":"E_START","message":"a program must have `export fn main`"}],"checked":["main.bls#helper"],"reused":0,"written":[]}
 1
 1
 2
-.bs
+.bls
 .gitignore
-app.bsx
-main.bs
-main.bs:2:1: E_TARGET `main` needs `Dom`, which a server build does not provide
+app.blsx
+main.bls
+main.bls:2:1: E_TARGET `main` needs `Dom`, which a server build does not provide
   export fn main() needs { Dom } { }
   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 1 mistake
-missing.bs:1:1: E_IMPORT_MISSING missing entry module: missing.bs
+missing.bls:1:1: E_IMPORT_MISSING missing entry module: missing.bls
 1 mistake
-bs: `--target` needs a value
+bls: `--target` needs a value
