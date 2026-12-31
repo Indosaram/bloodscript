@@ -272,7 +272,7 @@ describe("serverServices", () => {
     assert.equal(parts[0], "scrypt");
     assert.equal(parts[1], "16384");
     assert.equal(parts[2], "8");
-    assert.equal(parts[3], "1");
+    assert.equal(parts[3], "5");
     assert.equal(parts[4].length, 32);
     assert.equal(parts[5].length, 128);
 

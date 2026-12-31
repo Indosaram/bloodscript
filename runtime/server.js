@@ -13,7 +13,7 @@ const bindArg = (v) => (v.tag === 0 ? null : v._0);
 
 const SCRYPT_N = 16384;
 const SCRYPT_R = 8;
-const SCRYPT_P = 1;
+const SCRYPT_P = 5;
 const SCRYPT_LEN = 64;
 const HEX_RE = /^[0-9a-f]+$/i;
 
@@ -72,6 +72,8 @@ export async function openSqlite(path = ":memory:") {
     let s = stmts.get(sql);
     if (!s) {
       s = db.prepare(sql);
+      // SQL put together from parts can have any number of texts.
+      if (stmts.size >= 500) stmts.delete(stmts.keys().next().value);
       stmts.set(sql, s);
     }
     return s;
@@ -88,6 +90,7 @@ export async function openSqlite(path = ":memory:") {
 // "sqlite" is a path (or ":memory:") opened lazily via node:sqlite for both Db and Sqlite.
 export function serverServices(options = {}) {
   let sqlite = options.sqlite ? openSqlite(options.sqlite) : null;
+  sqlite?.catch(() => {}); // Reported by the first query.
   const dbFail = (e) => { throw new Fail({ tag: 0, _0: message(e) }); };
   const useDb = async (run) => {
     const db = options.db ?? (sqlite ? await sqlite.catch(dbFail) : null);
@@ -111,18 +114,9 @@ export function serverServices(options = {}) {
       async verify_password(password, stored) {
         const parsed = parseScryptHash(stored);
         if (!parsed) return false;
-        try {
-          const maxmem = Math.max(32 * 1024 * 1024, 256 * parsed.n * parsed.r);
-          const actual = await scryptAsync(password, parsed.salt, parsed.expected.length, {
-            N: parsed.n,
-            r: parsed.r,
-            p: parsed.p,
-            maxmem,
-          });
-          return actual.length === parsed.expected.length && timingSafeEqual(actual, parsed.expected);
-        } catch {
-          return false;
-        }
+        const { n: N, r, p, salt, expected } = parsed;
+        const maxmem = Math.max(32 * 1024 * 1024, 256 * N * r);
+        return timingSafeEqual(await scryptAsync(password, salt, expected.length, { N, r, p, maxmem }), expected);
       },
       random_token(bytes) {
         if (!Number.isInteger(bytes) || bytes < 1) trap("panic", "random_token expects bytes >= 1");
