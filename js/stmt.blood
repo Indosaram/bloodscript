@@ -230,6 +230,8 @@ priv fn stmt_assign(env: types.Env, mut g: Gen, target: types.TExpr, op: syntax.
         .Set => .None, .Add => .Some(.Add), .Sub => .Some(.Sub), .Mul => .Some(.Mul), .Div => .Some(.Div), .Rem => .Some(.Rem),
     }
     if target.kind is .Index { target: list, index } {
+        let is_bytes = gen_is_bytes(list.view().ty)
+        let mark = gen_mark(target.span)
         if bin is .Some(b) {
             let parts = operands(env, mut g, [list.view().to_owned(), index.view().to_owned()])
             let xs = g.keep(parts[0])
@@ -237,16 +239,34 @@ priv fn stmt_assign(env: types.Env, mut g: Gen, target: types.TExpr, op: syntax.
             g.open()
             let v = expr(env, mut g, value)
             let before = g.close()
-            let old = "$.index($xs, $i)"
-            if !before.is_empty() {
+            if before.is_empty() && v.stable {
+                g.line("if ($i < 0 || $i >= $xs.length) ${mark}$$.trap(\"index\");")
+                let res = expr_arith(b, target.ty, "$xs[$i]", v.code)
+                if is_bytes {
+                    let nv = g.keep(gen_val(res))
+                    g.line("if ($nv > 255) ${mark}$$.trap(\"convert\");")
+                    g.line("$xs[$i] = $nv;")
+                } else {
+                    g.line("$xs[$i] = $res;")
+                }
+            } else {
                 // The old element is read before the new value is computed.
-                old = g.keep(gen_val(old))
+                let old = g.keep(gen_val(expr_index_get(xs, i, target.span)))
                 g.put(before)
+                let res = expr_arith(b, target.ty, old, v.code)
+                let nv = g.keep(gen_val(res))
+                g.line("if ($i < 0 || $i >= $xs.length) ${mark}$$.trap(\"index\");")
+                if is_bytes { g.line("if ($nv > 255) ${mark}$$.trap(\"convert\");") }
+                g.line("$xs[$i] = $nv;")
             }
-            g.line("$.setIndex($xs, $i, ${expr_arith(b, target.ty, old, v.code)});")
         } else {
             let parts = operands(env, mut g, [list.view().to_owned(), index.view().to_owned(), value.clone()])
-            g.line("$.setIndex(${parts[0].code}, ${parts[1].code}, ${parts[2].code});")
+            let xs = g.keep(parts[0])
+            let i = g.keep(parts[1])
+            let v = g.keep(parts[2])
+            g.line("if ($i < 0 || $i >= $xs.length) ${mark}$$.trap(\"index\");")
+            if is_bytes { g.line("if ($v > 255) ${mark}$$.trap(\"convert\");") }
+            g.line("$xs[$i] = $v;")
         }
         return
     }
