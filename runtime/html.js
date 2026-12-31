@@ -14,8 +14,9 @@ export function putOut(out, v) {
   else if (v.tag === 1) putOut(out, v._0);
 }
 // With marks set, a row is a changing part.
-export function eachOut(out, items, key, body, marks) {
-  const seen = new Set();
+// Whether what is made now is never taken over by code in the browser.
+export const staysStatic = () => Boolean(part?.stream?.islands);
+export function eachOut(out, items, key, body, marks, seen = new Set()) {
   for (const x of items) {
     const k = key(x);
     if (seen.has(k)) trap("duplicate_key", String(k));

@@ -34,7 +34,7 @@ A dictionary is an object with one function per trait method, taking (services i
 An async function is a JavaScript async function. `fail e` throws `new $.Fail(e)`. A trap throws `$.Trap` with a `code`; `try` and `??` never catch it.
 
 ## Runtime exports
-Traps: `Trap`, `trap(code)`, `Fail`, `noCtx`, and `failValue(caught)`, which returns the value of a `Fail` and throws anything else again. Codes: `overflow`, `divide_by_zero`, `index`, `convert`, `surrogate`, `panic`, `assert`, `length`, `boundary`, `js_error`, `reactive_cycle`, `duplicate_key`.
+Traps: `Trap`, `trap(code)`, `Fail`, `noCtx`, and `failValue(caught)`, which returns the value of a `Fail` and throws anything else again. Codes: `overflow`, `divide_by_zero`, `index`, `convert`, `surrogate`, `panic`, `assert`, `length`, `boundary`, `js_error`, `reactive_cycle`, `duplicate_key`, `row_height`.
 
 Integers, with `I32 U32 I64 U64` as suffix: `addI32 subI32 mulI32 divI32 remI32 negI32 shlI32 shrI32` and so on for each type (`negU32` and `negU64` do not exist). `& | ^` are `andI32 orI32 xorI32`. `f64` uses plain operators.
 
@@ -51,6 +51,8 @@ A built-in method is `Type_method`: `str_len(s)`, `i32_to_u32(x)`, `i64_wrapping
 
 ## Views
 A view is `(ctx, props) => block`; props that can change are getters (computed ones memoize lazily through `derived` in the browser and on first completed read on the server). A block is `(parent, before) => first node` and always starts and ends with a node that stays. Its static HTML is a template; `<!--[-->` and `<!--]-->` enclose each part whose nodes can change, unless the part is all an element contains or the element holds only cheap text that fits in one text node. `$.renderTo(element, view, ctx, props)` shows a view and returns a function that removes it. Inside `<For>`, `a == b` or `a != b` between an outer signal/derived/prop and a row local/field path of type `bool`, `i32`, `u32`, `i64`, `u64`, or `str` lowers to `$.select(source)` from `runtime/select.js`, which maps each read key to a `signal<bool>` updated by one watcher.
+
+Modules that use `<For ... row_height={h}>` also import `runtime/window.js` as `$win` (`eachWindow` in the browser, `eachWindowOut` on the server, `SSR_ROWS = 40`). Modules that do not use `row_height` do not import `runtime/window.js` and compile to identical code.
 
 ## Server rendering
 For the server, the same view compiles to `(out) => void`, which adds HTML text to `out`; handlers and effects are left out. `renderToString(view, ctx, props, { id, nonce, script })` returns the page part: an element with the HTML, a JSON script with the props and the time of rendering, and the script that starts the app. Every inline or linked script carries the nonce. If a view and everything it can reach need no browser code, the server module sets `View.static = true`, and `renderToString` / `renderToStream` omit the JSON state and scripts unless an explicit `script` option is given.

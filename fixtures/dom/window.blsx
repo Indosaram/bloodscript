@@ -1,0 +1,151 @@
+extern module "./slow.js" { async fn slow(name: str) -> str }
+
+export struct Item { id: i32, text: str }
+
+export view TableList(rows: List<Item>, h: f64) {
+    <table style="border-collapse:collapse;width:100%">
+        <thead><tr><th>id</th><th>text</th></tr></thead>
+        <tbody>
+            <For each={rows} key={fn(r: Item) -> i32 { r.id }} row_height={h}>{fn(r: Item) -> ViewNode {
+                <tr data-id={r.id} style="height:32px;box-sizing:border-box">
+                    <td style="height:32px;padding:0">{r.id}</td>
+                    <td style="height:32px;padding:0">{r.text}</td>
+                </tr>
+            }}</For>
+        </tbody>
+    </table>
+}
+
+export view UlList(rows: List<Item>) {
+    <ul style="margin:0;padding:0;list-style:none">
+        <For each={rows} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{fn(r: Item) -> ViewNode {
+            <li data-id={r.id} style="height:32px;box-sizing:border-box">
+                <span>{r.text}</span>
+                <input type="text" value={r.text}/>
+            </li>
+        }}</For>
+    </ul>
+}
+
+export view TwoDivLists(first: List<Item>, second: List<Item>) {
+    <div>
+        <For each={first} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{fn(r: Item) -> ViewNode {
+            <div class="a" data-id={r.id} style="height:32px;box-sizing:border-box">{r.text}</div>
+        }}</For>
+        <For each={second} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{fn(r: Item) -> ViewNode {
+            <div class="b" data-id={r.id} style="height:32px;box-sizing:border-box">{r.text}</div>
+        }}</For>
+    </div>
+}
+
+export view PlainList(rows: List<Item>) {
+    <ul>
+        <For each={rows} key={fn(r: Item) -> i32 { r.id }}>{fn(r: Item) -> ViewNode {
+            <li>{r.text}</li>
+        }}</For>
+    </ul>
+}
+
+export view OverflowXTable(rows: List<Item>) {
+    <div class="ox" style="overflow-x:auto">
+        <table style="border-collapse:collapse;width:100%">
+            <tbody>
+                <For each={rows} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{fn(r: Item) -> ViewNode {
+                    <tr class="ox-row" data-id={r.id} style="height:32px;box-sizing:border-box">
+                        <td style="height:32px;padding:0">{r.text}</td>
+                    </tr>
+                }}</For>
+            </tbody>
+        </table>
+    </div>
+}
+
+export view TwoListsInTable(first: List<Item>, second: List<Item>) {
+    <table style="border-collapse:collapse;width:100%">
+        <thead><tr><th>t</th></tr></thead>
+        <tbody>
+            <For each={first} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{fn(r: Item) -> ViewNode {
+                <tr class="t1" data-id={r.id} style="height:32px"><td style="height:32px;padding:0">{r.text}</td></tr>
+            }}</For>
+            <For each={second} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{fn(r: Item) -> ViewNode {
+                <tr class="t2" data-id={r.id} style="height:32px"><td style="height:32px;padding:0">{r.text}</td></tr>
+            }}</For>
+        </tbody>
+    </table>
+}
+
+export view TwoTbodiesTable(first: List<Item>, second: List<Item>) {
+    <table style="border-collapse:collapse;width:100%">
+        <thead><tr><th>t</th></tr></thead>
+        <tbody>
+            <For each={first} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{fn(r: Item) -> ViewNode {
+                <tr class="tb1" data-id={r.id} style="height:32px"><td style="height:32px;padding:0">{r.text}</td></tr>
+            }}</For>
+        </tbody>
+        <tbody>
+            <For each={second} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{fn(r: Item) -> ViewNode {
+                <tr class="tb2" data-id={r.id} style="height:32px"><td style="height:32px;padding:0">{r.text}</td></tr>
+            }}</For>
+        </tbody>
+    </table>
+}
+
+export view TfootTable(rows: List<Item>) {
+    <table style="border-collapse:collapse;width:100%">
+        <thead><tr><th>t</th></tr></thead>
+        <tbody>
+            <For each={rows} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{fn(r: Item) -> ViewNode {
+                <tr data-id={r.id} style="height:32px"><td style="height:32px;padding:0">{r.text}</td></tr>
+            }}</For>
+        </tbody>
+        <tfoot><tr><td>footer</td></tr></tfoot>
+    </table>
+}
+
+export view MismatchedList(rows: List<Item>, css_h: str) {
+    <ul style="margin:0;padding:0;list-style:none">
+        <For each={rows} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{fn(r: Item) -> ViewNode {
+            <li data-id={r.id} style="height:${css_h};box-sizing:border-box">{r.text}</li>
+        }}</For>
+    </ul>
+}
+
+view RichRow(item: Item, bad_id: i32) {
+    signal txt = item.text
+    signal ok = false
+    resource loaded = slow("r-${item.id}")
+    effect { print("fx:${item.id}") }
+    <li data-rich-id={item.id} style="height:32px;box-sizing:border-box">
+        {if item.id == bad_id {
+            panic("boom-${item.id}")
+        } else {
+            <span>
+                <Suspense fallback={<i>wait</i>}><b>{loaded.get() ?? "none"}</b></Suspense>
+                <form><input class="txt" bind:value={txt}/><input class="chk" type="checkbox" bind:checked={ok}/></form>
+                <em class="out">{txt}:{if ok { "Y" } else { "N" }}</em>
+            </span>
+        }}
+    </li>
+}
+
+export view RichList(rows: List<Item>, bad_id: i32) {
+    <ul style="margin:0;padding:0;list-style:none">
+        <For each={rows} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{fn(r: Item) -> ViewNode {
+            <RichRow item={r} bad_id={bad_id}/>
+        }}</For>
+    </ul>
+}
+
+view TextRow(item: Item) { <tr class="c" data-id={item.id} style="height:32px"><td style="padding:0">{item.text}</td><td style="padding:0"><input/></td></tr> }
+
+export view ComponentTable(rows: List<Item>) {
+    <table style="border-collapse:collapse"><tbody>
+        <For each={rows} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{fn(r: Item) -> ViewNode { let item = r
+            <TextRow item={item}/> }}</For>
+    </tbody></table>
+}
+
+export view FunctionTable(rows: List<Item>) {
+    let row = fn(r: Item) -> ViewNode { <tr class="c" data-id={r.id} style="height:32px"><td style="padding:0">{r.text}</td><td style="padding:0"><input/></td></tr> }
+    <table style="border-collapse:collapse"><tbody><For each={rows} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{row}</For></tbody></table>
+}

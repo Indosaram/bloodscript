@@ -99,7 +99,7 @@ namespace types
     Dynamic { value: TExpr },
     Element { tag: str, attrs: Vec<TAttr>, children: Vec<TMarkup>, span: syntax.Span },
     View { id: hir.DefId, type_args: Vec<Ty>, props: Vec<TField>, span: syntax.Span },
-    For { each: TExpr, key: TExpr, body: TExpr },
+    For { each: TExpr, key: TExpr, body: TExpr, row_height: Option<TExpr> },
     Show { when: TExpr, fallback: Option<TExpr>, children: Vec<TMarkup> },
     Suspense { fallback: TExpr, error: Option<TExpr>, children: Vec<TMarkup> },
     Portal { target: TExpr, children: Vec<TMarkup> },

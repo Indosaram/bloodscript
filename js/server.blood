@@ -66,7 +66,7 @@ priv fn server_children(env: types.Env, mut g: Gen, mut p: Page, items: Vec<type
             }
             _ => {
                 p.text.push("<!--[-->")
-                server_part(env, mut g, mut p, i)
+                server_part(env, mut g, mut p, i, parent)
                 p.text.push("<!--]-->")
             }
         }
@@ -197,7 +197,7 @@ priv fn server_content(env: types.Env, mut g: Gen, mut p: Page, tag: str, items:
         return
     }
     if changes && items.len() == 1 && !(items[0] is .Element { .. }) {
-        server_part(env, mut g, mut p, items[0])
+        server_part(env, mut g, mut p, items[0], tag)
         return
     }
     server_children(env, mut g, mut p, items, tag)
@@ -220,7 +220,7 @@ priv fn server_text(env: types.Env, mut g: Gen, mut p: Page, items: Vec<types.TM
     }
 }
 
-priv fn server_part(env: types.Env, mut g: Gen, mut p: Page, n: types.TMarkup) {
+priv fn server_part(env: types.Env, mut g: Gen, mut p: Page, n: types.TMarkup, parent: str) {
     if n is .Dynamic { value } && view_is_text(value.ty) {
         server_text(env, mut g, mut p, [n.clone()])
         return
@@ -255,14 +255,26 @@ priv fn server_part(env: types.Env, mut g: Gen, mut p: Page, n: types.TMarkup) {
             }
             g.line("}")
         }
-        .For { each, key, body } => {
-            let vals = operands(env, mut g, [each.clone(), key.clone(), body.clone()])
+        .For { each, key, body, row_height } => {
+            let parts: Vec<types.TExpr> = [each.clone(), key.clone(), body.clone()]
+            if row_height is .Some(h) {
+                // The other rows are made in the browser.
+                g.uses_window = true
+                use_dynamic(mut g)
+                parts.push(h.clone())
+            }
+            let vals = operands(env, mut g, parts)
             let call = "${g.keep(vals[1])}(${g.ctx}, x)"
             if key.ty is .Fn { sig } && !gen_is_prim(sig.view().ret) {
                 call = "${dict_expr(env, mut g, sig.view().ret, types.std_id("Key"))}.key($call)"
             }
             let row = g.keep(vals[2])
-            let marks = if view_row(body) is .Some(r) && r.changes { ", true" } else { "" }
+            let changes = if view_row(body) is .Some(r) { r.changes } else { false }
+            if row_height.is_some() {
+                g.line("$$win.eachWindowOut(out, ${vals[0].code}, (x) => $call, (x) => $row(${g.ctx}, x), $changes, ${vals[3].code}, ${gen_quote(parent)});")
+                return
+            }
+            let marks = if changes { ", true" } else { "" }
             g.line("$$.eachOut(out, ${vals[0].code}, (x) => $call, (x) => $row(${g.ctx}, x)$marks);")
         }
         .Suspense { fallback, error, children } => {

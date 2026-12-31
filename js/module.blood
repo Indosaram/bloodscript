@@ -56,6 +56,7 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
     if g.tests is .Some(list) { g.line("export const __bls_tests = [${std.text.join(list, ", ")}];") }
     let functions = g.close()
     let head = "import * as $$ from ${gen_quote(module_relative(m.path, runtime))};\n"
+    if g.uses_window { head.push("import * as $$win from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "window.js")))};\n") }
     if code is .Some(c) { if g.uses_wasm { head.push("import * as $$w from ${gen_quote(module_relative(m.path, c.path))};\n") } }
     for i in 0..g.imports.len() {
         head.push("import * as $$m$i from ${gen_quote(module_relative(m.path, output_path(g.imports[i])))};\n")

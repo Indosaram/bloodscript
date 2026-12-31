@@ -728,7 +728,7 @@ priv fn view_part(env: types.Env, mut g: Gen, mut v: View, n: types.TMarkup, el:
             let no = if fallback is .Some(f) { ", ${view_choice(env, mut g, f).code}" } else { "" }
             g.line("$$.show($el, $start, ${cond.code}, $yes$no);")
         }
-        .For { each, key, body } => view_for(env, mut g, each, key, body, el, start),
+        .For { each, key, body, row_height } => view_for(env, mut g, each, key, body, row_height, el, start),
         .Suspense { fallback, error, children } => {
             let content = view_block(env, mut g, children)
             let waiting = view_thunk(env, mut g, fallback).code
@@ -758,13 +758,20 @@ fn view_row(body: types.TExpr) -> Option<Row> {
     .Some(Row { param: params[0], node: .Dynamic { value }, changes: true })
 }
 
-priv fn view_for(env: types.Env, mut g: Gen, each: types.TExpr, key: types.TExpr, body: types.TExpr, el: str, start: str) {
+priv fn view_for(env: types.Env, mut g: Gen, each: types.TExpr, key: types.TExpr, body: types.TExpr, row_height: Option<types.TExpr>, el: str, start: str) {
     let list = view_thunk(env, mut g, each)
     let k = expr(env, mut g, key)
     let key_fn = g.keep(k)
     let call = "$key_fn(${g.ctx}, x)"
     if key.ty is .Fn { sig } && !gen_is_prim(sig.view().ret) {
         call = "${dict_expr(env, mut g, sig.view().ret, types.std_id("Key"))}.key($call)"
+    }
+    let each_fn = "$$.each"
+    let height = ""
+    if row_height is .Some(rh) {
+        g.uses_window = true
+        each_fn = "$$win.eachWindow"
+        height = ", ${view_thunk(env, mut g, rh).code}"
     }
     if view_row(body) is .Some(r) {
         // The row reads its item through a signal, so a new item only updates what differs.
@@ -779,12 +786,12 @@ priv fn view_for(env: types.Env, mut g: Gen, each: types.TExpr, key: types.TExpr
         let sels = std.mem.take(mut g.selectors)
         g.selectors = old_sels
         for (src, name) in sels.entries() { g.line("const $name = $$.select(() => $src);") }
-        g.line("$$.each($el, $start, ${list.code}, (x) => $call, ($item) => $.partFn(() => $row), true);")
+        g.line("$each_fn($el, $start, ${list.code}, (x) => $call, ($item) => $.partFn(() => $row), true$height);")
         return
     }
     let f = expr(env, mut g, body)
     let row_fn = g.keep(f)
-    g.line("$$.each($el, $start, ${list.code}, (x) => $call, (x) => $.partFn(() => $row_fn(${g.ctx}, x)), false);")
+    g.line("$each_fn($el, $start, ${list.code}, (x) => $call, (x) => $.partFn(() => $row_fn(${g.ctx}, x)), false$height);")
 }
 
 /// A prop expression cheap enough to read through a plain getter instead of a memo.
