@@ -134,7 +134,9 @@ function shell(view, ctx, props, { id = "app", nonce, script }, stream) {
   const now = ctx.std$Clock.now_ms(), out = newOut(), page = newPart("0", stream);
   inPart(page, () => view(Object.freeze({ ...ctx, std$Clock: { ...ctx.std$Clock, now_ms: () => now } }), props)(out));
   const mark = nonce === undefined ? "" : attrOut("nonce", nonce);
-  const html = "<div" + attrOut("id", id) + ">" + out.join("") + '</div><script type="application/json"' + attrOut("id", id + "-state") + mark + ">" +
+  const body = "<div" + attrOut("id", id) + ">" + out.join("") + "</div>";
+  if (view.static && script === undefined) return { html: body, page, mark, id };
+  const html = body + '<script type="application/json"' + attrOut("id", id + "-state") + mark + ">" +
     stateOut({ now, props, stream: Boolean(stream) }) + "</script>" +
     (stream ? "<script" + mark + ">" + reveal + "</script>" : "") +
     // While the page is still arriving, WebKit does not run a script with a src, not even an async one, but it does this.

@@ -24,6 +24,7 @@ fn into(env: types.Env, mut g: Gen, e: types.TExpr, dest: Dest) {
             g.line("}")
         }
         .Provide { layers, body } => {
+            use_dynamic(mut g)
             let outer = g.ctx.clone()
             g.temps += 1
             let inner = "$$ctx${g.temps}"
@@ -168,6 +169,7 @@ fn stmt(env: types.Env, mut g: Gen, s: types.TStmt) {
                 .Signal => { let v = expr(env, mut g, value); g.line("const $name = $$.signal(${v.code});") }
                 .Derived => g.line("const $name = $$.derived(${view_thunk(env, mut g, value).code});"),
                 _ => {
+                    use_dynamic(mut g)
                     let load = view_thunk(env, mut g, value).code
                     if g.server {
                         g.line("const $name = $$.resourceOut($load);")
@@ -182,6 +184,7 @@ fn stmt(env: types.Env, mut g: Gen, s: types.TStmt) {
             }
         }
         .Effect { body } => {
+            use_dynamic(mut g)
             if g.server { return }
             g.open()
             block(env, mut g, body, .Discard)

@@ -47,8 +47,14 @@ fn expr(env: types.Env, mut g: Gen, e: types.TExpr) -> Val {
             if kind is .Signal | .Derived { return gen_val("${g.local(id)}.get()") }
             Val { code: g.local(id), stable: kind is .Let | .Param | .Resource }
         }
-        .Const { id } => gen_stable(g.item(id.module, id.name)),
-        .FnRef { callee } => expr_fn_ref(env, mut g, callee, e),
+        .Const { id } => {
+            use_ref(mut g, types.def_key(id))
+            gen_stable(g.item(id.module, id.name))
+        }
+        .FnRef { callee } => {
+            use_callee(mut g, callee)
+            expr_fn_ref(env, mut g, callee, e)
+        }
         .Tuple { items } | .List { items } => gen_val("[${expr_codes(operands(env, mut g, items))}]"),
         .Struct { id, fields, base } => expr_struct(env, mut g, id, fields, base, e.span),
         .Variant { id, index, name, fields } => {
@@ -91,7 +97,10 @@ fn expr(env: types.Env, mut g: Gen, e: types.TExpr) -> Val {
             let int = gen_int_suffix(e.ty)
             if int.is_empty() { gen_val("(-$v)") } else { gen_val("${gen_mark(e.span)}$$.neg$int($v)") }
         }
-        .Await { inner } => gen_val("(await ${expr_one(env, mut g, inner.view())})"),
+        .Await { inner } => {
+            use_dynamic(mut g)
+            gen_val("(await ${expr_one(env, mut g, inner.view())})")
+        }
         .Binary { op, left, right } => expr_binary(env, mut g, op, left.view(), right.view(), e),
         .Closure { params, sig, body } => expr_closure(env, mut g, params, sig.view().is_async, sig.view().ret == .Unit, body),
         .ToDyn { inner, owner } => {

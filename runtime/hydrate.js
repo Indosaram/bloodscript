@@ -5,7 +5,9 @@ import { hydrateIn, renderTo } from "./ui.js";
 
 export function hydrate(view, ctx, { id = "app" } = {}) {
   const el = document.getElementById(id);
-  const { now, props, stream } = stateIn(document.getElementById(id + "-state").textContent);
+  const state = document.getElementById(id + "-state");
+  if (!state) throw new Error(`hydrate: #${id}-state is missing (a static view renders without state unless a script option is given)`);
+  const { now, props, stream } = stateIn(state.textContent);
   const real = ctx.std$Clock;
   let first = true;
   const same = Object.freeze({ ...ctx, std$Clock: { ...real, now_ms: () => (first ? now : real.now_ms()) } });

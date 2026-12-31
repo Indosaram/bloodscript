@@ -11,9 +11,13 @@ fn dict_expr(env: types.Env, mut g: Gen, ty: types.Ty, trait_id: hir.DefId) -> s
             // A type argument that the trait's own conditions never use.
             "undefined"
         }
-        .Dyn => g.item(trait_id.module, "${trait_id.name}$$dyn"),
+        .Dyn => {
+            use_dynamic(mut g)
+            g.item(trait_id.module, "${trait_id.name}$$dyn")
+        }
         .User { at, type_args } => {
             let imp = env.impls[at]
+            for m in imp.methods { use_ref(mut g, "${types.def_key(imp.id)}.${m.name}") }
             let name = g.item(imp.id.module, gen_impl_name(imp))
             let args = dict_args(env, mut g, imp.bounds, types.zip_types(imp.generics, type_args))
             if args.is_empty() { name } else { "$name(${std.text.join(args, ", ")})" }
@@ -137,9 +141,13 @@ priv fn dict_has_param(ty: types.Ty) -> bool {
 /// The dictionary of a struct or enum from its fields; a function of one dictionary per type parameter when generic.
 priv fn dict_maker(env: types.Env, mut g: Gen, id: hir.DefId, trait_id: hir.DefId, kind: str) -> str {
     let key = "maker $kind ${types.def_key(id)}"
-    if g.autos.get_view(key) is .Some(name) { return name.to_owned() }
+    if g.autos.get_view(key) is .Some(name) {
+        if g.maker_uses.get_view(key) is .Some(rs) { for r in rs.to_owned() { use_ref(mut g, r) } }
+        return name.to_owned()
+    }
     // Named before its fields are visited, so that a type may contain itself.
     let name = dict_reserve(mut g, key)
+    let before = g.cur_use.refs.len()
     let meaning: Option<types.Meaning> = if env.meanings.get_view(types.def_key(id)) is .Some(m) { Option.Some(m.to_owned()) } else { Option<types.Meaning>.None }
     let outer = g.dicts.clone()
     let generics: Vec<str> = match meaning {
@@ -170,6 +178,9 @@ priv fn dict_maker(env: types.Env, mut g: Gen, id: hir.DefId, trait_id: hir.DefI
         _ => "undefined",
     }
     g.dicts = outer
+    let added: Vec<str> = []
+    for i in before..g.cur_use.refs.len() { added.push(g.cur_use.refs[i].clone()) }
+    g.maker_uses.insert(key, move added)
     if params.is_empty() {
         g.maker_code.push("const $name = /*#__PURE__*/ $body;\n")
     } else {

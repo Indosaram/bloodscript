@@ -38,6 +38,8 @@ struct Gen {
     diags: Vec<syntax.Diag>,
     /// The program's WebAssembly, whether this module needs it, and the loops already written that can run there.
     wasm: Option<WasmCode>, uses_wasm: bool, lifted: Set<str>,
+    /// What the current definition reaches on the server, for static-page analysis.
+    cur_use: ViewUse, maker_uses: Map<str, Vec<str>>,
 }
 
 fn Gen.new(module: str) -> Gen {
@@ -45,6 +47,7 @@ fn Gen.new(module: str) -> Gen {
         module: module.clone(), imports: [], externs: [], bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", dicts: [], reads: Map.new(), deps: [], server: false, tests: .None,
         templates: "", template_count: 0,
         autos: Map.new(), maker_code: "", shared_code: "", diags: [], wasm: .None, uses_wasm: false, lifted: Set.new(),
+        cur_use: ViewUse { refs: [], dynamic: false }, maker_uses: Map.new(),
     }
 }
 
