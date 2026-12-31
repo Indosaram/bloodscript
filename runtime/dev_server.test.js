@@ -1,0 +1,844 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { watch } from "node:fs";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { createServer, request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseModuleMeta, rewriteImports, startDevServer } from "./dev_server.js";
+
+const DEV_SERVER_PATH = fileURLToPath(new URL("./dev_server.js", import.meta.url));
+
+// Small fake compiler script that speaks the exact BloodScript dev-compile JSON-lines protocol.
+const FAKE_COMPILER_SRC = `
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, watch, writeFileSync, appendFileSync } from "node:fs";
+import { dirname, join, relative, sep } from "node:path";
+
+const root = process.argv[2];
+const outDir = join(root, ".bls", "dev", "out");
+const modsDir = join(outDir, "modules");
+const rtDir = join(outDir, "runtime");
+mkdirSync(modsDir, { recursive: true });
+mkdirSync(rtDir, { recursive: true });
+writeFileSync(join(rtDir, "index.js"), "export const browserServices = () => ({}); export const renderTo = () => {}; export const hydrate = () => {};\\n");
+writeFileSync(join(rtDir, "hot.js"), "export const view = (_id, f) => f; export const module = () => {}; export const apply = () => {};\\n");
+writeFileSync(join(rtDir, "dev_client.js"), "console.log('dev-client');\\n");
+
+appendFileSync(join(root, ".compiler-pids"), String(process.pid) + "\\n");
+writeFileSync(join(root, ".compiler-pid"), String(process.pid));
+
+const prevContent = new Map();
+
+function walkSources(dir, acc = []) {
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    if (ent.name === ".bls" || ent.name === "public" || ent.name.startsWith(".")) continue;
+    const full = join(dir, ent.name);
+    if (ent.isDirectory()) walkSources(full, acc);
+    else if (ent.name.endsWith(".blsx") || ent.name.endsWith(".bls")) {
+      acc.push(relative(root, full).split(sep).join("/"));
+    }
+  }
+  return acc.sort();
+}
+
+function waitFileGone(flagPath) {
+  if (!existsSync(flagPath)) return Promise.resolve();
+  return new Promise((res) => {
+    const w = watch(dirname(flagPath), () => {
+      if (!existsSync(flagPath)) { w.close(); res(); }
+    });
+    if (!existsSync(flagPath)) { w.close(); res(); }
+  });
+}
+
+function compileOne(rel) {
+  const src = readFileSync(join(root, rel), "utf8");
+  const errMatch = src.match(/^\\/\\/ ERROR:\\s*(.+)$/m);
+  if (errMatch) {
+    return { error: { file: rel, line: 1, column: 1, code: "E_TEST", message: errMatch[1].trim(), frame: src.split("\\n")[0] } };
+  }
+  const imports = [];
+  for (const m of src.matchAll(/^\\/\\/ IMPORT:\\s*(.+)$/gm)) imports.push(m[1].trim());
+  const onlyViews = !/^\\/\\/ ONLY_VIEWS:\\s*false$/m.test(src);
+  const body = src.replace(/^\\/\\/.*$/gm, "").trim() || "export const v = 0;";
+  const depth = rel.split("/").length - 1;
+  const rtPrefix = "../".repeat(depth + 1) + "runtime/";
+  const lines = [
+    \`import * as $ from "\${rtPrefix}index.js";\`,
+    \`import * as $hot from "\${rtPrefix}hot.js";\`,
+    ...imports.map((imp, i) => \`import * as $m\${i} from "\${imp}";\`),
+    body,
+    \`$hot.module(\${JSON.stringify(rel)}, { onlyViews: \${onlyViews} });\`,
+  ];
+  const jsRel = "modules/" + rel.replace(/\\.blsx?$/, ".js");
+  return { jsRel, code: lines.join("\\n") + "\\n" };
+}
+
+async function handle(req) {
+  const t0 = Date.now();
+  appendFileSync(join(root, ".compiler-requests.jsonl"), JSON.stringify(req) + "\\n");
+
+  const crashOnce = join(root, ".crash-once");
+  if (existsSync(crashOnce)) {
+    unlinkSync(crashOnce);
+    process.stderr.write("fake compiler fatal crash\\n");
+    process.exit(1);
+  }
+
+  const holdFlag = join(root, ".hold-compile");
+  if (existsSync(holdFlag)) {
+    writeFileSync(join(root, ".in-compile"), String(req.id));
+    process.stderr.write("IN_COMPILE:" + req.id + "\\n");
+    await waitFileGone(holdFlag);
+  }
+
+  const sources = walkSources(root);
+  const missingFlag = join(root, ".extra-sources.json");
+  if (existsSync(missingFlag)) {
+    for (const s of JSON.parse(readFileSync(missingFlag, "utf8"))) {
+      if (!sources.includes(s)) sources.push(s);
+    }
+  }
+
+  const targets = (!req.changed || req.changed.length === 0)
+    ? sources.filter((s) => existsSync(join(root, s)))
+    : req.changed.filter((s) => existsSync(join(root, s)));
+
+  const results = [];
+  const errors = [];
+  for (const rel of targets) {
+    const r = compileOne(rel);
+    if (r.error) errors.push(r.error);
+    else results.push(r);
+  }
+  if (errors.length > 0) {
+    return { id: req.id, ok: false, errors, sources, ms: Date.now() - t0 };
+  }
+
+  const written = [];
+  const removed = [];
+  const madeDirs = new Set();
+  for (const r of results) {
+    if (prevContent.get(r.jsRel) !== r.code) {
+      const full = join(outDir, r.jsRel);
+      const d = dirname(full);
+      if (!madeDirs.has(d)) { mkdirSync(d, { recursive: true }); madeDirs.add(d); }
+      writeFileSync(full, r.code);
+      writeFileSync(full + ".map", JSON.stringify({ version: 3, sources: [r.jsRel], mappings: "" }));
+      prevContent.set(r.jsRel, r.code);
+      written.push(r.jsRel);
+    }
+  }
+
+  const currentJs = new Set(sources.filter((s) => existsSync(join(root, s))).map((s) => "modules/" + s.replace(/\\.blsx?$/, ".js")));
+  for (const old of [...prevContent.keys()]) {
+    if (!currentJs.has(old)) {
+      prevContent.delete(old);
+      try { unlinkSync(join(outDir, old)); } catch {}
+      removed.push(old);
+    }
+  }
+
+  const entry = currentJs.has("modules/app.js") ? "modules/app.js" : ([...currentJs][0] || "modules/app.js");
+  return { id: req.id, ok: true, entry, written, removed, sources, ms: Date.now() - t0 };
+}
+
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", async (chunk) => {
+  buf += chunk;
+  let nl;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const req = JSON.parse(line);
+    const resp = await handle(req);
+    process.stdout.write(JSON.stringify(resp) + "\\n");
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+process.stdin.on("close", () => process.exit(0));
+`;
+
+async function withProject(files, fn) {
+  const rawDir = await mkdtemp(join(tmpdir(), "bls-dev-test-"));
+  const dir = await realpath(rawDir);
+  const compilerPath = join(dir, ".fake-compiler.mjs");
+  await writeFile(compilerPath, FAKE_COMPILER_SRC);
+  const entries = Object.entries(files);
+  const dirs = new Set(entries.map(([rel]) => dirname(join(dir, rel))));
+  await Promise.all([...dirs].map((d) => mkdir(d, { recursive: true })));
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(32, entries.length) }, async () => {
+    while (next < entries.length) {
+      const [rel, content] = entries[next++];
+      await writeFile(join(dir, rel), content);
+    }
+  }));
+  try {
+    return await fn(dir, compilerPath);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+function startTestServer(dir, compilerPath, extra = {}) {
+  const stderrChunks = [];
+  return startDevServer({
+    rootDir: dir,
+    port: 0,
+    debounceMs: 15,
+    restartDelayMs: 30,
+    compilerCmd: process.execPath,
+    compilerArgs: [compilerPath, dir],
+    stderr: { write: (s) => stderrChunks.push(String(s)) },
+    ...extra,
+  }).then((srv) => Object.assign(srv, { stderrChunks }));
+}
+
+function openSSE(url) {
+  const ac = new AbortController();
+  const events = [];
+  const comments = [];
+  const waiters = [];
+  const commentWaiters = [];
+
+  const notify = () => {
+    for (let i = waiters.length - 1; i >= 0; i--) {
+      const w = waiters[i];
+      const idx = events.findIndex((e, pos) => pos >= w.from && w.pred(e));
+      if (idx >= 0) {
+        waiters.splice(i, 1);
+        clearTimeout(w.timer);
+        w.resolve({ event: events[idx], index: idx });
+      }
+    }
+  };
+
+  const notifyComment = () => {
+    while (commentWaiters.length > 0 && comments.length > 0) {
+      const w = commentWaiters.shift();
+      clearTimeout(w.timer);
+      w.resolve(comments[comments.length - 1]);
+    }
+  };
+
+  const ready = fetch(`${url}/@bls/events`, { signal: ac.signal }).then(async (res) => {
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type"), /text\/event-stream/);
+    assert.equal(res.headers.get("cache-control"), "no-cache");
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    (async () => {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let nl;
+          while ((nl = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, nl).replace(/\r$/, "");
+            buf = buf.slice(nl + 1);
+            if (line.startsWith("data:")) {
+              events.push(JSON.parse(line.slice(5).trim()));
+              notify();
+            } else if (line.startsWith(":")) {
+              comments.push(line);
+              notifyComment();
+            }
+          }
+        }
+      } catch {}
+    })();
+  });
+
+  function nextEvent(pred = () => true, { from = 0, timeoutMs = 5000 } = {}) {
+    const idx = events.findIndex((e, pos) => pos >= from && pred(e));
+    if (idx >= 0) return Promise.resolve({ event: events[idx], index: idx });
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const i = waiters.indexOf(w);
+        if (i >= 0) waiters.splice(i, 1);
+        reject(new Error(`timed out waiting for SSE event; seen=${JSON.stringify(events)}`));
+      }, timeoutMs);
+      const w = { pred, from, resolve, timer };
+      waiters.push(w);
+    });
+  }
+
+  function nextComment(timeoutMs = 5000) {
+    if (comments.length > 0) return Promise.resolve(comments[comments.length - 1]);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for SSE keepalive comment")), timeoutMs);
+      commentWaiters.push({ resolve, timer });
+    });
+  }
+
+  return {
+    ready,
+    events,
+    comments,
+    nextEvent,
+    nextComment,
+    close: () => ac.abort(),
+  };
+}
+
+function waitForFile(filePath, timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    const dir = dirname(filePath);
+    const check = async () => {
+      try { await readFile(filePath); return true; } catch { return false; }
+    };
+    let done = false;
+    const w = watch(dir, async () => {
+      if (!done && await check()) { done = true; clearTimeout(t); w.close(); resolve(); }
+    });
+    const t = setTimeout(() => {
+      if (!done) { done = true; w.close(); reject(new Error(`timed out waiting for ${filePath}`)); }
+    }, timeoutMs);
+    check().then((ok) => { if (ok && !done) { done = true; clearTimeout(t); w.close(); resolve(); } });
+  });
+}
+
+function isPidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+async function waitForPidDead(pid, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  return !isPidAlive(pid);
+}
+
+test("rewriteImports rewrites only versioned relative non-runtime imports and ignores strings/comments", () => {
+  const code = [
+    `import * as $ from "../runtime/index.js";`,
+    `import * as $hot from "../runtime/hot.js";`,
+    `import * as $a from "./a.js";`,
+    `import { x } from "./sub/b.js";`,
+    `export { y } from "./c.js";`,
+    `// import * as fake from "./a.js";`,
+    `const s = 'import * as fake2 from "./a.js"';`,
+    `const t = \`import from "./a.js" \${1}\`;`,
+    `const r = /import from ".\\/a.js"/g;`,
+    `$hot.module("app.blsx", { onlyViews: true });`,
+  ].join("\n");
+
+  const meta = parseModuleMeta(code, "/modules/app.js");
+  assert.equal(meta.onlyViews, true);
+  assert.deepEqual([...meta.imports].sort(), ["/modules/a.js", "/modules/c.js", "/modules/sub/b.js"]);
+
+  // At version 0, nothing is rewritten.
+  const v0 = new Map([["/modules/a.js", 0], ["/modules/sub/b.js", 0], ["/runtime/index.js", 5]]);
+  assert.equal(rewriteImports(code, "/modules/app.js", v0), code);
+
+  // At version > 0, only non-runtime versioned targets are rewritten.
+  const v1 = new Map([["/modules/a.js", 3], ["/modules/sub/b.js", 0], ["/modules/c.js", 2], ["/runtime/index.js", 9]]);
+  const out = rewriteImports(code, "/modules/app.js", v1);
+  assert.match(out, /from "\.\.\/runtime\/index\.js"/);
+  assert.match(out, /from "\.\.\/runtime\/hot\.js"/);
+  assert.match(out, /from "\.\/a\.js\?v=3"/);
+  assert.match(out, /from "\.\/sub\/b\.js"/);
+  assert.match(out, /from "\.\/c\.js\?v=2"/);
+  // Comments/strings/templates/regexes untouched
+  assert.match(out, /\/\/ import \* as fake from "\.\/a\.js";/);
+  assert.match(out, /'import \* as fake2 from "\.\/a\.js"'/);
+  assert.match(out, /`import from "\.\/a\.js" \$\{1\}`/);
+});
+
+test("HTTP serves /, /@bls/client.js, /modules, /runtime, public/, no-cache, and ETag/304", async () => {
+  await withProject({
+    "app.blsx": `export const App = () => "hi";`,
+    "public/hello.txt": "hello public",
+  }, async (dir, compilerPath) => {
+    const srv = await startTestServer(dir, compilerPath);
+    try {
+      const rootRes = await fetch(`${srv.url}/`);
+      assert.equal(rootRes.status, 200);
+      assert.equal(rootRes.headers.get("cache-control"), "no-cache");
+      const etag = rootRes.headers.get("etag");
+      assert.ok(etag);
+      const html = await rootRes.text();
+      const clientIdx = html.indexOf(`<script type="module" src="/@bls/client.js"></script>`);
+      const appIdx = html.indexOf(`"/modules/app.js"`);
+      assert.ok(clientIdx >= 0 && appIdx > clientIdx, "client script must appear before app");
+
+      const notMod = await fetch(`${srv.url}/`, { headers: { "if-none-match": etag } });
+      assert.equal(notMod.status, 304);
+      assert.equal(notMod.headers.get("cache-control"), "no-cache");
+
+      const clientRes = await fetch(`${srv.url}/@bls/client.js`);
+      assert.equal(clientRes.status, 200);
+      assert.equal(clientRes.headers.get("cache-control"), "no-cache");
+      assert.ok(clientRes.headers.get("etag"));
+      assert.match(await clientRes.text(), /dev-client/);
+
+      const modRes = await fetch(`${srv.url}/modules/app.js`);
+      assert.equal(modRes.status, 200);
+      assert.equal(modRes.headers.get("cache-control"), "no-cache");
+      assert.ok(modRes.headers.get("etag"));
+
+      const rtRes = await fetch(`${srv.url}/runtime/index.js`);
+      assert.equal(rtRes.status, 200);
+      assert.equal(rtRes.headers.get("cache-control"), "no-cache");
+
+      const pubRes = await fetch(`${srv.url}/hello.txt`);
+      assert.equal(pubRes.status, 200);
+      assert.equal(pubRes.headers.get("cache-control"), "no-cache");
+      assert.equal(await pubRes.text(), "hello public");
+    } finally {
+      await srv.close();
+    }
+  });
+});
+
+test("version propagation: onlyViews boundary vs full reload and SSE keepalive", async () => {
+  await withProject({
+    "app.blsx": `// IMPORT: ./view.js\n// IMPORT: ./core_util.js\n// ONLY_VIEWS: false\nexport const App = 1;`,
+    "view.blsx": `// IMPORT: ./helper.js\nexport const Card = 1;`,
+    "helper.bls": `// ONLY_VIEWS: false\nexport const fmt = () => "v1";`,
+    "core_util.bls": `// ONLY_VIEWS: false\nexport const cfg = 1;`,
+  }, async (dir, compilerPath) => {
+    const srv = await startTestServer(dir, compilerPath, { keepaliveMs: 60 });
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      const { event: hello, index: hIdx } = await sse.nextEvent((e) => e.type === "hello");
+      assert.equal(hello.build, 1);
+
+      // Verify SSE keepalive comment line is emitted
+      const comment = await sse.nextComment();
+      assert.ok(comment.startsWith(":"));
+
+      // 1. Edit helper.bls (onlyViews: false) imported by view.blsx (onlyViews: true) -> bumps helper & view, stops at view!
+      await writeFile(join(dir, "helper.bls"), `// ONLY_VIEWS: false\nexport const fmt = () => "v2";`);
+      const { event: upd1, index: i1 } = await sse.nextEvent((e) => e.type === "update", { from: hIdx + 1 });
+      assert.deepEqual(upd1.modules, ["/modules/view.js?v=1"]);
+
+      const viewCode = await (await fetch(`${srv.url}/modules/view.js?v=1`)).text();
+      assert.match(viewCode, /from "\.\/helper\.js\?v=1"/);
+      assert.doesNotMatch(viewCode, /runtime\/index\.js\?v=/);
+      // app.js was NOT bumped because propagation stopped at view.js (onlyViews: true)
+      assert.equal(srv.graph.versions.get("/modules/app.js"), 0);
+
+      // 2. Edit view.blsx (onlyViews: true) directly -> bumps only view.js to v=2
+      await writeFile(join(dir, "view.blsx"), `// IMPORT: ./helper.js\nexport const Card = 2;`);
+      const { event: upd2, index: i2 } = await sse.nextEvent((e) => e.type === "update", { from: i1 + 1 });
+      assert.deepEqual(upd2.modules, ["/modules/view.js?v=2"]);
+      assert.equal(srv.graph.versions.get("/modules/app.js"), 0);
+
+      // 3. Edit core_util.bls (onlyViews: false) imported by app.blsx (onlyViews: false, entry) -> full reload!
+      await writeFile(join(dir, "core_util.bls"), `// ONLY_VIEWS: false\nexport const cfg = 2;`);
+      const { event: rel } = await sse.nextEvent((e) => e.type === "reload", { from: i2 + 1 });
+      assert.ok(rel.build > upd2.build);
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+test("many saves in a row: never lose the last one and join saves during a compile", async () => {
+  await withProject({
+    "app.blsx": `// IMPORT: ./a.js\n// IMPORT: ./b.js\nexport const App = 1;`,
+    "a.blsx": `export const A = "v0";`,
+    "b.blsx": `export const B = "v0";`,
+  }, async (dir, compilerPath) => {
+    let resolveInCompile;
+    const inCompile = new Promise((r) => { resolveInCompile = r; });
+    const srv = await startTestServer(dir, compilerPath, {
+      debounceMs: 20,
+      stderr: {
+        write: (s) => { if (String(s).includes("IN_COMPILE:")) resolveInCompile(); },
+      },
+    });
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      const { index: hIdx } = await sse.nextEvent((e) => e.type === "hello");
+
+      // Hold the next compile so we can issue many saves while a compile is in flight.
+      await writeFile(join(dir, ".hold-compile"), "1");
+      await writeFile(join(dir, "a.blsx"), `export const A = "trigger";`);
+      await Promise.race([
+        inCompile,
+        new Promise((_, rej) => setTimeout(() => rej(new Error("timed out waiting for IN_COMPILE")), 4000)),
+      ]);
+
+      // Burst 15 saves across a.blsx and b.blsx while compile #2 is running.
+      for (let i = 1; i <= 15; i++) {
+        await writeFile(join(dir, "a.blsx"), `export const A = "save-${i}";`);
+        if (i % 3 === 0) await writeFile(join(dir, "b.blsx"), `export const B = "b-${i}";`);
+      }
+      await writeFile(join(dir, "a.blsx"), `export const A = "FINAL";`);
+      await writeFile(join(dir, "b.blsx"), `export const B = "FINAL_B";`);
+
+      // Release the held compile.
+      await unlink(join(dir, ".hold-compile"));
+
+      // Wait until the final values are served after SSE update events.
+      let cursor = hIdx + 1;
+      let aText = "", bText = "";
+      while (!aText.includes(`"FINAL"`) || !bText.includes(`"FINAL_B"`)) {
+        const { index } = await sse.nextEvent((e) => e.type === "update" || e.type === "reload" || e.type === "ok", { from: cursor });
+        cursor = index + 1;
+        aText = await (await fetch(`${srv.url}/modules/a.js`)).text();
+        bText = await (await fetch(`${srv.url}/modules/b.js`)).text();
+      }
+      assert.match(aText, /"FINAL"/);
+      assert.match(bText, /"FINAL_B"/);
+
+      // Verify saves were coalesced/joined (far fewer compile requests than 22 writes).
+      const reqs = (await readFile(join(dir, ".compiler-requests.jsonl"), "utf8"))
+        .trim().split("\n").map((l) => JSON.parse(l));
+      assert.ok(reqs.length < 10, `expected joined compiles, got ${reqs.length}`);
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+test("atomic save via temp file and rename", async () => {
+  await withProject({
+    "app.blsx": `export const App = "initial";`,
+  }, async (dir, compilerPath) => {
+    const srv = await startTestServer(dir, compilerPath);
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      const { index: hIdx } = await sse.nextEvent((e) => e.type === "hello");
+
+      // Simulate editor atomic save twice (proving watcher survives inode replacement).
+      for (const label of ["atomic-1", "atomic-2"]) {
+        const tmp = join(dir, `.app.blsx.tmp.${label}`);
+        await writeFile(tmp, `export const App = "${label}";`);
+        await rename(tmp, join(dir, "app.blsx"));
+        await sse.nextEvent((e) => e.type === "update", { from: hIdx + 1 });
+        let code = await (await fetch(`${srv.url}/modules/app.js`)).text();
+        while (!code.includes(label)) {
+          await sse.nextEvent((e) => e.type === "update", { from: sse.events.length });
+          code = await (await fetch(`${srv.url}/modules/app.js`)).text();
+        }
+        assert.match(code, new RegExp(label));
+      }
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+test("deleted and recreated files and new directories", async () => {
+  await withProject({
+    "app.blsx": `export const App = "base";`,
+    "frag.blsx": `export const Frag = "v1";`,
+  }, async (dir, compilerPath) => {
+    const srv = await startTestServer(dir, compilerPath);
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      let cursor = (await sse.nextEvent((e) => e.type === "hello")).index + 1;
+
+      // Delete frag.blsx -> should trigger compile and remove /modules/frag.js
+      await unlink(join(dir, "frag.blsx"));
+      const evDel = await sse.nextEvent((e) => e.type === "reload" || e.type === "update" || e.type === "ok", { from: cursor });
+      cursor = evDel.index + 1;
+      assert.equal((await fetch(`${srv.url}/modules/frag.js`)).status, 404);
+
+      // Recreate frag.blsx -> should recompile and serve new version
+      await writeFile(join(dir, "frag.blsx"), `export const Frag = "recreated";`);
+      const evRec = await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor });
+      cursor = evRec.index + 1;
+      const fragRes = await fetch(`${srv.url}/modules/frag.js`);
+      assert.equal(fragRes.status, 200);
+      assert.match(await fragRes.text(), /recreated/);
+
+      // Create a brand new nested directory and a file inside it
+      await mkdir(join(dir, "nested", "deep"), { recursive: true });
+      await writeFile(join(dir, "nested", "deep", "newmod.blsx"), `export const Deep = "brand-new";`);
+      await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor });
+      const deepRes = await fetch(`${srv.url}/modules/nested/deep/newmod.js`);
+      assert.equal(deepRes.status, 200);
+      assert.match(await deepRes.text(), /brand-new/);
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+test("compiler that dies: error shown, compiler restarts, the lost save is compiled", async () => {
+  await withProject({
+    "app.blsx": `export const App = "v1";`,
+  }, async (dir, compilerPath) => {
+    const srv = await startTestServer(dir, compilerPath, { restartDelayMs: 30 });
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      let cursor = (await sse.nextEvent((e) => e.type === "hello")).index + 1;
+      const firstPid = Number((await readFile(join(dir, ".compiler-pid"), "utf8")).trim());
+
+      // Arm one-shot crash and trigger a compile
+      await writeFile(join(dir, ".crash-once"), "1");
+      await writeFile(join(dir, "app.blsx"), `export const App = "crash-trigger";`);
+
+      const evErr = await sse.nextEvent((e) => e.type === "error", { from: cursor });
+      cursor = evErr.index + 1;
+      assert.ok(evErr.event.errors.length >= 1);
+      assert.match(evErr.event.errors[0].message, /compiler exited/i);
+
+      const evOk = await sse.nextEvent((e) => e.type !== "error", { from: cursor });
+      assert.ok(evOk.event.build > evErr.event.build);
+      const code = await (await fetch(`${srv.url}/modules/app.js`)).text();
+      assert.match(code, /crash-trigger/);
+      const pids = (await readFile(join(dir, ".compiler-pids"), "utf8")).trim().split("\n").map(Number);
+      assert.equal(pids[0], firstPid);
+      assert.equal(pids.length, 2);
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+test("path traversal: /../, %2e%2e, and symlinks out of the project are blocked", async () => {
+  const outsideRaw = await mkdtemp(join(tmpdir(), "bls-outside-"));
+  const outsideDir = await realpath(outsideRaw);
+  const secretFile = join(outsideDir, "secret.txt");
+  await writeFile(secretFile, "TOP_SECRET_DATA");
+
+  try {
+    await withProject({
+      "app.blsx": `export const App = "ok";`,
+      "public/ok.txt": "public-ok",
+    }, async (dir, compilerPath) => {
+      // Symlink inside public/ pointing outside the project
+      await symlink(secretFile, join(dir, "public", "escape.txt"));
+
+      const srv = await startTestServer(dir, compilerPath);
+      try {
+        // Symlink inside .bls/dev/out/modules pointing outside the project
+        await symlink(secretFile, join(dir, ".bls", "dev", "out", "modules", "escape.js"));
+
+        const attacks = [
+          "/../secret.txt",
+          "/%2e%2e/secret.txt",
+          "/%2E%2E/secret.txt",
+          "/modules/../../secret.txt",
+          "/modules/%2e%2e/%2e%2e/secret.txt",
+          "/runtime/%2e%2e/modules/app.js",
+          "/escape.txt",
+          "/modules/escape.js",
+          "/%2e%2e%5csecret.txt",
+          "/modules/app.js%00.txt",
+        ];
+
+        const rawGet = (rawPath) => new Promise((resolve, reject) => {
+          const req = httpRequest({ hostname: srv.host, port: srv.port, path: rawPath, method: "GET" }, (res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }));
+          });
+          req.on("error", reject);
+          req.end();
+        });
+
+        for (const p of attacks) {
+          const { status, body } = await rawGet(p);
+          assert.ok(status === 400 || status === 403 || status === 404, `${p} returned ${status}`);
+          assert.ok(!body.includes("TOP_SECRET_DATA"), `${p} leaked secret!`);
+        }
+      } finally {
+        await srv.close();
+      }
+    });
+  } finally {
+    await rm(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test("ports in use: auto-increments when port not strict, fails when explicit --port is taken", async () => {
+  const blocker = createServer((_, res) => res.end("taken"));
+  await new Promise((r) => blocker.listen(0, "127.0.0.1", r));
+  const takenPort = blocker.address().port;
+
+  try {
+    await withProject({ "app.blsx": `export const App = 1;` }, async (dir, compilerPath) => {
+      // When strictPort is false (default when --port is omitted), picks next free port.
+      const srv = await startTestServer(dir, compilerPath, { port: takenPort, strictPort: false });
+      try {
+        assert.ok(srv.port > takenPort, `expected port > ${takenPort}, got ${srv.port}`);
+        const res = await fetch(`${srv.url}/`);
+        assert.equal(res.status, 200);
+      } finally {
+        await srv.close();
+      }
+
+      // When strictPort is true (explicit --port N), rejects with EADDRINUSE.
+      await assert.rejects(
+        () => startTestServer(dir, compilerPath, { port: takenPort, strictPort: true }),
+        (err) => err?.code === "EADDRINUSE",
+      );
+    });
+  } finally {
+    await new Promise((r) => blocker.close(r));
+  }
+});
+
+test("no process left after SIGINT, SIGTERM, and SIGKILL of the parent", async () => {
+  for (const sig of ["SIGINT", "SIGTERM", "SIGKILL"]) {
+    await withProject({ "app.blsx": `export const App = 1;` }, async (dir, compilerPath) => {
+      const parent = spawn(process.execPath, [
+        DEV_SERVER_PATH,
+        "--root", dir,
+        "--port", "0",
+        "--compiler", process.execPath,
+        "--compiler-args", JSON.stringify([compilerPath, dir]),
+      ], { stdio: ["ignore", "pipe", "pipe"] });
+
+      await new Promise((resolve, reject) => {
+        let out = "";
+        const t = setTimeout(() => reject(new Error(`server did not start for ${sig}: ${out}`)), 5000);
+        parent.stdout.setEncoding("utf8");
+        parent.stdout.on("data", (chunk) => {
+          out += chunk;
+          if (out.includes("listening on http://")) { clearTimeout(t); resolve(); }
+        });
+        parent.once("exit", (code) => { clearTimeout(t); reject(new Error(`exited early (${code})`)); });
+      });
+
+      const compilerPid = Number((await readFile(join(dir, ".compiler-pid"), "utf8")).trim());
+      assert.ok(compilerPid > 0 && isPidAlive(compilerPid), `compiler ${compilerPid} should be alive before ${sig}`);
+
+      const exited = new Promise((r) => parent.once("exit", r));
+      parent.kill(sig);
+      await exited;
+
+      const dead = await waitForPidDead(compilerPid, 3000);
+      assert.equal(dead, true, `compiler child ${compilerPid} survived parent ${sig}`);
+    });
+  }
+});
+
+test("1,000 modules: initial compile and incremental edit work without polling", async () => {
+  // Verify dev_server.js does not use fs.watchFile (polling).
+  const serverSrc = await readFile(DEV_SERVER_PATH, "utf8");
+  assert.doesNotMatch(serverSrc, /\bwatchFile\b/, "dev_server.js must not poll with watchFile");
+
+  const files = {};
+  const appImports = [];
+  for (let i = 0; i < 1000; i++) {
+    const dirIdx = Math.floor(i / 100);
+    const rel = `d${dirIdx}/m${i}.blsx`;
+    files[rel] = `export const M${i} = ${i};`;
+    if (i < 10) appImports.push(`// IMPORT: ./d${dirIdx}/m${i}.js`);
+  }
+  files["app.blsx"] = [...appImports, `export const App = 1;`].join("\n");
+
+  await withProject(files, async (dir, compilerPath) => {
+    const srv = await startTestServer(dir, compilerPath);
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      const { index: hIdx } = await sse.nextEvent((e) => e.type === "hello");
+
+      const r999 = await fetch(`${srv.url}/modules/d9/m999.js`);
+      assert.equal(r999.status, 200);
+      assert.match(await r999.text(), /M999 = 999/);
+
+      // Edit one module out of 1,000 and verify fast incremental update
+      await writeFile(join(dir, "d5", "m500.blsx"), `export const M500 = 50000;`);
+      const { event: upd } = await sse.nextEvent((e) => e.type === "update", { from: hIdx + 1 });
+      assert.deepEqual(upd.modules, ["/modules/d5/m500.js?v=1"]);
+
+      const r500 = await fetch(`${srv.url}/modules/d5/m500.js?v=1`);
+      assert.equal(r500.status, 200);
+      assert.match(await r500.text(), /M500 = 50000/);
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+test("compile error keeps output unchanged and emits error then ok on fix", async () => {
+  await withProject({
+    "app.blsx": `export const App = "good";`,
+  }, async (dir, compilerPath) => {
+    const srv = await startTestServer(dir, compilerPath);
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      let cursor = (await sse.nextEvent((e) => e.type === "hello")).index + 1;
+
+      await writeFile(join(dir, "app.blsx"), `// ERROR: type mismatch\nexport const App = "bad";`);
+      const evErr = await sse.nextEvent((e) => e.type === "error", { from: cursor });
+      cursor = evErr.index + 1;
+      assert.equal(evErr.event.errors[0].message, "type mismatch");
+
+      // Output stayed unchanged
+      const stillGood = await (await fetch(`${srv.url}/modules/app.js`)).text();
+      assert.match(stillGood, /"good"/);
+
+      // Revert to same good content -> nothing written, emits ok to clear overlay
+      await writeFile(join(dir, "app.blsx"), `export const App = "good";`);
+      const evOk = await sse.nextEvent((e) => e.type === "ok", { from: cursor });
+      assert.ok(evOk.event.build > evErr.event.build);
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+test("static pages render on demand with client script injected and reload on change", async () => {
+  await withProject({
+    "app.blsx": `export const App = "app";`,
+    "pages/about.blsx": `// ONLY_VIEWS: false\nexport const About = "v1";`,
+    "public/style.css": "body { color: red; }",
+  }, async (dir, compilerPath) => {
+    const srv = await startTestServer(dir, compilerPath);
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      let cursor = (await sse.nextEvent((e) => e.type === "hello")).index + 1;
+
+      // Write a compiled server page module under .bls/dev/out/server/pages/about.js
+      const serverPageDir = join(dir, ".bls", "dev", "out", "server", "pages");
+      await mkdir(serverPageDir, { recursive: true });
+      await writeFile(
+        join(serverPageDir, "about.js"),
+        `export const render = () => "<!doctype html><html><body><h1>About</h1><script type=\\"module\\" src=\\"/about.js\\"></script></body></html>";\n`,
+      );
+
+      const res = await fetch(`${srv.url}/about`);
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("cache-control"), "no-cache");
+      const html = await res.text();
+      const clientIdx = html.indexOf(`<script type="module" src="/@bls/client.js"></script>`);
+      const pageScriptIdx = html.indexOf(`src="/about.js"`);
+      assert.ok(clientIdx >= 0 && pageScriptIdx > clientIdx);
+
+      // Editing a static page triggers reload
+      await writeFile(join(dir, "pages", "about.blsx"), `// ONLY_VIEWS: false\nexport const About = "v2";`);
+      const ev1 = await sse.nextEvent((e) => e.type === "reload", { from: cursor });
+      cursor = ev1.index + 1;
+
+      // Editing a public/ asset triggers reload
+      await writeFile(join(dir, "public", "style.css"), "body { color: blue; }");
+      await sse.nextEvent((e) => e.type === "reload", { from: cursor });
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
