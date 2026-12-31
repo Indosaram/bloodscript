@@ -269,6 +269,40 @@ fn expr_arith(op: syntax.BinOp, ty: types.Ty, a: str, b: str) -> str {
     if int.is_empty() { "($a $sign $b)" } else { "$$.$name$int($a, $b)" }
 }
 
+priv fn row_is_outer(g: Gen, e: types.TExpr, row_id: u64) -> bool {
+    let .Local { id } = e.kind else { return false }
+    id != row_id && (g.locals[id].kind is .Signal | .Derived || g.reads.contains(id))
+}
+
+priv fn row_is_key(e: types.TExpr, row_id: u64) -> bool {
+    match e.kind {
+        .Local { id } => id == row_id,
+        .Field { target, .. } => row_is_key(target.view(), row_id),
+        _ => false,
+    }
+}
+
+priv fn expr_row_select(env: types.Env, mut g: Gen, op: syntax.BinOp, left: types.TExpr, right: types.TExpr) -> Option<Val> {
+    let .Some(row_id) = g.row_id else { return .None }
+    if !(left.ty is .Bool | .I32 | .U32 | .I64 | .U64 | .Str) { return .None }
+    let (outer, key) = if row_is_outer(g, left, row_id) && row_is_key(right, row_id) { (left.clone(), right.clone()) }
+        else if row_is_outer(g, right, row_id) && row_is_key(left, row_id) { (right.clone(), left.clone()) }
+        else { return .None }
+    let .Local { id: outer_id } = outer.kind else { return .None }
+    let src = if g.reads.get_view(outer_id) is .Some(code) { code.to_owned() } else { "${g.local(outer_id)}.get()" }
+    let sel = match g.selectors.get_view(src) {
+        .Some(name) => name.to_owned(),
+        .None => {
+            g.temps += 1
+            let name = "$$s${g.temps}"
+            g.selectors.insert(src, name.clone())
+            name
+        }
+    }
+    let k = expr(env, mut g, key).code
+    .Some(gen_val("${if op == .Ne { "!" } else { "" }}$sel($k)"))
+}
+
 priv fn expr_binary(env: types.Env, mut g: Gen, op: syntax.BinOp, left: types.TExpr, right: types.TExpr, e: types.TExpr) -> Val {
     if op is .And | .Or {
         let a = expr(env, mut g, left)
@@ -283,6 +317,9 @@ priv fn expr_binary(env: types.Env, mut g: Gen, op: syntax.BinOp, left: types.TE
         if right.ty != .Never { g.line("$t = ${b.code};") } else if !b.stable { g.line("${b.code};") }
         g.line("}")
         return gen_stable(t)
+    }
+    if op is .Eq | .Ne {
+        if expr_row_select(env, mut g, op, left, right) is .Some(v) { return v }
     }
     let parts = operands(env, mut g, [left.clone(), right.clone()])
     let a = parts[0].code.clone()
@@ -339,12 +376,15 @@ priv fn expr_coalesce(env: types.Env, mut g: Gen, left: types.TExpr, right: type
 
 priv fn expr_closure(env: types.Env, mut g: Gen, params: Vec<u64>, is_async: bool, is_unit: bool, body: types.TBlock) -> Val {
     let outer = g.ctx.clone()
+    let old_row = g.row_id
     g.ctx = "__bs_ctx"
+    g.row_id = .None
     let names: Vec<str> = ["__bs_ctx"]
     for p in params { names.push(g.local(p)) }
     g.open()
     block(env, mut g, body, if is_unit { Dest.Discard } else { Dest.Return })
     let text = g.close()
+    g.row_id = old_row
     g.ctx = move outer
     gen_val("(${if is_async { "async " } else { "" }}(${std.text.join(names, ", ")}) => {\n$text})")
 }

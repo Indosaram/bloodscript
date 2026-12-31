@@ -474,9 +474,16 @@ priv fn view_for(env: types.Env, mut g: Gen, each: types.TExpr, key: types.TExpr
         if b.tail is .Some(tail) && tail.view().kind is .Markup { node } {
             // The row reads its item through a signal, so a new item only updates what differs.
             let item = g.local(params[0])
+            let old_row = g.row_id
+            let old_sels = std.mem.take(mut g.selectors)
+            g.row_id = .Some(params[0])
             g.reads.insert(params[0], "$item.get()")
             let row = view_block(env, mut g, [node.view().to_owned()])
             let _ = g.reads.remove(params[0])
+            g.row_id = old_row
+            let sels = std.mem.take(mut g.selectors)
+            g.selectors = old_sels
+            for (src, name) in sels.entries() { g.line("const $name = $$.select(() => $src);") }
             g.line("$$.each($el, $start, ${list.code}, (x) => $call, ($item) => $row, true);")
             return
         }

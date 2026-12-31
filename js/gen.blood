@@ -27,6 +27,9 @@ struct Gen {
     reads: Map<u64, str>,
     /// What the expressions written so far read that may change while a view is shown.
     deps: Vec<str>,
+    /// Active `<For>` row local and hoisted selectors (outer JS expression -> selector variable).
+    row_id: Option<u64>,
+    selectors: Map<str, str>,
     /// Views become text instead of nodes.
     server: bool, tests: Option<Vec<str>>,
     /// HTML templates of this module.
@@ -42,7 +45,7 @@ struct Gen {
 
 fn Gen.new(module: str) -> Gen {
     Gen {
-        module: module.clone(), imports: [], externs: [], bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", dicts: [], reads: Map.new(), deps: [], server: false, tests: .None,
+        module: module.clone(), imports: [], externs: [], bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", dicts: [], reads: Map.new(), deps: [], row_id: .None, selectors: Map.new(), server: false, tests: .None,
         templates: "", template_count: 0,
         autos: Map.new(), maker_code: "", shared_code: "", diags: [], wasm: .None, uses_wasm: false, lifted: Set.new(),
     }

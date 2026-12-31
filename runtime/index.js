@@ -4,6 +4,7 @@ export * from "./collections.js";
 export * from "./ffi.js";
 export { browserServices } from "./services.js";
 export * from "./ui.js";
+export { select } from "./select.js";
 export { checkUrl as url } from "./services.js";
 export * from "./async.js";
 export * from "./forms.js";
