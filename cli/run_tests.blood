@@ -1111,6 +1111,22 @@ function start(args, cwd) {
   assert.notEqual(fs.readFileSync(\"r7/.bls/dev/out/modules/app.js\", \"utf8\"), appCustom);
   await p.close();
 
+  // 8. Transitive ViewUse change (extern removed in helper -> shared -> page) propagates App.static = true
+  fs.mkdirSync(\"r8/src\", { recursive: true });
+  fs.mkdirSync(\"r8/pages\", { recursive: true });
+  fs.writeFileSync(\"r8/src/ext.js\", \"export function f(s) { return s + '!'; }\\n\");
+  fs.writeFileSync(\"r8/src/helper.bls\", \"extern module \\\"./ext.js\\\" { fn f(s: str) -> str }\\nexport fn h(s: str) -> str { f(s) }\\n\");
+  fs.writeFileSync(\"r8/src/shared.blsx\", \"import { h } from \\\"./helper.bls\\\"\\nexport view Card(t: str) { <p>{h(t)}</p> }\\n\");
+  fs.writeFileSync(\"r8/pages/index.blsx\", \"import { Card } from \\\"../src/shared.blsx\\\"\\nexport view App() { <main><Card t=\\\"hi\\\"/></main> }\\n\");
+  p = start([], \"r8\");
+  assert.equal((await p.req([])).ok, true);
+  assert.ok(!fs.readFileSync(\"r8/.bls/dev/out/server/modules/pages/index.js\", \"utf8\").includes(\"App.static = true;\"));
+  fs.writeFileSync(\"r8/src/helper.bls\", \"export fn h(s: str) -> str { s }\\n\");
+  r = await p.req([\"src/helper.bls\"]);
+  assert.equal(r.ok, true);
+  assert.ok(fs.readFileSync(\"r8/.bls/dev/out/server/modules/pages/index.js\", \"utf8\").includes(\"App.static = true;\"));
+  await p.close();
+
   console.log(\"ok\");
 })();
 EOF")?
@@ -1122,6 +1138,14 @@ EOF")?
 test "t22_dev_compile_differential_fuzz" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
         let got = cli_run("dev-compile-fuzz", "node $$root/fixtures/cli/dev_fuzz.mjs --bls $$bls --seed 1 --seeds 4 --edits 25 --entry-mode mixed --jobs 2")?
+        assert got.starts_with("ok seeds=4 steps=104 ")
+    }
+}
+
+/// Seeded differential fuzzer for pages + islands + optional app.blsx projects.
+test "t22_dev_compile_site_differential_fuzz" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev-compile-site-fuzz", "node $$root/fixtures/cli/dev_fuzz.mjs --bls $$bls --seed 1 --seeds 4 --edits 25 --entry-mode site --jobs 2")?
         assert got.starts_with("ok seeds=4 steps=104 ")
     }
 }

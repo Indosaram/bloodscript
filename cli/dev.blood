@@ -335,7 +335,7 @@ priv fn dev_sync_sources(mut s: DevState) {
     s.pages_json = json_list(s.pages)
 }
 
-priv fn dev_needs_page_rescan(s: DevState, full_scan: bool, changed: Vec<str>) -> bool needs { std.sys.Fs } {
+priv fn dev_needs_page_rescan(mut s: DevState, full_scan: bool, changed: Vec<str>) -> bool needs { std.sys.Fs } {
     if s.explicit_entry { return false }
     if full_scan { return true }
     for p in changed {
@@ -490,8 +490,8 @@ priv fn dev_remove_output_file(mut s: DevState, rel: str, mut removed: Vec<str>)
 
 /// Emit changed modules of one target into a buffered `DevEmitPlan` without mutating `u`.
 priv fn dev_emit_unit(
-    u: DevUnit,
-    g: hir.Graph,
+    mut u: DevUnit,
+    mut g: hir.Graph,
     env: types.Env,
     checked_mods: Set<str>,
     mode: js.Mode,
@@ -499,8 +499,8 @@ priv fn dev_emit_unit(
     out_prefix: str,
     wasm_stem: str,
     fast: bool,
-    cache: hir.GraphCache,
-    written_text: Map<str, str>,
+    mut cache: hir.GraphCache,
+    mut written_text: Map<str, str>,
 ) -> DevEmitPlan {
     let plan = dev_plan_empty()
     let wasm_code = js.wasm_code(g, wasm_stem)
@@ -640,10 +640,13 @@ priv fn dev_emit_unit(
         let use_changed: Set<str> = Set.new()
         for i in 0..g.modules.len() {
             let m = g.modules[i]
-            if !emit_set.contains(i) {
-                for imp in m.imports {
-                    if use_changed.contains(imp.target.module) { let _ = emit_set.insert(i); break }
-                }
+            let dep_use_changed = false
+            for imp in m.imports {
+                if use_changed.contains(imp.target.module) { dep_use_changed = true; break }
+            }
+            if dep_use_changed {
+                let _ = emit_set.insert(i)
+                let _ = use_changed.insert(m.path.clone())
             }
             if !emit_set.contains(i) && u.server_uses.get_view(m.path) is .Some(cached_u) {
                 for (uk, uv) in cached_u.to_owned().entries() { uses.insert(uk.clone(), uv.clone()) }
@@ -715,7 +718,7 @@ priv fn dev_sync_runtime(
 priv fn dev_write_unit_outputs(
     mut s: DevState,
     prev_outputs: Set<str>,
-    modules: Vec<hir.Module>,
+    mut g: hir.Graph,
     plan: DevEmitPlan,
     out_prefix: str,
     ext_files: Vec<str>,
@@ -735,7 +738,7 @@ priv fn dev_write_unit_outputs(
         return .None
     }
     let current_outputs: Set<str> = Set.new()
-    for m in modules { let _ = current_outputs.insert("$out_prefix${js.output_path(m.path)}") }
+    for m in g.modules { let _ = current_outputs.insert("$out_prefix${js.output_path(m.path)}") }
     for (rel, text) in extra_text {
         let _ = current_outputs.insert(rel.clone())
         if dev_write_text_if_changed(mut s, rel, text)? { written.push(rel.clone()) }
@@ -773,8 +776,8 @@ priv fn dev_write_unit_outputs(
 priv fn dev_commit_unit(
     mut u: DevUnit,
     plan: DevEmitPlan,
-    cache: hir.GraphCache,
-    modules: Vec<hir.Module>,
+    mut cache: hir.GraphCache,
+    mut g: hir.Graph,
     prune_caches: bool,
 ) {
     for (p, sig) in plan.pending_mod_sigs { u.last_mod_sigs.insert(p.clone(), sig.clone()) }
@@ -782,7 +785,7 @@ priv fn dev_commit_unit(
     for (p, mu) in plan.pending_server_uses { u.server_uses.insert(p.clone(), mu.clone()) }
     if prune_caches {
         let active: Set<str> = Set.new()
-        for m in modules { let _ = active.insert(m.path.clone()) }
+        for m in g.modules { let _ = active.insert(m.path.clone()) }
         let drop_keys: Vec<str> = []
         for k in u.last_mod_sigs.keys_view() { if !active.contains(k) { drop_keys.push(k.clone()) } }
         for k in drop_keys {
@@ -819,7 +822,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     }
 
     // 0. Discover static pages (pages/**/*.blsx) and whether an app entry is present.
-    let pages = if dev_needs_page_rescan(s, full_scan, changed) { site_pages()? } else { s.pages.clone() }
+    let pages = if dev_needs_page_rescan(mut s, full_scan, changed) { site_pages()? } else { s.pages.clone() }
     let pages_changed = pages != s.pages
     s.pages = pages.clone()
 
@@ -856,17 +859,19 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     }
     let t1 = std.perf.now_ns()
 
-    let ag_opt = s.app.graph.take()
-    let pg_opt = s.page.graph.take()
+    let has_ag = s.app.graph.is_some()
+    let ag = s.app.graph.take() ?? hir.Graph { modules: [], externs: [], diags: [] }
+    let has_pg = s.page.graph.is_some()
+    let pg = s.page.graph.take() ?? hir.Graph { modules: [], externs: [], diags: [] }
 
     let load_diags: Vec<hir.ModuleDiag> = []
-    if ag_opt is .Some(ag) { for d in ag.diags { load_diags.push(d.clone()) } }
-    if pg_opt is .Some(pg) { for d in pg.diags { load_diags.push(d.clone()) } }
+    if has_ag { for d in ag.diags { load_diags.push(d.clone()) } }
+    if has_pg { for d in pg.diags { load_diags.push(d.clone()) } }
 
     if !load_diags.is_empty() {
-        let errs = dev_errors_json(load_diags, dev_error_sources(ag_opt, pg_opt, s.cache.files))
-        s.app.graph = ag_opt
-        s.page.graph = pg_opt
+        let errs = dev_errors_json(load_diags, dev_error_sources(if has_ag { .Some(ag.clone()) } else { .None }, if has_pg { .Some(pg.clone()) } else { .None }, s.cache.files))
+        s.app.graph = if has_ag { .Some(move ag) } else { .None }
+        s.page.graph = if has_pg { .Some(move pg) } else { .None }
         let ms = (t1 - t0) / 1_000_000
         if s.timing {
             std.sys.Stdio.eprintln("dev-compile id=$id err load_us=${(t1 - t0) / 1000} check_us=0 total_us=${(t1 - t0) / 1000}")
@@ -880,7 +885,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     let app_checked: Option<driver.CheckResult> = .None
     let entry_path = ""
     let app_target = types.Target.Browser
-    if ag_opt is .Some(ag) {
+    if has_ag {
         entry_path = if ag.modules.is_empty() { s.entry.clone() } else { ag.modules[ag.modules.len() - 1].path.clone() }
         app_target = types.target_of(entry_path)
         let checked = driver.check_types(ag, mut s.store, "", SOURCE_HASH, app_target, entry_path)
@@ -895,29 +900,27 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     }
 
     let page_checked: Option<driver.CheckResult> = .None
-    if pg_opt is .Some(pg) {
-        if !pages.is_empty() {
-            let checked = driver.check_types(pg, mut s.store, "", SOURCE_HASH, .Server, pages[0])
-            for d in checked.diags { diags.push(d.clone()) }
-            for def_id in checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
-            for i in 1..pages.len() {
-                if s.page.mod_index.lookup(pages[i]) is .Some(idx) {
-                    let single = hir.Graph { modules: [pg.modules[idx].clone()], externs: [], diags: [] }
-                    for d in types.check_target(single, checked.env, .Server, pages[i]) { diags.push(d.clone()) }
-                }
+    if has_pg && !pages.is_empty() {
+        let checked = driver.check_types(pg, mut s.store, "", SOURCE_HASH, .Server, pages[0])
+        for d in checked.diags { diags.push(d.clone()) }
+        for def_id in checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
+        for i in 1..pages.len() {
+            if s.page.mod_index.lookup(pages[i]) is .Some(idx) {
+                let single = hir.Graph { modules: [pg.modules[idx].clone()], externs: [], diags: [] }
+                for d in types.check_target(single, checked.env, .Server, pages[i]) { diags.push(d.clone()) }
             }
-            if diags.is_empty() {
-                site_check_starts(checked.env, pg, pages, mut diags)
-            }
-            page_checked = .Some(checked)
         }
+        if diags.is_empty() {
+            site_check_starts(checked.env, pg, pages, mut diags)
+        }
+        page_checked = .Some(checked)
     }
     let t2 = std.perf.now_ns()
 
     if !diags.is_empty() {
-        let errs = dev_errors_json(diags, dev_error_sources(ag_opt, pg_opt, s.cache.files))
-        s.app.graph = ag_opt
-        s.page.graph = pg_opt
+        let errs = dev_errors_json(diags, dev_error_sources(if has_ag { .Some(ag.clone()) } else { .None }, if has_pg { .Some(pg.clone()) } else { .None }, s.cache.files))
+        s.app.graph = if has_ag { .Some(move ag) } else { .None }
+        s.page.graph = if has_pg { .Some(move pg) } else { .None }
         let ms = (t2 - t0) / 1_000_000
         if s.timing {
             std.sys.Stdio.eprintln("dev-compile id=$id err load_us=${(t1 - t0) / 1000} check_us=${(t2 - t1) / 1000} total_us=${(t2 - t0) / 1000}")
@@ -929,11 +932,11 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     let emit_diags: Vec<hir.ModuleDiag> = []
     let page_plan = dev_plan_empty()
     let islands: Vec<hir.DefId> = []
-    if pg_opt is .Some(pg) {
+    if has_pg {
         if page_checked is .Some(pc) {
             page_plan = dev_emit_unit(
-                s.page, pg, pc.env, checked_mods, js.Mode.Server, false,
-                "server/modules/", "site", fast_page, s.cache, s.written_text,
+                mut s.page, mut pg, pc.env, checked_mods, js.Mode.Server, false,
+                "server/modules/", "site", fast_page, mut s.cache, mut s.written_text,
             )
             for d in page_plan.diags { emit_diags.push(d.clone()) }
             if emit_diags.is_empty() {
@@ -943,32 +946,32 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     }
 
     if !emit_diags.is_empty() {
-        let errs = dev_errors_json(emit_diags, dev_error_sources(ag_opt, pg_opt, s.cache.files))
-        s.app.graph = ag_opt
-        s.page.graph = pg_opt
+        let errs = dev_errors_json(emit_diags, dev_error_sources(if has_ag { .Some(ag.clone()) } else { .None }, if has_pg { .Some(pg.clone()) } else { .None }, s.cache.files))
+        s.app.graph = if has_ag { .Some(move ag) } else { .None }
+        s.page.graph = if has_pg { .Some(move pg) } else { .None }
         let ms = (std.perf.now_ns() - t0) / 1_000_000
         return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"ms\":$ms}"
     }
 
-    // 3b. Build browser graph (app modules + island-reachable modules) and emit changed browser modules.
-    let browser_modules: Vec<hir.Module> = []
-    let browser_externs: Vec<hir.ExternFile> = []
-    let seen_browser_mods: Set<str> = Set.new()
-    let seen_browser_ext: Set<str> = Set.new()
-
-    if ag_opt is .Some(ag) {
-        for m in ag.modules {
-            if seen_browser_mods.insert(m.path.clone()) { browser_modules.push(m.clone()) }
-        }
-        for x in ag.externs {
-            let key = "${x.specifier}\n${x.path}"
-            if seen_browser_ext.insert(move key) { browser_externs.push(x.clone()) }
-        }
-    }
-
+    // 3b. Emit changed browser modules (fast zero-copy path when no islands; merged graph when islands exist).
     let island_mods_present = false
-    if !islands.is_empty() {
-        if pg_opt is .Some(pg) {
+    let use_merged_browser = !islands.is_empty()
+    let merged_browser = hir.Graph { modules: [], externs: [], diags: [] }
+    if use_merged_browser {
+        let browser_modules: Vec<hir.Module> = []
+        let browser_externs: Vec<hir.ExternFile> = []
+        let seen_browser_mods: Set<str> = Set.new()
+        let seen_browser_ext: Set<str> = Set.new()
+        if has_ag {
+            for m in ag.modules {
+                if seen_browser_mods.insert(m.path.clone()) { browser_modules.push(m.clone()) }
+            }
+            for x in ag.externs {
+                let key = "${x.specifier}\n${x.path}"
+                if seen_browser_ext.insert(move key) { browser_externs.push(x.clone()) }
+            }
+        }
+        if has_pg {
             let (imods, needed_set) = dev_island_modules(pg, s.page.mod_index, islands, seen_browser_mods)
             if !imods.is_empty() { island_mods_present = true }
             for m in imods { browser_modules.push(m.clone()) }
@@ -987,21 +990,28 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
                 }
             }
         }
+        merged_browser = hir.Graph { modules: browser_modules, externs: browser_externs, diags: [] }
     }
 
-    let browser_graph = hir.Graph { modules: browser_modules, externs: browser_externs, diags: [] }
-    let browser_ext_files = if browser_graph.externs.is_empty() {
-        []
-    } else if !island_mods_present {
+    let browser_has_mods = if use_merged_browser { !merged_browser.modules.is_empty() } else { has_ag && !ag.modules.is_empty() }
+    let browser_ext_files = if use_merged_browser {
+        if merged_browser.externs.is_empty() {
+            []
+        } else if !island_mods_present {
+            s.app.ext_files.clone()
+        } else {
+            extern_files(merged_browser)?
+        }
+    } else if has_ag && !ag.externs.is_empty() {
         s.app.ext_files.clone()
     } else {
-        extern_files(browser_graph)?
+        []
     }
 
     let app_plan = dev_plan_empty()
     let had_islands = s.app.last_outputs.contains("modules/islands_start.js")
     let browser_fast = fast_app && !island_mods_present && islands.is_empty() && !had_islands
-    if !browser_graph.modules.is_empty() {
+    if browser_has_mods {
         let mode = if has_entry {
             if app_target == .Browser { js.Mode.Browser } else { js.Mode.Server }
         } else {
@@ -1013,24 +1023,31 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
             "islands"
         }
         let benv = if !has_entry {
-            if page_checked is .Some(pc) { pc.env } else { types.Env.build(browser_graph) }
+            if page_checked is .Some(pc) { pc.env } else { types.Env.build(merged_browser) }
         } else if !island_mods_present {
-            if app_checked is .Some(ac) { ac.env } else { types.Env.build(browser_graph) }
+            if app_checked is .Some(ac) { ac.env } else { types.Env.build(ag) }
         } else {
-            types.Env.build(browser_graph)
+            types.Env.build(merged_browser)
         }
-        app_plan = dev_emit_unit(
-            s.app, browser_graph, benv, checked_mods, mode, true,
-            "modules/", wasm_stem, browser_fast, s.cache, s.written_text,
-        )
+        if use_merged_browser {
+            app_plan = dev_emit_unit(
+                mut s.app, mut merged_browser, benv, checked_mods, mode, true,
+                "modules/", wasm_stem, browser_fast, mut s.cache, mut s.written_text,
+            )
+        } else {
+            app_plan = dev_emit_unit(
+                mut s.app, mut ag, benv, checked_mods, mode, true,
+                "modules/", wasm_stem, browser_fast, mut s.cache, mut s.written_text,
+            )
+        }
         for d in app_plan.diags { emit_diags.push(d.clone()) }
     }
     let t3 = std.perf.now_ns()
 
     if !emit_diags.is_empty() {
-        let errs = dev_errors_json(emit_diags, dev_error_sources(ag_opt, pg_opt, s.cache.files))
-        s.app.graph = ag_opt
-        s.page.graph = pg_opt
+        let errs = dev_errors_json(emit_diags, dev_error_sources(if has_ag { .Some(ag.clone()) } else { .None }, if has_pg { .Some(pg.clone()) } else { .None }, s.cache.files))
+        s.app.graph = if has_ag { .Some(move ag) } else { .None }
+        s.page.graph = if has_pg { .Some(move pg) } else { .None }
         let ms = (t3 - t0) / 1_000_000
         return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"ms\":$ms}"
     }
@@ -1039,7 +1056,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     let written: Vec<str> = []
     let removed: Vec<str> = []
 
-    let app_rt = dev_sync_runtime(mut s, !browser_graph.modules.is_empty(), s.app.runtime_ready, "runtime/", true, mut written, mut removed)?
+    let app_rt = dev_sync_runtime(mut s, browser_has_mods, s.app.runtime_ready, "runtime/", true, mut written, mut removed)?
     s.app.runtime_ready = app_rt
     let page_rt = dev_sync_runtime(mut s, !pages.is_empty(), s.page.runtime_ready, "server/runtime/", false, mut written, mut removed)?
     s.page.runtime_ready = page_rt
@@ -1054,14 +1071,19 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     } else {
         s.app.last_outputs.clone()
     }
-    if dev_write_unit_outputs(
-        mut s, prev_app_outputs, browser_graph.modules, app_plan, "modules/", browser_ext_files,
-        extra_browser, full_scan, dirty_files, app_skip_cleanup, mut written, mut removed,
-    )? is .Some(next_app_outputs) {
-        s.app.last_outputs = next_app_outputs
+    let next_app_outputs = if use_merged_browser {
+        dev_write_unit_outputs(
+            mut s, prev_app_outputs, mut merged_browser, app_plan, "modules/", browser_ext_files,
+            extra_browser, full_scan, dirty_files, app_skip_cleanup, mut written, mut removed,
+        )?
+    } else {
+        dev_write_unit_outputs(
+            mut s, prev_app_outputs, mut ag, app_plan, "modules/", browser_ext_files,
+            extra_browser, full_scan, dirty_files, app_skip_cleanup, mut written, mut removed,
+        )?
     }
+    if next_app_outputs is .Some(no) { s.app.last_outputs = no }
 
-    let page_modules: Vec<hir.Module> = if pg_opt is .Some(pg) { pg.modules.clone() } else { [] }
     let page_skip_cleanup = fast_page && !s.page.graph_dirty && !pages.is_empty()
     let page_ext_files = s.page.ext_files.clone()
     let prev_page_outputs = if page_skip_cleanup && !page_plan.wasm_changed && page_ext_files.is_empty() {
@@ -1070,7 +1092,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         s.page.last_outputs.clone()
     }
     if dev_write_unit_outputs(
-        mut s, prev_page_outputs, page_modules, page_plan, "server/modules/", page_ext_files,
+        mut s, prev_page_outputs, mut pg, page_plan, "server/modules/", page_ext_files,
         [], full_scan, dirty_files, page_skip_cleanup, mut written, mut removed,
     )? is .Some(next_page_outputs) {
         s.page.last_outputs = next_page_outputs
@@ -1078,10 +1100,14 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
 
     let app_prune = !browser_fast || s.app.graph_dirty
     let page_prune = !fast_page || s.page.graph_dirty
-    dev_commit_unit(mut s.app, app_plan, s.cache, browser_graph.modules, app_prune)
-    dev_commit_unit(mut s.page, page_plan, s.cache, page_modules, page_prune)
-    s.app.graph = ag_opt
-    s.page.graph = pg_opt
+    if use_merged_browser {
+        dev_commit_unit(mut s.app, app_plan, mut s.cache, mut merged_browser, app_prune)
+    } else {
+        dev_commit_unit(mut s.app, app_plan, mut s.cache, mut ag, app_prune)
+    }
+    dev_commit_unit(mut s.page, page_plan, mut s.cache, mut pg, page_prune)
+    s.app.graph = if has_ag { .Some(move ag) } else { .None }
+    s.page.graph = if has_pg { .Some(move pg) } else { .None }
 
     written.sort()
     removed.sort()
