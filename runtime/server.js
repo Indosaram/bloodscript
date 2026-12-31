@@ -8,7 +8,6 @@ import { message, sharedServices } from "./services.js";
 export { Fail, Trap } from "./core.js";
 
 const fsFail = (e) => { throw new Fail(e?.code === "ENOENT" ? { tag: 0 } : { tag: 1, _0: message(e) }); };
-const text = (v) => (v === null || v === undefined ? "" : String(v).toWellFormed());
 const optText = (v) => (v === null || v === undefined ? None : { tag: 1, _0: String(v).toWellFormed() });
 const bindArg = (v) => (v.tag === 0 ? null : v._0);
 
@@ -43,21 +42,45 @@ function parseScryptHash(stored) {
   return { n, r, p, salt: Buffer.from(saltHex, "hex"), expected: Buffer.from(hashHex, "hex") };
 }
 
-function toMap(row) {
-  const m = new BsMap();
-  for (const [k, v] of Object.entries(row)) m.entries.set(k, [k, text(v)]);
-  return m;
-}
-
 function toOptMap(row) {
   const m = new BsMap();
   for (const [k, v] of Object.entries(row)) m.entries.set(k, [k, optText(v)]);
   return m;
 }
 
+let sqliteModule = null;
+
+function isSqliteExperimentalWarning(warning, typeOrOpts) {
+  const msg = typeof warning === "string" ? warning : warning?.message;
+  const type = typeof typeOrOpts === "string" ? typeOrOpts : (typeOrOpts?.type ?? warning?.name);
+  return type === "ExperimentalWarning" && typeof msg === "string" && msg.startsWith("SQLite is an experimental feature");
+}
+
+function loadSqlite() {
+  if (sqliteModule) return sqliteModule;
+  sqliteModule = (async () => {
+    const hasEmit = typeof process !== "undefined" && typeof process.emitWarning === "function";
+    const orig = hasEmit ? process.emitWarning : null;
+    const wrapped = hasEmit ? function emitWarning(warning, typeOrOpts, ...rest) {
+      if (isSqliteExperimentalWarning(warning, typeOrOpts)) return;
+      return orig.call(this, warning, typeOrOpts, ...rest);
+    } : null;
+    if (hasEmit) process.emitWarning = wrapped;
+    try {
+      return await import("node:sqlite");
+    } catch (e) {
+      sqliteModule = null;
+      throw e;
+    } finally {
+      if (hasEmit && process.emitWarning === wrapped) process.emitWarning = orig;
+    }
+  })();
+  return sqliteModule;
+}
+
 // Opens a node:sqlite database (works on Node and Bun) with WAL for files and a prepared statement cache.
 export async function openSqlite(path = ":memory:") {
-  const { DatabaseSync } = await import("node:sqlite");
+  const { DatabaseSync } = await loadSqlite();
   const db = new DatabaseSync(path);
   try {
     db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
@@ -87,7 +110,8 @@ export async function openSqlite(path = ":memory:") {
   };
 }
 
-// "db" is { query(sql, args): Promise<object[]>, execute(sql, args): Promise<number> }.
+// "db" is { query(sql, args): Promise<object[]>, execute(sql, args): Promise<number> },
+// where args is (string | null)[] and null/undefined column values become None.
 // "sqlite" is a path (or ":memory:") opened lazily via node:sqlite for both Db and Sqlite.
 export function serverServices(options = {}) {
   let sqlite = options.sqlite ? openSqlite(options.sqlite) : null;
@@ -138,8 +162,8 @@ export function serverServices(options = {}) {
       write_text: (path, body) => writeFile(path, body).catch(fsFail),
     },
     std$Db: {
-      query: (sql, args) => useDb(async (db) => (await db.query(sql, args)).map(toMap)),
-      execute: (sql, args) => useDb((db) => db.execute(sql, args)),
+      query: (sql, args) => useDb(async (db) => (await db.query(sql, args.map(bindArg))).map(toOptMap)),
+      execute: (sql, args) => useDb((db) => db.execute(sql, args.map(bindArg))),
     },
     std$Sqlite: {
       async open(path) {

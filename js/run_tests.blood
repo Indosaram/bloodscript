@@ -1122,8 +1122,8 @@ provide FullHttp for Http {
 }
 
 provide FakeDb for Db {
-    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError { [] }
-    async fn execute(sql: str, args: List<str>) -> i32 fails DbError { 7 }
+    async fn query(sql: str, args: List<Option<str>>) -> List<Map<str, Option<str>>> fails DbError { [] }
+    async fn execute(sql: str, args: List<Option<str>>) -> i32 fails DbError { 7 }
 }
 
 provide FakeServer for Server {
@@ -1175,6 +1175,49 @@ export async fn main() {
         assert problems == ""
         std.sys.Fs.write("$root/run.mjs", std.bytes.of_str(run_starter("main")))?
         let want = "200:get:/a:0:\nget:/b\n201:post:/c:hi\ndel:Http.request not implemented by layer\nreq:DELETE:/x:0::OK\nreq:PUT:/y:1:data:1\nserve:200:/api/ping:7:0:none\nserve:200:/api/ping:7:0:127.0.0.1:65536:Board\n"
+        for tool in ["node", "bun"] {
+            assert run_program(tool, ["$root/run.mjs"])? == want
+        }
+    }
+}
+
+test "t8_db_null_round_trip" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "out/test-db-null"
+        std.sys.Fs.make_dir_all(root)?
+        let src = """
+import { Db, DbError, Sqlite } from "std/server"
+
+fn show_cell(row: Map<str, Option<str>>, col: str) -> str {
+    match row.get(col) {
+        None => "missing"
+        Some(None) => "NULL"
+        Some(Some(v)) => "val:$${v}"
+    }
+}
+
+export async fn main() needs { Db, Sqlite } fails DbError {
+    await Sqlite.open(":memory:")?
+    await Sqlite.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, note TEXT)")?
+    let n = await Db.execute(
+        "INSERT INTO items (name, note) VALUES (?, ?), (?, ?)",
+        [Some("a"), None, Some("b"), Some("")]
+    )?
+    print("inserted:$${n}")
+    let rows = await Db.query("SELECT name, note FROM items ORDER BY id", [])?
+    for r in rows {
+        print("$${show_cell(r, "name")}|$${show_cell(r, "note")}")
+    }
+    let only_null = await Db.query("SELECT name FROM items WHERE note IS NULL", [])?
+    print("nulls:$${only_null.len()}")
+}
+"""
+        std.sys.Fs.write("$root/main.bls", std.bytes.of_str(src))?
+        let maps: Map<str, ModuleMap> = Map.new()
+        let problems = run_compile(root, "main.bls", root, "../../runtime/index.js", false, mut maps)?
+        assert problems == ""
+        std.sys.Fs.write("$root/run.mjs", std.bytes.of_str(run_starter("main")))?
+        let want = "inserted:2\nval:a|NULL\nval:b|val:\nnulls:1\n"
         for tool in ["node", "bun"] {
             assert run_program(tool, ["$root/run.mjs"])? == want
         }

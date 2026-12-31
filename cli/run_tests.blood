@@ -1181,7 +1181,7 @@ test "t24_board" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
         let got = cli_run("board", "cp -R \"$$root/examples/board/.\" .
 $$bls check | grep -v '^no mistakes'
-$$bls test --all 2>&1 | grep -v '^ok\\|ExperimentalWarning\\|--trace-warnings'
+$$bls test --all 2>&1 | grep -v '^ok'
 $$bls test --all --engine bun 2>&1 | grep -v '^ok'")?
         assert got == "database: sqlite internal secret\n16 passed, 0 failed, 0 unchanged\ndatabase: sqlite internal secret\n16 passed, 0 failed, 0 unchanged\n"
     }

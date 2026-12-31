@@ -23,6 +23,7 @@ db.exec(`
     ('City Marathon', '2027-10-03', 42.195);
 `);
 
+const bind = (args) => args.map((v) => (v === undefined ? null : v));
 export const select = async (sql, args) =>
-  db.prepare(sql).all(...args).map((row) => new Map(Object.entries(row).map(([k, v]) => [k, String(v)])));
-export const change = async (sql, args) => Number(db.prepare(sql).run(...args).changes);
+  db.prepare(sql).all(...bind(args)).map((row) => new Map(Object.entries(row).map(([k, v]) => [k, v === null || v === undefined ? undefined : String(v)])));
+export const change = async (sql, args) => Number(db.prepare(sql).run(...bind(args)).changes);
