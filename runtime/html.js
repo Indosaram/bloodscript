@@ -26,6 +26,27 @@ export function eachOut(out, items, key, body, marks) {
   }
 }
 
+// Bytes and Float64Array are sent as base64 of their little-endian bytes when shorter than plain JSON.
+// Every Node, Bun, and browser platform supported here is little-endian.
+const toB64 = (v) => Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("base64");
+function fromB64(s) {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(s);
+  // Older browsers. A plain loop: Uint8Array.from with a function is slower than reading the plain array.
+  const text = atob(s), out = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) out[i] = text.charCodeAt(i);
+  return out;
+}
+function f64PlainShorter(v) {
+  const n = v.length, k = Math.min(n, 100);
+  if (!k) return true;
+  let sum = 0;
+  for (let i = 0; i < k; i++) {
+    const x = v[k === n ? i : Math.floor((i * (n - 1)) / (k - 1))];
+    sum += Number.isFinite(x) && !Object.is(x, -0) ? String(x).length + 1 : Object.is(x, -0) ? 11 : String(x).length + 9;
+  }
+  return 1 + (sum / k) * n <= Math.ceil((n * 8) / 3) * 4 + 2;
+}
+
 // Values as JSON. What JSON cannot say is written as [kind, data]; plain arrays become ["a", items].
 function encode(v) {
   switch (typeof v) {
@@ -39,8 +60,8 @@ function encode(v) {
   if (Array.isArray(v)) return ["a", v.map(encode)];
   if (v instanceof BsMap) return ["m", Array.from(v.entries, ([k, e]) => [encode(k), encode(e[0]), encode(e[1])])];
   if (v instanceof BsSet) return ["s", Array.from(v.entries, ([k, x]) => [encode(k), encode(x)])];
-  if (v instanceof Uint8Array) return ["b", Array.from(v)];
-  if (v instanceof Float64Array) return ["d", Array.from(v, encode)];
+  if (v instanceof Uint8Array) return ["b", v.length < 3 ? Array.from(v) : toB64(v)];
+  if (v instanceof Float64Array) return ["d", f64PlainShorter(v) ? Array.from(v, encode) : toB64(v)];
   return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, encode(x)]));
 }
 function decode(v) {
@@ -51,8 +72,8 @@ function decode(v) {
     case "n": return BigInt(data);
     case "f": return Number(data);
     case "a": return data.map(decode);
-    case "b": return Uint8Array.from(data);
-    case "d": return Float64Array.from(data, decode);
+    case "b": return typeof data === "string" ? fromB64(data) : Uint8Array.from(data);
+    case "d": return typeof data === "string" ? new Float64Array(fromB64(data).buffer) : Float64Array.from(data, decode);
     case "m": case "s": {
       const out = kind === "m" ? new BsMap() : new BsSet();
       for (const [k, x, y] of data) out.entries.set(decode(k), kind === "m" ? [decode(x), decode(y)] : decode(x));
