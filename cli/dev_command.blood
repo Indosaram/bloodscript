@@ -12,7 +12,7 @@ fn dev_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
 
     let check = std.sys.command("bun")
     std.sys.arg(mut check, "--version")
-    let has_bun = try { Option.Some(std.sys.Process.run_status(check)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    let has_bun = try { Option.Some(run_program(check)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
     if has_bun.is_none() { return main_failed(BUN_MISSING) }
 
     write_dev_server_files()?
@@ -88,6 +88,19 @@ priv fn write_if_changed(rel: str, text: str) needs { std.sys.Fs } fails { std.s
     build_write(DEV_SERVER_DIR, driver.OutFile { path: rel.clone(), text: text.clone() })?
 }
 
+/// Start `cmd`, on Windows also when it is a `.cmd` or `.bat` file, as `run_program` does.
+priv fn spawn_program(cmd: std.sys.Command, opts: std.sys.SpawnOptions) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        err => {
+            if !(std.os.target() is .Windows) || !(err.kind is .NotFound || err.kind is .Invalid) { fail err }
+            let .Some(shell) = win_shim(cmd)? else { fail err }
+            std.sys.spawn_io(shell, opts)?
+        }
+    }
+}
+
 /// Run `cmd` with inherited stdio, forwarding SIGINT/SIGTERM/SIGHUP and the exit code, leaving no child process behind.
 fn run_inherited(cmd: std.sys.Command) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
     provide { std.sys.Signals.Live } {
@@ -99,7 +112,7 @@ fn run_inherited(cmd: std.sys.Command) -> u8 needs { std.sys.Stdio, std.sys.Proc
             own_group: true,
             reset_sigpipe: false,
         }
-        let started = try { Option.Some(std.sys.spawn_io(cmd, opts)?) } catch { std.sys.IoError { .. } => Option<std.sys.IoChild>.None }
+        let started = try { Option.Some(spawn_program(cmd, opts)?) } catch { std.sys.IoError { .. } => Option<std.sys.IoChild>.None }
         let .Some(child) = move started else {
             watcher.close()?
             return main_failed("cannot start bun")

@@ -116,7 +116,7 @@ process.exit(await writeSite(pages, ${json_text(site_out)}, \"/islands/start.js\
     let cmd = std.sys.command("bun")
     std.sys.arg(mut cmd, "$server_stage/site.js")
     cmd.timeout_ns = 600_000_000_000
-    let ran = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    let ran = try { Option.Some(run_program(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
     let .Some(r) = ran else { return "$BUN_MISSING" }
     if !(r.status is std.sys.Exit.Code { code: 0 }) { return "a page could not be made\n${r.stdout}${r.stderr}" }
     // What the pages print goes where it does not mix with the report.

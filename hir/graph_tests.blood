@@ -342,3 +342,19 @@ test "t3_graph_load_cached_many_and_prune" {
         assert cache.files.get_view("pages/one.bls").is_some()
     }
 }
+
+test "t3_graph_slash_path_and_entry_flavors" {
+    assert slash_path_in(.Windows, "src\\app.blsx") == "src/app.blsx"
+    assert slash_path_in(.Windows, ".\\main.bls") == "./main.bls"
+    assert slash_path_in(.Posix, "a\\b.bls") == "a\\b.bls"
+    assert graph_resolve_entry(.Windows, "src\\app.blsx") is .Ok { path: "src/app.blsx" }
+    assert graph_resolve_entry(.Windows, ".\\main.bls") is .Ok { path: "main.bls" }
+    assert graph_resolve_entry(.Windows, "..\\out.bls") is .RootEscape
+    assert graph_resolve_entry(.Windows, "C:\\proj\\main.bls") is .Invalid
+    assert graph_resolve_entry(.Windows, "C:main.bls") is .Invalid
+    assert graph_resolve_entry(.Windows, "\\\\server\\share\\main.bls") is .Invalid
+    assert graph_resolve_entry(.Windows, "\\\\?\\C:\\proj\\main.bls") is .Invalid
+    assert graph_resolve_entry(.Windows, "/proj/main.bls") is .Invalid
+    assert graph_resolve_entry(.Posix, "a\\b.bls") is .Ok { path: "a\\b.bls" }
+    assert graph_resolve_entry(.Posix, "/tmp/main.bls") is .Ok { path: "tmp/main.bls" }
+}

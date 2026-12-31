@@ -63,7 +63,7 @@ priv fn prepare_serve_script(script: str) -> str needs { std.sys.Env, std.sys.Fs
         std.sys.IoError { .. } => Option<str>.None
     }
     if local is .Some(p) { return p }
-    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let tmp = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp"
     let clean = if tmp.ends_with("/") && tmp.len() > 1 { tmp[0..tmp.len() - 1].clone() } else { tmp }
     // Others can write to this folder too, so the name must not be known before.
     let (pid, nonce) = std.sys.Fs.temp_seed("serve")
@@ -88,7 +88,7 @@ fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.s
 
     let check = std.sys.command("bun")
     std.sys.arg(mut check, "--version")
-    let has_bun = try { Option.Some(std.sys.Process.run_status(check)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    let has_bun = try { Option.Some(run_program(check)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
     if has_bun.is_none() { return main_failed("Bun is needed to serve: https://bun.sh") }
 
     let .Some(script) = serve_script_text() else { return main_failed("serve.js is missing from the runtime") }

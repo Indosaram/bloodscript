@@ -124,6 +124,91 @@ fn build_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pr
     print_report(o, r, written)?
 }
 
+/// Run an external program (`bun`, `wasm-opt`, `node`). On Windows, npm and similar shims install
+/// `.cmd`/`.bat` files that `Process.run_status` rejects as non-binaries, so when direct execution
+/// fails we look up a `.cmd`/`.bat` shim on `PATH` and run it via `cmd.exe /d /s /c` with strict
+/// argument quoting.
+fn run_program(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        return std.sys.Process.run_status(cmd)?
+    }
+    try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        err => {
+            // A program that started and then failed, such as by taking too long, is not run again.
+            if !(err.kind is .NotFound || err.kind is .Invalid) { fail err }
+            let .Some(shell) = win_shim(cmd)? else { fail err }
+            std.sys.Process.run_status(shell)?
+        }
+    }
+}
+
+/// `cmd` through the `.cmd` or `.bat` file of that name on `PATH`, if there is one.
+fn win_shim(cmd: std.sys.Command) -> Option<std.sys.Command> needs { std.sys.Process } fails { std.sys.IoError } {
+    let .Some(batch) = win_find_batch(cmd.program) else { return .None }
+    let shell = std.sys.Command.win_shell("cmd.exe", win_batch_command_line(batch, cmd.args)?)
+    shell.cwd = cmd.cwd.clone()
+    shell.env = cmd.env.clone()
+    shell.stdout = cmd.stdout.clone()
+    shell.stderr = cmd.stderr.clone()
+    shell.timeout_ns = cmd.timeout_ns
+    .Some(shell)
+}
+
+priv fn win_find_batch(program: str) -> Option<str> needs { std.sys.Process } {
+    if program.is_empty() || program.contains("/") || program.contains("\\") || program.contains(":") || program.contains("*") || program.contains("?") {
+        return .None
+    }
+    let probe = std.sys.command("where.exe")
+    if std.sys.win_is_batch_extension(program) {
+        std.sys.arg(mut probe, "$$PATH:$program")
+    } else {
+        std.sys.arg(mut probe, "$$PATH:$program.cmd")
+        std.sys.arg(mut probe, "$$PATH:$program.bat")
+    }
+    let out = try { std.sys.Process.run_status(probe)?.stdout } catch { std.sys.IoError { .. } => return .None }
+    win_first_batch_line(out)
+}
+
+priv fn win_first_batch_line(stdout: str) -> Option<str> {
+    for raw in stdout.split("\n") {
+        let line = raw.trim()
+        if !line.is_empty() && std.sys.win_is_batch_extension(line) {
+            return .Some(line.clone())
+        }
+    }
+    .None
+}
+
+/// Quote one token for `cmd.exe /d /s /c "<line>"`. Rejects bytes that cannot be passed safely
+/// through `cmd.exe` (`\0`, `\n`, `\r`, `"`, `%`), wraps in `"..."` so `& | < > ( ) ^ ; , =` and
+/// spaces stay literal, and doubles trailing backslashes for MSVCRT argument parsing.
+priv fn win_cmd_quote(s: str, path: str) -> str fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    for b in bytes {
+        if b == 0 || b == 10 || b == 13 || b == 34 || b == 37 {
+            fail std.sys.io(.Invalid, path)
+        }
+    }
+    let bs: u64 = 0
+    let i = bytes.len()
+    while i > 0 && bytes[i - 1] == 92 {
+        bs += 1
+        i -= 1
+    }
+    let out = "\"$s"
+    for _ in 0..bs { out.push("\\") }
+    out.push("\"")
+    out
+}
+
+priv fn win_batch_command_line(program: str, args: Vec<str>) -> str fails { std.sys.IoError } {
+    let parts: Vec<str> = [win_cmd_quote(program, program)?]
+    for a in args { parts.push(win_cmd_quote(a, program)?) }
+    std.text.join(parts, " ")
+}
+
 /// The version of wasm-opt that the output is tested with.
 const WASM_OPT: str = "134"
 
@@ -132,13 +217,13 @@ priv fn build_optimize(stage: str, mut data: Vec<u8>) -> str needs { std.sys.Fs,
     let version = std.sys.command("wasm-opt")
     std.sys.arg(mut version, "--version")
     let missing = "wasm-opt $WASM_OPT is not installed (npm install -g binaryen@$WASM_OPT.0.0)"
-    let found = try { std.sys.Process.run_status(version)?.stdout } catch { std.sys.IoError { .. } => return missing }
+    let found = try { run_program(version)?.stdout } catch { std.sys.IoError { .. } => return missing }
     if !found.starts_with("wasm-opt version $WASM_OPT") { return missing }
     build_write(stage, driver.OutFile { path: "in.wasm", text: "", data: data.clone() })?
     let cmd = std.sys.command("wasm-opt")
     // Checked arithmetic is made of small functions, which engines call unless they are put in place here.
     for a in ["$stage/in.wasm", "-O3", "--always-inline-max-function-size=40", "--flexible-inline-max-function-size=60", "--enable-bulk-memory", "--enable-mutable-globals", "--enable-reference-types", "--enable-gc", "-o", "$stage/out.wasm"] { std.sys.arg(mut cmd, a) }
-    let r = std.sys.Process.run_status(cmd)?
+    let r = run_program(cmd)?
     if !(r.status is std.sys.Exit.Code { code: 0 }) { return "wasm-opt failed: ${r.stderr.trim()}" }
     data = std.sys.Fs.read("$stage/out.wasm")?
     ""
@@ -286,7 +371,7 @@ fn build_bundle(
         let cmd = std.sys.command("bun")
         for a in ["build", "$stage/$start", "--outdir=$stage/bundle", "--minify", "--sourcemap=linked", "--target=browser"] { std.sys.arg(mut cmd, a) }
         for a in options { std.sys.arg(mut cmd, a) }
-        let ran = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+        let ran = try { Option.Some(run_program(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
         let .Some(r) = ran else { return "$BUN_MISSING" }
         if !(r.status is std.sys.Exit.Code { code: 0 }) { return "bun build failed\n${r.stderr}${r.stdout}" }
     }
@@ -534,4 +619,18 @@ fn sync_dir(
     let final_idx = BuildIndex { compiler: SOURCE_HASH.clone(), dirty: false, bundle_ok: false, entries: new_entries }
     write_index(idx_path, final_idx)?
     SyncResult { changed: true, index: final_idx }
+}
+
+test "t1_win_batch_command_line_quotes_and_rejects_unsafe" {
+    let got = win_batch_command_line("C:\\Program Files (x86)\\A & B\\wasm-opt.cmd", ["--version", "C:\\dir\\", ".bls/in.wasm"])?
+    assert got == "\"C:\\Program Files (x86)\\A & B\\wasm-opt.cmd\" \"--version\" \"C:\\dir\\\\\" \".bls/in.wasm\""
+    for bad in ["bad\"arg", "bad%PATH%", "bad\nline", "bad\rline"] {
+        let rejected = try { let _ = win_batch_command_line("wasm-opt.cmd", [bad.clone()])?; false } catch { std.sys.IoError { kind, .. } => kind is .Invalid }
+        assert rejected
+    }
+    let bad_prog = try { let _ = win_batch_command_line("C:\\bad%PATH%\\wasm-opt.cmd", ["--version"])?; false } catch { std.sys.IoError { kind, .. } => kind is .Invalid }
+    assert bad_prog
+    assert win_first_batch_line("C:\\Users\\me\\AppData\\Roaming\\npm\\wasm-opt.cmd\r\nC:\\other\\wasm-opt.bat\r\n") == .Some("C:\\Users\\me\\AppData\\Roaming\\npm\\wasm-opt.cmd")
+    assert win_first_batch_line("C:\\Users\\me\\wasm-opt\r\n") == .None
+    assert win_first_batch_line("") == .None
 }

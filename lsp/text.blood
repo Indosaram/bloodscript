@@ -87,3 +87,43 @@ test "t17_places_count_utf16_units" {
     assert text_place(s, 9) == "{\"line\":1,\"character\":3}"
 }
 test "t17_uris_round_trip" { assert text_decode_uri(text_encode_path("/a b/한.bls")) == "/a b/한.bls" }
+test "t17_unix_uris_and_paths" {
+    assert uri_to_file("file:///Users/me/project/", false) == "/Users/me/project"
+    assert uri_to_file("file:///", false) == "/"
+    assert uri_to_file("file:///c:/x", false) == "/c:/x"
+    assert uri_to_file("file:///c%3A/x", false) == "/c:/x"
+    assert uri_to_path("/Users/me/project", "file:///Users/me/project/a%20dir/lib.bls", false) == "a dir/lib.bls"
+    assert uri_to_path("/Users/me/project", "file:///other/a.bls", false) == "/other/a.bls"
+    assert uri_to_path("/Users/me/project", "file:///c%3A/x", false) == "/c:/x"
+    assert path_to_uri("/Users/me/project", "a dir/lib.bls", false) == "file:///Users/me/project/a%20dir/lib.bls"
+    assert path_to_uri("/Users/me/project", "/c:/x", false) == "file:///c%3A/x"
+}
+test "t17_windows_uris_and_paths" {
+    assert uri_to_file("file:///c%3A/Users/me/project", true) == "C:/Users/me/project"
+    assert uri_to_file("file:///C:/Users/me/project/", true) == "C:/Users/me/project"
+    assert uri_to_file("file:///c%3A/", true) == "C:/"
+    assert uri_to_file("file:///C:/", true) == "C:/"
+    assert uri_to_file("file:///c%3A", true) == "C:/"
+    assert uri_to_path("C:/Users/me/project", "file:///c%3A/Users/me/project/main.bls", true) == "main.bls"
+    assert uri_to_path("C:/Users/me/project", "file:///C:/Users/me/project/main.bls", true) == "main.bls"
+    assert uri_to_path("c:/Users/me/project", "file:///C:/Users/me/project/a%20dir/lib.bls", true) == "a dir/lib.bls"
+    assert uri_to_path("C:/Users/me/project", "file:///d%3A/other/a.bls", true) == "D:/other/a.bls"
+    assert uri_to_path("C:/Users/me/project", "file:///D:/other/a.bls", true) == "D:/other/a.bls"
+    assert path_to_uri("C:/Users/me/project", "a dir/lib.bls", true) == "file:///C:/Users/me/project/a%20dir/lib.bls"
+    assert path_to_uri("C:/Users/me/project", "D:/other/a b.bls", true) == "file:///D:/other/a%20b.bls"
+    assert uri_to_path("C:/Users/me/project", path_to_uri("C:/Users/me/project", "a dir/한.bls", true), true) == "a dir/한.bls"
+    assert uri_to_path("C:/", "file:///c%3A/main.bls", true) == "main.bls"
+    assert uri_to_path("C:/", "file:///C:/a%20dir/lib.bls", true) == "a dir/lib.bls"
+    assert uri_to_path("C:/", "file:///D:/other.bls", true) == "D:/other.bls"
+    assert path_to_uri("C:/", "main.bls", true) == "file:///C:/main.bls"
+    assert path_to_uri("C:/", "D:/other.bls", true) == "file:///D:/other.bls"
+}
+test "t17_open_uri_preserved" {
+    let uris: Map<str, str> = Map.new()
+    uris.insert("main.bls", "file:///c%3A/Users/me/project/main.bls")
+    let s = Server {
+        root: "C:/Users/me/project", compiler: "", open: Map.new(), uris, store: cache.Store.in_memory(), programs: [],
+        shown: Map.new(), diags: [], unsent: false, changed: false, started: false, stopped: false,
+    }
+    assert server_uri(s, "main.bls") == "file:///c%3A/Users/me/project/main.bls"
+}

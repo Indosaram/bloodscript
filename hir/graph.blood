@@ -72,6 +72,23 @@ priv struct GraphState {
     watched: Set<str>,
 }
 
+/// Turn host path separators into "/". On POSIX a backslash is a legal file name character and stays untouched.
+pub fn slash_path(path: str) -> str {
+    slash_path_in(std.path.host_flavor(), path)
+}
+
+priv fn slash_path_in(flavor: std.path.PathFlavor, path: str) -> str {
+    if flavor is .Windows { path.replace("\\", "/") } else { path.clone() }
+}
+
+priv fn graph_resolve_entry(flavor: std.path.PathFlavor, entry: str) -> GraphResolve {
+    if flavor is .Windows && (std.path.is_abs_in(.Windows, entry) || std.path.has_win_prefix(entry)) {
+        return .Invalid
+    }
+    let base: Vec<str> = []
+    graph_normalize_parts(move base, slash_path_in(flavor, entry))
+}
+
 priv fn graph_full_path(root: str, rel: str) -> str {
     if root.is_empty() || root == "." {
         rel.clone()
@@ -415,8 +432,7 @@ priv fn graph_load_module(mut state: GraphState, mut cache: GraphCache, mod_path
 }
 
 priv fn graph_load_entry(mut state: GraphState, mut cache: GraphCache, entry: str) needs { std.sys.Fs } {
-    let base: Vec<str> = []
-    match graph_normalize_parts(move base, entry) {
+    match graph_resolve_entry(std.path.host_flavor(), entry) {
         .RootEscape => {
             if state.use_cache {
                 let _ = state.watched.insert(entry.clone())
@@ -448,7 +464,7 @@ pub fn load(root: str, entry: str) -> Graph needs { std.sys.Fs } { load_open(roo
 /// Like `load`, but modules in `open` have that text instead of what is on disk.
 pub fn load_open(root: str, entry: str, open: Map<str, str>) -> Graph needs { std.sys.Fs } {
     let state = GraphState {
-        root: root.clone(),
+        root: slash_path(root),
         open: open.clone(),
         use_cache: false,
         full_scan: true,
@@ -507,7 +523,7 @@ pub fn prune_cache(mut cache: GraphCache, keep_files: Set<str>, keep_watched: Se
 /// Pass `prune = false` when multiple graphs share the same `cache`, then call `prune_cache` with their union.
 pub fn load_cached_many(root: str, entries: Vec<str>, mut cache: GraphCache, full_scan: bool, dirty: Set<str>, prune: bool) -> LoadedGraph needs { std.sys.Fs } {
     let state = GraphState {
-        root: root.clone(),
+        root: slash_path(root),
         open: Map.new(),
         use_cache: true,
         full_scan,
