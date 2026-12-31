@@ -1,5 +1,5 @@
 // BloodScript development server: HTTP, module versioning, import rewriting,
-// SSE events, OS-native file watching, and compiler child management.
+// WebSocket events, OS-native file watching, and compiler child management.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { watch } from "node:fs";
@@ -31,6 +31,59 @@ const MIME = {
   ".woff": "font/woff",
   ".woff2": "font/woff2",
 };
+
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const WS_MAX_INCOMING = 65536;
+
+// Encode a single unmasked server-to-client RFC 6455 WebSocket frame.
+export function wsFrame(opcode, payload) {
+  const data = typeof payload === "string"
+    ? Buffer.from(payload, "utf8")
+    : (payload ? Buffer.from(payload) : Buffer.alloc(0));
+  const len = data.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.allocUnsafe(2);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = len;
+  } else if (len < 65536) {
+    header = Buffer.allocUnsafe(4);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.allocUnsafe(10);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return len === 0 ? header : Buffer.concat([header, data]);
+}
+
+// Verify Origin matches Host so other websites cannot connect to the dev WebSocket.
+// Non-browser clients (no Origin header) are allowed; browsers always send Origin.
+export function isAllowedWsOrigin(origin, hostHeader) {
+  if (!hostHeader || typeof hostHeader !== "string") return false;
+  if (origin === undefined) return true;
+  if (typeof origin !== "string") return false;
+  let originUrl;
+  try { originUrl = new URL(origin); } catch { return false; }
+  if (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") return false;
+  let expected;
+  try { expected = new URL(`${originUrl.protocol}//${hostHeader}`); } catch { return false; }
+  if (expected.pathname !== "/" || expected.search !== "" || expected.hash !== "" || expected.username !== "" || expected.password !== "") {
+    return false;
+  }
+  return originUrl.host === expected.host;
+}
+
+function rejectUpgrade(socket, status, reason) {
+  try {
+    socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  } catch {
+    socket.destroy();
+  }
+}
 
 const IGNORED_DIRS = new Set([".bls", ".git", "node_modules"]);
 const REGEX_PREV = new Set(["return", "typeof", "in", "of", "case", "throw", "new", "void", "delete", "yield", "await"]);
@@ -632,7 +685,7 @@ export async function startDevServer(options = {}) {
   const stderrStream = options.stderr || process.stderr;
 
   const graph = createModuleGraph();
-  const sseClients = new Set();
+  const wsClients = new Set();
   // Counts up from the time of the start, so that a page from before a restart sees another number.
   let build = Date.now();
   let lastErrors = null;
@@ -693,9 +746,9 @@ export async function startDevServer(options = {}) {
 
   function broadcast(payload) {
     report(payload);
-    const line = `data: ${JSON.stringify(payload)}\n\n`;
-    for (const res of sseClients) {
-      try { res.write(line); } catch { sseClients.delete(res); }
+    const frame = wsFrame(0x1, JSON.stringify(payload));
+    for (const socket of wsClients) {
+      try { socket.write(frame); } catch { wsClients.delete(socket); }
     }
   }
 
@@ -1075,7 +1128,7 @@ export async function startDevServer(options = {}) {
             hasCompletedInitial = true;
             if (isInitial) {
               build++;
-              if (sseClients.size > 0) broadcast({ type: "reload", build });
+              if (wsClients.size > 0) broadcast({ type: "reload", build });
             } else if (res.action === "update") {
               build++;
               broadcast({ type: "update", build, modules: res.modules });
@@ -1126,7 +1179,7 @@ export async function startDevServer(options = {}) {
                 } else if (st.status === "ready") {
                   build++;
                   if (isInitial) {
-                    if (sseClients.size > 0) broadcast({ type: "reload", build });
+                    if (wsClients.size > 0) broadcast({ type: "reload", build });
                   } else if (hadError && !serverChanged && res.action === "ok") {
                     broadcast({ type: "ok", build });
                   } else {
@@ -1395,24 +1448,6 @@ export async function startDevServer(options = {}) {
       }
       const pathname = safe.pathname;
 
-      // SSE endpoint
-      if (pathname === "/@bls/events") {
-        if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
-        res.writeHead(200, {
-          "content-type": "text/event-stream; charset=utf-8",
-          "cache-control": "no-cache",
-          connection: "keep-alive",
-        });
-        res.flushHeaders?.();
-        sseClients.add(res);
-        res.write(`data: ${JSON.stringify({ type: "hello", build })}\n\n`);
-        if (lastErrors) {
-          res.write(`data: ${JSON.stringify({ type: "error", build, errors: lastErrors })}\n\n`);
-        }
-        req.on("close", () => sseClients.delete(res));
-        return;
-      }
-
       // Dev client script
       if (pathname === "/@bls/client.js") {
         if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
@@ -1638,9 +1673,117 @@ export async function startDevServer(options = {}) {
     }
   });
 
+  server.on("upgrade", (req, socket, head) => {
+    const rawUrl = req.url || "/";
+    const qIdx = rawUrl.indexOf("?");
+    const rawPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+    const safe = decodeSafePath(rawPath);
+    if (safe.error || safe.pathname !== "/@bls/ws") {
+      // Nothing else here takes a WebSocket, and without an answer the caller would wait forever.
+      rejectUpgrade(socket, 404, "Not Found");
+      return;
+    }
+
+    const cleanup = () => { wsClients.delete(socket); };
+    socket.on("error", () => { cleanup(); socket.destroy(); });
+
+    const upgrade = String(req.headers.upgrade || "").toLowerCase();
+    const connTokens = String(req.headers.connection || "").toLowerCase().split(",").map((s) => s.trim());
+    const version = req.headers["sec-websocket-version"];
+    const key = req.headers["sec-websocket-key"];
+    if (req.method !== "GET" || upgrade !== "websocket" || !connTokens.includes("upgrade") || version !== "13" || typeof key !== "string" || !key) {
+      rejectUpgrade(socket, 400, "Bad Request");
+      return;
+    }
+    if (!isAllowedWsOrigin(req.headers.origin, req.headers.host)) {
+      rejectUpgrade(socket, 403, "Forbidden");
+      return;
+    }
+
+    first.then(() => {
+      if (closing || socket.destroyed) { socket.destroy(); return; }
+      const accept = createHash("sha1").update(key + WS_GUID).digest("base64");
+      socket.setNoDelay?.(true);
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      wsClients.add(socket);
+      socket.write(wsFrame(0x1, JSON.stringify({ type: "hello", build })));
+      if (lastErrors) {
+        socket.write(wsFrame(0x1, JSON.stringify({ type: "error", build, errors: lastErrors })));
+      }
+
+      let buf = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+      const onData = (chunk) => {
+        if (chunk && chunk.length) buf = buf.length ? Buffer.concat([buf, chunk]) : Buffer.from(chunk);
+        while (buf.length >= 2) {
+          const opcode = buf[0] & 0x0f;
+          const masked = (buf[1] & 0x80) !== 0;
+          let payloadLen = buf[1] & 0x7f;
+          let offset = 2;
+          if (payloadLen === 126) {
+            if (buf.length < 4) break;
+            payloadLen = buf.readUInt16BE(2);
+            offset = 4;
+          } else if (payloadLen === 127) {
+            if (buf.length < 10) break;
+            const big = buf.readBigUInt64BE(2);
+            if (big > BigInt(WS_MAX_INCOMING)) {
+              cleanup();
+              try { socket.end(wsFrame(0x8, Buffer.from([0x03, 0xf1]))); } catch {}
+              socket.destroy();
+              return;
+            }
+            payloadLen = Number(big);
+            offset = 10;
+          }
+          if ((opcode >= 0x8 && payloadLen > 125) || payloadLen > WS_MAX_INCOMING) {
+            cleanup();
+            try { socket.end(wsFrame(0x8, Buffer.from([0x03, 0xea]))); } catch {}
+            socket.destroy();
+            return;
+          }
+          const maskOffset = offset;
+          if (masked) offset += 4;
+          const frameEnd = offset + payloadLen;
+          if (buf.length < frameEnd) break;
+          let payload = buf.subarray(offset, frameEnd);
+          if (masked) {
+            const unmasked = Buffer.allocUnsafe(payloadLen);
+            for (let i = 0; i < payloadLen; i++) {
+              unmasked[i] = payload[i] ^ buf[maskOffset + (i & 3)];
+            }
+            payload = unmasked;
+          }
+          buf = buf.subarray(frameEnd);
+          if (opcode === 0x8) {
+            cleanup();
+            const reply = payload.length >= 2 ? payload.subarray(0, 2) : Buffer.alloc(0);
+            try { socket.end(wsFrame(0x8, reply)); } catch { socket.destroy(); }
+            return;
+          }
+          if (opcode === 0x9) {
+            try { socket.write(wsFrame(0xa, payload)); } catch { cleanup(); socket.destroy(); return; }
+          }
+        }
+      };
+      socket.on("data", onData);
+      socket.on("end", cleanup);
+      socket.on("close", cleanup);
+      if (buf.length) onData(null);
+    }).catch(() => {
+      cleanup();
+      socket.destroy();
+    });
+  });
+
+  const pingFrame = wsFrame(0x9, Buffer.alloc(0));
   const keepaliveTimer = setInterval(() => {
-    for (const res of sseClients) {
-      try { res.write(": keepalive\n\n"); } catch { sseClients.delete(res); }
+    for (const socket of wsClients) {
+      try { socket.write(pingFrame); } catch { wsClients.delete(socket); }
     }
   }, keepaliveMs);
   keepaliveTimer.unref?.();
@@ -1676,10 +1819,12 @@ export async function startDevServer(options = {}) {
     }
     watchers.clear();
 
-    for (const res of sseClients) {
-      try { res.end(); } catch {}
+    const closeFrame = wsFrame(0x8, Buffer.alloc(0));
+    for (const socket of wsClients) {
+      try { socket.end(closeFrame); } catch {}
+      try { socket.destroy(); } catch {}
     }
-    sseClients.clear();
+    wsClients.clear();
 
     await appServer.close();
 

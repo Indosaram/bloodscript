@@ -1399,6 +1399,12 @@ test "t22_dev_pages_in_webkit" { provide { std.sys.SystemProcess, std.sys.System
 
 test "t22_dev_pages_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_pages_browser", "firefox")? == "" } }
 
+test "t22_dev_tabs_in_chromium" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_tabs", "chromium")? == "" } }
+
+test "t22_dev_tabs_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_tabs", "webkit")? == "" } }
+
+test "t22_dev_tabs_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_tabs", "firefox")? == "" } }
+
 /// The board: accounts, SQLite, and pages from the server, with nothing but BloodScript.
 test "t24_board" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {

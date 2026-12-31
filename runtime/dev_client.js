@@ -49,11 +49,20 @@ function formatLocation(e) {
   return e.file;
 }
 
+function resolveWsUrl(raw, loc) {
+  if (/^wss?:\/\//i.test(raw)) return raw;
+  if (loc && loc.host) {
+    const proto = loc.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${loc.host}${raw.startsWith("/") ? raw : "/" + raw}`;
+  }
+  return raw;
+}
+
 export function startDevClient(opts = {}) {
-  const eventsUrl = opts.eventsUrl ?? "/@bls/events";
+  const wsUrl = opts.wsUrl ?? "/@bls/ws";
   const hotUrl = opts.hotUrl ?? "/runtime/hot.js";
   const overlayCssUrl = opts.overlayCssUrl === undefined ? "/@bls/overlay.css" : opts.overlayCssUrl;
-  const EventSourceCtor = opts.EventSource ?? globalThis.EventSource;
+  const WebSocketCtor = opts.WebSocket === undefined ? globalThis.WebSocket : opts.WebSocket;
   const importModule = opts.importModule ?? ((url) => import(url));
   const reload = opts.reload ?? (() => globalThis.location.reload());
   const win = opts.window ?? globalThis.window;
@@ -65,10 +74,10 @@ export function startDevClient(opts = {}) {
 
   let closed = false;
   let reloading = false;
-  // The build the page was made from, so that a save before the event stream opens is noticed.
+  // The build the page was made from, so that a save before the WebSocket opens is noticed.
   let lastBuild = opts.build ?? null;
   let delay = initialDelay;
-  let source = null;
+  let socket = null;
   let timer = null;
   let hot = null;
   let host = null;
@@ -89,12 +98,13 @@ export function startDevClient(opts = {}) {
       unschedule(timer);
       timer = null;
     }
-    if (source) {
-      source.onopen = null;
-      source.onmessage = null;
-      source.onerror = null;
-      source.close();
-      source = null;
+    if (socket) {
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onerror = null;
+      socket.onclose = null;
+      try { socket.close(); } catch {}
+      socket = null;
     }
   }
 
@@ -314,22 +324,25 @@ export function startDevClient(opts = {}) {
   }
 
   function connect() {
-    if (closed || reloading || !EventSourceCtor) return;
-    const es = new EventSourceCtor(eventsUrl);
-    source = es;
-    es.onopen = () => {
-      if (es !== source) return;
+    if (closed || reloading || !WebSocketCtor) return;
+    const url = resolveWsUrl(wsUrl, win?.location ?? globalThis.location);
+    const ws = new WebSocketCtor(url);
+    socket = ws;
+    ws.onopen = () => {
+      if (ws !== socket) return;
       delay = initialDelay;
     };
-    es.onmessage = (e) => {
-      if (es !== source) return;
+    ws.onmessage = (e) => {
+      if (ws !== socket) return;
       handleMessage(e.data);
     };
-    es.onerror = () => {
-      if (es !== source) return;
+    const onDisconnect = () => {
+      if (ws !== socket) return;
       cleanupConnection();
       scheduleReconnect();
     };
+    ws.onerror = onDisconnect;
+    ws.onclose = onDisconnect;
   }
 
   const onKeyDown = (e) => {
@@ -394,7 +407,14 @@ export function startDevClient(opts = {}) {
   };
 }
 
-if (typeof window !== "undefined" && typeof document !== "undefined" && typeof EventSource !== "undefined" && !window.__blsDevClientManual) {
+if (
+  typeof window !== "undefined" &&
+  typeof document !== "undefined" &&
+  typeof WebSocket !== "undefined" &&
+  typeof location !== "undefined" &&
+  (location.protocol === "http:" || location.protocol === "https:") &&
+  !window.__blsDevClientManual
+) {
   const build = new URL(import.meta.url).searchParams.get("build");
   startDevClient(build === null ? {} : { build: Number(build) });
 }
