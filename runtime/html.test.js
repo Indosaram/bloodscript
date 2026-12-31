@@ -15,8 +15,8 @@ const flushMicrotasks = async (n = 8) => {
 };
 
 const parseIslands = (doc) => {
-  const m = doc.match(/<script type="application\/json" id="bs-islands">([\s\S]*?)<\/script>/);
-  assert.ok(m, "expected #bs-islands script");
+  const m = doc.match(/<script type="application\/json" id="bls-islands">([\s\S]*?)<\/script>/);
+  assert.ok(m, "expected #bls-islands script");
   return html.stateIn(m[1]).islands;
 };
 

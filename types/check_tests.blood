@@ -4,8 +4,8 @@ namespace types
 priv fn check_test_diags(src: str) -> Vec<syntax.Diag> {
     let r = syntax.parse(src, true)
     let defs_diags: Vec<hir.ModuleDiag> = []
-    let defs = hir.module_defs("a.bsx", src, r.file, mut defs_diags)
-    let m = hir.Module { path: "a.bsx", source: src.clone(), file: r.file, imports: [], defs }
+    let defs = hir.module_defs("a.blsx", src, r.file, mut defs_diags)
+    let m = hir.Module { path: "a.blsx", source: src.clone(), file: r.file, imports: [], defs }
     let env = Env.build(hir.Graph { modules: [m.clone()], externs: [], diags: [] })
     let out = r.diags.clone()
     for d in env.diags { out.push(d.diag.clone()) }

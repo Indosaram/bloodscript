@@ -19,8 +19,8 @@ pub fn parse_element(mut p: Parser) -> Element {
 }
 
 priv fn parse_markup_element_inner(mut p: Parser, start: u64) -> Element {
-    if !p.is_bsx {
-        p.error("E_VIEW_FILE", Span { start, end: p.tok.span.end }, "markup is only allowed in .bsx files")
+    if !p.is_blsx {
+        p.error("E_VIEW_FILE", Span { start, end: p.tok.span.end }, "markup is only allowed in .blsx files")
     }
     let _ = p.expect_punct("<")
     let tag = parse_markup_tag_name(mut p)
