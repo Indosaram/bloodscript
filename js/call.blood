@@ -108,3 +108,211 @@ priv fn call_find_method(env: types.Env, owner: hir.DefId, builtin: str, name: s
     }
     .None
 }
+
+/// Inline small function-literal callbacks for List.map, filter, fold, any, all, and find.
+fn call_inline_list(env: types.Env, mut g: Gen, callee: types.Callee, args: Vec<types.TExpr>, span: syntax.Span) -> Option<Val> {
+    let .Builtin { ty, name, .. } = callee else { return .None }
+    if ty != "List" || !(name is "map" | "filter" | "fold" | "any" | "all" | "find") { return .None }
+    let is_fold = name == "fold"
+    let need_args: u64 = if is_fold { 3 } else { 2 }
+    if args.len() != need_args { return .None }
+    let .Closure { params, sig, body } = args[need_args - 1].kind else { return .None }
+    let need_params: u64 = if is_fold { 2 } else { 1 }
+    if params.len() != need_params { return .None }
+    let fn_sig = sig.view()
+    if fn_sig.is_async || fn_sig.needs != types.Needs.none() { return .None }
+    let budget: u64 = 32
+    if !call_cb_small_block(body, mut budget, false, false) { return .None }
+
+    // Evaluate the list first, then fold's initial value, before entering the loop.
+    let xs_expr = args[0]
+    let xs = ""
+    let r = g.temp()
+    if is_fold {
+        let parts = operands(env, mut g, [xs_expr.clone(), args[1].clone()])
+        xs = call_keep_list(mut g, xs_expr, parts[0])
+        g.line("let $r = ${parts[1].code};")
+    } else {
+        let v = expr(env, mut g, xs_expr)
+        xs = call_keep_list(mut g, xs_expr, v)
+    }
+
+    let idx = g.temp()
+    let len = ""
+    let snap = name is "map" | "filter" | "any" | "all"
+    if snap {
+        len = g.temp()
+        g.line("const $len = $xs.length;")
+    }
+    match name {
+        "map" => {
+            g.line("const $r = new Array($len);")
+            g.line("let $idx = 0;")
+            g.line("for (; $idx < $len && $idx < $xs.length; $idx++) {")
+        }
+        "filter" => {
+            g.line("const $r = [];")
+            g.line("for (let $idx = 0; $idx < $len && $idx < $xs.length; $idx++) {")
+        }
+        "any" => {
+            g.line("let $r = false;")
+            g.line("for (let $idx = 0; $idx < $len && $idx < $xs.length; $idx++) {")
+        }
+        "all" => {
+            g.line("let $r = true;")
+            g.line("for (let $idx = 0; $idx < $len && $idx < $xs.length; $idx++) {")
+        }
+        "find" => {
+            g.line("let $r = $$.None;")
+            g.line("for (let $idx = 0; $idx < $xs.length; $idx++) {")
+        }
+        _ => g.line("for (let $idx = 0; $idx < $xs.length; $idx++) {"),
+    }
+
+    // Fresh bindings inside the loop body so inner closures capture each round's values.
+    let item = ""
+    if is_fold {
+        g.line("const ${g.local(params[0])} = $r;")
+        item = g.local(params[1])
+        g.line("const $item = $xs[$idx];")
+    } else {
+        item = g.local(params[0])
+        g.line("const $item = $xs[$idx];")
+    }
+
+    for s in body.stmts { stmt(env, mut g, s) }
+    if is_fold {
+        if body.tail is .Some(tail) { into(env, mut g, tail.view(), .Set { name: r.clone() }) }
+        else { g.line("$r = undefined;") }
+    } else if body.tail is .Some(tail) {
+        let out = ""
+        if expr_is_block(tail.view()) {
+            out = g.temp()
+            g.line("let $out;")
+            into(env, mut g, tail.view(), .Set { name: out.clone() })
+        } else {
+            out = expr(env, mut g, tail.view()).code
+        }
+        match name {
+            "map" => g.line("$r[$idx] = $out;"),
+            "filter" => g.line("if ($out) $r.push($item);"),
+            "any" => g.line("if ($out) { $r = true; break; }"),
+            "all" => g.line("if (!($out)) { $r = false; break; }"),
+            _ => g.line("if ($out) { $r = { tag: 1, _0: $item }; break; }"),
+        }
+    } else if name == "map" {
+        g.line("$r[$idx] = undefined;")
+    }
+
+    g.line("}")
+    // Truncate if the callback shrank the list so holes never appear.
+    if name == "map" { g.line("if ($idx < $len) $r.length = $idx;") }
+    .Some(gen_stable(r))
+}
+
+priv fn call_keep_list(mut g: Gen, e: types.TExpr, v: Val) -> str {
+    if e.kind is .Local { .. } && v.stable { return v.code.clone() }
+    let t = g.temp()
+    g.line("const $t = ${v.code};")
+    t
+}
+
+priv fn call_cb_small_block(b: types.TBlock, mut budget: u64, in_closure: bool, in_loop: bool) -> bool {
+    for s in b.stmts { if !call_cb_small_stmt(s, mut budget, in_closure, in_loop) { return false } }
+    if b.tail is .Some(e) { return call_cb_small_expr(e.view(), mut budget, in_closure, in_loop) }
+    true
+}
+
+priv fn call_cb_small_stmt(s: types.TStmt, mut budget: u64, in_closure: bool, in_loop: bool) -> bool {
+    if budget == 0 { return false }
+    budget -= 1
+    match s.kind {
+        .Let { value, otherwise, .. } => {
+            if !call_cb_small_expr(value, mut budget, in_closure, in_loop) { return false }
+            if otherwise is .Some(b) { return call_cb_small_block(b, mut budget, in_closure, in_loop) }
+            true
+        }
+        .Assign { target, value, .. } => {
+            call_cb_small_expr(target, mut budget, in_closure, in_loop) && call_cb_small_expr(value, mut budget, in_closure, in_loop)
+        }
+        .Expr { value } | .Fail { value } => call_cb_small_expr(value, mut budget, in_closure, in_loop),
+        .Return { value } => {
+            if !in_closure { return false }
+            if value is .Some(v) { return call_cb_small_expr(v, mut budget, in_closure, in_loop) }
+            true
+        }
+        .Break | .Continue => in_loop,
+        .For { iter, body, .. } => {
+            call_cb_small_expr(iter, mut budget, in_closure, in_loop) && call_cb_small_block(body, mut budget, in_closure, true)
+        }
+        .While { cond, body } => {
+            call_cb_small_expr(cond, mut budget, in_closure, in_loop) && call_cb_small_block(body, mut budget, in_closure, true)
+        }
+        .Reactive { .. } | .Effect { .. } | .Error => false,
+    }
+}
+
+priv fn call_cb_small_expr(e: types.TExpr, mut budget: u64, in_closure: bool, in_loop: bool) -> bool {
+    if budget == 0 { return false }
+    budget -= 1
+    match e.kind {
+        .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } | .Unit | .Local { .. } | .Const { .. } | .FnRef { .. } => true,
+        .Interp { parts } => {
+            for p in parts {
+                if p is .Show { value } && !call_cb_small_expr(value, mut budget, in_closure, in_loop) { return false }
+            }
+            true
+        }
+        .Tuple { items } | .List { items } => {
+            for it in items { if !call_cb_small_expr(it, mut budget, in_closure, in_loop) { return false } }
+            true
+        }
+        .Struct { fields, base, .. } => {
+            for f in fields { if !call_cb_small_expr(f.value, mut budget, in_closure, in_loop) { return false } }
+            if base is .Some(b) { return call_cb_small_expr(b.view(), mut budget, in_closure, in_loop) }
+            true
+        }
+        .Variant { fields, .. } => {
+            for f in fields { if !call_cb_small_expr(f.value, mut budget, in_closure, in_loop) { return false } }
+            true
+        }
+        .Field { target, .. } => call_cb_small_expr(target.view(), mut budget, in_closure, in_loop),
+        .Index { target, index } => {
+            call_cb_small_expr(target.view(), mut budget, in_closure, in_loop) && call_cb_small_expr(index.view(), mut budget, in_closure, in_loop)
+        }
+        .Call { callee, args, .. } => {
+            if callee is .Value { callee: f } && !call_cb_small_expr(f.view(), mut budget, in_closure, in_loop) { return false }
+            for a in args { if !call_cb_small_expr(a, mut budget, in_closure, in_loop) { return false } }
+            true
+        }
+        .Propagate { inner, leave } => {
+            if !in_closure && leave != .Fails { return false }
+            call_cb_small_expr(inner.view(), mut budget, in_closure, in_loop)
+        }
+        .Coalesce { left, right, .. } | .Binary { left, right, .. } => {
+            call_cb_small_expr(left.view(), mut budget, in_closure, in_loop) && call_cb_small_expr(right.view(), mut budget, in_closure, in_loop)
+        }
+        .Not { inner } | .Neg { inner } | .ToDyn { inner, .. } => call_cb_small_expr(inner.view(), mut budget, in_closure, in_loop),
+        .Await { inner } => in_closure && call_cb_small_expr(inner.view(), mut budget, in_closure, in_loop),
+        .If { cond, then, otherwise } => {
+            let ok = match cond.view() {
+                .Expr { value } => call_cb_small_expr(value, mut budget, in_closure, in_loop),
+                .Let { value, .. } => call_cb_small_expr(value, mut budget, in_closure, in_loop),
+            }
+            if !ok || !call_cb_small_block(then, mut budget, in_closure, in_loop) { return false }
+            if otherwise is .Some(o) { return call_cb_small_expr(o.view(), mut budget, in_closure, in_loop) }
+            true
+        }
+        .Match { subject, arms } => {
+            if !call_cb_small_expr(subject.view(), mut budget, in_closure, in_loop) { return false }
+            for a in arms {
+                if a.guard is .Some(g) && !call_cb_small_expr(g, mut budget, in_closure, in_loop) { return false }
+                if !call_cb_small_expr(a.body, mut budget, in_closure, in_loop) { return false }
+            }
+            true
+        }
+        .Closure { body, .. } => call_cb_small_block(body, mut budget, true, false),
+        .Block { block } => call_cb_small_block(block, mut budget, in_closure, in_loop),
+        .Provide { .. } | .Try { .. } | .Markup { .. } | .Error => false,
+    }
+}
