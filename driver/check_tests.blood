@@ -111,3 +111,88 @@ test "t5_server_modules_stay_out_of_the_browser" {
         assert check_round(db, "import { count } from \"./a\"\nfn f() { }\n")?.contains("a.bls:E_TARGET@0")
     }
 }
+
+priv fn nest_diag_text(diags: Vec<hir.ModuleDiag>) -> str {
+    let parts: Vec<str> = []
+    for d in diags {
+        parts.push("${d.module}:${d.diag.code}@${d.diag.span.start}-${d.diag.span.end}:${d.diag.message}")
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn nest_rng(mut s: u64) -> u64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+test "rootspeed_check_nesting_cached_matches_full_over_2500_random_edits" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/nr")?
+        let leaf_bodies = [
+            "<div>ok</div>",
+            "<p>leaf</p>",
+            "<span>s</span>",
+            "<tr><td>c</td></tr>",
+            "<b><div>bad</div></b>",
+            "<button><p>b</p></button>",
+            "<i>text</i>",
+        ]
+        let mid_bodies = [
+            "<section><Leaf/></section>",
+            "<p><Leaf/></p>",
+            "<div><Leaf/></div>",
+            "<table><tbody><Leaf/></tbody></table>",
+            "<Wrap><Leaf/></Wrap>",
+            "<p><Show when={true}><Leaf/></Show></p>",
+            "<p><i><Leaf/></i></p>",
+        ]
+        let root_bodies = [
+            "<main><Mid/></main>",
+            "<p><Mid/></p>",
+            "<Wrap><Mid/></Wrap>",
+            "<p><Wrap><Leaf/></Wrap></p>",
+            "<div><Mid/><Leaf/></div>",
+            "<p><span><Mid/></span></p>",
+        ]
+        let wrap_bodies = [
+            "<div>{children}</div>",
+            "<p>{children}</p>",
+            "<section>{children}</section>",
+            "<b>{children}</b>",
+        ]
+        let prefixes = ["", "// shift\n", "// shift 1\n// shift 2\n"]
+        let store = cache.Store.in_memory()
+        let seed: u64 = 123456789
+        let li: u64 = 0
+        let wi: u64 = 0
+        let mi: u64 = 0
+        let ri: u64 = 0
+        let pi: u64 = 0
+        let reexp = false
+        for step in 0..2500 {
+            let r = nest_rng(mut seed)
+            let pick = r % 6
+            if pick == 0 { li = (r >> 4) % leaf_bodies.len() }
+            else if pick == 1 { wi = (r >> 4) % wrap_bodies.len() }
+            else if pick == 2 { mi = (r >> 4) % mid_bodies.len() }
+            else if pick == 3 { ri = (r >> 4) % root_bodies.len() }
+            else if pick == 4 { pi = (r >> 4) % prefixes.len() }
+            else { reexp = !reexp }
+            let pf = prefixes[pi]
+            std.sys.Fs.write("/nr/leaf.blsx", std.bytes.of_str("${pf}export view Leaf() { ${leaf_bodies[li]} }\n"))?
+            std.sys.Fs.write("/nr/wrap.blsx", std.bytes.of_str("export view Wrap(children: ViewNode) { ${wrap_bodies[wi]} }\n"))?
+            std.sys.Fs.write("/nr/mid.blsx", std.bytes.of_str("import { Leaf } from \"./leaf.blsx\"\nimport { Wrap } from \"./wrap.blsx\"\nexport view Mid() { ${mid_bodies[mi]} }\n"))?
+            if reexp {
+                std.sys.Fs.write("/nr/app.blsx", std.bytes.of_str("import { Leaf } from \"./leaf.blsx\"\nimport { Wrap } from \"./wrap.blsx\"\nimport { Mid } from \"./mid.blsx\"\nexport view App() { ${root_bodies[ri]} }\n"))?
+            } else {
+                std.sys.Fs.write("/nr/app.blsx", std.bytes.of_str("import { Mid } from \"./mid.blsx\"\nimport { Leaf } from \"./leaf.blsx\"\nimport { Wrap } from \"./wrap.blsx\"\nexport view App() { ${root_bodies[ri]} }\n"))?
+            }
+            let g = hir.load("/nr", "app.blsx")
+            let full = js.check_nesting(g)
+            let cached = check_nesting_cached(g, mut store, "nr", "test")
+            assert nest_diag_text(cached) == nest_diag_text(full)
+        }
+    }
+}

@@ -15,15 +15,33 @@ pub fn check_nesting(g: hir.Graph) -> Vec<hir.ModuleDiag> {
     for i in 0..g.modules.len() { let _ = modules.insert(g.modules[i].path.clone(), i) }
     let n = Nest { modules, calls: 0, seen: Set.new(), found: [], diags: [] }
     for m in g.modules {
-        for item in m.file.items {
-            let at = NestAt { module: m.path.clone(), view: 0, parent: NestOpen { tag: "", view: 0 }, open: [], given: [] }
-            match item.kind {
-                .View { body, .. } => nest_block(g, mut n, at, body),
-                _ => {}
-            }
+        check_nesting_in_module(g, mut n, m)
+    }
+    n.diags
+}
+
+/// Check only modules whose path is in `only`, matching what `check_nesting(g)` reports for them.
+pub fn check_nesting_modules(g: hir.Graph, only: Set<str>) -> Vec<hir.ModuleDiag> {
+    if only.is_empty() { return [] }
+    let modules: Map<str, u64> = Map.new()
+    for i in 0..g.modules.len() { let _ = modules.insert(g.modules[i].path.clone(), i) }
+    let n = Nest { modules, calls: 0, seen: Set.new(), found: [], diags: [] }
+    for m in g.modules {
+        if only.contains(m.path) {
+            check_nesting_in_module(g, mut n, m)
         }
     }
     n.diags
+}
+
+priv fn check_nesting_in_module(g: hir.Graph, mut n: Nest, m: hir.Module) {
+    for item in m.file.items {
+        let at = NestAt { module: m.path.clone(), view: 0, parent: NestOpen { tag: "", view: 0 }, open: [], given: [] }
+        match item.kind {
+            .View { body, .. } => nest_block(g, mut n, at, body),
+            _ => {}
+        }
+    }
 }
 
 priv fn nest_block(g: hir.Graph, mut n: Nest, at: NestAt, b: syntax.Block) {
@@ -93,7 +111,10 @@ priv fn nest_element(g: hir.Graph, mut n: Nest, at: NestAt, el: syntax.Element) 
 priv fn nest_report(mut n: Nest, at: NestAt, around: NestOpen, why: str, span: syntax.Span) {
     if why.is_empty() || (at.view != 0 && around.view == at.view) { return }
     if n.calls > 0 { n.found.push(why.clone()); return }
-    if n.diags.len() > 0 { let last = n.diags[n.diags.len() - 1].diag.span; if last == span { return } }
+    if n.diags.len() > 0 {
+        let last = n.diags[n.diags.len() - 1]
+        if last.module == at.module && last.diag.span == span { return }
+    }
     n.diags.push(hir.ModuleDiag { module: at.module.clone(), diag: syntax.Diag { code: "E_HTML_NESTING", span, message: why.clone() } })
 }
 
