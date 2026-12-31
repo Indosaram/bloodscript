@@ -154,6 +154,15 @@ test "t5_wasm_has_no_services" {
 test "t5_targets_limit_entries" {
     let db = "import { Db } from \"std/server\"\nasync fn main() needs { Db } { }\n"
     assert needs_test_target(db, .Server) == "" && needs_test_target(db, .Browser) == "E_TARGET E_TARGET"
+    let crypto = "import { Crypto } from \"std/server\"\nasync fn main() needs { Crypto } { }\n"
+    assert needs_test_target(crypto, .Server) == "" && needs_test_target(crypto, .Browser) == "E_TARGET E_TARGET"
+    assert needs_test_target(crypto, .Shared) == "E_TARGET E_TARGET"
+    let env = "import { Env } from \"std/server\"\nfn main() needs { Env } { }\n"
+    assert needs_test_target(env, .Server) == "" && needs_test_target(env, .Browser) == "E_TARGET E_TARGET"
+    assert needs_test_target(env, .Shared) == "E_TARGET E_TARGET"
+    let sqlite = "import { Sqlite } from \"std/server\"\nasync fn main() needs { Sqlite } { }\n"
+    assert needs_test_target(sqlite, .Server) == "" && needs_test_target(sqlite, .Browser) == "E_TARGET E_TARGET"
+    assert needs_test_target(sqlite, .Shared) == "E_TARGET E_TARGET"
     let dom = "import { Dom } from \"std/web\"\nfn main() needs { Dom } { Dom.focus(\"a\") }\n"
     assert needs_test_target(dom, .Browser) == "" && needs_test_target(dom, .Server) == "E_TARGET"
     // A server may render a view whose handlers use the browser.

@@ -66,7 +66,7 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 ## Services
 - A function lists the services it uses in `needs`. A closure needs what its body uses. Calling, passing, or storing a function never hides a service: it must be listed by the caller or given with `provide`.
 - A view's `needs` cover rendering, which cannot use `Dom` or `Random`. Event handlers, `effect`, bindings, and portal contents run only in the browser and use `client needs`. A view must list what the views inside it list.
-- Browser builds provide `Clock Dom Http Random UnsafeJs`, server builds `Clock Db Fs Http Random UnsafeJs`, shared builds `Clock Http Random`, and `@wasm` functions none. Only the entry's `main` and exported views are compared with this. A browser build cannot contain a module that imports `std/server`.
+- Browser builds provide `Clock Dom Http Random UnsafeJs`, server builds `Clock Crypto Db Env Fs Http Random Sqlite UnsafeJs`, shared builds `Clock Http Random`, and `@wasm` functions none. Only the entry's `main` and exported views are compared with this. A browser build cannot contain a module that imports `std/server`.
 
 ## Views
 - A view shows the last expression of its body. Markup before that is `E_MARKUP_DROPPED`; put several elements in one, or in a list. The statements before it run once. A `let` keeps the value from that moment; `signal`, `derived`, `resource`, and props read in markup, in `derived`, and in `effect` stay current.

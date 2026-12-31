@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { Trap, Fail, keyPrim, setTaskErrorHandler } from "./core.js";
 import { BsMap, Map_get } from "./collections.js";
 import { browserServices } from "./services.js";
-import { serverServices } from "./server.js";
+import { serverServices, openSqlite } from "./server.js";
 import { renderToStream, resourceOut } from "./html.js";
 
 function withGlobals(overrides, fn) {
@@ -255,6 +255,118 @@ describe("serverServices", () => {
       () => failing.std$Db.execute("x", []),
       (err) => err instanceof Fail && err.value.tag === 0 && err.value._0 === "boom2",
     );
+  });
+
+  it("hashes and verifies passwords with Crypto without blocking the event loop", async () => {
+    const ctx = serverServices();
+    const c = ctx.std$Crypto;
+
+    let ticked = false;
+    const h1p = c.hash_password("correct horse battery staple");
+    await new Promise((r) => setImmediate(() => { ticked = true; r(); }));
+    const h1 = await h1p;
+    assert.equal(ticked, true);
+
+    const parts = h1.split("$");
+    assert.equal(parts.length, 6);
+    assert.equal(parts[0], "scrypt");
+    assert.equal(parts[1], "16384");
+    assert.equal(parts[2], "8");
+    assert.equal(parts[3], "1");
+    assert.equal(parts[4].length, 32);
+    assert.equal(parts[5].length, 128);
+
+    const h2 = await c.hash_password("correct horse battery staple");
+    assert.notEqual(h1, h2);
+
+    assert.equal(await c.verify_password("correct horse battery staple", h1), true);
+    assert.equal(await c.verify_password("wrong password", h1), false);
+    assert.equal(await c.verify_password("correct horse battery staple", h1.slice(0, -1) + (h1.endsWith("0") ? "1" : "0")), false);
+    assert.equal(await c.verify_password("x", "not-a-hash"), false);
+    assert.equal(await c.verify_password("x", "scrypt$100$8$1$aa$bb"), false);
+
+    const t1 = c.random_token(32);
+    const t2 = c.random_token(32);
+    assert.equal(t1.length, 64);
+    assert.match(t1, /^[0-9a-f]+$/);
+    assert.notEqual(t1, t2);
+    assert.equal(c.random_token(16).length, 32);
+    assert.throws(() => c.random_token(0), (err) => err instanceof Trap && err.code === "panic");
+
+    assert.equal(c.sha256_hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert.equal(c.sha256_hex("hello"), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+  });
+
+  it("reads environment variables with Env and returns None when missing", () => {
+    const ctx = serverServices();
+    const key = "BLS_TEST_ENV_VAR_STDSERVER";
+    const prev = process.env[key];
+    try {
+      delete process.env[key];
+      assert.deepEqual(ctx.std$Env.get(key), { tag: 0 });
+      process.env[key] = "hello";
+      assert.deepEqual(ctx.std$Env.get(key), { tag: 1, _0: "hello" });
+      process.env[key] = "";
+      assert.deepEqual(ctx.std$Env.get(key), { tag: 1, _0: "" });
+    } finally {
+      if (prev === undefined) delete process.env[key];
+      else process.env[key] = prev;
+    }
+  });
+
+  it("supports Sqlite in memory and on disk with SQL NULL distinct from empty string", async () => {
+    const unconfigured = serverServices();
+    await assert.rejects(
+      () => unconfigured.std$Sqlite.query("select 1", []),
+      (err) => err instanceof Fail && err.value.tag === 0 && err.value._0 === "no database is configured",
+    );
+
+    const ctx = serverServices({ sqlite: ":memory:" });
+    await ctx.std$Sqlite.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, note TEXT);");
+    assert.equal(
+      await ctx.std$Sqlite.execute("INSERT INTO items (name, note) VALUES (?, ?), (?, ?)", [
+        { tag: 1, _0: "a" },
+        { tag: 0 },
+        { tag: 1, _0: "b" },
+        { tag: 1, _0: "" },
+      ]),
+      2,
+    );
+
+    const rows = await ctx.std$Sqlite.query("SELECT id, name, note FROM items ORDER BY id", []);
+    assert.equal(rows.length, 2);
+    assert.deepEqual(Map_get(keyPrim, rows[0], "name"), { tag: 1, _0: { tag: 1, _0: "a" } });
+    assert.deepEqual(Map_get(keyPrim, rows[0], "note"), { tag: 1, _0: { tag: 0 } });
+    assert.deepEqual(Map_get(keyPrim, rows[1], "note"), { tag: 1, _0: { tag: 1, _0: "" } });
+
+    const nulls = await ctx.std$Sqlite.query("SELECT name FROM items WHERE note IS NULL", []);
+    assert.equal(nulls.length, 1);
+
+    // Same sqlite option also serves std$Db.
+    const dbRows = await ctx.std$Db.query("SELECT name, note FROM items WHERE id = ?", ["1"]);
+    assert.equal(dbRows.length, 1);
+    assert.deepEqual(Map_get(keyPrim, dbRows[0], "name"), { tag: 1, _0: "a" });
+    assert.deepEqual(Map_get(keyPrim, dbRows[0], "note"), { tag: 1, _0: "" });
+
+    // File persistence via Sqlite.open and openSqlite.
+    const dir = await mkdtemp(join(tmpdir(), "bls-sqlite-"));
+    try {
+      const file = join(dir, "test.db");
+      await ctx.std$Sqlite.open(file);
+      await ctx.std$Sqlite.exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);");
+      await ctx.std$Sqlite.execute("INSERT INTO kv (k, v) VALUES (?, ?)", [{ tag: 1, _0: "x" }, { tag: 1, _0: "1" }]);
+
+      const direct = await openSqlite(file);
+      try {
+        const persisted = await direct.query("SELECT v FROM kv WHERE k = ?", ["x"]);
+        assert.equal(persisted.length, 1);
+        assert.equal(persisted[0].v, "1");
+      } finally {
+        direct.close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

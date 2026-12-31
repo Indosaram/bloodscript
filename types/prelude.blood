@@ -6,7 +6,7 @@ pub fn prelude_exports(source: str) -> Option<Vec<str>> {
     let shared: Vec<str> = ["Clock", "Http", "HttpError", "Random", "Response"]
     match source {
         "std/web" => { shared.push("Dom"); shared.push("Event"); shared.push("UnsafeJs"); .Some(shared) }
-        "std/server" => { shared.push("Db"); shared.push("DbError"); shared.push("Fs"); shared.push("FsError"); shared.push("UnsafeJs"); .Some(shared) }
+        "std/server" => { shared.push("Crypto"); shared.push("Db"); shared.push("DbError"); shared.push("Env"); shared.push("Fs"); shared.push("FsError"); shared.push("Sqlite"); shared.push("UnsafeJs"); .Some(shared) }
         "std/shared" => .Some(shared),
         _ => .None,
     }
@@ -233,6 +233,21 @@ export trait Dom {
 export trait Db {
     async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError
     async fn execute(sql: str, args: List<str>) -> i32 fails DbError
+}
+export trait Sqlite {
+    async fn open(path: str) fails DbError
+    async fn exec(sql: str) fails DbError
+    async fn query(sql: str, args: List<Option<str>>) -> List<Map<str, Option<str>>> fails DbError
+    async fn execute(sql: str, args: List<Option<str>>) -> i32 fails DbError
+}
+export trait Crypto {
+    async fn hash_password(password: str) -> str
+    async fn verify_password(password: str, stored: str) -> bool
+    fn random_token(bytes: i32) -> str
+    fn sha256_hex(text: str) -> str
+}
+export trait Env {
+    fn get(name: str) -> Option<str>
 }
 export trait Fs {
     async fn read_text(path: str) -> str fails FsError
