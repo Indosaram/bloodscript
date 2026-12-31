@@ -86,4 +86,4 @@ test "t17_places_count_utf16_units" {
     assert text_offset(s, 7, 0) == s.len()
     assert text_place(s, 9) == "{\"line\":1,\"character\":3}"
 }
-test "t17_uris_round_trip" { assert text_decode_uri(text_encode_path("/a b/한.bs")) == "/a b/한.bs" }
+test "t17_uris_round_trip" { assert text_decode_uri(text_encode_path("/a b/한.bls")) == "/a b/한.bls" }

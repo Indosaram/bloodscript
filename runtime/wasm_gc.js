@@ -100,6 +100,6 @@ const strings = {
 
 export async function load(url, sites, texts) {
   const io = new Io(sites);
-  io.start(await instantiate(url, { bs: gcImports(io), "wasm:js-string": strings, text: { ...texts } }, { builtins: ["js-string"] }));
+  io.start(await instantiate(url, { bls: gcImports(io), "wasm:js-string": strings, text: { ...texts } }, { builtins: ["js-string"] }));
   return io;
 }
