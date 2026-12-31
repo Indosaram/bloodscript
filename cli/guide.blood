@@ -1,0 +1,183 @@
+/// What `bls guide` prints. The test `t10_guide_examples_build` builds every example in it.
+namespace cli
+
+priv const GUIDE: str = """
+# Writing BloodScript
+
+BloodScript compiles to JavaScript and WebAssembly. It looks like Rust and TypeScript but is neither: write only what this guide
+shows. `.bls` files hold code, `.blsx` files may also hold views. `bls guide std` lists every built-in function with its types.
+
+After each change run `bls check`; `--format json` gives the same mistakes as data. Then run `bls test`, and `bls build`.
+
+## Not like TypeScript or Rust
+- No `null`, `undefined`, `any`, `class`, `throw`, `const`, `function`, or `;`. No `&`, `mut`, or lifetimes: values are garbage collected.
+- Closures are `fn(x) { x + 1 }`, never `x => x + 1`. Strings use `"..."` only, with `"$${expr}"` inside.
+- `let` cannot be assigned again; `var` can. Fields never change: build a new value with `Name { x: 1, ..old }`.
+- No implicit conversion: `n.to_f64()`, `"$${n}"`. A plain integer literal is `i32` unless another type is expected, as in `1i64`.
+- Integer overflow, a zero divisor, and an index out of range stop the program. `xs.get(i)` returns an `Option` instead.
+- The last expression of a block is its value. `if` and `match` are expressions, and `match` must cover every case.
+- Functions name every parameter type, the result, the services in `needs`, and the failure in `fails`. Closures need none of that.
+
+## Values and functions
+```bls
+struct Item { name: str, price: f64, count: i32 = 1 }
+enum Status { Empty, Ready(List<Item>), Failed { why: str } }
+let TAX: f64 = 0.1
+
+fn total(items: List<Item>) -> f64 {
+    var sum = 0.0
+    for item in items { sum += item.price * item.count.to_f64() }
+    sum * (1.0 + TAX)
+}
+
+fn describe(status: Status) -> str {
+    match status {
+        Empty => "nothing"
+        Ready(items) if items.len() > 9 => "many"
+        Ready(items) => "$${items.len()} for $${total(items)}"
+        Failed { why } => why
+    }
+}
+
+fn first_name(items: List<Item>) -> str? {
+    let first = items.get(0)?
+    Some(first.name)
+}
+
+export fn main() {
+    let items = [Item { name: "pen", price: 2.0 }, Item { name: "book", price: 9.5, count: 2 }]
+    items.push(Item { name: "cup", ..items[0] })
+    let cheap = items.filter(fn(i) { i.price < 5.0 }).map(fn(i) { i.name })
+    print(", ".join(cheap))
+    print(first_name(items) ?? "none")
+    if let Some(at) = "a-b".index_of("-") { print("dash at $${at}") }
+    let counts: Map<str, i32> = Map.new()
+    for i in 0..3 { counts.set("n", (counts.get("n") ?? 0) + i) }
+    for (name, count) in counts { print("$${name} $${count}") }
+    print(describe(Ready(items)))
+}
+```
+
+## Failures and async
+A function that can fail says `fails E` and ends with `fail value`. Its caller must write `?` to pass the failure on, `??` to use another
+value, or `try`. With `await` the `?` goes after the call: `await load(url)?`. A call to an async function needs `await` or `spawn(...)`.
+
+```bls
+import { Http } from "std/shared"
+
+fn parse_age(text: str) -> i32 fails str {
+    let Some(age) = text.parse_i32() else { fail "not a number: $${text}" }
+    if age < 0 { fail "negative" }
+    age
+}
+
+async fn load(url: str) -> str needs { Http } fails str {
+    let r = try { await Http.get(url)? } catch {
+        Network(why) => { fail why }
+        Timeout => { fail "too slow" }
+    }
+    if r.status != 200 { fail "status $${r.status}" }
+    r.body
+}
+
+export async fn main() needs { Http } {
+    print("$${parse_age("x") ?? 0}")
+    let text = try { await load("https://example.com")? } catch { why => "failed: $${why}" }
+    print(text)
+}
+```
+
+## Services
+Input and output go through services: `Clock`, `Http`, and `Random` from `"std/shared"`; also `Dom` from `"std/web"`, and `Db` and `Fs` from
+`"std/server"`. Whoever calls a function lists its services too, up to `main`. Tests replace them:
+
+```bls
+import { Clock } from "std/shared"
+
+fn greeting() -> str needs { Clock } { if Clock.now_ms() < 1000.0 { "early" } else { "late" } }
+
+provide Midnight for Clock {
+    fn now_ms() -> f64 { 0.0 }
+    async fn sleep_ms(ms: i32) { }
+}
+
+test "greets by the time" {
+    provide Midnight { assert_eq(greeting(), "early") }
+}
+property "adding zero changes nothing"(n: i32) { assert_eq(n + 0, n) }
+
+export fn main() needs { Clock } { print(greeting()) }
+```
+
+## Views
+`signal` is state, `derived` follows what it reads, and `resource` loads. Read and assign them by name. **Changing a list inside a signal
+shows nothing: assign a new list**, as in `items = items.concat([x])`. A view ends with one element. Void elements end with `/>`, tables
+need `<tbody>`, and attributes are those of HTML: `class`, not `className`. Rendering cannot use `Dom` or `Random`; what handlers use goes in
+`client needs`.
+
+```blsx
+import { Dom, Http } from "std/web"
+
+struct Task { id: i32, title: str, done: bool }
+
+async fn load_note() -> str needs { Http } fails str {
+    let r = try { await Http.get("/note")? } catch { _ => { fail "no answer" } }
+    r.body
+}
+
+view Row(task: Task, on_toggle: Fn(i32) -> ()) {
+    <li class:done={task.done}>
+        <label><input type="checkbox" checked={task.done} on:change={fn() { on_toggle(task.id) }}/>{task.title}</label>
+    </li>
+}
+
+export view App() needs { Http } client needs { Dom, Http } {
+    signal tasks: List<Task> = []
+    signal title = ""
+    derived left = tasks.filter(fn(t) { !t.done }).len()
+    resource note = load_note()
+    let add = fn() {
+        if title.trim() == "" { return }
+        tasks = tasks.concat([Task { id: tasks.len(), title, done: false }])
+        title = ""
+        Dom.focus("title")
+    }
+    let toggle = fn(id: i32) { tasks = tasks.map(fn(t) { if t.id == id { Task { done: !t.done, ..t } } else { t } }) }
+    <main>
+        <form on:submit={fn(e) { e.prevent_default()
+            add() }}>
+            <input id="title" bind:value={title}/>
+            <button disabled={title == ""}>Add</button>
+        </form>
+        <Show when={left > 0} fallback={<p>All done</p>}><p>{left} left</p></Show>
+        <ul><For each={tasks} key={fn(t) { t.id }}>{fn(t) { <Row task={t} on_toggle={toggle}/> }}</For></ul>
+        <Suspense fallback={<p>Loading</p>} error={<p>Not available</p>}><p>{note.get() ?? ""}</p></Suspense>
+    </main>
+}
+```
+
+## Files
+- `main.bls` exports `main` and runs on Node and Bun. `app.blsx` exports a view `App`. Each `pages/*.blsx` exports a view `App` and becomes
+  an HTML file without JavaScript, except for views inside `<Island>`.
+- Import with the extension: `import { total } from "./cart.bls"`. There are no default exports and no `import *`.
+- `extern module "./tools.js" { fn size(x: str) -> i32 }` imports JavaScript, or an npm package by name. Values coming in are checked.
+- `@wasm` before a function compiles it to WebAssembly. Use it for long calculations with numbers, not for searching or filtering lists.
+
+## Common mistakes
+| Code | What to do |
+| --- | --- |
+| `E_UNHANDLED_FAILURE` | Add `?` and `fails` to the function, or `?? value`, or `try { .. } catch { .. }` |
+| `E_PROMISE_DROPPED` | Add `await`, or `spawn(...)` when nobody waits for it |
+| `E_TYPE` | Convert by name, such as `.to_f64()`; the message says what is expected |
+| `E_MARKUP_DROPPED` | Put the elements of a view in one element |
+| `E_HTML_NESTING` | Write the markup as a browser would arrange it, with `<tbody>` in tables |
+"""
+
+/// The text of a topic: "" for the language, "std" for what is built in. None when there is no such topic.
+fn guide_text(topic: str) -> Option<str> {
+    match topic {
+        "" => .Some(GUIDE),
+        "std" => .Some("// Everything built in. Import services and their types from \"std/shared\", \"std/web\", or \"std/server\"; the rest needs no import.\n${types.prelude_source()}"),
+        _ => .None,
+    }
+}

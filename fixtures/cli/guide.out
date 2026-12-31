@@ -1,0 +1,22 @@
+4 examples
+no mistakes in 7 definitions (0 unchanged)
+example0 builds
+no mistakes in 3 definitions (0 unchanged)
+example1 builds
+no mistakes in 5 definitions (0 unchanged)
+example2 builds
+no mistakes in 4 definitions (0 unchanged)
+example3 builds
+pen, cup
+pen
+dash at 1
+n 3
+3 for 25.3
+late
+ok   main.bls: greets by the time
+ok   main.bls: adding zero changes nothing
+2 passed, 0 failed, 0 unchanged
+1
+1
+2
+bls: there is no guide to `nothing`; use `bls guide` or `bls guide std`

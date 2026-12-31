@@ -13,14 +13,14 @@ export function supported() { try { return WebAssembly.validate(PROBE); } catch 
 export class Io extends MemoryIo {
   // WasmGC has no linear heap to reset; failing calls clear `failing` in enter().
   constructor(sites) { super(sites); this.noHeapClear = true; }
-  start(exports) { this.x = exports; this.u8 = this.f64 = null; }
+  start(exports) { this.x = exports; this.staged = new Map(); }
   id(at) { return at; }
   clear() { this.x.failing.value = 0; }
-  // Fixed 1-page staging memory for bulk Bytes / F64Array copies; never grows so views stay attached.
+  // Fixed 1-page staging memory for bulk copies of numbers; never grows so views stay attached.
   stage(Type) {
-    return Type === Uint8Array
-      ? (this.u8 ??= new Uint8Array(this.x.stage.buffer))
-      : (this.f64 ??= new Float64Array(this.x.stage.buffer));
+    let view = this.staged.get(Type);
+    if (!view) this.staged.set(Type, (view = new Type(this.x.stage.buffer)));
+    return view;
   }
   failure(codec) {
     if (codec.wasm !== "ref" && codec.wasm !== "text") return super.failure(codec);
@@ -114,12 +114,15 @@ export function choice(parts) {
   return bound(bind);
 }
 
+// Numbers go through the staging memory, 64 KiB at a time. Anything else is an object, which only a call can pass.
+const NUMBERS = { i32: Int32Array, i64: BigInt64Array, f64: Float64Array };
 export const list = (element, changes) => {
-  let codec, id;
+  let codec, id, Type;
   const bind = perInstance((x) => {
-    if (!codec) { codec = element(); id = isId(codec); }
+    if (!codec) { codec = element(); id = isId(codec); Type = NUMBERS[codec.wasm]; }
     const of = codec.wasm;
-    return { mk: x["list " + of], put: x["put " + of], len: x["len " + of], get: x["at " + of] };
+    const [put, get] = Type ? ["putn ", "getn "] : ["put ", "at "];
+    return { mk: x["list " + of], put: x[put + of], len: x["len " + of], get: x[get + of] };
   });
   return {
     ...shared(changes, {
@@ -127,14 +130,30 @@ export const list = (element, changes) => {
       fill(io, xs, me) {
         const { mk, put } = bind(io.x), n = xs.length, at = mk(n);
         io.share(xs, at, me);
-        if (id) for (let i = 0; i < n; i++) put(at, i, xs[i]);
+        if (Type) {
+          const view = io.stage(Type), chunk = view.length;
+          for (let off = 0; off < n; off += chunk) {
+            const size = Math.min(n - off, chunk);
+            if (id) for (let i = 0; i < size; i++) view[i] = xs[off + i];
+            else for (let i = 0; i < size; i++) view[i] = codec.put(io, xs[off + i]);
+            put(at, off, size);
+          }
+        } else if (id) for (let i = 0; i < n; i++) put(at, i, xs[i]);
         else { const fn = codec._bind ? codec._bind(io.x).put : codec.put; for (let i = 0; i < n; i++) put(at, i, fn(io, xs[i])); }
         return at;
       },
       update(io, xs, at) {
         const { len, get } = bind(io.x), n = len(at);
         if (xs.length !== n) xs.length = n;
-        if (id) for (let i = 0; i < n; i++) xs[i] = get(at, i);
+        if (Type) {
+          const view = io.stage(Type), chunk = view.length;
+          for (let off = 0; off < n; off += chunk) {
+            const size = Math.min(n - off, chunk);
+            get(at, off, size);
+            if (id) for (let i = 0; i < size; i++) xs[off + i] = view[i];
+            else for (let i = 0; i < size; i++) xs[off + i] = codec.take(io, view[i]);
+          }
+        } else if (id) for (let i = 0; i < n; i++) xs[i] = get(at, i);
         else { const fn = codec._bind ? codec._bind(io.x).take : codec.take; for (let i = 0; i < n; i++) xs[i] = fn(io, get(at, i)); }
       },
     }),

@@ -11,6 +11,7 @@ priv const USAGE: str = "usage:
   bls dev [FILE] [options]         run the development server
   bls serve [DIR] [options]        serve a finished build (default: out)
   bls test [FILE...] [options]     run the tests that a change can affect
+  bls guide [std]                  explain the language, or list everything built in
   bls lsp                          run the language server for an editor
   bls --version
 
@@ -58,6 +59,13 @@ priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.s
             return 0
         }
         "dev" => { return dev_command(args)? }
+        "guide" => {
+            if args.len() > 2 { return main_failed("bls guide takes one topic") }
+            let topic = if args.len() == 2 { args[1].clone() } else { "" }
+            let .Some(text) = guide_text(topic) else { return main_failed("there is no guide to `$topic`; use `bls guide` or `bls guide std`") }
+            std.sys.Stdio.write_out(text)?
+            return 0
+        }
         "lsp" => { return lsp.serve(SOURCE_HASH)? }
         "serve" => { return serve_command(args)? }
         "dev-compile" => { return dev_compile_command(args)? }
