@@ -1,6 +1,6 @@
 // The same as wasm.js for a module whose values are objects of the engine. Text passes as it is. Everything else is made
 // and read by functions that the module exports, named by what the parts are: see `export_access` in wasm/layout.blood.
-import { imports, instantiate, Io as MemoryIo, shared } from "./wasm.js";
+import { f64, i32, i64, imports, instantiate, Io as MemoryIo, shared } from "./wasm.js";
 export { bool, f64, i32, i64, map, set, u32, u64, unit, wrap } from "./wasm.js";
 
 const encoder = new TextEncoder();
@@ -30,58 +30,119 @@ class Io extends MemoryIo {
 
 export const str = { wasm: "text", plain: true, put: (io, s) => s, take: (io, s) => s };
 
+const isId = (c) => c === i32 || c === i64 || c === f64 || c === str;
 const describe = (fields) => fields.map(([, , codec]) => codec.wasm).join(",");
-const readers = (fields, key) => fields.map((_, i) => "get" + i + " " + key);
 
-export function record(parts) {
-  let fields, make, read;
-  const ready = () => { fields = parts(); const key = describe(fields); make = "new " + key; read = readers(fields, key); };
+// Resolve exports once per module instance; fast 1-slot check with WeakMap fallback if shared across instances.
+const perInstance = (build) => {
+  let lastX, cached, byX;
+  return (x) => {
+    if (x === lastX) return cached;
+    let entry = byX?.get(x);
+    if (!entry) {
+      if (lastX) byX ??= new WeakMap([[lastX, cached]]);
+      entry = build(x);
+      byX?.set(x, entry);
+    }
+    lastX = x;
+    return (cached = entry);
+  };
+};
+
+// Specialized put/take closures for one struct, tuple, or enum variant on one module instance.
+function bindStruct(fields, key, x, asTuple, tag) {
+  const n = fields.length, mk = x["new " + key], tagged = tag !== undefined;
+  const ns = fields.map(([name], i) => (asTuple && name === String(i) ? i : name));
+  const ps = fields.map(([, , c], i) => { const k = ns[i]; return isId(c) ? (_, v) => v[k] : (io, v) => c.put(io, v[k]); });
+  const ts = fields.map(([, , c], i) => { const g = x["get" + i + " " + key]; return isId(c) ? (_, at) => g(at) : (io, at) => c.take(io, g(at)); });
+  const [n0, n1, n2, n3] = ns, [t0, t1, t2, t3] = ts;
+  if (tagged) ps.unshift(() => tag);
+  const m = ps.length, [p0, p1, p2, p3] = ps;
+  const put = m === 0 ? () => mk()
+    : m === 1 ? (io, v) => mk(p0(io, v))
+    : m === 2 ? (io, v) => mk(p0(io, v), p1(io, v))
+    : m === 3 ? (io, v) => mk(p0(io, v), p1(io, v), p2(io, v))
+    : m === 4 ? (io, v) => mk(p0(io, v), p1(io, v), p2(io, v), p3(io, v))
+    : (io, v) => { const a = new Array(m); for (let i = 0; i < m; i++) a[i] = ps[i](io, v); return mk(...a); };
+  const take = asTuple
+    ? n === 0 ? () => []
+    : n === 1 ? (io, at) => [t0(io, at)]
+    : n === 2 ? (io, at) => [t0(io, at), t1(io, at)]
+    : n === 3 ? (io, at) => [t0(io, at), t1(io, at), t2(io, at)]
+    : n === 4 ? (io, at) => [t0(io, at), t1(io, at), t2(io, at), t3(io, at)]
+    : (io, at) => { const a = new Array(n); for (let i = 0; i < n; i++) a[i] = ts[i](io, at); return a; }
+    : tagged
+    ? n === 0 ? () => ({ tag })
+    : n === 1 ? (io, at) => ({ tag, [n0]: t0(io, at) })
+    : n === 2 ? (io, at) => ({ tag, [n0]: t0(io, at), [n1]: t1(io, at) })
+    : n === 3 ? (io, at) => ({ tag, [n0]: t0(io, at), [n1]: t1(io, at), [n2]: t2(io, at) })
+    : (io, at) => { const o = { tag }; for (let i = 0; i < n; i++) o[ns[i]] = ts[i](io, at); return o; }
+    : n === 0 ? () => ({})
+    : n === 1 ? (io, at) => ({ [n0]: t0(io, at) })
+    : n === 2 ? (io, at) => ({ [n0]: t0(io, at), [n1]: t1(io, at) })
+    : n === 3 ? (io, at) => ({ [n0]: t0(io, at), [n1]: t1(io, at), [n2]: t2(io, at) })
+    : n === 4 ? (io, at) => ({ [n0]: t0(io, at), [n1]: t1(io, at), [n2]: t2(io, at), [n3]: t3(io, at) })
+    : (io, at) => { const o = {}; for (let i = 0; i < n; i++) o[ns[i]] = ts[i](io, at); return o; };
+  return { put, take };
+}
+
+const structCodec = (parts, asTuple) => {
+  let fields, key;
+  const bind = perInstance((x) => {
+    if (!fields) { fields = parts(); key = describe(fields); }
+    return bindStruct(fields, key, x, asTuple);
+  });
   return {
     wasm: "ref",
-    put(io, x) { fields ?? ready(); return io.x[make](...fields.map(([name, , codec]) => codec.put(io, x[name]))); },
-    take(io, at) { fields ?? ready(); const x = {}; fields.forEach(([name, , codec], i) => { x[name] = codec.take(io, io.x[read[i]](at)); }); return x; },
+    _bind: bind,
+    put(io, x) { return bind(io.x).put(io, x); },
+    take(io, at) { return bind(io.x).take(io, at); },
   };
-}
-export function tuple(parts) {
-  const inner = record(parts);
-  return { ...inner, take: (io, at) => Object.values(inner.take(io, at)) };
-}
+};
+export const record = (parts) => structCodec(parts, false);
+export const tuple = (parts) => structCodec(parts, true);
 export function choice(parts) {
-  let variants;
-  const ready = () => { variants = parts().map(([fields]) => { const key = "#" + describe(fields); return { fields, make: "new " + key, read: readers(fields, key) }; }); };
+  let specs;
+  const bind = perInstance((x) => {
+    specs ??= parts().map(([fields], tag) => ({ tag, fields, key: "#" + describe(fields) }));
+    const tag = x.tag, vs = specs.map((s) => bindStruct(s.fields, s.key, x, false, s.tag));
+    return { put: (io, v) => vs[v.tag].put(io, v), take: (io, at) => vs[tag(at)].take(io, at) };
+  });
   return {
     wasm: "ref",
-    put(io, x) {
-      variants ?? ready();
-      const { fields, make } = variants[x.tag];
-      return io.x[make](x.tag, ...fields.map(([name, , codec]) => codec.put(io, x[name])));
-    },
-    take(io, at) {
-      variants ?? ready();
-      const x = { tag: io.x.tag(at) }, { fields, read } = variants[x.tag];
-      fields.forEach(([name, , codec], i) => { x[name] = codec.take(io, io.x[read[i]](at)); });
-      return x;
-    },
+    _bind: bind,
+    put(io, x) { return bind(io.x).put(io, x); },
+    take(io, at) { return bind(io.x).take(io, at); },
   };
 }
 
-const inArray = (changes, make, name, element) => ({
-  ...shared(changes, {
-    make,
-    fill(io, xs, me) {
-      const codec = element(), of = name(codec), n = xs.length, at = io.x["list " + of](n), put = io.x["put " + of];
-      io.share(xs, at, me);
-      for (let i = 0; i < n; i++) put(at, i, codec.put(io, xs[i]));
-      return at;
-    },
-    update(io, xs, at) {
-      const codec = element(), of = name(codec), n = io.x["len " + of](at), get = io.x["at " + of];
-      if (xs.length !== n) xs.length = n;
-      for (let i = 0; i < n; i++) xs[i] = codec.take(io, get(at, i));
-    },
-  }),
-  wasm: "ref",
-});
+export const list = (element, changes) => {
+  let codec, id;
+  const bind = perInstance((x) => {
+    if (!codec) { codec = element(); id = isId(codec); }
+    const of = codec.wasm;
+    return { mk: x["list " + of], put: x["put " + of], len: x["len " + of], get: x["at " + of] };
+  });
+  return {
+    ...shared(changes, {
+      make: () => [],
+      fill(io, xs, me) {
+        const { mk, put } = bind(io.x), n = xs.length, at = mk(n);
+        io.share(xs, at, me);
+        if (id) for (let i = 0; i < n; i++) put(at, i, xs[i]);
+        else { const fn = codec._bind ? codec._bind(io.x).put : codec.put; for (let i = 0; i < n; i++) put(at, i, fn(io, xs[i])); }
+        return at;
+      },
+      update(io, xs, at) {
+        const { len, get } = bind(io.x), n = len(at);
+        if (xs.length !== n) xs.length = n;
+        if (id) for (let i = 0; i < n; i++) xs[i] = get(at, i);
+        else { const fn = codec._bind ? codec._bind(io.x).take : codec.take; for (let i = 0; i < n; i++) xs[i] = fn(io, get(at, i)); }
+      },
+    }),
+    wasm: "ref",
+  };
+};
 
 // Bulk copy Bytes / F64Array in 64 KiB chunks via staging memory.
 const bulkArray = (Type, of) => (changes) => ({
@@ -111,7 +172,6 @@ const bulkArray = (Type, of) => (changes) => ({
   wasm: "ref",
 });
 
-export const list = (element, changes) => { let codec; return inArray(changes, () => [], (c) => c.wasm, () => (codec ??= element())); };
 export const bytes = bulkArray(Uint8Array, "Bytes");
 export const floats = bulkArray(Float64Array, "F64Array");
 
