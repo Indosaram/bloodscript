@@ -210,8 +210,8 @@ test "t8_select_tests_pass" {
 
 test "t8_window_unit_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/window.test.js"])?.contains("# pass 4\n")
-        assert run_program("bun", ["test", "runtime/window.test.js"])?.contains(" 4 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/window.test.js"])?.contains("# pass 6\n")
+        assert run_program("bun", ["test", "runtime/window.test.js"])?.contains(" 6 pass")
     }
 }
 

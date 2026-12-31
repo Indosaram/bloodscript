@@ -164,6 +164,10 @@ class Element extends Node {
     parse(root, html);
   }
   closest(selector) { for (let e = this; e; e = e.parentElement) if (matches(e, selector)) return e; return null; }
+  get previousElementSibling() { for (let n = this.previousSibling; n; n = n.previousSibling) if (n.nodeType === 1) return n; return null; }
+  get nextElementSibling() { for (let n = this.nextSibling; n; n = n.nextSibling) if (n.nodeType === 1) return n; return null; }
+  get tBodies() { return this.localName === "table" ? this.childNodes.filter((n) => n.nodeType === 1 && n.localName === "tbody") : undefined; }
+  get tFoot() { return this.localName === "table" ? this.childNodes.find((n) => n.nodeType === 1 && n.localName === "tfoot") ?? null : undefined; }
   matches(selector) { return matches(this, selector); }
   querySelectorAll(selector) { return select(this, selector); }
   querySelector(selector) { return select(this, selector)[0] ?? null; }
