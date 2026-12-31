@@ -159,6 +159,7 @@ fn Gen.new(gc: bool) -> Gen {
             ("length", [t], true, i), ("charCodeAt", [t, i], true, i), ("concat", [t, t], true, .Solid), ("substring", [t, i, i], true, .Solid),
             ("equals", [t, t], true, i), ("compare", [t, t], true, i), ("i64_text", [.I64], true, t), ("u64_text", [.I64], true, t),
             ("utf8", [t], true, i), ("utf8_at", [i], true, i), ("byte", [i], false, i), ("bytes_text", [], true, t),
+            ("index_of", [t, t, i], true, i),
         ]
         for x in more { imports.push(x.clone()) }
     } else { imports.push(("from_text", [t], true, r)); imports.push(("to_text", [r], true, t)) }

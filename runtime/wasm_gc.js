@@ -89,6 +89,7 @@ const gcImports = (io) => {
     utf8_at: (i) => utf8[i],
     byte: (b) => { bytes.push(b); },
     bytes_text() { const x = Bytes_to_text(Uint8Array.from(bytes)); bytes = []; return x.tag === 1 ? x._0 : null; },
+    index_of: (s, part, from) => s.indexOf(part, from),
   };
 };
 

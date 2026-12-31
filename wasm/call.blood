@@ -62,6 +62,7 @@ fn call(p: Program, mut w: Gen, mut f: Fn, callee: types.Callee, args: Vec<types
             if id.module == "std" { return call_std(p, mut w, mut f, id.name, args, tys, e) }
             expr_all(p, mut w, mut f, args)
             if id.module == std_path() && id.name.starts_with("raw_") { call_raw(p, mut w, mut f, id.name, tys, e) }
+            else if f.gc && id.module == std_path() && id.name == "str_find" { f.call(w.imported("index_of")) }
             else { f.call(fn_instance(p, mut w, id, tys)) }
         }
         .Method { owner, name, type_args } => {
