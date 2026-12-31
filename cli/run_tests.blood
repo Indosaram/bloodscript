@@ -838,3 +838,172 @@ second-one
 "
     }
 }
+
+/// Regression tests for incremental `bls dev-compile` bugs found by differential fuzzing.
+test "t22_dev_compile_fuzz_regressions" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev-compile-reg", "node - $$bls <<'EOF'
+const { spawn } = require(\"node:child_process\");
+const fs = require(\"node:fs\");
+const readline = require(\"node:readline\");
+const assert = require(\"node:assert/strict\");
+
+const bls = process.argv[2];
+
+function start(args, cwd) {
+  const child = spawn(bls, [\"dev-compile\", ...args], { cwd, stdio: [\"pipe\", \"pipe\", \"pipe\"] });
+  const rl = readline.createInterface({ input: child.stdout });
+  const nextLine = () => new Promise((res) => rl.once(\"line\", res));
+  let id = 0;
+  return {
+    req: async (changed) => {
+      const mine = ++id;
+      child.stdin.write(JSON.stringify({ id: mine, changed }) + \"\\n\");
+      const r = JSON.parse(await nextLine());
+      assert.equal(r.id, mine);
+      return r;
+    },
+    close: async () => {
+      child.stdin.end();
+      const code = await new Promise((res) => child.once(\"close\", res));
+      assert.equal(code, 0);
+    },
+  };
+}
+
+(async () => {
+  // 1. Deleted file must not be resurrected from cache on a later edit to another file
+  fs.mkdirSync(\"r1/src\", { recursive: true });
+  fs.writeFileSync(\"r1/src/extra.bls\", \"export fn x() -> i32 { 1 }\\n\");
+  fs.writeFileSync(\"r1/app.blsx\", \"import { x } from \\\"./src/extra.bls\\\"\\nexport view App() { <p>{x()}</p> }\\n\");
+  let p = start([], \"r1\");
+  assert.equal((await p.req([])).ok, true);
+  fs.unlinkSync(\"r1/src/extra.bls\");
+  let r = await p.req([\"src/extra.bls\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_IMPORT_MISSING\"));
+  r = await p.req([\"app.blsx\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_IMPORT_MISSING\"));
+  await p.close();
+
+  // 2. Transitive extern JS edited while build is failing must be written on recovery
+  fs.mkdirSync(\"r2/src\", { recursive: true });
+  fs.writeFileSync(\"r2/src/ext_b.js\", \"export function suf() { return 'b1'; }\\n\");
+  fs.writeFileSync(\"r2/src/ext_a.js\", \"import { suf } from './ext_b.js';\\nexport function lab(s) { return s + suf(); }\\n\");
+  fs.writeFileSync(\"r2/app.blsx\", \"extern module \\\"./src/ext_a.js\\\" { fn lab(s: str) -> str }\\nexport view App() { <p>{lab(\\\"hi\\\")}</p> }\\n\");
+  p = start([], \"r2\");
+  assert.equal((await p.req([])).ok, true);
+  fs.writeFileSync(\"r2/app.blsx\", \"export view App( { <p>broken</p> }\\n\");
+  assert.equal((await p.req([\"app.blsx\"])).ok, false);
+  fs.writeFileSync(\"r2/src/ext_b.js\", \"export function suf() { return 'b2'; }\\n\");
+  assert.equal((await p.req([\"src/ext_b.js\"])).ok, false);
+  fs.writeFileSync(\"r2/app.blsx\", \"extern module \\\"./src/ext_a.js\\\" { fn lab(s: str) -> str }\\nexport view App() { <p>{lab(\\\"hi\\\")}</p> }\\n\");
+  r = await p.req([\"app.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.ok(r.written.includes(\"modules/src/ext_b.js\"));
+  assert.ok(fs.readFileSync(\"r2/.bls/dev/out/modules/src/ext_b.js\", \"utf8\").includes(\"b2\"));
+  await p.close();
+
+  // 3. Edits/renames during a failing !fast_graph build must not be lost when a fast_graph edit fixes it
+  fs.mkdirSync(\"r3/src\", { recursive: true });
+  fs.writeFileSync(\"r3/src/h1.bls\", \"export fn h() -> i32 { 1 }\\n\");
+  fs.writeFileSync(\"r3/src/c.blsx\", \"export view C() { <p>ok</p> }\\n\");
+  fs.writeFileSync(\"r3/app.blsx\", \"import { h } from \\\"./src/h1.bls\\\"\\nimport { C } from \\\"./src/c.blsx\\\"\\nexport view App() { <main data-v=\\\"1\\\">{h()}<C/></main> }\\n\");
+  p = start([], \"r3\");
+  assert.equal((await p.req([])).ok, true);
+  fs.writeFileSync(\"r3/src/c.blsx\", \"export view C() { <a href=\\\"javascript:alert(1)\\\">bad</a> }\\n\");
+  assert.equal((await p.req([\"src/c.blsx\"])).ok, false);
+  fs.unlinkSync(\"r3/src/h1.bls\");
+  fs.writeFileSync(\"r3/src/h2.bls\", \"export fn h() -> i32 { 2 }\\n\");
+  fs.writeFileSync(\"r3/app.blsx\", \"import { h } from \\\"./src/h2.bls\\\"\\nimport { C } from \\\"./src/c.blsx\\\"\\nexport view App() { <main data-v=\\\"2\\\">{h()}<C/></main> }\\n\");
+  assert.equal((await p.req([\"app.blsx\", \"src/h1.bls\", \"src/h2.bls\"])).ok, false);
+  fs.writeFileSync(\"r3/src/c.blsx\", \"export view C() { <p>ok</p> }\\n\");
+  r = await p.req([\"src/c.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.ok(fs.existsSync(\"r3/.bls/dev/out/modules/src/h2.js\"));
+  assert.ok(!fs.existsSync(\"r3/.bls/dev/out/modules/src/h1.js\"));
+  assert.ok(fs.readFileSync(\"r3/.bls/dev/out/modules/app.js\", \"utf8\").includes(\"h2.js\"));
+  await p.close();
+
+  // 4. Signature change + codegen error must not poison last_mod_sigs
+  fs.mkdirSync(\"r4/src\", { recursive: true });
+  fs.writeFileSync(\"r4/src/t.bls\", \"export enum Mode { A, B }\\n\");
+  fs.writeFileSync(\"r4/src/u.blsx\", \"import { Mode } from \\\"./t.bls\\\"\\nexport view U(m: Mode) { <span>{match m { Mode.A => 1, Mode.B => 2 }}</span> }\\n\");
+  fs.writeFileSync(\"r4/src/c.blsx\", \"export view C() { <span>ok</span> }\\n\");
+  fs.writeFileSync(\"r4/app.blsx\", \"import { Mode } from \\\"./src/t.bls\\\"\\nimport { U } from \\\"./src/u.blsx\\\"\\nimport { C } from \\\"./src/c.blsx\\\"\\nexport view App() { <main><U m={Mode.A}/><C/></main> }\\n\");
+  p = start([], \"r4\");
+  assert.equal((await p.req([])).ok, true);
+  const uBefore = fs.readFileSync(\"r4/.bls/dev/out/modules/src/u.js\", \"utf8\");
+  fs.writeFileSync(\"r4/src/t.bls\", \"export enum Mode { B, A }\\n\");
+  fs.writeFileSync(\"r4/src/c.blsx\", \"export view C() { <a href=\\\"javascript:alert(1)\\\">bad</a> }\\n\");
+  assert.equal((await p.req([\"src/t.bls\", \"src/c.blsx\"])).ok, false);
+  fs.writeFileSync(\"r4/src/c.blsx\", \"export view C() { <span>ok</span> }\\n\");
+  r = await p.req([\"src/c.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.ok(r.written.includes(\"modules/src/u.js\"));
+  assert.notEqual(fs.readFileSync(\"r4/.bls/dev/out/modules/src/u.js\", \"utf8\"), uBefore);
+  await p.close();
+
+  // 5. Server mode preserves ViewUse across incremental edits and propagates static <-> dynamic body edits
+  fs.mkdirSync(\"r5/pages\", { recursive: true });
+  fs.mkdirSync(\"r5/src\", { recursive: true });
+  fs.writeFileSync(\"r5/src/leaf.blsx\", \"export view Leaf() { <span>v1</span> }\\n\");
+  fs.writeFileSync(\"r5/pages/index.blsx\", \"import { Leaf } from \\\"../src/leaf.blsx\\\"\\nexport view App() { <main><Leaf/></main> }\\n\");
+  p = start([\"pages/index.blsx\"], \"r5\");
+  assert.equal((await p.req([])).ok, true);
+  assert.ok(fs.readFileSync(\"r5/.bls/dev/out/modules/pages/index.js\", \"utf8\").includes(\"App.static = true;\"));
+  fs.writeFileSync(\"r5/src/leaf.blsx\", \"export view Leaf() { signal c = 0\\n <button on:click={fn() { c = c + 1 }}>{c}</button> }\\n\");
+  r = await p.req([\"src/leaf.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.ok(!fs.readFileSync(\"r5/.bls/dev/out/modules/pages/index.js\", \"utf8\").includes(\"App.static = true;\"));
+  fs.writeFileSync(\"r5/src/leaf.blsx\", \"export view Leaf() { <span>v2</span> }\\n\");
+  r = await p.req([\"src/leaf.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.ok(fs.readFileSync(\"r5/.bls/dev/out/modules/pages/index.js\", \"utf8\").includes(\"App.static = true;\"));
+  await p.close();
+
+  // 6. @wasm lifted loop caller re-emitted when @wasm is removed/restored
+  fs.mkdirSync(\"r6/src\", { recursive: true });
+  fs.writeFileSync(\"r6/src/w.bls\", \"@wasm\\nexport fn f(a: i32, b: i32) -> i32 { a + b }\\n\");
+  fs.writeFileSync(\"r6/src/u.bls\", \"import { f } from \\\"./w.bls\\\"\\nexport fn sum(n: i32) -> i32 { var s = 0\\n for i in 0..n { s = s + f(i, 1) }\\n s }\\n\");
+  fs.writeFileSync(\"r6/app.blsx\", \"import { sum } from \\\"./src/u.bls\\\"\\nexport view App() { <p>{sum(4)}</p> }\\n\");
+  p = start([], \"r6\");
+  assert.equal((await p.req([])).ok, true);
+  const uWasm = fs.readFileSync(\"r6/.bls/dev/out/modules/src/u.js\", \"utf8\");
+  assert.ok(uWasm.includes(\"wasm.js\"));
+  fs.writeFileSync(\"r6/src/w.bls\", \"export fn f(a: i32, b: i32) -> i32 { a + b }\\n\");
+  r = await p.req([\"src/w.bls\"]);
+  assert.equal(r.ok, true);
+  assert.ok(!fs.readFileSync(\"r6/.bls/dev/out/modules/src/u.js\", \"utf8\").includes(\"wasm.js\"));
+  await p.close();
+
+  // 7. Graph-wide impl Show added/removed updates consumer that does not import types directly
+  fs.mkdirSync(\"r7/src\", { recursive: true });
+  fs.writeFileSync(\"r7/src/t.bls\", \"export struct Item { id: i32 }\\nimpl Show for Item { fn show(self: Item) -> str { \\\"custom:$$\\{self.id}\\\" } }\\n\");
+  fs.writeFileSync(\"r7/src/p.bls\", \"import { Item } from \\\"./t.bls\\\"\\nexport fn mk(n: i32) -> Item { Item { id: n } }\\n\");
+  fs.writeFileSync(\"r7/app.blsx\", \"import { mk } from \\\"./src/p.bls\\\"\\nexport view App() { <p>{\\\"$$\\{mk(1)}\\\"}</p> }\\n\");
+  p = start([], \"r7\");
+  assert.equal((await p.req([])).ok, true);
+  const appCustom = fs.readFileSync(\"r7/.bls/dev/out/modules/app.js\", \"utf8\");
+  fs.writeFileSync(\"r7/src/t.bls\", \"export struct Item { id: i32 }\\n\");
+  r = await p.req([\"src/t.bls\"]);
+  assert.equal(r.ok, true);
+  assert.ok(r.written.includes(\"modules/app.js\"));
+  assert.notEqual(fs.readFileSync(\"r7/.bls/dev/out/modules/app.js\", \"utf8\"), appCustom);
+  await p.close();
+
+  console.log(\"ok\");
+})();
+EOF")?
+        assert got == "ok\n"
+    }
+}
+
+/// Seeded differential fuzzer fixture: runs in a few seconds (<20 s) comparing lasting vs fresh `bls dev-compile`.
+test "t22_dev_compile_differential_fuzz" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev-compile-fuzz", "node $$root/fixtures/cli/dev_fuzz.mjs --bls $$bls --seed 1 --seeds 4 --edits 25 --entry-mode mixed --jobs 2")?
+        assert got.starts_with("ok seeds=4 steps=104 ")
+    }
+}

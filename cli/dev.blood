@@ -15,12 +15,15 @@ struct DevState {
     ext_files: Vec<str>,
     last_source_hash: Map<str, str>,
     last_mod_sigs: Map<str, str>,
+    last_impl_sigs: Map<str, str>,
+    server_uses: Map<str, Map<str, js.ViewUse>>,
     last_wasm_mods: Set<str>,
     last_wasm_hash: str,
     written_text: Map<str, str>,
     written_data: Map<str, Vec<u8>>,
     last_outputs: Set<str>,
     pending_emit: Set<str>,
+    graph_dirty: bool,
     runtime_ready: bool,
     timing: bool,
 }
@@ -46,12 +49,15 @@ fn dev_compile_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio,
         ext_files: [],
         last_source_hash: Map.new(),
         last_mod_sigs: Map.new(),
+        last_impl_sigs: Map.new(),
+        server_uses: Map.new(),
         last_wasm_mods: Set.new(),
         last_wasm_hash: "",
         written_text: Map.new(),
         written_data: Map.new(),
         last_outputs: Set.new(),
         pending_emit: Set.new(),
+        graph_dirty: true,
         runtime_ready: false,
         timing,
     }
@@ -231,6 +237,7 @@ priv fn dev_load_graph(mut s: DevState, full_scan: bool, dirty: Set<str>) needs 
     s.mod_index = mod_index
     s.sources_json = json_list(sources)
     s.ext_files = ext_files
+    s.graph_dirty = true
 }
 
 priv fn dev_module_sig(m: hir.Module) -> str {
@@ -240,6 +247,17 @@ priv fn dev_module_sig(m: hir.Module) -> str {
             parts.push("${d.id.name}:${d.sig_hash}")
         }
     }
+    hir.hash_parts(parts)
+}
+
+priv fn dev_module_impl_sig(m: hir.Module) -> str {
+    let parts: Vec<str> = []
+    for d in m.defs {
+        if d.kind == .Impl {
+            parts.push("${d.id.name}:${d.sig_hash}")
+        }
+    }
+    if parts.is_empty() { return "" }
     hir.hash_parts(parts)
 }
 
@@ -328,6 +346,18 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     let dirty_files: Set<str> = Set.new()
     for p in changed { let _ = dirty_files.insert(p.clone()) }
 
+    // Invalidate cached extern texts/hashes and deleted files up front so errors never leave stale disk cache.
+    if full_scan {
+        s.cache.extern_hashes = Map.new()
+        s.cache.extern_texts = Map.new()
+    } else {
+        for p in dirty_files.items_view() {
+            let _ = s.cache.extern_hashes.remove(p)
+            let _ = s.cache.extern_texts.remove(p)
+            if !dev_file_exists(p) { let _ = s.cache.files.remove(p) }
+        }
+    }
+
     // 1. Load / update module graph incrementally (in-place patch when graph topology is unchanged).
     let fast_graph = dev_try_fast_update(mut s, changed)
     if !fast_graph { dev_load_graph(mut s, full_scan, dirty_files)? }
@@ -399,81 +429,165 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
             let parts = key.split("#")
             if parts.len() >= 2 { let _ = wasm_mods.insert(parts[0].clone()) }
         }
+        for (key, _) in made.built.lifts.entries() {
+            let parts = key.split("@")
+            if parts.len() >= 2 { let _ = wasm_mods.insert(parts[0].clone()) }
+        }
     }
     let wasm_hash = hir.hash_parts(wasm_hash_parts)
     let wasm_changed = wasm_hash != s.last_wasm_hash
 
-    // Compute signature changes only for candidate modules when on the fast path, or all modules otherwise.
+    // Compute signature and impl changes WITHOUT mutating s.last_mod_sigs / s.last_impl_sigs until codegen succeeds.
+    let pending_mod_sigs: Vec<(str, str)> = []
+    let pending_impl_sigs: Vec<(str, str)> = []
     let sig_changed: Set<str> = Set.new()
-    let emit_indices: Vec<u64> = []
-    if fast_graph && s.runtime_ready && !wasm_changed {
-        let cand_set: Set<u64> = Set.new()
+    let impl_changed = false
+
+    let use_fast_emit = fast_graph && !s.graph_dirty && s.runtime_ready && !wasm_changed
+    if use_fast_emit {
         for p in s.pending_emit.items_view() {
             if s.mod_index.lookup(p) is .Some(idx) {
-                let _ = cand_set.insert(idx)
-                let sig = dev_module_sig(g.modules[idx])
+                let m = g.modules[idx]
+                let sig = dev_module_sig(m)
                 if s.last_mod_sigs.get_view(p) != .Some(sig) {
                     let _ = sig_changed.insert(p.clone())
-                    s.last_mod_sigs.insert(p.clone(), sig)
+                    pending_mod_sigs.push((p.clone(), sig))
+                }
+                let isig = dev_module_impl_sig(m)
+                let prev_isig = s.last_impl_sigs.lookup(p) ?? ""
+                if prev_isig != isig {
+                    impl_changed = true
+                    pending_impl_sigs.push((p.clone(), isig))
                 }
             }
         }
-        for p in checked_mods.items_view() {
-            if s.mod_index.lookup(p) is .Some(idx) { let _ = cand_set.insert(idx) }
-        }
-        if !sig_changed.is_empty() {
-            for i in 0..g.modules.len() {
-                if cand_set.contains(i) { continue }
-                for imp in g.modules[i].imports {
-                    if sig_changed.contains(imp.target.module) { let _ = cand_set.insert(i); break }
-                }
-            }
-        }
-        for idx in cand_set.items_view() { emit_indices.push(idx) }
-        emit_indices.sort()
     } else {
         for i in 0..g.modules.len() {
             let m = g.modules[i]
             let sig = dev_module_sig(m)
             if s.last_mod_sigs.get_view(m.path) != .Some(sig) {
                 let _ = sig_changed.insert(m.path.clone())
-                s.last_mod_sigs.insert(m.path.clone(), sig)
+                pending_mod_sigs.push((m.path.clone(), sig))
+            }
+            let isig = dev_module_impl_sig(m)
+            let prev_isig = s.last_impl_sigs.lookup(m.path) ?? ""
+            if prev_isig != isig {
+                impl_changed = true
+                pending_impl_sigs.push((m.path.clone(), isig))
             }
         }
+        for (k, v) in s.last_impl_sigs.entries() {
+            if !v.is_empty() && s.mod_index.lookup(k).is_none() {
+                impl_changed = true
+                break
+            }
+        }
+    }
+
+    // Propagate signature changes transitively along reverse-import edges (g.modules is topological).
+    if !sig_changed.is_empty() {
+        for i in 0..g.modules.len() {
+            let m = g.modules[i]
+            if sig_changed.contains(m.path) { continue }
+            for imp in m.imports {
+                if sig_changed.contains(imp.target.module) {
+                    let _ = sig_changed.insert(m.path.clone())
+                    break
+                }
+            }
+        }
+    }
+
+    let emit_set: Set<u64> = Set.new()
+    if impl_changed {
+        for i in 0..g.modules.len() { let _ = emit_set.insert(i) }
+    } else if use_fast_emit {
+        for p in s.pending_emit.items_view() {
+            if s.mod_index.lookup(p) is .Some(idx) { let _ = emit_set.insert(idx) }
+        }
+        for p in checked_mods.items_view() {
+            if s.mod_index.lookup(p) is .Some(idx) { let _ = emit_set.insert(idx) }
+        }
+        for p in sig_changed.items_view() {
+            if s.mod_index.lookup(p) is .Some(idx) { let _ = emit_set.insert(idx) }
+        }
+    } else {
         for i in 0..g.modules.len() {
             let m = g.modules[i]
             let out_rel = "modules/${js.output_path(m.path)}"
             let cur_hash = if s.cache.files.get_view(m.path) is .Some(cf) { cf.source_hash.clone() } else { "" }
             let needs_emit = s.last_source_hash.get_view(m.path) != .Some(cur_hash)
                 || checked_mods.contains(m.path)
+                || s.pending_emit.contains(m.path)
                 || s.written_text.get_view(out_rel).is_none()
+                || sig_changed.contains(m.path)
                 || (wasm_changed && (wasm_mods.contains(m.path) || s.last_wasm_mods.contains(m.path)))
-            if !needs_emit {
-                for imp in m.imports {
-                    if sig_changed.contains(imp.target.module) { needs_emit = true; break }
-                }
-            }
-            if needs_emit { emit_indices.push(i) }
+            if needs_emit { let _ = emit_set.insert(i) }
         }
     }
 
     let emit_diags = wasm_diags
     let pending_text: Vec<(str, str)> = []
     let uses: Map<str, js.ViewUse> = Map.new()
+    let pending_server_uses: Vec<(str, Map<str, js.ViewUse>)> = []
+    let emitted_indices: Vec<u64> = []
 
-    for idx in emit_indices {
-        let m = g.modules[idx]
-        let out_rel = "modules/${js.output_path(m.path)}"
-        let defs: Vec<types.TypedDef> = []
-        for d in m.defs { defs.push(types.check_def(env, m, d)) }
-        let made = dev_emit_one(env, m, defs, mode, wasm_code, mut uses)
-        for x in made.diags { emit_diags.push(hir.ModuleDiag { module: m.path.clone(), diag: x.clone() }) }
-        if !emit_diags.is_empty() { continue }
-        let rendered = js.render_marked(made.code, m.source)
-        let name = dev_file_name(made.path)
-        let map = js.write_map(name, [js.MapSource { path: m.path.clone(), text: m.source.clone() }], rendered.mappings)
-        pending_text.push((out_rel.clone(), "${rendered.code}\n//# sourceMappingURL=$name.map\n"))
-        pending_text.push(("$out_rel.map", map))
+    if mode == .Browser {
+        for idx in emit_set.items_view() { emitted_indices.push(idx) }
+        emitted_indices.sort()
+        for idx in emitted_indices {
+            let m = g.modules[idx]
+            let out_rel = "modules/${js.output_path(m.path)}"
+            let defs: Vec<types.TypedDef> = []
+            for d in m.defs { defs.push(types.check_def(env, m, d)) }
+            let made = dev_emit_one(env, m, defs, mode, wasm_code, mut uses)
+            for x in made.diags { emit_diags.push(hir.ModuleDiag { module: m.path.clone(), diag: x.clone() }) }
+            if !emit_diags.is_empty() { continue }
+            let rendered = js.render_marked(made.code, m.source)
+            let name = dev_file_name(made.path)
+            let map = js.write_map(name, [js.MapSource { path: m.path.clone(), text: m.source.clone() }], rendered.mappings)
+            pending_text.push((out_rel.clone(), "${rendered.code}\n//# sourceMappingURL=$name.map\n"))
+            pending_text.push(("$out_rel.map", map))
+        }
+    } else {
+        // Server mode: maintain cross-module ViewUse in topological order so view_is_static stays exact.
+        let use_changed: Set<str> = Set.new()
+        for i in 0..g.modules.len() {
+            let m = g.modules[i]
+            if !emit_set.contains(i) {
+                for imp in m.imports {
+                    if use_changed.contains(imp.target.module) { let _ = emit_set.insert(i); break }
+                }
+            }
+            if !emit_set.contains(i) && s.server_uses.get_view(m.path) is .Some(cached_u) {
+                for (uk, uv) in cached_u.to_owned().entries() { uses.insert(uk.clone(), uv.clone()) }
+                continue
+            }
+            emitted_indices.push(i)
+            let out_rel = "modules/${js.output_path(m.path)}"
+            let defs: Vec<types.TypedDef> = []
+            for d in m.defs { defs.push(types.check_def(env, m, d)) }
+            let made = dev_emit_one(env, m, defs, mode, wasm_code, mut uses)
+            for x in made.diags { emit_diags.push(hir.ModuleDiag { module: m.path.clone(), diag: x.clone() }) }
+            if !emit_diags.is_empty() { continue }
+            let prefix = "${m.path}#"
+            let mod_uses: Map<str, js.ViewUse> = Map.new()
+            for (uk, uv) in uses.entries() {
+                if uk.starts_with(prefix) { mod_uses.insert(uk.clone(), uv.clone()) }
+            }
+            let prev_matches = if s.server_uses.get_view(m.path) is .Some(prev_u) {
+                prev_u.to_owned() == mod_uses
+            } else {
+                false
+            }
+            if !prev_matches { let _ = use_changed.insert(m.path.clone()) }
+            pending_server_uses.push((m.path.clone(), mod_uses))
+            let rendered = js.render_marked(made.code, m.source)
+            let name = dev_file_name(made.path)
+            let map = js.write_map(name, [js.MapSource { path: m.path.clone(), text: m.source.clone() }], rendered.mappings)
+            pending_text.push((out_rel.clone(), "${rendered.code}\n//# sourceMappingURL=$name.map\n"))
+            pending_text.push(("$out_rel.map", map))
+        }
     }
 
     let t3 = std.perf.now_ns()
@@ -504,7 +618,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     }
 
     let removed: Vec<str> = []
-    if !fast_graph || wasm_changed || !s.ext_files.is_empty() {
+    if !fast_graph || s.graph_dirty || wasm_changed || !s.ext_files.is_empty() {
         let current_outputs: Set<str> = Set.new()
         for m in g.modules { let _ = current_outputs.insert("modules/${js.output_path(m.path)}") }
         for (name, data) in wasm_files {
@@ -544,11 +658,26 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         s.last_outputs = current_outputs
     }
 
-    for idx in emit_indices {
+    // Commit incremental caches only after a successful build.
+    for (p, sig) in pending_mod_sigs { s.last_mod_sigs.insert(p.clone(), sig.clone()) }
+    for (p, isig) in pending_impl_sigs { s.last_impl_sigs.insert(p.clone(), isig.clone()) }
+    for (p, mu) in pending_server_uses { s.server_uses.insert(p.clone(), mu.clone()) }
+    if !fast_graph || s.graph_dirty {
+        let drop_sigs: Vec<str> = []
+        for k in s.last_mod_sigs.keys_view() { if s.mod_index.lookup(k).is_none() { drop_sigs.push(k.clone()) } }
+        for k in drop_sigs {
+            let _ = s.last_mod_sigs.remove(k)
+            let _ = s.last_impl_sigs.remove(k)
+            let _ = s.last_source_hash.remove(k)
+            let _ = s.server_uses.remove(k)
+        }
+    }
+    for idx in emitted_indices {
         let p = g.modules[idx].path.clone()
         if s.cache.files.get_view(p) is .Some(cf) { s.last_source_hash.insert(p, cf.source_hash.clone()) }
     }
     s.pending_emit = Set.new()
+    s.graph_dirty = false
     s.last_wasm_mods = wasm_mods
     s.last_wasm_hash = wasm_hash
     s.graph = .Some(g)

@@ -490,10 +490,10 @@ pub fn load_cached(root: str, entry: str, mut cache: GraphCache, full_scan: bool
     }
     graph_load_entry(mut state, mut cache, entry)
 
-    // Drop cached files that are no longer watched so edits while unwatched are never missed.
+    // Drop what was not loaded, also a deleted file that is still watched, so that no later load finds an old text.
     let drop_files: Vec<str> = []
     for k in cache.files.keys_view() {
-        if !state.watched.contains(k) {
+        if !state.visited.contains(k) {
             drop_files.push(k.clone())
         }
     }
