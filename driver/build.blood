@@ -20,10 +20,11 @@ pub fn emit_all(g: hir.Graph, dir: str, runtime: str, mode: js.Mode) -> Emitted 
         out.files.push(OutFile { path: "$dir/${made.path}", text: js.wasm_loader(made, runtime, entry) })
         code = .Some(made)
     }
+    let uses: Map<str, js.ViewUse> = Map.new()
     for m in g.modules {
         let defs: Vec<types.TypedDef> = []
         for d in m.defs { defs.push(types.check_def(env, m, d)) }
-        let made = js.emit_module(env, m, defs, runtime, mode, code)
+        let made = js.emit_module(env, m, defs, runtime, mode, code, mut uses)
         for x in made.diags { out.diags.push(hir.ModuleDiag { module: m.path.clone(), diag: x.clone() }) }
         for x in made.views { out.views.push(x.clone()) }
         let rendered = js.render_marked(made.code, m.source)

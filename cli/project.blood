@@ -246,9 +246,9 @@ import { renderToStream, renderToString } from \"./runtime/index.js\";
 import { serverServices } from \"./runtime/server.js\";
 
 export const render = (props = {}, { services, ...options } = {}) =>
-  renderToString(App, serverServices(services), props, { script: \"./$stem.js\", ...options });
+  renderToString(App, serverServices(services), props, App.static ? options : { script: \"./$stem.js\", ...options });
 export const stream = (props = {}, { services, ...options } = {}) =>
-  renderToStream(App, serverServices(services), props, { script: \"./$stem.js\", ...options });
+  renderToStream(App, serverServices(services), props, App.static ? options : { script: \"./$stem.js\", ...options });
 "
 }
 

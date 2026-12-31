@@ -13,7 +13,9 @@ function standStill(ctx, now) {
 
 export function hydrate(view, ctx, { id = "app" } = {}) {
   const el = document.getElementById(id);
-  const { now, props, stream } = stateIn(document.getElementById(id + "-state").textContent);
+  const state = document.getElementById(id + "-state");
+  if (!state) throw new Error(`hydrate: #${id}-state is missing (a static view renders without state unless a script option is given)`);
+  const { now, props, stream } = stateIn(state.textContent);
   const still = standStill(ctx, now);
   const waits = new Map();
   const arrive = (key) => {

@@ -16,7 +16,7 @@ pub fn output_path(module: str) -> str {
 /// What the code is for. `Test` is server code that also exports the tests.
 @derive(Copy, Eq, Show) pub enum Mode { Browser, Server, Test }
 
-pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, mode: Mode, code: Option<WasmCode>) -> JsModule {
+pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, mode: Mode, code: Option<WasmCode>, mut uses: Map<str, ViewUse>) -> JsModule {
     let g = Gen.new(m.path)
     g.server = mode != .Browser
     g.wasm = code.clone()
@@ -25,7 +25,13 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
     for d in defs { module_types(env, mut g, d) }
     let types_code = g.close()
     g.open()
-    for d in defs { if d.bodies.len() == 1 && module_kind(m, d) == .Const { module_const(env, mut g, d) } }
+    for d in defs {
+        if d.bodies.len() == 1 && module_kind(m, d) == .Const {
+            g.uses = view_use(m.path, d.id.name)
+            module_const(env, mut g, d)
+            if g.server { uses.insert(types.def_key(d.id), g.uses.clone()) }
+        }
+    }
     for item in m.file.items { if item.kind is .Extern { source, members } { extern_module(env, mut g, source, members) } }
     let consts = g.close()
     g.open()
@@ -34,10 +40,18 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
             if c.built.exports.lookup(types.def_key(d.id)) is .Some(name) {
                 if env.meanings.get_view(types.def_key(d.id)) is .Some(x) { if x.to_owned() is .Fn { info } { glue_fn(env, mut g, c, gen_ident(d.id.name), info, name) } }
                 g.uses_wasm = true
+                if g.server { uses.insert(types.def_key(d.id), view_use(m.path, d.id.name)) }
                 continue
             }
         }
-        module_def(env, mut g, module_kind(m, d), d)
+        module_def(env, mut g, module_kind(m, d), d, mut uses)
+    }
+    if g.server {
+        for d in defs {
+            if module_kind(m, d) == .View && view_is_static(env, uses, d.id) {
+                g.line("${gen_ident(d.id.name)}.static = true;")
+            }
+        }
     }
     if g.tests is .Some(list) { g.line("export const __bls_tests = [${std.text.join(list, ", ")}];") }
     let functions = g.close()
@@ -53,9 +67,10 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
 /// The mistakes in one definition that only show when it is turned into JavaScript.
 pub fn check_emit(env: types.Env, m: hir.Module, d: hir.Def, typed: types.TypedDef) -> Vec<syntax.Diag> {
     let g = Gen.new(m.path)
+    let uses: Map<str, ViewUse> = Map.new()
     g.tests = .Some([])
     g.open()
-    if d.kind == .Const { module_const(env, mut g, typed) } else { module_def(env, mut g, d.kind, typed) }
+    if d.kind == .Const { module_const(env, mut g, typed) } else { module_def(env, mut g, d.kind, typed, mut uses) }
     g.diags.clone()
 }
 
@@ -157,12 +172,14 @@ priv fn module_const(env: types.Env, mut g: Gen, d: types.TypedDef) {
     }
 }
 
-priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.TypedDef) {
+priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.TypedDef, mut uses: Map<str, ViewUse>) {
     match kind {
         .Fn => {
             let .Some(m) = env.meanings.get_view(types.def_key(d.id)) else { return }
             if m.to_owned() is .Fn { info } {
+                g.uses = view_use(g.module, d.id.name)
                 for b in d.bodies { module_fn(env, mut g, gen_ident(d.id.name), call_takes_ctx(info), [], info.bounds, b) }
+                if g.server { uses.insert(types.def_key(d.id), g.uses.clone()) }
             }
         }
         .Impl => {
@@ -171,7 +188,9 @@ priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.Typed
                 for i in 0..d.bodies.len() {
                     for m in imp.methods {
                         if m.name != d.bodies[i].name { continue }
+                        g.uses = view_use(g.module, m.name)
                         module_fn(env, mut g, "${gen_impl_name(imp)}$$${m.name}", call_method_takes_ctx(env, imp, m), imp.bounds, m.bounds, d.bodies[i])
+                        if g.server { uses.insert("${types.def_key(imp.id)}.${m.name}", g.uses.clone()) }
                     }
                 }
             }
@@ -201,7 +220,10 @@ priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.Typed
             }
             g.tests = .Some(list)
         }
-        .View => { for b in d.bodies { view_fn(env, mut g, b, gen_ident(d.id.name)) } }
+        .View => {
+            for b in d.bodies { view_fn(env, mut g, b, gen_ident(d.id.name)) }
+            if g.server { uses.insert(types.def_key(d.id), g.uses.clone()) }
+        }
         _ => {}
     }
 }

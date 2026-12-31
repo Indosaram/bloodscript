@@ -35,7 +35,7 @@ struct Gen {
     deps: Vec<str>,
     /// Views become text instead of nodes.
     server: bool, tests: Option<Vec<str>>,
-    /// What the view being written shows.
+    /// What the current definition reaches on the server.
     uses: ViewUse,
     views: Vec<ViewUse>,
     /// HTML templates of this module.
@@ -47,6 +47,8 @@ struct Gen {
     diags: Vec<syntax.Diag>,
     /// The program's WebAssembly, whether this module needs it, and the loops already written that can run there.
     wasm: Option<WasmCode>, uses_wasm: bool, lifted: Set<str>,
+    /// Definitions reached by each cached dictionary maker.
+    maker_uses: Map<str, Vec<str>>,
 }
 
 fn Gen.new(module: str) -> Gen {
@@ -55,6 +57,7 @@ fn Gen.new(module: str) -> Gen {
         uses: view_use(module, ""), views: [],
         templates: "", template_count: 0,
         autos: Map.new(), maker_code: "", shared_code: "", diags: [], wasm: .None, uses_wasm: false, lifted: Set.new(),
+        maker_uses: Map.new(),
     }
 }
 

@@ -234,7 +234,7 @@ priv fn server_part(env: types.Env, mut g: Gen, mut p: Page, n: types.TMarkup) {
             g.line("$$.putOut(out, ${v.code});")
         }
         .View { id, props, .. } => {
-            g.uses.shown.push(id.clone())
+            if !g.uses.shown.contains(id) { g.uses.shown.push(id.clone()) }
             let call = view_call(env, mut g, id, props)
             g.line("$$.partOut(out, (out) => $call(out));")
         }
@@ -268,6 +268,7 @@ priv fn server_part(env: types.Env, mut g: Gen, mut p: Page, n: types.TMarkup) {
             g.line("$$.eachOut(out, ${vals[0].code}, (x) => $call, (x) => $row(${g.ctx}, x)$marks);")
         }
         .Suspense { fallback, error, children } => {
+            use_dynamic(mut g)
             let content = server_block(env, mut g, children)
             let waiting = view_thunk(env, mut g, fallback).code
             let failed = if error is .Some(e) { ", ${view_thunk(env, mut g, e).code}" } else { "" }

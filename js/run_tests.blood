@@ -17,6 +17,7 @@ priv fn run_compile(root: str, entry: str, out: str, runtime: str, server: bool,
             code = .Some(made)
         }
     }
+    let uses: Map<str, ViewUse> = Map.new()
     for m in g.modules {
         let defs: Vec<types.TypedDef> = []
         for d in m.defs {
@@ -25,7 +26,7 @@ priv fn run_compile(root: str, entry: str, out: str, runtime: str, server: bool,
             defs.push(move t)
         }
         if !problems.is_empty() { continue }
-        let js = emit_module(env, m, defs, runtime, if server { Mode.Server } else { Mode.Browser }, code)
+        let js = emit_module(env, m, defs, runtime, if server { Mode.Server } else { Mode.Browser }, code, mut uses)
         for x in js.diags { problems.push("${m.path}@${x.span.start} ${x.code} ${x.message}") }
         let rendered = render_marked(js.code, m.source)
         std.sys.Fs.write("$out/${js.path}", std.bytes.of_str(rendered.code))?
@@ -314,8 +315,8 @@ test "t7_boundary_tests_pass" {
 
 test "t8_html_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 56\n")
-        assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 56 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 61\n")
+        assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 61 pass")
     }
 }
 
@@ -323,5 +324,70 @@ test "t8_site_tests_pass" {
     provide { std.sys.SystemProcess } {
         assert run_program("node", ["--test", "--test-reporter=tap", "runtime/site.test.js"])?.contains("# pass 4\n")
         assert run_program("bun", ["test", "runtime/site.test.js"])?.contains(" 4 pass")
+    }
+}
+
+test "t9_html_tests_pass" {
+    provide { std.sys.SystemProcess } {
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 61\n")
+        assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 61 pass")
+    }
+}
+
+priv fn check_static_case(root: str, name: str, source: str, want_static: bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir = "$root/$name"
+    std.sys.Fs.make_dir_all("$dir/out")?
+    std.sys.Fs.write("$dir/app.blsx", std.bytes.of_str(source))?
+    let maps: Map<str, ModuleMap> = Map.new()
+    let problems = run_compile(dir, "app.blsx", "$dir/out", "../../../../runtime/index.js", true, mut maps)?
+    assert problems == ""
+    let js = std.sys.Fs.read_text("$dir/out/app.js")?
+    assert js.contains("App.static = true;") == want_static
+}
+
+/// Server views without browser-only code, resources, timers, or extern calls are marked static.
+test "t9_static_page_no_script" {
+    provide { std.sys.SystemFs } {
+        let root = "out/test-static"
+        std.sys.Fs.make_dir_all(root)?
+        // Static: For, Show, match, child view with children prop, helper fn, Clock.now_ms.
+        check_static_case(root, "plain", "import { Clock } from \"std/shared\"\nexport struct Row { id: i32, name: str }\nfn label(r: Row) -> str { match r.id { 0 => \"zero\", _ => r.name } }\nview Card(children: ViewNode) { <section>{children}</section> }\nexport view App(rows: List<Row>, show: bool) needs { Clock } {\n    <main><Card><time>{Clock.now_ms()}</time><Show when={show}><ul><For each={rows} key={fn(r) { r.id }}>{fn(r) { <li>{label(r)}</li> }}</For></ul></Show></Card></main>\n}\n", true)?
+        // Card itself accepts ViewNode so it is not marked static in isolation.
+        assert !std.sys.Fs.read_text("$root/plain/out/app.js")?.contains("Card.static = true;")
+        // Non-static: hidden handler inside children passed to wrapper view.
+        check_static_case(root, "hidden_child", "view Wrap(children: ViewNode) { <div>{children}</div> }\nview Leaf() { <button on:click={fn() {}}>x</button> }\nexport view App() { <Wrap><Leaf/></Wrap> }\n", false)?
+        // Non-static: handler inside function prop returning markup.
+        check_static_case(root, "fn_prop", "view Box(render: Fn() -> ViewNode) { <div>{render()}</div> }\nexport view App() { <Box render={fn() { <button on:click={fn() {}}>x</button> }}/> }\n", false)?
+        // Non-static: handler inside child view in Show/For/match.
+        check_static_case(root, "helper_view", "view MakeBtn() { <button on:click={fn() {}}>x</button> }\nexport view App(ok: bool) { <main><Show when={ok}>{match ok {\n    true => <MakeBtn/>\n    false => <p>no</p>\n}}</Show></main> }\n", false)?
+        // Non-static: bind:value, effect, Portal, resource, UnsafeJs, timer/spawn.
+        check_static_case(root, "bind", "export view App() {\n    signal s = \"\"\n    <input bind:value={s}/>\n}\n", false)?
+        check_static_case(root, "effect", "export view App() {\n    effect { let _ = 1 }\n    <p>x</p>\n}\n", false)?
+        check_static_case(root, "portal", "export view App() { <main><Portal target=\"#p\"><p>x</p></Portal></main> }\n", false)?
+        check_static_case(root, "resource", "async fn load() -> str { \"ok\" }\nexport view App() {\n    resource r = load()\n    <p>{r.get() ?? \"\"}</p>\n}\n", false)?
+        check_static_case(root, "unsafe_js", "import { UnsafeJs } from \"std/web\"\nexport view App() needs { UnsafeJs } { <p>{UnsafeJs.eval(\"1+1\")}</p> }\n", false)?
+        check_static_case(root, "timer", "import { Clock } from \"std/shared\"\nasync fn tick() needs { Clock } { await Clock.sleep_ms(1) }\nexport view App() needs { Clock } {\n    spawn(tick())\n    <p>x</p>\n}\n", false)?
+        // Non-static: extern call while rendering.
+        let ext_dir = "$root/extern_call"
+        std.sys.Fs.make_dir_all("$ext_dir/out")?
+        std.sys.Fs.write("$ext_dir/ext.js", std.bytes.of_str("export function tag() { return \"hi\"; }\n"))?
+        std.sys.Fs.write("$ext_dir/app.blsx", std.bytes.of_str("extern module \"./ext.js\" { fn tag() -> str }\nfn wrap() -> str { tag() }\nexport view App() { <p>{wrap()}</p> }\n"))?
+        let ext_maps: Map<str, ModuleMap> = Map.new()
+        assert run_compile(ext_dir, "app.blsx", "$ext_dir/out", "../../../../runtime/index.js", true, mut ext_maps)? == ""
+        assert !std.sys.Fs.read_text("$ext_dir/out/app.js")?.contains("App.static = true;")
+        // Non-static: handler inside an imported module.
+        let imp_dir = "$root/imported"
+        std.sys.Fs.make_dir_all("$imp_dir/out")?
+        std.sys.Fs.write("$imp_dir/part.blsx", std.bytes.of_str("export view Deep() { <button on:click={fn() {}}>go</button> }\n"))?
+        std.sys.Fs.write("$imp_dir/app.blsx", std.bytes.of_str("import { Deep } from \"./part.blsx\"\nexport view App() { <main><Deep/></main> }\n"))?
+        let imp_maps: Map<str, ModuleMap> = Map.new()
+        assert run_compile(imp_dir, "app.blsx", "$imp_dir/out", "../../../../runtime/index.js", true, mut imp_maps)? == ""
+        assert !std.sys.Fs.read_text("$imp_dir/out/app.js")?.contains("App.static = true;")
+        // Non-static: examples/web-app/app.blsx must not be static.
+        let web_out = "$root/web-app"
+        std.sys.Fs.make_dir_all(web_out)?
+        let web_maps: Map<str, ModuleMap> = Map.new()
+        assert run_compile("examples/web-app", "app.blsx", web_out, "../../../runtime/index.js", true, mut web_maps)? == ""
+        assert !std.sys.Fs.read_text("$web_out/app.js")?.contains("App.static = true;")
     }
 }

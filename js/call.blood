@@ -27,6 +27,7 @@ priv fn call_drop(args: Vec<types.Ty>, n: u64) -> Vec<types.Ty> {
 
 /// The call itself, for every callee but a function value.
 fn call_code(env: types.Env, mut g: Gen, callee: types.Callee, args: Vec<Val>, span: syntax.Span) -> str {
+    use_callee(mut g, callee)
     let list: Vec<str> = []
     let target = match callee {
         .Fn { id, type_args } => {

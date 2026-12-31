@@ -10,13 +10,75 @@ struct ViewStep { deps: str, code: str, shared: bool }
 /// The template being built. `walk` finds its nodes; `steps` fill them afterwards, when nothing moves the search any more.
 struct View { html: str, walk: str, steps: Vec<ViewStep> }
 
-/// The views that a view shows, those it shows as islands, and the first thing in it that only runs in the browser.
-@derive(Eq, Show) pub struct ViewUse { pub id: hir.DefId, pub shown: Vec<hir.DefId>, pub islands: Vec<hir.DefId>, pub browser_only: Option<syntax.Span> }
+/// What one definition reaches on the server: views it shows directly or as islands, other definitions it calls,
+/// the first thing in it that only runs in the browser, and whether anything else prevents a server page from being static.
+@derive(Eq, Show) pub struct ViewUse {
+    pub id: hir.DefId,
+    pub shown: Vec<hir.DefId>,
+    pub islands: Vec<hir.DefId>,
+    pub refs: Vec<str>,
+    pub browser_only: Option<syntax.Span>,
+    pub dynamic: bool,
+}
 
 fn view_use(module: str, name: str) -> ViewUse {
-    ViewUse { id: hir.DefId { module: module.clone(), name: name.clone() }, shown: [], islands: [], browser_only: .None }
+    ViewUse { id: hir.DefId { module: module.clone(), name: name.clone() }, shown: [], islands: [], refs: [], browser_only: .None, dynamic: false }
 }
-fn view_browser_only(mut g: Gen, span: syntax.Span) { if g.uses.browser_only.is_none() { g.uses.browser_only = .Some(span) } }
+fn view_browser_only(mut g: Gen, span: syntax.Span) {
+    if !g.server { return }
+    if g.uses.browser_only.is_none() { g.uses.browser_only = .Some(span) }
+    g.uses.dynamic = true
+}
+fn use_ref(mut g: Gen, key: str) {
+    if g.server && !g.uses.refs.contains(key) { g.uses.refs.push(key.clone()) }
+}
+fn use_dynamic(mut g: Gen) { if g.server { g.uses.dynamic = true } }
+
+fn use_callee(mut g: Gen, callee: types.Callee) {
+    if !g.server { return }
+    match callee {
+        .Fn { id, .. } => {
+            if id.module == "std" {
+                if id.name is "spawn" | "print" { use_dynamic(mut g) }
+            } else {
+                use_ref(mut g, types.def_key(id))
+            }
+        }
+        .Method { owner, name, .. } => use_ref(mut g, "${types.def_key(owner)}.$name"),
+        .Builtin { ty, .. } => { if ty == "Resource" { use_dynamic(mut g) } }
+        .Service { service, name, .. } => {
+            // Clock.now_ms is frozen to the server's render time during takeover; all other services may differ.
+            if !(service == types.std_id("Clock") && name == "now_ms") { use_dynamic(mut g) }
+        }
+        .Extern { .. } | .Dyn { .. } => use_dynamic(mut g),
+        .Bound { owner, .. } => { if owner.module != "std" { use_dynamic(mut g) } }
+        .Value { .. } => {}
+    }
+}
+
+/// Whether a view and everything it can reach need no browser code to take over the page.
+fn view_is_static(env: types.Env, uses: Map<str, ViewUse>, id: hir.DefId) -> bool {
+    let key = types.def_key(id)
+    let .Some(meaning) = env.meanings.get_view(key) else { return false }
+    let .View { info } = meaning.to_owned() else { return false }
+    if !info.generics.is_empty() { return false }
+    if !info.client.services.is_empty() || !info.client.params.is_empty() { return false }
+    if !info.render.params.is_empty() { return false }
+    for s in info.render.services { if s != "std#Clock" { return false } }
+    for p in info.params { if view_param_dynamic(env, p.ty) { return false } }
+    let seen: Set<str> = Set.new()
+    let todo: Vec<str> = [key]
+    while !todo.is_empty() {
+        let cur = todo.pop() ?? ""
+        if !seen.insert(cur.clone()) { continue }
+        let .Some(u) = uses.get_view(cur) else { return false }
+        if u.dynamic || u.browser_only.is_some() { return false }
+        for s in u.shown { let k = types.def_key(s); if !seen.contains(k) { todo.push(k) } }
+        for i in u.islands { let k = types.def_key(i); if !seen.contains(k) { todo.push(k) } }
+        for r in u.refs { if !seen.contains(r) { todo.push(r.clone()) } }
+    }
+    true
+}
 
 fn view_dep(mut g: Gen, name: str) { if !g.deps.contains(name) { g.deps.push(name.clone()) } }
 
@@ -76,9 +138,14 @@ fn view_arm(env: types.Env, mut g: Gen, node: types.TMarkup) -> str {
 /// Whether values of a type can hold a function, which may read signals when it is called.
 fn view_holds_fn(env: types.Env, ty: types.Ty) -> bool {
     let seen: Vec<types.Ty> = []
-    view_holds_fn_in(env, ty, mut seen)
+    view_holds_in(env, ty, false, mut seen)
 }
-priv fn view_holds_fn_in(env: types.Env, ty: types.Ty, mut seen: Vec<types.Ty>) -> bool {
+/// Whether a view prop type can hold a function, markup, or resource.
+priv fn view_param_dynamic(env: types.Env, ty: types.Ty) -> bool {
+    let seen: Vec<types.Ty> = []
+    view_holds_in(env, ty, true, mut seen)
+}
+priv fn view_holds_in(env: types.Env, ty: types.Ty, check_view: bool, mut seen: Vec<types.Ty>) -> bool {
     if seen.contains(ty) { return false }
     // Give up on types that grow without end.
     if seen.len() > 200 { return true }
@@ -88,6 +155,7 @@ priv fn view_holds_fn_in(env: types.Env, ty: types.Ty, mut seen: Vec<types.Ty>) 
         .Fn { .. } | .Param { .. } => return true,
         .Tuple { items } => { for t in items { parts.push(t.clone()) } }
         .Named { id, args } => {
+            if check_view && id.module == "std" && id.name is "ViewNode" | "Resource" { return true }
             for t in args { parts.push(t.clone()) }
             if env.meanings.get_view(types.def_key(id)) is .Some(m) {
                 match m.to_owned() {
@@ -106,7 +174,7 @@ priv fn view_holds_fn_in(env: types.Env, ty: types.Ty, mut seen: Vec<types.Ty>) 
         }
         _ => {}
     }
-    for t in parts { if view_holds_fn_in(env, t, mut seen) { return true } }
+    for t in parts { if view_holds_in(env, t, check_view, mut seen) { return true } }
     false
 }
 
