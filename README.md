@@ -74,6 +74,8 @@ node out/main.js
 
 `.bls` files hold code and `.blsx` files hold pages. Building a page needs [Bun](https://bun.sh).
 
+For local development with hot refresh, run `bls dev` (default `http://127.0.0.1:5173`). <!-- check --> To serve a finished build without compiling, run `bls serve` (default `out` on `http://127.0.0.1:4173`). <!-- check --> Both need [Bun](https://bun.sh); see [docs/dev.md](docs/dev.md) for options and what hot refresh keeps. <!-- check -->
+
 To build `bls` itself, use Blood 0.0.28: `blood build cli.main --release -o out/bls`.
 
 ## Examples
@@ -84,4 +86,4 @@ To build `bls` itself, use Blood 0.0.28: `blood build cli.main --release -o out/
 
 ## Documentation
 
-[docs/semantics.md](docs/semantics.md) describes the language, [docs/grammar.md](docs/grammar.md) its syntax, and [docs/js-abi.md](docs/js-abi.md) what the compiler writes.
+[docs/semantics.md](docs/semantics.md) describes the language, [docs/grammar.md](docs/grammar.md) its syntax, [docs/js-abi.md](docs/js-abi.md) what the compiler writes, and [docs/dev.md](docs/dev.md) covers `bls dev`, `bls serve`, and hot refresh.
