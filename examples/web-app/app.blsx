@@ -1,5 +1,5 @@
 import { Clock, Dom, Event, Http } from "std/web"
-import { Race, Run, Week, by_week, day_number, day_text, predict, problem, read_races, read_runs, run_json, short_day, show_day, show_km, show_time } from "./model.bs"
+import { Race, Run, Week, by_week, day_number, day_text, predict, problem, read_races, read_runs, run_json, short_day, show_day, show_km, show_time } from "./model.bls"
 
 async fn load(url: str) -> str needs { Http } fails str {
     let r = try { await Http.get(url)? } catch {

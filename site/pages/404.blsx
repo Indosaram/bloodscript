@@ -1,0 +1,11 @@
+import { Layout } from "../layout.blsx"
+
+// No island, so this page has no JavaScript.
+export view App() {
+    <Layout title="Not found" about="This page does not exist." listed={false}>
+        <section class="lost">
+            <h1>Bled dry.</h1>
+            <p>There is no page here. <a href="/">Go to the start</a>.</p>
+        </section>
+    </Layout>
+}

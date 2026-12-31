@@ -3,8 +3,8 @@ import { Fail, trap } from "./core.js";
 
 export const message = (e) => String(e?.message ?? e);
 // Internal symbols so renderToStream can abort open GET requests without changing std$Http's shape.
-export const abortSignal = Symbol("bs.abortSignal");
-export const aborted = Symbol("bs.aborted");
+export const abortSignal = Symbol("bls.abortSignal");
+export const aborted = Symbol("bls.aborted");
 
 // A server gives its own "fetch" to answer requests to itself, which have no host, without the network.
 export function sharedServices({ httpTimeoutMs = 30000, fetch = (...args) => globalThis.fetch(...args) } = {}) {

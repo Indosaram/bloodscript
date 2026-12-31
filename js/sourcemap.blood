@@ -141,7 +141,7 @@ pub struct ModuleMap { pub source: MapSource, pub mappings: Vec<Mapping> }
 
 @derive(std.Json) priv struct BundleMap { sources: Vec<str>, sourcesContent: Vec<str>, mappings: str }
 
-/// Bundlers map to the generated modules. Rewrite such a map to the `.bs` files behind them. `modules` is keyed by the
+/// Bundlers map to the generated modules. Rewrite such a map to the `.bls` files behind them. `modules` is keyed by the
 /// module's path as the bundle's map spells it; other sources, like the runtime, stay. None when the map is malformed.
 pub fn compose_bundle(file: str, map: str, modules: Map<str, ModuleMap>) -> Option<str> {
     let bundle = try { std.json.decode<BundleMap>(map)? } catch { std.json.Bad { .. } => return .None }

@@ -79,7 +79,7 @@ try {
   });
   await visit("/nowhere", async (page, text) => console.log((await text("h1")) + ", scripts: " + (await page.locator("script").count()) + ", loaded: " + loaded()));
   await visit("/lab/", async (page, text) => {
-    const state = JSON.parse(await page.locator("#bs-islands").textContent());
+    const state = JSON.parse(await page.locator("#bls-islands").textContent());
     console.log("islands: " + state.islands[1].map((i) => i.name + " " + i.on).join(", "));
     await until(page, () => document.documentElement.dataset.ready === "3");
     console.log("changes: " + (await page.evaluate(() => changes)) + ", loads in the browser: " + (await page.evaluate(() => globalThis.loads ?? 0)));
