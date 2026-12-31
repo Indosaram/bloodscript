@@ -1,14 +1,14 @@
 no mistakes in 99 definitions (35 unchanged)
-ok   model.bs: days
-ok   model.bs: a day is read as it was written
-ok   model.bs: what a run may be
-ok   model.bs: weeks start on Monday and none is left out
-ok   model.bs: logarithms
-ok   model.bs: a longer race takes longer, and the same distance the same time
-ok   model.bs: how numbers are shown
+ok   model.bls: days
+ok   model.bls: a day is read as it was written
+ok   model.bls: what a run may be
+ok   model.bls: weeks start on Monday and none is left out
+ok   model.bls: logarithms
+ok   model.bls: a longer race takes longer, and the same distance the same time
+ok   model.bls: how numbers are shown
 database: secret
-ok   main.bs: a broken database is a 500 that does not say why
-ok   main.bs: unknown runs, unknown paths, and bad input are refused
+ok   main.bls: a broken database is a 500 that does not say why
+ok   main.bls: unknown runs, unknown paths, and bad input are refused
 9 passed, 0 failed, 0 unchanged
 8
 == node
@@ -36,7 +36,7 @@ refused: The distance must be between 0.1 and 500 km.
 added: 28 Dec 10 km 48:00 4:48 <b>fast</b>  | Added 10 km on 28 Dec. | km "", focus km
 10 km in 1 run, week of 28 Dec | New Year 10 10 Jan, 10 km 48:00 4:48 per km
 dialog: true,true
-focused by app.bsx: effect { Dom.focus("keep") }
+focused by app.blsx: effect { Dom.focus("keep") }
 kept: 0 dialogs, 12 runs, inert false
 deleted: 11 runs, focus runs
 offline: The server did not answer. Try again. km 5
@@ -66,12 +66,12 @@ refused: The distance must be between 0.1 and 500 km.
 added: 28 Dec 10 km 48:00 4:48 <b>fast</b>  | Added 10 km on 28 Dec. | km "", focus km
 10 km in 1 run, week of 28 Dec | New Year 10 10 Jan, 10 km 48:00 4:48 per km
 dialog: true,true
-focused by app.bsx: effect { Dom.focus("keep") }
+focused by app.blsx: effect { Dom.focus("keep") }
 kept: 0 dialogs, 12 runs, inert false
 deleted: 11 runs, focus runs
 offline: The server did not answer. Try again. km 5
 server ended, errors: 0
-main.bs:2:1: E_TARGET `std/server` cannot be part of a browser build
+main.bls:2:1: E_TARGET `std/server` cannot be part of a browser build
   import { Db, DbError, Response } from "std/server"
   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 1 mistake
