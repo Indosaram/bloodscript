@@ -23,10 +23,20 @@ fn html_is_property(tag: str, name: str) -> bool {
         _ => false,
     }
 }
-/// Elements that need the SVG namespace when a block starts with them.
-fn html_is_svg_part(tag: str) -> bool {
+/// The element that must be around a tag for a browser to read it as SVG or MathML, or "".
+fn html_outer(tag: str) -> str {
+    if html_is_svg_part(tag) { "svg" } else if html_is_math_part(tag) { "math" } else { "" }
+}
+priv fn html_is_math_part(tag: str) -> bool {
+    tag is "mi" | "mn" | "mo" | "ms" | "mtext" | "mrow" | "mfrac" | "msup" | "msub" | "msubsup" | "msqrt" | "mroot" | "mover" | "munder"
+        | "munderover" | "mtable" | "mtr" | "mtd" | "mspace" | "mstyle" | "mpadded" | "mphantom" | "merror" | "mmultiscripts" | "mprescripts"
+        | "semantics" | "annotation"
+}
+priv fn html_is_svg_part(tag: str) -> bool {
+    if tag.starts_with("fe") { return true }
     tag is "g" | "path" | "circle" | "rect" | "line" | "polyline" | "polygon" | "ellipse" | "text" | "tspan" | "defs" | "use" | "clipPath"
         | "mask" | "pattern" | "marker" | "linearGradient" | "radialGradient" | "stop" | "symbol" | "filter" | "image" | "foreignObject"
+        | "textPath" | "switch" | "desc" | "metadata" | "animate" | "animateMotion" | "animateTransform" | "mpath" | "set"
 }
 
 /// The URL would run code. Control characters and spaces are ignored, as browsers do.

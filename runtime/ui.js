@@ -88,11 +88,11 @@ function run(node) {
     if (node.to) for (const o of node.to) if (o.state === CHECK) o.state = DIRTY;
   }
 }
-function inside(newOwner, newWatcher, f, arg) {
+function inside(newOwner, newWatcher, f) {
   const o = owner, w = watcher;
   owner = newOwner;
   watcher = newWatcher;
-  try { return f(arg); } finally { owner = o; watcher = w; }
+  try { return f(); } finally { owner = o; watcher = w; }
 }
 function flush() {
   let failed = false, error;
@@ -130,25 +130,26 @@ export function effect(fn) {
   if (!depth) flush();
 }
 export function scope(f, free) {
-  const node = new Node();
+  const node = new Node(), o = owner, w = watcher;
   if (!free) adopt(node);
-  inside(node, null, f, node);
+  owner = node;
+  watcher = null;
+  try { f(node); } finally { owner = o; watcher = w; }
   return node;
 }
 // While hydrating, cursor is the next existing node to take over; otherwise it is undefined.
 let cursor, lastNode;
-export const template = (html, single, svg) => ({ html, single, svg, node: null });
+export const template = (html, single, outer) => ({ html, single, outer, node: null });
 function parse(t) {
-  const el = document.createElement("template");
-  el.innerHTML = t.svg ? "<svg>" + t.html + "</svg>" : t.html;
-  const content = el.content;
-  if (t.svg) content.replaceChildren(...content.firstChild.childNodes);
+  const el = document.createElement("template"), { content } = el;
+  el.innerHTML = (t.outer ? "<" + t.outer + ">" : "") + t.html;
+  if (t.outer) content.firstChild.replaceWith(...content.firstChild.childNodes);
   return (t.node = t.single ? content.firstChild : content);
 }
 export function open(t) {
   if (cursor !== undefined) {
     const tag = /^<([\w-]+)/.exec(t.html);
-    if (!cursor || (tag && tag[1] !== cursor.nodeName.toLowerCase())) throw new Error("expected " + t.html);
+    if (!cursor || (tag && tag[1] !== cursor.localName)) throw new Error("expected " + t.html);
     return cursor;
   }
   const node = (t.node ?? parse(t)).cloneNode(true);
@@ -162,11 +163,8 @@ export function close(first, last, parent, before) {
 // The comment that ends the changing part started by the given one.
 export function end(start) {
   let node = start.nextSibling;
-  if (cursor !== undefined) for (let open = 1; ; node = node.nextSibling) {
-    if (node.nodeType === 8) {
-      if (node.data === "[") open++;
-      else if (node.data === "]" && !--open) return node;
-    }
+  if (cursor !== undefined) for (let open = 0; open || node.data !== "]" || node.nodeType !== 8; node = node.nextSibling) {
+    if (node.nodeType === 8) open += (node.data === "[") - (node.data === "]");
   }
   return node;
 }
@@ -176,7 +174,7 @@ export function place(el, start) {
   if (cursor !== undefined) cursor = start ? start.nextSibling : el.firstChild;
   return {
     before,
-    get parent() { return before?.parentNode ?? el; },
+    get parent() { return before ? before.parentNode : el; },
     empty() {
       if (!start) el.textContent = ""; else while (start.nextSibling !== before) start.nextSibling.remove();
     },
@@ -185,21 +183,31 @@ export function place(el, start) {
 export function put(v, at) {
   if (typeof v === "function") v(at.parent, at.before);
   else if (Array.isArray(v)) for (const x of v) put(x, at);
-  else if (v.tag === 1) put(v._0, at);
+  else if (v?.tag === 1) put(v._0, at);
+}
+// A branch that uses values it was chosen with. Each call gives it new ones and returns the same block.
+export function arm(make) {
+  let block, from;
+  return (...values) => {
+    if (block) batch(() => values.map((v, i) => from[i].set(v)));
+    return (block ??= make(...(from = values.map(signal))));
+  };
 }
 export function mount(el, start, v) { put(v, place(el, start)); }
 export function insert(el, start, f) {
   const at = place(el, start);
+  // Chosen apart from the drawing, so that the same branch again leaves its nodes alone: they follow what they read.
+  const choice = derived(f);
   let inner;
   render(() => {
-    const v = f();
-    if (inner) { dispose(inner); at.empty(); }
+    const v = choice.get();
+    if (inner) dispose(inner), at.empty();
     inner = scope(() => put(v, at));
   });
 }
 export function show(el, start, when, yes, no) {
   const on = derived(when);
-  insert(el, start, () => (on.get() ? yes : no ? untrack(no) : []));
+  insert(el, start, () => (on.get() ? yes : no?.()));
 }
 
 function nodes(row, f) {
@@ -229,7 +237,7 @@ export function each(el, start, list, key, body, live) {
   render(() => {
     const items = list();
     untrack(() => {
-      const old = rows, ol = old.length, n = items.length;
+      const old = rows, n = items.length;
       if (!n) {
         rows = [];
         for (const row of old) dispose(row.scope);
@@ -237,28 +245,26 @@ export function each(el, start, list, key, body, live) {
         return;
       }
       const next = new Array(n);
-      let head = 0, hi = n, oh = ol;
+      let head = 0, hi = n, oh = old.length;
       // Rows at both ends that kept their place need no work.
       while (head < hi && head < oh && old[head].k === key(items[head])) next[head] = old[head++];
       while (head < hi && head < oh && old[oh - 1].k === key(items[hi - 1])) next[--hi] = old[--oh];
-      if (head === hi) {
-        for (let i = head; i < oh; i++) remove(old[i]);
-      } else {
-        // Build the key index only for the changed middle, then check it against the skipped ends.
-        const add = head === oh, seen = add ? new Set() : new Map();
-        for (let i = head; i < hi; i++) {
-          const k = key(items[i]);
-          if (seen.has(k)) trap("duplicate_key", String(k));
-          add ? seen.add(k) : seen.set(k, -1);
-        }
-        for (let i = 0; i < head; i++) if (seen.has(old[i].k)) trap("duplicate_key", String(old[i].k));
-        for (let i = oh; i < ol; i++) if (seen.has(old[i].k)) trap("duplicate_key", String(old[i].k));
-        let before = next[hi]?.first ?? at.before;
-        if (add) {
-          let i = head;
-          for (const k of seen) next[i] = create(k, items[i++], before);
+      const seen = head < hi ? new Map() : null;
+      for (let i = head; i < hi; i++) {
+        const k = key(items[i]);
+        if (seen.has(k)) trap("duplicate_key", String(k));
+        seen.set(k, -1);
+      }
+      if (seen) for (let i = 0; i < old.length; i++) {
+        const k = old[i].k;
+        if (seen.has(k)) i < head || i >= oh ? trap("duplicate_key", String(k)) : seen.set(k, i);
+      }
+      for (let i = head; i < oh; i++) if (!seen?.has(old[i].k)) remove(old[i]);
+      if (seen) {
+        let before = hi < n ? next[hi].first : at.before;
+        if (head === oh) {
+          for (let i = head; i < hi; i++) next[i] = create(key(items[i]), items[i], before);
         } else {
-          for (let i = head; i < oh; i++) if (seen.has(old[i].k)) seen.set(old[i].k, i); else remove(old[i]);
           const olds = [...seen.values()];
           let [keep, prev] = longest(olds);
           for (let i = hi - 1; i >= head; i--) {
@@ -271,7 +277,7 @@ export function each(el, start, list, key, body, live) {
         }
       }
       rows = next;
-      if (ol) for (let i = 0; i < n; i++) {
+      if (old.length) for (let i = 0; i < n; i++) {
         const row = next[i];
         if (live) row.item.set(items[i]);
         else if (row.item !== items[i]) {
@@ -296,7 +302,7 @@ function longest(xs) {
     prev[i] = lo ? ends[lo - 1] : -1;
     ends[lo] = i;
   }
-  return [ends.at(-1) ?? -1, prev];
+  return [ends.length ? ends[ends.length - 1] : -1, prev];
 }
 
 // The text inside an element whose only child is text. An empty one has no node after parsing; while hydrating it stays
@@ -368,11 +374,14 @@ export function renderTo(el, view, ctx, props = {}, done) {
 }
 // The same, with the nodes the server already made.
 export function hydrateIn(el, view, ctx, props, done) {
-  return withCursor(el.firstChild, () => renderTo(el, view, ctx, props, () => {
-    if (cursor) throw new Error("extra nodes");
-    cursor = undefined;
-    done();
-  }));
+  cursor = el.firstChild;
+  try {
+    return renderTo(el, view, ctx, props, () => {
+      if (cursor) throw new Error("extra nodes");
+      cursor = undefined;
+      done();
+    });
+  } finally { cursor = undefined; }
 }
 export const nextNode = () => cursor;
 // Run f taking over nodes from the given one, or making new ones when it is undefined.
