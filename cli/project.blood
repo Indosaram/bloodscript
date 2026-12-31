@@ -412,6 +412,31 @@ fn build_bundle(
     ""
 }
 
+/// Named browser service imports and the frozen context expression for the given `std#<Name>` list.
+/// Falls back to `browserServices()` if the list is missing or any service name is unrecognized.
+fn browser_service_code(services: Option<Vec<str>>) -> (Vec<str>, str) {
+    let .Some(list) = services else { return (["browserServices"], "browserServices()") }
+    let names: Vec<str> = []
+    for s in list {
+        if !names.contains(s) { names.push(s.clone()) }
+    }
+    names.sort()
+    let imports: Vec<str> = []
+    let fields: Vec<str> = []
+    for s in names {
+        match s {
+            "std#Clock" => { imports.push("stdClock"); fields.push("std$$Clock: stdClock()") }
+            "std#Dom" => { imports.push("stdDom"); fields.push("std$$Dom: stdDom()") }
+            "std#Http" => { imports.push("stdHttp"); fields.push("std$$Http: stdHttp()") }
+            "std#Random" => { imports.push("stdRandom"); fields.push("std$$Random: stdRandom()") }
+            "std#UnsafeJs" => { imports.push("stdUnsafeJs"); fields.push("std$$UnsafeJs: stdUnsafeJs()") }
+            _ => return (["browserServices"], "browserServices()"),
+        }
+    }
+    if fields.is_empty() { return ([], "Object.freeze({})") }
+    (imports, "Object.freeze({ ${std.text.join(fields, ", ")} })")
+}
+
 /// The one file of a page or program that the browser runs as a whole, and the HTML that loads it.
 priv fn build_app(
     g: hir.Graph, env: types.Env, entry: str, mut files: Vec<driver.OutFile>,
@@ -424,16 +449,41 @@ priv fn build_app(
     collect_stage_files(g, made, mut stage_files)?
     let stem = build_stem(entry)
     let module = js.output_path(entry)
-    let start = if build_is_page(entry) {
+    let page = build_is_page(entry)
+    let needs_opt: Option<Vec<str>> = if page {
+        if env.meanings.get_view("$entry#App") is .Some(m) {
+            match m.to_owned() {
+                .View { info } => .Some(types.needs_union(info.render, info.client).services),
+                _ => .None,
+            }
+        } else { .None }
+    } else {
+        if env.meanings.get_view("$entry#main") is .Some(m) {
+            match m.to_owned() {
+                .Fn { info } => .Some(info.sig.needs.services),
+                _ => .None,
+            }
+        } else { .None }
+    }
+    let (svc_imports, ctx_expr) = browser_service_code(needs_opt)
+    let start = if page {
+        let rt_imports: Vec<str> = ["hydrate", "renderTo"]
+        for imp in svc_imports { rt_imports.push(imp.clone()) }
+        rt_imports.sort()
         "import { App } from \"./modules/$module\";
-import { browserServices, hydrate, renderTo } from \"./runtime/index.js\";
-if (document.getElementById(\"app-state\")) hydrate(App, browserServices());
-else renderTo(document.getElementById(\"app\"), App, browserServices());
+import { ${std.text.join(rt_imports, ", ")} } from \"./runtime/index.js\";
+const ctx = $ctx_expr;
+if (document.getElementById(\"app-state\")) hydrate(App, ctx);
+else renderTo(document.getElementById(\"app\"), App, ctx);
+"
+    } else if svc_imports.is_empty() {
+        "import { main } from \"./modules/$module\";
+main($ctx_expr);
 "
     } else {
         "import { main } from \"./modules/$module\";
-import { browserServices } from \"./runtime/index.js\";
-main(browserServices());
+import { ${std.text.join(svc_imports, ", ")} } from \"./runtime/index.js\";
+main($ctx_expr);
 "
     }
     stage_files.push(driver.OutFile { path: "$stem.js", text: start })
@@ -644,4 +694,26 @@ test "t1_win_batch_command_line_quotes_and_rejects_unsafe" {
     assert win_first_batch_line("C:\\Users\\me\\AppData\\Roaming\\npm\\wasm-opt.cmd\r\nC:\\other\\wasm-opt.bat\r\n") == .Some("C:\\Users\\me\\AppData\\Roaming\\npm\\wasm-opt.cmd")
     assert win_first_batch_line("C:\\Users\\me\\wasm-opt\r\n") == .None
     assert win_first_batch_line("") == .None
+}
+
+test "t2_browser_service_code_selects_needed_services" {
+    let (imp0, ctx0) = browser_service_code(.Some([]))
+    assert imp0.is_empty()
+    assert ctx0 == "Object.freeze({})"
+
+    let (imp1, ctx1) = browser_service_code(.Some(["std#Http", "std#Clock", "std#Http"]))
+    assert imp1 == ["stdClock", "stdHttp"]
+    assert ctx1 == "Object.freeze({ std$$Clock: stdClock(), std$$Http: stdHttp() })"
+
+    let (imp2, ctx2) = browser_service_code(.Some(["std#Dom", "std#Random", "std#UnsafeJs"]))
+    assert imp2 == ["stdDom", "stdRandom", "stdUnsafeJs"]
+    assert ctx2 == "Object.freeze({ std$$Dom: stdDom(), std$$Random: stdRandom(), std$$UnsafeJs: stdUnsafeJs() })"
+
+    let (imp_none, ctx_none) = browser_service_code(.None)
+    assert imp_none == ["browserServices"]
+    assert ctx_none == "browserServices()"
+
+    let (imp_unk, ctx_unk) = browser_service_code(.Some(["std#Unknown"]))
+    assert imp_unk == ["browserServices"]
+    assert ctx_unk == "browserServices()"
 }
