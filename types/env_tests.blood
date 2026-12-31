@@ -5,8 +5,8 @@ priv fn env_test_build(src: str) -> Env {
     let r = syntax.parse(src, true)
     for d in r.diags { assert "$d" == "" }
     let diags: Vec<hir.ModuleDiag> = []
-    let defs = hir.module_defs("a.bsx", src, r.file, mut diags)
-    Env.build(hir.Graph { modules: [hir.Module { path: "a.bsx", source: src.clone(), file: r.file, imports: [], defs }], externs: [], diags: [] })
+    let defs = hir.module_defs("a.blsx", src, r.file, mut diags)
+    Env.build(hir.Graph { modules: [hir.Module { path: "a.blsx", source: src.clone(), file: r.file, imports: [], defs }], externs: [], diags: [] })
 }
 
 priv fn env_test_codes(src: str) -> str {
@@ -17,7 +17,7 @@ priv fn env_test_codes(src: str) -> str {
 
 test "t4_env_prelude_has_no_errors" {
     for d in env_test_build("").diags { assert "$d" == "" }
-    let cx = Cx.new("a.bsx")
+    let cx = Cx.new("a.blsx")
     assert env_test_build("").lookup(mut cx, "Option") is .Some(.Enum { info }) && info.variants.len() == 2
     assert env_test_build("").lookup(mut cx, "Dom").is_none()
 }
@@ -25,17 +25,17 @@ test "t4_env_prelude_has_no_errors" {
 test "t4_env_order_does_not_matter" {
     let env = env_test_build("fn f(t: Pair<i32>) -> Todo { t.0 }\ntype Pair<T> = (Todo, T)\nstruct Todo { id: i32 }\n")
     assert env.diags.is_empty()
-    let cx = Cx.new("a.bsx")
+    let cx = Cx.new("a.blsx")
     assert env.lookup(mut cx, "f") is .Some(.Fn { info }) && show_ty(info.params[0].ty) == "(Todo, i32)"
-    assert cx.asked.contains(Question { kind: "sig", key: "a.bsx#Pair" })
-    assert cx.asked.contains(Question { kind: "sig", key: "a.bsx#Todo" })
+    assert cx.asked.contains(Question { kind: "sig", key: "a.blsx#Pair" })
+    assert cx.asked.contains(Question { kind: "sig", key: "a.blsx#Todo" })
 }
 
 test "t4_env_missing_names_are_asked" {
     let env = env_test_build("")
-    let cx = Cx.new("a.bsx")
+    let cx = Cx.new("a.blsx")
     assert env.lookup(mut cx, "nope").is_none()
-    assert cx.asked.contains(Question { kind: "sig", key: "a.bsx#nope" })
+    assert cx.asked.contains(Question { kind: "sig", key: "a.blsx#nope" })
 }
 
 test "t4_env_type_mistakes" {
@@ -59,10 +59,10 @@ test "t4_env_methods_and_externs" {
     for d in env.diags { assert "$d" == "" }
     let own: Vec<str> = []
     for i in env.impls {
-        if i.id.module == "a.bsx" { for m in i.methods { own.push("${m.name}:${m.has_self}") } }
+        if i.id.module == "a.blsx" { for m in i.methods { own.push("${m.name}:${m.has_self}") } }
     }
     assert std.text.join(own, " ") == "new:false get:true"
-    let cx = Cx.new("a.bsx")
+    let cx = Cx.new("a.blsx")
     assert env.lookup(mut cx, "raw") is .Some(.ExternFn { info }) && info.trusted
-    assert cx.asked.contains(Question { kind: "sig", key: "a.bsx#extern m" })
+    assert cx.asked.contains(Question { kind: "sig", key: "a.blsx#extern m" })
 }

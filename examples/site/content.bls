@@ -1,0 +1,16 @@
+// Reads the recipes. Only the build runs this, so it can use files.
+import { Recipe } from "./recipes.bls"
+
+extern module "./files.js" {
+    async fn read_all() -> List<Recipe> fails str
+}
+
+export async fn all_recipes() -> List<Recipe> fails str { await read_all()? }
+
+export async fn find_recipe(slug: str) -> Recipe fails str {
+    let all = await read_all()?
+    match all.find(fn(r) { r.slug == slug }) {
+        Some(r) => r
+        None => { fail "there is no recipe ${slug}" }
+    }
+}

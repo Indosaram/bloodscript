@@ -1,9 +1,9 @@
-/// `bs test`.
+/// `bls test`.
 namespace cli
 
 priv struct Picked { name: str, key: cache.Key, seed: str }
 
-/// Every .bs and .bsx file of the project, sorted.
+/// Every .bls and .blsx file of the project, sorted.
 priv fn test_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let entries = std.sys.Fs.list(if dir.is_empty() { "." } else { dir })?
     let names: Vec<str> = []
@@ -17,7 +17,7 @@ priv fn test_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std
         let path = if dir.is_empty() { n.clone() } else { "$dir/$n" }
         if n.starts_with(".") || n == "node_modules" { continue }
         if dirs.contains(n) { if n != "out" { test_files(path, mut out)? } }
-        else if n.ends_with(".bs") || n.ends_with(".bsx") { out.push(path) }
+        else if n.ends_with(".bls") || n.ends_with(".blsx") { out.push(path) }
     }
 }
 
@@ -38,12 +38,12 @@ priv fn test_outside(g: hir.Graph) -> str needs { std.sys.Fs } fails { std.sys.I
 fn test_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let files = o.files.clone()
     if files.is_empty() { test_files("", mut files)? }
-    if files.is_empty() { return main_failed("there are no .bs or .bsx files here") }
+    if files.is_empty() { return main_failed("there are no .bls or .blsx files here") }
     let version = std.sys.command(o.engine)
     std.sys.arg(mut version, "--version")
     let ran = try { Option.Some(std.sys.Process.run_status(version)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
     let .Some(engine) = ran else { return main_failed("`${o.engine}` is not installed") }
-    let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "" }
+    let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
     let graphs: Vec<hir.Graph> = []
     // An imported file is read with whoever imports it.
     let i = files.len()
@@ -53,7 +53,7 @@ fn test_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pro
         graphs.push(check_entry(o, files[i], mut r)?)
     }
     if !r.diags.is_empty() { return print_report(o, r, [])? }
-    let store = cache.Store.open(".bs/cache.db")?
+    let store = cache.Store.open(".bls/cache.db")?
     let names: Set<str> = Set.new()
     let picked: Vec<Picked> = []
     let entries: Vec<str> = []
@@ -84,7 +84,7 @@ fn test_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pro
     let failed: Vec<str> = []
     if !picked.is_empty() {
         let (pid, nonce) = std.sys.Fs.temp_seed("test")
-        let stage = ".bs/test-$pid-$nonce"
+        let stage = ".bls/test-$pid-$nonce"
         let ended = try { test_run(o, graphs, stage, entries)? } catch { std.Malformed { .. } => (Option<str>.None, ""), e => fail e }
         if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
         let (printed, results) = ended
@@ -129,8 +129,8 @@ const { runTests } = await import(\"./runtime/testing.js\");
 const { serverServices } = await import(\"./runtime/server.js\");
 const tests = [];
 for (const [module, title, name, index, last] of [${std.text.join(entries, ", ")}]) {
-  const { __bs_tests } = await import(\"./modules/\" + module);
-  tests.push({ ...__bs_tests.find((t) => t.name === title), ...last, name, index });
+  const { __bls_tests } = await import(\"./modules/\" + module);
+  tests.push({ ...__bls_tests.find((t) => t.name === title), ...last, name, index });
 }
 await runTests(tests, serverServices(), { file: new URL(\"./results\", import.meta.url)$seed });
 process.exit();
