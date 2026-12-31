@@ -1,0 +1,15 @@
+export view Layout(title: str, about: str, children: ViewNode) {
+    <html lang="en">
+        <head>
+            <meta charset="utf-8"/>
+            <meta name="viewport" content="width=device-width"/>
+            <title>{title}</title>
+            <meta name="description" content={about}/>
+            <link rel="stylesheet" href="/style.css"/>
+        </head>
+        <body>
+            <header><a href="/">Bread book</a></header>
+            <main>{children}</main>
+        </body>
+    </html>
+}

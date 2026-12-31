@@ -1,4 +1,4 @@
-/// `bs lsp`: the language server, over standard input and output.
+/// `bls lsp`: the language server, over standard input and output.
 namespace lsp
 
 /// Paths are relative to `root`. `shown` is what was last published for each URI. Nothing here is written to disk.
@@ -135,7 +135,7 @@ priv fn server_request(mut s: Server, method: str, params: str) -> Result<str, j
                 if uri.is_empty() { uri = c.opt_str("rootUri")? ?? "" }
                 if uri.starts_with("file://") { s.root = server_file(uri) }
                 s.started = true
-                .Ok("{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]}},\"serverInfo\":{\"name\":\"bs\"}}")
+                .Ok("{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]}},\"serverInfo\":{\"name\":\"bls\"}}")
             }
             "shutdown" => { s.stopped = true; .Ok("null") }
             "textDocument/hover" | "textDocument/definition" | "textDocument/completion" => {
@@ -191,12 +191,12 @@ priv fn server_complete(s: Server, path: str, source: str, at: u64) -> str needs
     "[${std.text.join(items, ",")}]"
 }
 
-/// Check the project's entries, like `bs check`, and open files that belong to none of them.
+/// Check the project's entries, like `bls check`, and open files that belong to none of them.
 priv fn server_refresh(mut s: Server) needs { std.sys.Fs } {
     s.changed = false
     s.unsent = true
     let entries: Vec<str> = []
-    for f in ["main.bs", "app.bsx"] {
+    for f in ["main.bls", "app.blsx"] {
         let there = s.open.get_view(f).is_some() || (try { std.sys.Fs.exists(std.path.join(s.root, f))? } catch { std.sys.IoError { .. } => false })
         if there { entries.push(f.clone()) }
     }
@@ -211,8 +211,7 @@ priv fn server_refresh(mut s: Server) needs { std.sys.Fs } {
         for p in s.programs { if find_module(p, entry).is_some() { known = true } }
         if known { continue }
         let graph = hir.load_open(s.root, entry, s.open)
-        let target: types.Target = if entry.ends_with(".bsx") { .Browser } else { .Server }
-        let r = driver.check_types(graph, mut s.store, "", s.compiler, target, entry)
+        let r = driver.check_types(graph, mut s.store, "", s.compiler, types.target_of(entry), entry)
         for d in r.diags { if !s.diags.contains(d) { s.diags.push(d.clone()) } }
         let driver.CheckResult { env, .. } = move r
         s.programs.push(Program { entry: entry.clone(), graph, env })
@@ -232,7 +231,7 @@ priv fn server_check(mut s: Server) needs { std.sys.Stdio, std.sys.Fs } fails { 
         for p in s.programs { if find_module(p, d.module) is .Some(m) { source = m.source.clone() } }
         let uri = server_uri(s, d.module)
         let list = now.lookup(uri) ?? []
-        list.push("{\"range\":${text_range(source, d.diag.span)},\"severity\":1,\"source\":\"bs\",\"code\":${js.json_quote(d.diag.code)},\"message\":${js.json_quote(d.diag.message)}}")
+        list.push("{\"range\":${text_range(source, d.diag.span)},\"severity\":1,\"source\":\"bls\",\"code\":${js.json_quote(d.diag.code)},\"message\":${js.json_quote(d.diag.message)}}")
         now.insert(uri, list)
     }
     let uris: Vec<str> = []
