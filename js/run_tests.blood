@@ -1064,3 +1064,9 @@ test "t10_hot_runtime_dom" {
     }
 }
 
+test "t8_hot_browser_tests_pass" {
+    provide { std.sys.SystemProcess } {
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/hot_browser.test.js"])?.contains("# pass 7\n")
+        assert run_program("bun", ["test", "runtime/hot_browser.test.js"])?.contains(" 7 pass")
+    }
+}
