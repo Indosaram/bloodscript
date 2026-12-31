@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { watch } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, truncate, unlink, utimes, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -33,7 +33,7 @@ const prevContent = new Map();
 
 function walkSources(dir, acc = []) {
   for (const ent of readdirSync(dir, { withFileTypes: true })) {
-    if (ent.name === ".bls" || ent.name === "public" || ent.name.startsWith(".")) continue;
+    if (ent.name === ".bls" || ent.name === "public" || ent.name === "node_modules" || ent.name.startsWith(".")) continue;
     const full = join(dir, ent.name);
     if (ent.isDirectory()) walkSources(full, acc);
     else if (ent.name.endsWith(".blsx") || ent.name.endsWith(".bls")) {
@@ -55,6 +55,9 @@ function waitFileGone(flagPath) {
 
 function compileOne(rel) {
   const src = readFileSync(join(root, rel), "utf8");
+  if (src.length === 0) {
+    return { error: { file: rel, line: 1, column: 1, code: "E_EMPTY", message: "empty file", frame: "" } };
+  }
   const errMatch = src.match(/^\\/\\/ ERROR:\\s*(.+)$/m);
   if (errMatch) {
     return { error: { file: rel, line: 1, column: 1, code: "E_TEST", message: errMatch[1].trim(), frame: src.split("\\n")[0] } };
@@ -837,6 +840,256 @@ test("static pages render on demand with client script injected and reload on ch
       // Editing a public/ asset triggers reload
       await writeFile(join(dir, "public", "style.css"), "body { color: blue; }");
       await sse.nextEvent((e) => e.type === "reload", { from: cursor });
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+test("editor safe writes: vim writebackup, JetBrains safe write, and sed -i", async () => {
+  await withProject({
+    "app.blsx": `export const App = "v0";`,
+  }, async (dir, compilerPath) => {
+    const srv = await startTestServer(dir, compilerPath);
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      let cursor = (await sse.nextEvent((e) => e.type === "hello")).index + 1;
+      const target = join(dir, "app.blsx");
+
+      // Vim writebackup: rename target -> target~, write target, unlink target~
+      const bak = join(dir, "app.blsx~");
+      await rename(target, bak);
+      await writeFile(target, `export const App = "vim-v1";`);
+      await unlink(bak);
+      cursor = (await sse.nextEvent((e) => e.type === "update", { from: cursor })).index + 1;
+      assert.match(await (await fetch(`${srv.url}/modules/app.js`)).text(), /vim-v1/);
+
+      // JetBrains safe write: write ___jb_tmp___, rename target -> ___jb_old___, rename tmp -> target, unlink old
+      const jbTmp = join(dir, "app.blsx___jb_tmp___");
+      const jbOld = join(dir, "app.blsx___jb_old___");
+      await writeFile(jbTmp, `export const App = "jb-v2";`);
+      await rename(target, jbOld);
+      await rename(jbTmp, target);
+      await unlink(jbOld);
+      cursor = (await sse.nextEvent((e) => e.type === "update", { from: cursor })).index + 1;
+      assert.match(await (await fetch(`${srv.url}/modules/app.js`)).text(), /jb-v2/);
+
+      // sed -i in-place edit (temp file + rename)
+      const sedArgs = process.platform === "darwin" ? ["-i", "", "s/jb-v2/sed-v3/", target] : ["-i", "s/jb-v2/sed-v3/", target];
+      execFileSync("sed", sedArgs);
+      await sse.nextEvent((e) => e.type === "update", { from: cursor });
+      assert.match(await (await fetch(`${srv.url}/modules/app.js`)).text(), /sed-v3/);
+      assert.equal(sse.events.filter((e) => e.type === "error").length, 0);
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+test("truncate then write does not flash an empty-file compile error", async () => {
+  await withProject({
+    "app.blsx": `export const App = "v1";`,
+    "other.blsx": `export const Other = "v1";`,
+  }, async (dir, compilerPath) => {
+    const srv = await startTestServer(dir, compilerPath, { debounceMs: 5, emptyGraceMs: 400 });
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      let cursor = (await sse.nextEvent((e) => e.type === "hello")).index + 1;
+
+      // Truncate app.blsx and edit other.blsx; wait for other.js to compile while app.blsx is empty.
+      await truncate(join(dir, "app.blsx"), 0);
+      await writeFile(join(dir, "other.blsx"), `export const Other = "v2";`);
+      cursor = (await sse.nextEvent(
+        (e) => e.type === "update" && e.modules.some((m) => m.startsWith("/modules/other.js")),
+        { from: cursor },
+      )).index + 1;
+      assert.equal(sse.events.filter((e) => e.type === "error").length, 0);
+
+      // Now finish writing app.blsx and verify it updates cleanly with zero transient errors.
+      await writeFile(join(dir, "app.blsx"), `export const App = "after-truncate";`);
+      await sse.nextEvent(
+        (e) => e.type === "update" && e.modules.some((m) => m.startsWith("/modules/app.js")),
+        { from: cursor },
+      );
+      assert.equal(sse.events.filter((e) => e.type === "error").length, 0);
+      assert.match(await (await fetch(`${srv.url}/modules/app.js`)).text(), /after-truncate/);
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+test("touch without content change does not trigger a compile", async () => {
+  await withProject({
+    "app.blsx": `export const App = "v1";`,
+    "other.blsx": `export const Other = "v1";`,
+  }, async (dir, compilerPath) => {
+    const srv = await startTestServer(dir, compilerPath);
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      const cursor = (await sse.nextEvent((e) => e.type === "hello")).index + 1;
+
+      const future = new Date(Date.now() + 2000);
+      await utimes(join(dir, "app.blsx"), future, future);
+      await writeFile(join(dir, "other.blsx"), `export const Other = "v2";`);
+      await sse.nextEvent((e) => e.type === "update", { from: cursor });
+
+      const reqs = (await readFile(join(dir, ".compiler-requests.jsonl"), "utf8"))
+        .trim().split("\n").map((l) => JSON.parse(l));
+      const afterInit = reqs.slice(1);
+      assert.ok(afterInit.length >= 1);
+      for (const req of afterInit) {
+        assert.ok(!req.changed.includes("app.blsx"), `touched app.blsx should not be compiled: ${JSON.stringify(reqs)}`);
+      }
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+test("git checkout changing 500 files and git stash / pop", async () => {
+  const files = { "app.blsx": `export const App = "branch-a";` };
+  for (let i = 0; i < 500; i++) files[`src/f${i}.blsx`] = `export const F${i} = "a-${i}";`;
+
+  await withProject(files, async (dir, compilerPath) => {
+    const git = (...args) => execFileSync("git", ["-c", "core.fsync=none", "-c", "gc.auto=0", ...args], { cwd: dir, stdio: "pipe" });
+    git("init", "-q", "-b", "main");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test");
+    git("add", "app.blsx", "src");
+    git("commit", "-q", "-m", "branch-a");
+    git("checkout", "-q", "-b", "branch-b");
+    await writeFile(join(dir, "app.blsx"), `export const App = "branch-b";`);
+    await Promise.all(Array.from({ length: 500 }, (_, i) =>
+      writeFile(join(dir, "src", `f${i}.blsx`), `export const F${i} = "b-${i}";`),
+    ));
+    git("add", "app.blsx", "src");
+    git("commit", "-q", "-m", "branch-b");
+    git("checkout", "-q", "main");
+
+    const srv = await startTestServer(dir, compilerPath);
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      let cursor = (await sse.nextEvent((e) => e.type === "hello")).index + 1;
+
+      git("checkout", "-q", "branch-b");
+      let f499 = "";
+      while (!f499.includes(`"b-499"`)) {
+        const ev = await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor });
+        cursor = ev.index + 1;
+        f499 = await (await fetch(`${srv.url}/modules/src/f499.js`)).text();
+      }
+      assert.match(await (await fetch(`${srv.url}/modules/src/f0.js`)).text(), /"b-0"/);
+      assert.match(f499, /"b-499"/);
+
+      // Edit app.blsx, git stash, then git stash pop
+      const isAppUpdate = (e) => e.type === "update" && e.modules.some((m) => m.startsWith("/modules/app.js"));
+      await writeFile(join(dir, "app.blsx"), `export const App = "stashed-edit";`);
+      cursor = (await sse.nextEvent(isAppUpdate, { from: cursor })).index + 1;
+      assert.match(await (await fetch(`${srv.url}/modules/app.js`)).text(), /stashed-edit/);
+
+      git("stash", "-q");
+      cursor = (await sse.nextEvent(isAppUpdate, { from: cursor })).index + 1;
+      assert.match(await (await fetch(`${srv.url}/modules/app.js`)).text(), /branch-b/);
+
+      git("stash", "pop", "-q");
+      await sse.nextEvent(isAppUpdate, { from: cursor });
+      assert.match(await (await fetch(`${srv.url}/modules/app.js`)).text(), /stashed-edit/);
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+test("copied nested folder, folder rename, and recreating old folder name in per-directory mode", async () => {
+  const copySrc = await realpath(await mkdtemp(join(tmpdir(), "bls-copy-src-")));
+  await mkdir(join(copySrc, "tree", "a", "b"), { recursive: true });
+  await writeFile(join(copySrc, "tree", "a", "b", "leaf.blsx"), `export const Leaf = "copied";`);
+  try {
+    await withProject({
+      "app.blsx": `export const App = "v1";`,
+      "sub/mod.blsx": `export const Mod = "v1";`,
+    }, async (dir, compilerPath) => {
+      const srv = await startTestServer(dir, compilerPath, { recursiveWatch: false });
+      const sse = openSSE(srv.url);
+      try {
+        await sse.ready;
+        let cursor = (await sse.nextEvent((e) => e.type === "hello")).index + 1;
+
+        // Copy a nested folder tree in, then edit a file inside it
+        await cp(join(copySrc, "tree"), join(dir, "tree"), { recursive: true });
+        cursor = (await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor })).index + 1;
+        assert.match(await (await fetch(`${srv.url}/modules/tree/a/b/leaf.js`)).text(), /copied/);
+
+        await writeFile(join(dir, "tree", "a", "b", "leaf.blsx"), `export const Leaf = "edited";`);
+        cursor = (await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor })).index + 1;
+        assert.match(await (await fetch(`${srv.url}/modules/tree/a/b/leaf.js`)).text(), /edited/);
+
+        // Rename sub -> renamed, edit renamed/mod.blsx, then recreate sub/ and edit inside it
+        await rename(join(dir, "sub"), join(dir, "renamed"));
+        cursor = (await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor })).index + 1;
+        assert.equal((await fetch(`${srv.url}/modules/sub/mod.js`)).status, 404);
+        assert.equal((await fetch(`${srv.url}/modules/renamed/mod.js`)).status, 200);
+
+        await writeFile(join(dir, "renamed", "mod.blsx"), `export const Mod = "v2";`);
+        cursor = (await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor })).index + 1;
+        assert.match(await (await fetch(`${srv.url}/modules/renamed/mod.js`)).text(), /v2/);
+
+        await mkdir(join(dir, "sub"));
+        await writeFile(join(dir, "sub", "fresh.blsx"), `export const Fresh = "f1";`);
+        cursor = (await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor })).index + 1;
+        assert.match(await (await fetch(`${srv.url}/modules/sub/fresh.js`)).text(), /f1/);
+
+        await writeFile(join(dir, "sub", "fresh.blsx"), `export const Fresh = "f2";`);
+        await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor });
+        assert.match(await (await fetch(`${srv.url}/modules/sub/fresh.js`)).text(), /f2/);
+      } finally {
+        sse.close();
+        await srv.close();
+      }
+    });
+  } finally {
+    await rm(copySrc, { recursive: true, force: true });
+  }
+});
+
+test("case-only rename triggers full compile and node_modules changes are ignored", async () => {
+  await withProject({
+    "app.blsx": `export const App = "v1";`,
+    "foo.blsx": `export const Foo = "v1";`,
+    "node_modules/pkg/dep.blsx": `export const Dep = "v1";`,
+  }, async (dir, compilerPath) => {
+    const srv = await startTestServer(dir, compilerPath);
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      let cursor = (await sse.nextEvent((e) => e.type === "hello")).index + 1;
+
+      // Modifying inside node_modules must never trigger a compile
+      await writeFile(join(dir, "node_modules", "pkg", "dep.blsx"), `export const Dep = "v2";`);
+      await writeFile(join(dir, "app.blsx"), `export const App = "v2";`);
+      cursor = (await sse.nextEvent((e) => e.type === "update", { from: cursor })).index + 1;
+      const reqs1 = (await readFile(join(dir, ".compiler-requests.jsonl"), "utf8"))
+        .trim().split("\n").map((l) => JSON.parse(l));
+      for (const req of reqs1.slice(1)) {
+        assert.ok(!req.changed.some((p) => p.includes("node_modules")), `node_modules leaked: ${JSON.stringify(req)}`);
+      }
+
+      // Case-only rename foo.blsx -> Foo.blsx must trigger a full compile (changed: [])
+      await rename(join(dir, "foo.blsx"), join(dir, "Foo.blsx"));
+      await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor });
+      const reqs2 = (await readFile(join(dir, ".compiler-requests.jsonl"), "utf8"))
+        .trim().split("\n").map((l) => JSON.parse(l));
+      assert.deepEqual(reqs2.at(-1).changed, []);
     } finally {
       sse.close();
       await srv.close();
