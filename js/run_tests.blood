@@ -687,8 +687,8 @@ test "t10_hot_mode_codegen" {
 
 test "t8_serve_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/serve.test.js"])?.contains("# pass 11\n")
-        assert run_program("bun", ["test", "runtime/serve.test.js"])?.contains(" 11 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/serve.test.js"])?.contains("# pass 15\n")
+        assert run_program("bun", ["test", "runtime/serve.test.js"])?.contains(" 15 pass")
     }
 }
 

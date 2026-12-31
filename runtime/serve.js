@@ -199,10 +199,33 @@ async function resolveFile(rootDir, rootReal, decoded, trailingSlash, indexFallb
   return { found: false };
 }
 
+// Blocks server-only build outputs (app.server.js, server modules/runtime) case-insensitively.
+export function isServerPath(decodedPath, hideServerDirs = true) {
+  const parts = decodedPath.split("/").filter(Boolean).map((p) => p.toLowerCase());
+  if (parts.length === 0) return false;
+  const last = parts[parts.length - 1];
+  if (
+    last.endsWith(".server.js") ||
+    last.endsWith(".server.js.map") ||
+    last.endsWith(".server.mjs") ||
+    last.endsWith(".server.mjs.map")
+  ) {
+    return true;
+  }
+  if (hideServerDirs) {
+    const first = parts[0];
+    if (first === "modules" || first === "runtime" || first === "server" || first === "package.json") {
+      return true;
+    }
+  }
+  return false;
+}
+
 class CompressionCache {
   constructor(maxBytes = DEFAULT_CACHE_BYTES) {
     this.maxBytes = maxBytes;
     this.entries = new Map();
+    this.inflight = new Map();
     this.bytes = 0;
     this.compressions = 0;
   }
@@ -215,20 +238,31 @@ class CompressionCache {
       this.entries.set(key, buf);
       return buf;
     }
-    const raw = await readFile(real);
-    const buf = encoding === "br" ? await brotliAsync(raw) : await gzipAsync(raw);
-    this.compressions++;
-    if (buf.length <= this.maxBytes && !this.entries.has(key)) {
-      while (this.bytes + buf.length > this.maxBytes && this.entries.size > 0) {
-        const oldestKey = this.entries.keys().next().value;
-        const oldest = this.entries.get(oldestKey);
-        this.entries.delete(oldestKey);
-        this.bytes -= oldest.length;
-      }
-      this.entries.set(key, buf);
-      this.bytes += buf.length;
+    if (this.inflight.has(key)) {
+      return await this.inflight.get(key);
     }
-    return buf;
+    const task = (async () => {
+      const raw = await readFile(real);
+      const buf = encoding === "br" ? await brotliAsync(raw) : await gzipAsync(raw);
+      this.compressions++;
+      if (buf.length <= this.maxBytes && !this.entries.has(key)) {
+        while (this.bytes + buf.length > this.maxBytes && this.entries.size > 0) {
+          const oldestKey = this.entries.keys().next().value;
+          const oldest = this.entries.get(oldestKey);
+          this.entries.delete(oldestKey);
+          this.bytes -= oldest.length;
+        }
+        this.entries.set(key, buf);
+        this.bytes += buf.length;
+      }
+      return buf;
+    })();
+    this.inflight.set(key, task);
+    try {
+      return await task;
+    } finally {
+      this.inflight.delete(key);
+    }
   }
 }
 
@@ -257,20 +291,21 @@ async function resolveBuild(dir, ssr) {
     }
     ssrStream = mod.stream;
     const rootReal = await realpath(absDir);
-    return { rootDir: absDir, rootReal, indexFallback: "app.html", ssrStream };
+    return { rootDir: absDir, rootReal, indexFallback: "app.html", ssrStream, hideServerDirs: true };
   }
   const siteDir = join(absDir, "site");
   if (await isDir(siteDir)) {
     const rootReal = await realpath(siteDir);
-    return { rootDir: siteDir, rootReal, indexFallback: null, ssrStream: null };
+    return { rootDir: siteDir, rootReal, indexFallback: null, ssrStream: null, hideServerDirs: false };
   }
   if (await isFile(join(absDir, "app.html"))) {
     const rootReal = await realpath(absDir);
-    return { rootDir: absDir, rootReal, indexFallback: "app.html", ssrStream: null };
+    return { rootDir: absDir, rootReal, indexFallback: "app.html", ssrStream: null, hideServerDirs: true };
   }
   if (await isFile(join(absDir, "index.html"))) {
     const rootReal = await realpath(absDir);
-    return { rootDir: absDir, rootReal, indexFallback: null, ssrStream: null };
+    const hasServer = await isFile(join(absDir, "app.server.js"));
+    return { rootDir: absDir, rootReal, indexFallback: null, ssrStream: null, hideServerDirs: hasServer };
   }
   throw new Error(`no build found in ${dir} (run \`bls build\` first)`);
 }
@@ -291,9 +326,15 @@ async function serveSsr(req, res, ssrStream) {
     }
     return;
   }
+  if (ac.signal.aborted) {
+    readable?.cancel?.().catch(() => {});
+    res.off("close", onClose);
+    return;
+  }
   if (req.method === "HEAD") {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" });
     res.end();
+    ac.abort();
     readable?.cancel?.().catch(() => {});
     res.off("close", onClose);
     return;
@@ -303,10 +344,13 @@ async function serveSsr(req, res, ssrStream) {
   const onAbort = () => { reader.cancel().catch(() => {}); };
   ac.signal.addEventListener("abort", onAbort, { once: true });
   let sentDoctype = false;
+  let streamDone = false;
   try {
     while (true) {
+      if (ac.signal.aborted) break;
       const { done, value } = await reader.read();
-      if (done || ac.signal.aborted) break;
+      if (done) { streamDone = true; break; }
+      if (ac.signal.aborted) break;
       const chunk = typeof value === "string" ? Buffer.from(value) : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
       if (chunk.length === 0) continue;
       if (!sentDoctype) {
@@ -329,6 +373,11 @@ async function serveSsr(req, res, ssrStream) {
   } finally {
     ac.signal.removeEventListener("abort", onAbort);
     res.off("close", onClose);
+    if (!streamDone) {
+      if (!ac.signal.aborted) ac.abort();
+      reader.cancel().catch(() => {});
+    }
+    try { reader.releaseLock(); } catch {}
     if (!res.writableEnded && !res.destroyed) res.end();
   }
 }
@@ -359,6 +408,9 @@ async function sendFile(req, res, real, st, status, cache) {
       });
       if (isHead) { res.end(); return; }
       const stream = createReadStream(real, { start: range.start, end: range.end });
+      const onClose = () => { if (!res.writableEnded) stream.destroy(); };
+      res.once("close", onClose);
+      stream.once("close", () => res.off("close", onClose));
       stream.on("error", () => { if (!res.destroyed) res.destroy(); });
       stream.pipe(res);
       return;
@@ -403,6 +455,9 @@ async function sendFile(req, res, real, st, status, cache) {
   res.writeHead(status, headers);
   if (isHead) { res.end(); return; }
   const stream = createReadStream(real);
+  const onClose = () => { if (!res.writableEnded) stream.destroy(); };
+  res.once("close", onClose);
+  stream.once("close", () => res.off("close", onClose));
   stream.on("error", () => { if (!res.destroyed) res.destroy(); });
   stream.pipe(res);
 }
@@ -425,7 +480,7 @@ export async function startServer(options = {}) {
   const ssr = Boolean(options.ssr);
   const cache = new CompressionCache(options.maxCacheBytes ?? DEFAULT_CACHE_BYTES);
 
-  const { rootDir, rootReal, indexFallback, ssrStream } = await resolveBuild(dir, ssr);
+  const { rootDir, rootReal, indexFallback, ssrStream, hideServerDirs } = await resolveBuild(dir, ssr);
 
   const server = createServer(async (req, res) => {
     try {
@@ -438,6 +493,11 @@ export async function startServer(options = {}) {
       if (parsed.error) {
         res.writeHead(parsed.error, { "content-type": "text/plain; charset=utf-8" });
         res.end(parsed.error === 403 ? "Forbidden\n" : "Bad Request\n");
+        return;
+      }
+      if (isServerPath(parsed.path, hideServerDirs)) {
+        res.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
+        res.end(req.method === "HEAD" ? undefined : "Forbidden\n");
         return;
       }
       if (ssrStream && parsed.path === "/") {
@@ -553,17 +613,18 @@ async function main() {
     process.stderr.write(`bls serve: ${e.message}\n`);
     process.exit(2);
   }
-  const mode = started.ssr ? "ssr" : "static";
-  process.stdout.write(`serving ${started.rootDir} (${mode}) at ${started.url}\n`);
-
   let stopping = false;
   const shutdown = () => {
-    if (stopping) return;
+    if (stopping) { process.exit(130); return; }
     stopping = true;
     started.close().then(() => process.exit(0), () => process.exit(0));
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+  process.on("SIGHUP", shutdown);
+
+  const mode = started.ssr ? "ssr" : "static";
+  process.stdout.write(`serving ${started.rootDir} (${mode}) at ${started.url}\n`);
 
   if (opts.watchParent) {
     const ppid = process.ppid;

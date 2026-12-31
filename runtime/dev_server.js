@@ -541,7 +541,12 @@ async function listenWithPortFallback(server, host, port, strictPort) {
       });
       return server.address().port;
     } catch (e) {
-      if (e?.code === "EADDRINUSE" && !strictPort && port !== 0 && attempt + 1 < maxTries) continue;
+      if (e?.code === "EADDRINUSE") {
+        if (!strictPort && port !== 0 && attempt + 1 < maxTries) continue;
+        const err = new Error(`port ${tryPort} is already in use`);
+        err.code = "EADDRINUSE";
+        throw err;
+      }
       throw e;
     }
   }
@@ -677,6 +682,7 @@ export async function startDevServer(options = {}) {
       }
       needsFullCompile = true;
       consecutiveCrashes++;
+      if (consecutiveCrashes >= 5) return;
       const delay = Math.min(2000, restartDelayMs * Math.pow(2, Math.min(6, consecutiveCrashes - 1)));
       if (restartTimer) clearTimeout(restartTimer);
       restartTimer = setTimeout(() => {
@@ -1181,17 +1187,30 @@ function parseCliArgs(argv) {
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const opts = parseCliArgs(process.argv.slice(2));
-  const srv = await startDevServer(opts);
-  process.stdout.write(`BloodScript dev server listening on ${srv.url}\n`);
+  let srv = null;
+  let stopping = false;
   const shutdown = async () => {
-    await srv.close();
+    if (stopping) { process.exit(130); return; }
+    stopping = true;
+    try { if (srv) await srv.close(); } catch {}
     process.exit(0);
   };
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
-  process.once("SIGHUP", shutdown);
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  process.on("SIGHUP", shutdown);
   // No signal arrives when `bls dev` is killed at once.
   const parent = process.ppid;
-  setInterval(() => { if (process.ppid !== parent) shutdown(); }, 500).unref();
+  setInterval(() => {
+    if (process.ppid !== parent) { shutdown(); return; }
+    try { process.kill(parent, 0); } catch { shutdown(); }
+  }, 200).unref();
+
+  const opts = parseCliArgs(process.argv.slice(2));
+  try {
+    srv = await startDevServer(opts);
+  } catch (e) {
+    process.stderr.write(`bls dev: ${e?.message || e}\n`);
+    process.exit(2);
+  }
+  process.stdout.write(`BloodScript dev server listening on ${srv.url}\n`);
 }
