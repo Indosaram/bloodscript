@@ -14,9 +14,11 @@ export function checkPath(v) {
   return v;
 }
 
+const logError = (file, e) => console.error(file + ": " + (e instanceof Fail ? "failed with " + inspect(e.value) : e?.stack ?? e));
+
 // Each page is { file: "pages/posts/[slug].blsx", load }, where load imports its module. Returns whether all were made.
 export async function writeSite(pages, dir, script) {
-  const made = new Map(), ctx = serverServices();
+  const made = new Map(), dirs = new Map(), ctx = serverServices(), jobs = [];
   for (const { file, load } of pages) {
     try {
       const { App, paths } = await load();
@@ -26,14 +28,28 @@ export async function writeSite(pages, dir, script) {
         const route = param === undefined ? before : before + checkPath(v) + after, path = fileOf(route);
         if (made.has(path)) throw new Error(made.get(path) + " makes " + path + " too");
         made.set(path, file);
-        const html = await renderToStatic(App, ctx, param === undefined ? {} : { [param === "tag" ? "tag$" : param]: v }, { title: route, script });
-        await mkdir(dirname(join(dir, path)), { recursive: true });
-        await writeFile(join(dir, path), html);
+        jobs.push({ file, App, path, route, props: param === undefined ? {} : { [param === "tag" ? "tag$" : param]: v } });
       }
     } catch (e) {
-      console.error(file + ": " + (e instanceof Fail ? "failed with " + inspect(e.value) : e?.stack ?? e));
+      logError(file, e);
       return false;
     }
   }
-  return true;
+  let next = 0, failed = false, first = null;
+  const worker = async () => {
+    while (!failed && next < jobs.length) {
+      const idx = next++, { file, App, path, route, props } = jobs[idx], full = join(dir, path), d = dirname(full);
+      try {
+        const html = await renderToStatic(App, ctx, props, { title: route, script });
+        await (dirs.get(d) ?? dirs.set(d, mkdir(d, { recursive: true })).get(d));
+        await writeFile(full, html);
+      } catch (error) {
+        failed = true;
+        if (!first || idx < first.idx) first = { idx, file, error };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(32, jobs.length) }, worker));
+  if (first) logError(first.file, first.error);
+  return !first;
 }

@@ -290,3 +290,10 @@ test "t8_html_tests_pass" {
         assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 56 pass")
     }
 }
+
+test "t8_site_tests_pass" {
+    provide { std.sys.SystemProcess } {
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/site.test.js"])?.contains("# pass 4\n")
+        assert run_program("bun", ["test", "runtime/site.test.js"])?.contains(" 4 pass")
+    }
+}
