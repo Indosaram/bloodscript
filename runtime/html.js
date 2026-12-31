@@ -203,25 +203,29 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
 export function islandOut(out, name, on, view, ctx, props) {
   const { stream } = part;
   if (!stream?.islands) return view(ctx, props)(out);
-  const b = logged((id) => newPart(id, { ...stream, islands: null }, true));
+  const b = logged((id) => {
+    const data = {};
+    // Keep chunks on the island itself so packing does not scan every resource on the page.
+    return Object.assign(newPart(id, { ...stream, islands: null, chunk: (k, v) => { data[k] = v; } }, true), { data });
+  });
   // Props can be getters, and what they read can be missing.
   props = { ...props };
   b.next = 0;
   out.push("<!--island:" + b.id + "-->");
   try { inPart(b, () => view(ctx, props)(out)); } catch (e) { part.missing = b.missing; throw e; }
   out.push("<!--]-->");
-  stream.islands.set(b.id, { name, on, props });
+  stream.islands.set(b.id, { name, on, props, data: b.data });
 }
 
 // A whole document, made once everything it loads has arrived. A load that fails fails the page: a mistake must not be
 // kept in a file. Without islands the page has no JavaScript; with them, script takes them over (see takeIslands).
 export async function renderToStatic(view, ctx, props = {}, { title = "", script } = {}) {
-  const sent = new Map(), islands = new Map(), tasks = [], errors = [];
+  const islands = new Map(), tasks = [], errors = [];
   const stream = {
     whole: true,
     islands,
     task(f) { const work = Promise.resolve().then(f); tasks.push(work); return work; },
-    chunk: (key, v) => sent.set(key, v),
+    chunk() {},
     failed: (e) => errors.push(e),
   };
   const now = ctx.std$Clock.now_ms(), page = newPart("0", stream, true), still = atTime(ctx, now);
@@ -244,7 +248,7 @@ export async function renderToStatic(view, ctx, props = {}, { title = "", script
     html = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>' + textOut(title) + "</title></head><body>" + html + "</body></html>";
   }
   if (islands.size) {
-    const state = Array.from(islands, ([id, i]) => ({ id, ...i, data: Object.fromEntries([...sent].filter(([k]) => k.startsWith("r" + id + "."))) }));
+    const state = Array.from(islands, ([id, i]) => ({ id, ...i }));
     const end = html.lastIndexOf("</body>"), at = end < 0 ? html.length : end;
     html = html.slice(0, at) + '<script type="application/json" id="bs-islands">' + stateOut({ now, islands: state }) + '</script><script type="module"' + attrOut("src", script) + "></script>" + html.slice(at);
   }
