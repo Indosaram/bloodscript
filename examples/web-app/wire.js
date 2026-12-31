@@ -1,4 +1,4 @@
-// Only turns text into values and back. What the values must look like is written in model.bs.
+// Only turns text into values and back. What the values must look like is written in model.bls.
 export const parse_runs = JSON.parse, parse_races = JSON.parse;
 export const runs_to_json = JSON.stringify, races_to_json = JSON.stringify, run_to_json = JSON.stringify;
 

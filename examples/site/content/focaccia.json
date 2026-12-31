@@ -1,0 +1,33 @@
+{
+  "title": "Focaccia",
+  "about": "Flat, soft, and full of olive oil.",
+  "serves": 6,
+  "items": [
+    {
+      "name": "White flour",
+      "grams": 450
+    },
+    {
+      "name": "Water",
+      "grams": 360
+    },
+    {
+      "name": "Olive oil",
+      "grams": 50
+    },
+    {
+      "name": "Salt",
+      "grams": 9
+    },
+    {
+      "name": "Dry yeast",
+      "grams": 4
+    }
+  ],
+  "steps": [
+    "Mix flour, water, yeast, and salt.",
+    "Fold four times over 2 hours.",
+    "Spread in an oiled tin and press dents into it.",
+    "Bake for 25 minutes at 230 °C."
+  ]
+}
