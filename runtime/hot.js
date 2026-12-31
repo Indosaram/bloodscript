@@ -2,7 +2,6 @@
 import { adopt, batch, close, dispose, each as uiEach, nextNode, put, scope, signal as uiSignal, untrack } from "./ui.js";
 
 const views = new Map();
-const modules = new Map();
 const changed = new Set();
 let current = null;
 let keyStack = [];
@@ -283,13 +282,10 @@ function reloadInstance(inst) {
 
 export function view(id, f) {
   let entry = views.get(id);
-  const text = String(f);
   if (entry) {
+    // The module ran again, so it or something it uses is new. The text of `f` does not show that.
     entry.fn = f;
-    if (text !== entry.text) {
-      entry.text = text;
-      changed.add(id);
-    }
+    changed.add(id);
     return entry.wrap;
   }
 
@@ -369,7 +365,7 @@ export function view(id, f) {
     };
   };
 
-  entry = { id, fn: f, text, wrap, instances: new Set() };
+  entry = { id, fn: f, wrap, instances: new Set() };
   views.set(id, entry);
   return wrap;
 }
@@ -387,23 +383,8 @@ export function signal(name, init, type) {
   return s;
 }
 
-export function module(modId, meta) {
-  const prev = modules.get(modId);
-  const onlyViews = !!meta?.onlyViews;
-  modules.set(modId, { onlyViews });
-  if (!prev) return;
-  const prefix = modId + "#";
-  if (!onlyViews || meta?.changed === true) {
-    for (const id of views.keys()) {
-      if (id.startsWith(prefix)) changed.add(id);
-    }
-  } else if (Array.isArray(meta?.changed)) {
-    for (const name of meta.changed) {
-      const id = views.has(name) ? name : prefix + name;
-      if (views.has(id)) changed.add(id);
-    }
-  }
-}
+// The dev server reads `onlyViews` from the call in the module's text.
+export function module() {}
 
 export function withKey(k, f) {
   keyStack.push(encodeKey(k));

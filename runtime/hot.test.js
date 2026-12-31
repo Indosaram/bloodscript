@@ -145,7 +145,7 @@ function elText(El, tag, renderFn) {
   };
 }
 
-test("view returns a stable wrapper, runs newest f, and only marks changed when text or module says so", () => {
+test("view returns a stable wrapper, and every new registration runs the newest f", () => {
   const { El } = setupDom();
   const root = new El("div");
   let runs = 0;
@@ -154,23 +154,21 @@ test("view returns a stable wrapper, runs newest f, and only marks changed when 
     runs++;
     return elText(El, "p", () => "hi " + props.name);
   });
-  $hot.module("m1.blsx", { onlyViews: true });
 
   const stop = $.renderTo(root, v1, {}, { name: "Ada" });
   assert.equal(root.textContent, "hi Ada");
   assert.equal(runs, 1);
 
-  // Re-registering identical text with onlyViews: true does not trigger re-render.
+  // The text can be the same while a function that it calls is new.
   const v1Again = $hot.view("m1.blsx#Greet", function Greet(ctx, props) {
     runs++;
     return elText(El, "p", () => "hi " + props.name);
   });
-  $hot.module("m1.blsx", { onlyViews: true });
   assert.equal(v1Again, v1);
+  assert.equal($hot.apply().applied, 1);
+  assert.equal(runs, 2);
   assert.equal($hot.apply().applied, 0);
-  assert.equal(runs, 1);
 
-  // Re-registering changed text marks it changed and updates in place.
   const v2 = $hot.view("m1.blsx#Greet", function Greet(ctx, props) {
     runs++;
     return elText(El, "p", () => "hello " + props.name + "!");
@@ -180,23 +178,21 @@ test("view returns a stable wrapper, runs newest f, and only marks changed when 
   assert.equal(res.ok, true);
   assert.equal(res.applied, 1);
   assert.equal(root.textContent, "hello Ada!");
-  assert.equal(runs, 2);
+  assert.equal(runs, 3);
 
-  // Module with onlyViews: false forces its views to re-render even with identical function text.
+  // `apply` also takes the name of a module.
   let prefix = "v2:";
   const sameFn = (p) => function Greet(ctx, props) {
     runs++;
     return elText(El, "p", () => p + props.name);
   };
   $hot.view("m1b.blsx#Greet", sameFn(prefix));
-  $hot.module("m1b.blsx", { onlyViews: false });
   const root2 = new El("div");
   const stop2 = $.renderTo(root2, $hot.view("m1b.blsx#Greet", sameFn(prefix)), {}, { name: "Lin" });
   assert.equal(root2.textContent, "v2:Lin");
 
   prefix = "v3:";
   $hot.view("m1b.blsx#Greet", sameFn(prefix));
-  $hot.module("m1b.blsx", { onlyViews: false });
   assert.equal($hot.apply(["m1b.blsx"]).applied, 1);
   assert.equal(root2.textContent, "v3:Lin");
 
