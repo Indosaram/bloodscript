@@ -65,7 +65,9 @@ priv fn prepare_serve_script(script: str) -> str needs { std.sys.Env, std.sys.Fs
     if local is .Some(p) { return p }
     let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let clean = if tmp.ends_with("/") && tmp.len() > 1 { tmp[0..tmp.len() - 1].clone() } else { tmp }
-    write_serve_if_changed("$clean/bls-serve", "serve.mjs", script)?
+    // Others can write to this folder too, so the name must not be known before.
+    let (pid, nonce) = std.sys.Fs.temp_seed("serve")
+    write_serve_if_changed("$clean/bls-serve-$pid-$nonce", "serve.mjs", script)?
 }
 
 fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
