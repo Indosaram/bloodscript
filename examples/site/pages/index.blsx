@@ -1,7 +1,7 @@
-import { all_recipes } from "../content.bs"
-import { Find } from "../find.bsx"
-import { Layout } from "../layout.bsx"
-import { Entry } from "../recipes.bs"
+import { all_recipes } from "../content.bls"
+import { Find } from "../find.blsx"
+import { Layout } from "../layout.blsx"
+import { Entry } from "../recipes.bls"
 
 export view App() {
     resource recipes = all_recipes()

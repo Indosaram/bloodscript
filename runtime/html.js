@@ -151,7 +151,7 @@ function shell(view, ctx, props, { id = "app", nonce, script }, stream) {
 export const renderToString = (view, ctx, props = {}, options = {}) => shell(view, ctx, props, options).html;
 
 // Puts a boundary's content in place of its fallback, or hands it to the app if that has already taken over the page.
-const reveal = "$bs=(a,k)=>{const e=document.getElementById(a),t=document.getElementById(a+'-'+k),i=k.slice(1);if(e.$arrive)return e.$arrive(k);if(k[0]!='b')return;" +
+const reveal = "$bls=(a,k)=>{const e=document.getElementById(a),t=document.getElementById(a+'-'+k),i=k.slice(1);if(e.$arrive)return e.$arrive(k);if(k[0]!='b')return;" +
   "const w=document.createTreeWalker(e,128);let m,n,d=0;while((m=w.nextNode())&&m.data!='?'+i);if(!m)return;" +
   "while((n=m.nextSibling)&&(d||n.data!=']'||n.nodeType!=8)){if(n.nodeType==8)d+=n.data=='['?1:n.data==']'?-1:0;n.remove()}" +
   "m.data=(t.dataset.bad==null?'!':'x')+i;m.after(t.content)}";
@@ -161,7 +161,7 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
   const encoder = new TextEncoder();
   let open = 0, closed = false, control, made;
   const write = (text) => { if (!closed) control.enqueue(encoder.encode(text)); };
-  const ran = (key) => "<script" + made.mark + ">$bs(" + JSON.stringify(made.id).replace(/</g, "\\u003c") + "," + JSON.stringify(key) + ")</script>";
+  const ran = (key) => "<script" + made.mark + ">$bls(" + JSON.stringify(made.id).replace(/</g, "\\u003c") + "," + JSON.stringify(key) + ")</script>";
   const stream = {
     // The stream stays open until every task has ended.
     task(f) {
@@ -250,7 +250,7 @@ export async function renderToStatic(view, ctx, props = {}, { title = "", script
   if (islands.size) {
     const state = Array.from(islands, ([id, i]) => ({ id, ...i }));
     const end = html.lastIndexOf("</body>"), at = end < 0 ? html.length : end;
-    html = html.slice(0, at) + '<script type="application/json" id="bs-islands">' + stateOut({ now, islands: state }) + '</script><script type="module"' + attrOut("src", script) + "></script>" + html.slice(at);
+    html = html.slice(0, at) + '<script type="application/json" id="bls-islands">' + stateOut({ now, islands: state }) + '</script><script type="module"' + attrOut("src", script) + "></script>" + html.slice(at);
   }
   return "<!doctype html>\n" + html + "\n";
 }

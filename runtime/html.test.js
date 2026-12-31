@@ -4,8 +4,8 @@ import { islandOut, renderToStatic, resourceOut, stateIn, suspenseOut, textOut }
 
 const ctx = { std$Clock: { now_ms: () => 42 } };
 const parseIslands = (html) => {
-  const m = html.match(/<script type="application\/json" id="bs-islands">([^<]*)<\/script>/);
-  assert.ok(m, "expected #bs-islands script");
+  const m = html.match(/<script type="application\/json" id="bls-islands">([^<]*)<\/script>/);
+  assert.ok(m, "expected #bls-islands script");
   return stateIn(m[1]);
 };
 
@@ -111,6 +111,6 @@ test("renderToStatic omits island scripts on a page without islands", async () =
   };
   const html = await renderToStatic(Page, ctx, {}, { title: "static", script: "/app.js" });
   assert.ok(html.includes("<p>plain</p>"));
-  assert.ok(!html.includes("bs-islands"));
+  assert.ok(!html.includes("bls-islands"));
   assert.ok(!html.includes("<script"));
 });
