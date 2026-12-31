@@ -1,6 +1,6 @@
 // Runs tests for "bls test". A property is tried with random values; the same seed always makes the same values.
-import { writeFileSync } from "node:fs";
-import { Fail, None, setTaskErrorHandler } from "./core.js";
+import { closeSync, openSync, writeSync } from "node:fs";
+import { Fail, None, setTaskErrorHandler, spawnCount } from "./core.js";
 
 function random(seed) {
   let s = seed >>> 0;
@@ -74,6 +74,7 @@ function* simpler(type, v) {
   for (let d = BigInt(v) / 2n; d !== 0n; d /= 2n) yield typeof v === "bigint" ? v - d : Number(BigInt(v) - d);
 }
 const copy = (v) => (Array.isArray(v) ? v.map(copy) : v?.tag === 1 ? { tag: 1, _0: copy(v._0) } : v);
+const hasList = (type) => Array.isArray(type) && (type[0] === "List" || (type[0] === "Tuple" ? type[1].some(hasList) : hasList(type[1])));
 
 export function show(type, v) {
   if (Array.isArray(type)) {
@@ -93,46 +94,69 @@ function explain(e) {
   return (e?.message ?? String(e)) + (at ? "\n    at " + at : "");
 }
 
+const flush = () => new Promise((ok) => setImmediate(ok));
+
 // tests: { index, name, types, run, seed }. seed is the one to try first. Results go to the file, one per line.
 export async function runTests(tests, services, { file, seed, cases = 100 }) {
-  let results = "", lost;
-  setTaskErrorHandler((e) => { lost ??= { e }; });
-  process.on("unhandledRejection", (e) => { lost ??= { e }; });
+  let lost;
+  const onReject = (e) => { lost ??= { e }; };
+  setTaskErrorHandler(onReject);
+  process.on("unhandledRejection", onReject);
+  const fd = openSync(file, "w");
   // Undefined when the test passes.
-  const attempt = async (t, args) => {
-    lost = undefined;
-    try { await t.run(services, ...args.map(copy)); } catch (e) { return { e }; }
-    // Let what the test started, but did not wait for, fail now.
-    await new Promise((ok) => setImmediate(ok));
+  const attempt = async (t, args, needCopy, yieldAfter) => {
+    const before = spawnCount;
+    try {
+      const r = needCopy ? t.run(services, ...args.map(copy)) : t.run(services, ...args);
+      if (r && typeof r.then === "function") await r;
+    } catch (e) { return { e }; }
+    // Let spawned work, or rejections from imported JS at the end of a test, fail now.
+    if (yieldAfter || spawnCount !== before) await flush();
     return lost;
   };
-  for (const t of tests) {
-    let bad, note = "", used = 0;
-    if (!t.types) bad = await attempt(t, []);
-    else {
-      const type = ["Tuple", t.types], seeds = seed !== undefined ? [seed] : [...(t.seed === undefined ? [] : [t.seed]), crypto.getRandomValues(new Uint32Array(1))[0]];
-      search: for (const s of seeds) {
-        const next = random(s);
-        for (let i = 0; i < cases; i++) {
-          let args = make(type, next, i), tried = 0;
-          bad = await attempt(t, args);
-          if (!bad) continue;
-          used = s;
-          for (let found = true; found && tried < 2000; ) {
-            found = false;
-            for (const x of simpler(type, args)) {
-              if (++tried > 2000) break;
-              const b = await attempt(t, x);
-              if (b) { args = x; bad = b; found = true; break; }
+  try {
+    for (const t of tests) {
+      lost = undefined;
+      let bad, note = "", used = 0;
+      if (!t.types) bad = await attempt(t, [], false, true);
+      else {
+        const type = ["Tuple", t.types], needCopy = hasList(type);
+        const seeds = seed !== undefined ? [seed] : [...(t.seed === undefined ? [] : [t.seed]), crypto.getRandomValues(new Uint32Array(1))[0]];
+        search: for (const s of seeds) {
+          const next = random(s);
+          for (let i = 0; i < cases; i++) {
+            let args = make(type, next, i), tried = 0;
+            bad = await attempt(t, args, needCopy, false);
+            if (!bad) continue;
+            used = s;
+            for (let found = true; found && tried < 2000; ) {
+              found = false;
+              for (const x of simpler(type, args)) {
+                if (++tried > 2000) break;
+                lost = undefined;
+                const b = await attempt(t, x, needCopy, false);
+                if (b) { args = x; bad = b; found = true; break; }
+              }
             }
+            note = "\n    with " + t.names.map((n, k) => n + " = " + show(t.types[k], args[k])).join(", ") + "\n    again: bls test --seed " + s;
+            break search;
           }
-          note = "\n    with " + t.names.map((n, k) => n + " = " + show(t.types[k], args[k])).join(", ") + "\n    again: bls test --seed " + s;
-          break search;
+          // Catch rejections from imported JS that ran without spawn before moving on.
+          await flush();
+          if (lost) {
+            bad = lost;
+            used = s;
+            note = "\n    again: bls test --seed " + s;
+            break;
+          }
         }
+        if (bad && used) await flush();
       }
+      console.log((bad ? "FAIL " : "ok   ") + t.name + (bad ? "\n    " + explain(bad.e) + note : ""));
+      writeSync(fd, t.index + (bad ? " failed " + used : " ok") + "\n");
     }
-    console.log((bad ? "FAIL " : "ok   ") + t.name + (bad ? "\n    " + explain(bad.e) + note : ""));
-    results += t.index + (bad ? " failed " + used : " ok") + "\n";
-    writeFileSync(file, results);
+  } finally {
+    closeSync(fd);
+    process.off("unhandledRejection", onReject);
   }
 }

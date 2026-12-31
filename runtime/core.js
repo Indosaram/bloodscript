@@ -248,4 +248,5 @@ export function assert_eq(dEq, dShow, actual, expected) {
 
 export let onTaskError = (error) => { console.error("a spawned task failed:", error instanceof Fail ? error.value : error); };
 export const setTaskErrorHandler = (f) => { onTaskError = f; };
-export const spawn = (promise) => { promise.catch((error) => onTaskError(error)); };
+export let spawnCount = 0;
+export const spawn = (promise) => { spawnCount++; promise.catch((error) => onTaskError(error)); };
