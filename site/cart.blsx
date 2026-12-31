@@ -1,0 +1,62 @@
+extern module "./blood.js" {
+    fn start()
+    fn pour(to: str, land: Fn() -> ())
+}
+
+/// One value over its ledge, with its two buttons.
+view Count(name: str, count: i32, on_step: Fn(i32) -> ()) {
+    <div class="value">
+        <b data-fall={name}>{count}</b>
+        <div class="step">
+            <span>{name}</span>
+            <button class="less" type="button" aria-label={"Fewer ${name}"} disabled={count == 0} on:click={fn() { on_step(-1) }}>−</button>
+            <button class="more" type="button" aria-label={"More ${name}"} disabled={count == 99} on:click={fn() { on_step(1) }}>+</button>
+        </div>
+    </div>
+}
+
+/// A second click can come while the first drop is in the air, so the limit is checked where it lands.
+fn within(n: i32) -> i32 { if n < 0 { 0 } else if n > 99 { 99 } else { n } }
+
+export view Cart() {
+    signal apples = 3
+    signal pears = 2
+    signal poured = false
+    derived total = apples * 2 + pears * 3
+    effect { start() }
+    <div class="demo">
+        <canvas id="strand" aria-hidden="true"/>
+        <canvas id="pour" aria-hidden="true"/>
+        <div class="source">
+            <pre aria-label="cart.blsx"><code>
+                <span class="line">signal apples = {apples}</span>
+                <span class="line">signal pears = {pears}</span>
+                <span class="line">derived total = apples * 2 + pears * 3</span>
+            </code></pre>
+            <p role="status">{if poured { "2 of 3 values were written. The third was not touched." } else { "Change a number and follow the drops." }}</p>
+        </div>
+        <div class="values">
+            <Count name="apples" count={apples} on_step={fn(by) {
+                pour("apples total", fn() {
+                    apples = within(apples + by)
+                    poured = true
+                })
+            }}/>
+            <span class="op">×2 +</span>
+            <Count name="pears" count={pears} on_step={fn(by) {
+                pour("pears total", fn() {
+                    pears = within(pears + by)
+                    poured = true
+                })
+            }}/>
+            <span class="op">×3 =</span>
+            <div class="value">
+                <b data-fall="total">{total}</b>
+                <div class="step">
+                    <span>total</span>
+                    <span class="sum">{apples * 2} + {pears * 3}</span>
+                </div>
+            </div>
+        </div>
+    </div>
+}

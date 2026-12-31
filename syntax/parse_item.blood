@@ -1,6 +1,6 @@
 namespace syntax
 
-pub fn parse(src: str, is_bsx: bool) -> ParseResult { parse_file(Parser.new(src, is_bsx)) }
+pub fn parse(src: str, is_blsx: bool) -> ParseResult { parse_file(Parser.new(src, is_blsx)) }
 
 /// Like `parse`, but functions may omit their body.
 pub fn parse_declarations(src: str) -> ParseResult {
@@ -457,8 +457,8 @@ priv fn parse_item_layer(mut p: Parser) -> ItemKind {
 
 priv fn parse_item_view(mut p: Parser) -> ItemKind {
     let view_span = p.tok.span
-    if !p.is_bsx {
-        p.error("E_VIEW_FILE", view_span, "view items are only allowed in .bsx files")
+    if !p.is_blsx {
+        p.error("E_VIEW_FILE", view_span, "view items are only allowed in .blsx files")
     }
     p.bump()
     let name = p.expect_name()
@@ -478,10 +478,10 @@ priv fn parse_item_view(mut p: Parser) -> ItemKind {
     } else {
         .Empty
     }
-    let was_bsx = p.is_bsx
-    p.is_bsx = true // one E_VIEW_FILE for the item is enough
+    let was_blsx = p.is_blsx
+    p.is_blsx = true // one E_VIEW_FILE for the item is enough
     let body = parse_block(mut p)
-    p.is_bsx = was_bsx
+    p.is_blsx = was_blsx
     ItemKind.View {
         name: move name,
         generics: move generics,
