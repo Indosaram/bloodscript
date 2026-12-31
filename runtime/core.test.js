@@ -38,7 +38,7 @@ test("a failed task is reported once and a caught trap is thrown again", async (
 });
 
 async function runQuiet(tests, opts) {
-  const dir = mkdtempSync(join(tmpdir(), "bs-test-"));
+  const dir = mkdtempSync(join(tmpdir(), "bls-test-"));
   const file = join(dir, "results");
   const log = console.log;
   console.log = () => {};
@@ -54,7 +54,7 @@ async function runQuiet(tests, opts) {
 test("runTests isolates spawned failures, JS rejections, flushes per test, and cleans up listeners", async () => {
   const listenersBefore = process.listenerCount("unhandledRejection");
   let seenDuringSecond = "";
-  const dir = mkdtempSync(join(tmpdir(), "bs-test-"));
+  const dir = mkdtempSync(join(tmpdir(), "bls-test-"));
   const file = join(dir, "results");
   const log = console.log;
   console.log = () => {};
@@ -78,7 +78,7 @@ test("runTests isolates spawned failures, JS rejections, flushes per test, and c
     import { tmpdir } from "node:os";
     import { join } from "node:path";
     import { runTests } from ${JSON.stringify(testingUrl)};
-    const dir = mkdtempSync(join(tmpdir(), "bs-ur-"));
+    const dir = mkdtempSync(join(tmpdir(), "bls-ur-"));
     const origLog = console.log; console.log = () => {};
     const f1 = join(dir, "r1"), f2 = join(dir, "r2");
     await runTests([

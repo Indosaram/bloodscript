@@ -1,5 +1,5 @@
 // Milestone 1 gate: the same table in BloodScript, React, and Solid, in local Chrome, plus an edit in 500 modules.
-// usage: node bench/gate.mjs [--bs PATH] [--samples N] [--max-solid-ratio N] [--max-check-ms N]. Prints JSON.
+// usage: node bench/gate.mjs [--bls PATH] [--samples N] [--max-solid-ratio N] [--max-check-ms N]. Prints JSON.
 // Work goes to ~/.cache/bloodscript/gate. Exits 1 when a threshold fails.
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -14,7 +14,7 @@ import { chromium } from "playwright-core";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const option = (name, fallback) => { const i = process.argv.indexOf("--" + name); return i < 0 ? fallback : process.argv[i + 1]; };
-const bs = resolve(option("bs", join(here, "../out/bs")));
+const bls = resolve(option("bls", join(here, "../out/bls")));
 const samples = Number(option("samples", 40)), warmup = 10;
 // Fixed before the first measurement. Do not change them to make a result pass.
 const maxSolid = Number(option("max-solid-ratio", 1.25)), maxCheck = Number(option("max-check-ms", 200));
@@ -30,10 +30,10 @@ const stats = (xs) => ({ p50: p(xs, 0.5), p95: p(xs, 0.95), samples: xs });
 
 function buildApps() {
   rmSync(work, { recursive: true, force: true });
-  for (const name of ["bs", "react", "solid"]) mkdirSync(join(work, name), { recursive: true });
-  cpSync(join(here, "app.bsx"), join(work, "bs/app.bsx"));
-  run(bs, ["build", "--out", "out"], join(work, "bs"));
-  cpSync(join(work, "bs/out/app.js"), join(work, "bs/app.js"));
+  for (const name of ["bls", "react", "solid"]) mkdirSync(join(work, name), { recursive: true });
+  cpSync(join(here, "app.blsx"), join(work, "bls/app.blsx"));
+  run(bls, ["build", "--out", "out"], join(work, "bls"));
+  cpSync(join(work, "bls/out/app.js"), join(work, "bls/app.js"));
   const solid = babel.transformFileSync(join(here, "solid.jsx"), { presets: [[solidPreset, { generate: "dom" }]], babelrc: false, configFile: false }).code;
   const entry = join(here, ".solid.gen.js");
   writeFileSync(entry, solid);
@@ -93,7 +93,7 @@ function sample(n) {
 async function measureApps() {
   await new Promise((done) => server.listen(0, done));
   const browser = await chromium.launch({ channel: "chrome", args: ["--js-flags=--expose-gc"] });
-  const names = ["bs", "react", "solid"], raw = {};
+  const names = ["bls", "react", "solid"], raw = {};
   try {
     const pages = {};
     for (const name of names) {
@@ -116,13 +116,13 @@ async function measureApps() {
       }
     }
     // Server rendering and taking the page over.
-    const out = join(work, "bs/out");
+    const out = join(work, "bls/out");
     const { render } = await import(pathToFileURL(join(out, "app.server.js")));
     writeFileSync(join(out, "ssr.html"), "<!doctype html>" + render().replace(/<script type="module".*/, ""));
     cpSync(join(here, "hydrate.js"), join(out, "hydrate.js"));
     const page = await browser.newPage();
-    await page.goto("http://localhost:" + server.address().port + "/bs/out/ssr.html");
-    const hydration = await page.evaluate(async () => (await import("/bs/out/hydrate.js")).default());
+    await page.goto("http://localhost:" + server.address().port + "/bls/out/ssr.html");
+    const hydration = await page.evaluate(async () => (await import("/bls/out/hydrate.js")).default());
     const version = browser.version(), apps = {};
     for (const name of names) {
       apps[name] = { gzip: gzipSync(readFileSync(join(work, name, "app.js")), { level: 9 }).length };
@@ -140,23 +140,23 @@ function measureCheck() {
   mkdirSync(dir);
   const body = (i, extra) => {
     const uses = [i * 2 + 1, i * 2 + 2].filter((k) => k < 499);
-    return uses.map((k) => 'import { total' + k + " } from \"./m" + k + '.bs"\n').join("") + "export struct Item" + i + " { id: i32, name: str }\n" +
+    return uses.map((k) => 'import { total' + k + " } from \"./m" + k + '.bls"\n').join("") + "export struct Item" + i + " { id: i32, name: str }\n" +
       "export fn total" + i + "(n: i32) -> i32 { n + " + extra + uses.map((k) => " + total" + k + "(n)").join("") + " }\n" +
       "export fn names" + i + "(xs: List<Item" + i + ">) -> List<str> { xs.filter(fn(x: Item" + i + ') -> bool { x.id > 0 }).map(fn(x: Item' + i + ') -> str { "${x.id}: ${x.name}" }) }\n' +
       "fn label" + i + "(x: Option<i32>) -> str { match x { Some(v) => \"${v}\", None => \"none\" } }\n";
   };
-  for (let i = 0; i < 499; i++) writeFileSync(join(dir, "m" + i + ".bs"), body(i, 0));
-  writeFileSync(join(dir, "main.bs"), 'import { total0 } from "./m0.bs"\nexport fn main() { print("' + "$" + '{total0(1)}") }\n');
+  for (let i = 0; i < 499; i++) writeFileSync(join(dir, "m" + i + ".bls"), body(i, 0));
+  writeFileSync(join(dir, "main.bls"), 'import { total0 } from "./m0.bls"\nexport fn main() { print("' + "$" + '{total0(1)}") }\n');
   const check = () => {
     const a = performance.now();
-    const r = JSON.parse(run(bs, ["check", "--format", "json"], dir));
+    const r = JSON.parse(run(bls, ["check", "--format", "json"], dir));
     return [performance.now() - a, r];
   };
   const [cold, all] = check();
   const times = [];
   for (let i = 0; i < 30; i++) {
     const m = (i * 37) % 499;
-    writeFileSync(join(dir, "m" + m + ".bs"), body(m, 1000 + i));
+    writeFileSync(join(dir, "m" + m + ".bls"), body(m, 1000 + i));
     const [ms, r] = check();
     if (r.diagnostics.length || r.checked.length !== 1) throw new Error("expected one definition to be checked again, got " + JSON.stringify(r.checked));
     times.push(ms);
@@ -167,7 +167,7 @@ function measureCheck() {
 buildApps();
 const check = measureCheck();
 const result = await measureApps();
-const { bs: B, react: R, solid: S } = result.apps;
+const { bls: B, react: R, solid: S } = result.apps;
 const verdicts = [
   ["single cell below React", B.cell.p50, R.cell.p50, B.cell.p50 < R.cell.p50],
   ...["cell", "render", "filter", "unfilter"].map((op) => [op + " at most " + maxSolid + "x Solid", B[op].p50, S[op].p50 * maxSolid, B[op].p50 <= S[op].p50 * maxSolid]),

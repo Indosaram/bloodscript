@@ -1,4 +1,4 @@
-import { Entry, matches } from "./recipes.bs"
+import { Entry, matches } from "./recipes.bls"
 
 export view Find(entries: List<Entry>) {
     signal words = ""
