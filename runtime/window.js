@@ -46,7 +46,8 @@ function spacerKind(tag) {
 function spacerHtml(kind, h) {
   if (kind === "tr") {
     const d = h > 0 ? "" : ";display:none";
-    return '<tr aria-hidden="true" role="presentation" style="height:' + h + 'px;padding:0;border:0;margin:0;overflow-anchor:none' + d + '"><td colspan="1000" style="height:' + h + 'px;padding:0;border:0;margin:0;line-height:0;font-size:0"></td></tr>';
+    // Empty row avoids forcing extra columns under table-layout: fixed.
+    return '<tr aria-hidden="true" role="presentation" style="height:' + h + 'px;padding:0;border:0;margin:0;overflow-anchor:none' + d + '"></tr>';
   }
   if (kind === "li") {
     return '<li aria-hidden="true" role="presentation" style="height:' + h + 'px;list-style:none;padding:0;margin:0;border:0;overflow:hidden;overflow-anchor:none"></li>';
@@ -60,10 +61,6 @@ function makeSpacer(kind) {
   if (kind === "tr") {
     el.setAttribute("role", "presentation");
     el.style.cssText = "height:0px;padding:0;border:0;margin:0;overflow-anchor:none;display:none";
-    const td = document.createElement("td");
-    td.colSpan = 1000;
-    td.style.cssText = "height:0px;padding:0;border:0;margin:0;line-height:0;font-size:0";
-    el.appendChild(td);
   } else if (kind === "li") {
     el.setAttribute("role", "presentation");
     el.style.cssText = "height:0px;list-style:none;padding:0;margin:0;border:0;overflow:hidden;overflow-anchor:none";
@@ -78,10 +75,7 @@ function setSpacer(el, kind, h) {
   if (el._h === px) return;
   el._h = px;
   el.style.height = px;
-  if (kind === "tr") {
-    el.style.display = h > 0 ? "" : "none";
-    if (el.firstChild) el.firstChild.style.height = px;
-  }
+  if (kind === "tr") el.style.display = h > 0 ? "" : "none";
 }
 
 function clippingAncestors(parent) {
