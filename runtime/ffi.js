@@ -97,18 +97,29 @@ export const jsStruct = (name, fields) => ({
   out: (v, ctx) => fieldsOut({}, fields, v, ctx),
 });
 // A variant without fields is its name; others are { tag: name, ...fields }.
-export const jsEnum = (name, variants) => ({
-  in(v, where) {
-    const plain = typeof v === "string";
-    const tag = variants.findIndex(([n, fields]) => n === (plain ? v : v?.tag) && plain === (fields.length === 0));
-    if (tag < 0) throw new BoundaryError(where, name, v);
-    return fieldsIn({ tag }, variants[tag][1], v, where);
-  },
-  out(v, ctx) {
-    const [n, fields] = variants[v.tag];
-    return fields.length ? fieldsOut({ tag: n }, fields, v, ctx) : n;
-  },
-});
+export const jsEnum = (name, variants) => {
+  let index;
+  return {
+    in(v, where) {
+      const plain = typeof v === "string";
+      const key = plain ? v : typeof v === "object" && v !== null ? v.tag : undefined;
+      if (typeof key !== "string") throw new BoundaryError(where, name, v);
+      if (!index) {
+        index = new Map();
+        for (let i = 0; i < variants.length; i++) index.set(variants[i][0], i);
+      }
+      const tag = index.get(key);
+      if (tag === undefined) throw new BoundaryError(where, name, v);
+      const fields = variants[tag][1];
+      if (plain !== (fields.length === 0)) throw new BoundaryError(where, name, v);
+      return plain ? { tag } : fieldsIn({ tag }, fields, v, where);
+    },
+    out(v, ctx) {
+      const [n, fields] = variants[v.tag];
+      return fields.length ? fieldsOut({ tag: n }, fields, v, ctx) : n;
+    },
+  };
+};
 
 // Turn what JavaScript threw into the declared failure, or a trap when it is something else.
 function thrown(e, where, fails) {
