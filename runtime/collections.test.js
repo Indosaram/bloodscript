@@ -179,6 +179,50 @@ describe("Bytes_* and F64Array_*", () => {
       (err) => err instanceof Trap && err.code === "length",
     );
   });
+
+  it("F64Array_to_list preserves NaN, -0, infinities, subarrays, density, and independence", () => {
+    const empty = F64Array_to_list(F64Array_new(0));
+    assert.ok(Array.isArray(empty));
+    assert.equal(empty.length, 0);
+
+    const special = F64Array_from_list([-0, 0, NaN, Infinity, -Infinity, Number.MIN_VALUE, -Number.MAX_VALUE]);
+    const list = F64Array_to_list(special);
+    assert.ok(Array.isArray(list));
+    assert.equal(list.length, 7);
+    assert.ok(Object.is(list[0], -0));
+    assert.ok(Object.is(list[1], 0));
+    assert.ok(Number.isNaN(list[2]));
+    assert.equal(list[3], Infinity);
+    assert.equal(list[4], -Infinity);
+    assert.equal(list[5], Number.MIN_VALUE);
+    assert.equal(list[6], -Number.MAX_VALUE);
+    for (let i = 0; i < list.length; i++) assert.ok(i in list);
+
+    // Mutating either side does not affect the other.
+    list[0] = 42;
+    assert.ok(Object.is(special[0], -0));
+    special[1] = 99;
+    assert.ok(Object.is(list[1], 0));
+
+    // Subarray views copy only the view slice.
+    const view = new Float64Array([10, -0, NaN, 40]).subarray(1, 3);
+    const viewList = F64Array_to_list(view);
+    assert.equal(viewList.length, 2);
+    assert.ok(Object.is(viewList[0], -0));
+    assert.ok(Number.isNaN(viewList[1]));
+
+    // Dense copy at larger sizes with no holes.
+    for (const n of [5, 100, 10000]) {
+      const a = new Float64Array(n);
+      for (let i = 0; i < n; i++) a[i] = i % 7 === 0 ? -0 : i % 13 === 0 ? NaN : i * 0.25;
+      const out = F64Array_to_list(a);
+      assert.equal(out.length, n);
+      for (let i = 0; i < n; i++) {
+        assert.ok(i in out);
+        assert.ok(Object.is(out[i], a[i]));
+      }
+    }
+  });
 });
 
 describe("index, setIndex, and Range dictionaries", () => {
