@@ -12,7 +12,8 @@ priv const USAGE: str = "usage:
   bs lsp                          run the language server for an editor
   bs --version
 
-Without FILE, both main.bs (a program for Node and Bun) and app.bsx (a page) are used if they exist.
+Without FILE, main.bs (a program for Node and Bun), app.bsx (a page), and every .bsx file below pages/ (static pages,
+written to site/ with the files of public/) are used if they exist.
 
 options:
   --target browser|server|shared  where the code runs; .bsx files default to browser, others to server
@@ -59,7 +60,10 @@ priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     if args[0] == "test" { return test_command(options)? }
     if options.files.is_empty() {
         for f in ["main.bs", "app.bsx"] { if std.sys.Fs.exists(f)? { options.files.push(f.clone()) } }
-        if options.files.is_empty() { return main_failed("there is no main.bs or app.bsx here; name a file") }
+        for f in site_pages()? { options.files.push(f.clone()) }
+        if options.files.is_empty() { return main_failed("there is no main.bs, app.bsx, or page below pages/ here; name a file") }
+    } else if args[0] == "build" && types.is_static_page(std.path.normalize(options.files[0])) {
+        return main_failed("the pages of a site are built together; run `bs build` without a file")
     }
     if args[0] == "check" { check_command(options)? } else { build_command(options)? }
 }

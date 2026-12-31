@@ -139,21 +139,17 @@ export function scope(f, free) {
 }
 // While hydrating, cursor is the next existing node to take over; otherwise it is undefined.
 let cursor, lastNode;
-export const template = (html, single, svg) => ({ html, single, svg, node: null });
+export const template = (html, single, outer) => ({ html, single, outer, node: null });
 function parse(t) {
-  const el = document.createElement("template");
-  el.innerHTML = t.svg ? "<svg>" + t.html + "</svg>" : t.html;
-  let content = el.content;
-  if (t.svg) {
-    content = document.createDocumentFragment();
-    content.append(...el.content.firstChild.childNodes);
-  }
+  const el = document.createElement("template"), { content } = el;
+  el.innerHTML = (t.outer ? "<" + t.outer + ">" : "") + t.html;
+  if (t.outer) content.firstChild.replaceWith(...content.firstChild.childNodes);
   return (t.node = t.single ? content.firstChild : content);
 }
 export function open(t) {
   if (cursor !== undefined) {
     const tag = /^<([\w-]+)/.exec(t.html);
-    if (!cursor || (tag && tag[1] !== cursor.nodeName.toLowerCase())) throw new Error("expected " + t.html);
+    if (!cursor || (tag && tag[1] !== cursor.localName)) throw new Error("expected " + t.html);
     return cursor;
   }
   const node = (t.node ?? parse(t)).cloneNode(true);
@@ -168,7 +164,7 @@ export function close(first, last, parent, before) {
 export function end(start) {
   let node = start.nextSibling;
   if (cursor !== undefined) for (let open = 0; open || node.data !== "]" || node.nodeType !== 8; node = node.nextSibling) {
-    if (node.nodeType === 8) open += node.data === "[" ? 1 : node.data === "]" ? -1 : 0;
+    if (node.nodeType === 8) open += (node.data === "[") - (node.data === "]");
   }
   return node;
 }
@@ -187,21 +183,31 @@ export function place(el, start) {
 export function put(v, at) {
   if (typeof v === "function") v(at.parent, at.before);
   else if (Array.isArray(v)) for (const x of v) put(x, at);
-  else if (v.tag === 1) put(v._0, at);
+  else if (v?.tag === 1) put(v._0, at);
+}
+// A branch that uses values it was chosen with. Each call gives it new ones and returns the same block.
+export function arm(make) {
+  let block, from;
+  return (...values) => {
+    if (block) batch(() => values.map((v, i) => from[i].set(v)));
+    return (block ??= make(...(from = values.map(signal))));
+  };
 }
 export function mount(el, start, v) { put(v, place(el, start)); }
 export function insert(el, start, f) {
   const at = place(el, start);
+  // Chosen apart from the drawing, so that the same branch again leaves its nodes alone: they follow what they read.
+  const choice = derived(f);
   let inner;
   render(() => {
-    const v = f();
-    if (inner) { dispose(inner); at.empty(); }
+    const v = choice.get();
+    if (inner) dispose(inner), at.empty();
     inner = scope(() => put(v, at));
   });
 }
 export function show(el, start, when, yes, no) {
   const on = derived(when);
-  insert(el, start, () => (on.get() ? yes : no ? untrack(no) : []));
+  insert(el, start, () => (on.get() ? yes : no?.()));
 }
 
 function nodes(row, f) {

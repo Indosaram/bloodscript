@@ -141,6 +141,12 @@ test "t5_rendering_cannot_use_browser_services" {
     assert needs_test_codes("view V() needs { Random } { <i/> }\n").starts_with("E_RENDER_SERVICE")
 }
 
+test "t5_islands_use_the_browser" {
+    let view = "import { Db } from \"std/server\"\nview A() needs { Db } { <i/> }\nview B() needs { Clock } client needs { Dom } { <i/> }\n"
+    assert needs_test_codes("${view}view V() needs { Db } { <Island><A/></Island> }\n").starts_with("E_ISLAND_SERVICE")
+    assert needs_test_codes("${view}view V() needs { Clock } client needs { Dom } { <Island><B/></Island> }\n") == ""
+}
+
 test "t5_wasm_has_no_services" {
     assert needs_test_codes("@wasm\nfn f() -> f64 needs { Clock } { Clock.now_ms() }\n").starts_with("E_WASM_SERVICE")
 }
