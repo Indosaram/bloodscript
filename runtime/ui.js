@@ -174,7 +174,7 @@ export function place(el, start) {
   if (cursor !== undefined) cursor = start ? start.nextSibling : el.firstChild;
   return {
     before,
-    get parent() { return before ? before.parentNode : el; },
+    get parent() { return before?.parentNode ?? el; },
     empty() {
       if (!start) el.textContent = ""; else while (start.nextSibling !== before) start.nextSibling.remove();
     },
@@ -244,40 +244,41 @@ export function each(el, start, list, key, body, live) {
         at.empty();
         return;
       }
+      const seen = new Map();
+      const add = (x) => {
+        const k = key(x);
+        if (seen.has(k)) trap("duplicate_key", String(k));
+        seen.set(k, -1);
+        return k;
+      };
+      if (!old.length) {
+        const keys = items.map(add);
+        rows = items.map((x, i) => create(keys[i], x, at.before));
+        return;
+      }
       const next = new Array(n);
       let head = 0, hi = n, oh = old.length;
       // Rows at both ends that kept their place need no work.
       while (head < hi && head < oh && old[head].k === key(items[head])) next[head] = old[head++];
       while (head < hi && head < oh && old[oh - 1].k === key(items[hi - 1])) next[--hi] = old[--oh];
-      const seen = head < hi ? new Map() : null;
-      for (let i = head; i < hi; i++) {
-        const k = key(items[i]);
-        if (seen.has(k)) trap("duplicate_key", String(k));
-        seen.set(k, -1);
-      }
-      if (seen) for (let i = 0; i < old.length; i++) {
+      const keys = items.slice(head, hi).map(add);
+      if (seen.size) for (let i = 0; i < old.length; i++) {
         const k = old[i].k;
         if (seen.has(k)) i < head || i >= oh ? trap("duplicate_key", String(k)) : seen.set(k, i);
       }
-      for (let i = head; i < oh; i++) if (!seen?.has(old[i].k)) remove(old[i]);
-      if (seen) {
-        let before = hi < n ? next[hi].first : at.before;
-        if (head === oh) {
-          for (let i = head; i < hi; i++) next[i] = create(key(items[i]), items[i], before);
-        } else {
-          const olds = [...seen.values()];
-          let [keep, prev] = longest(olds);
-          for (let i = hi - 1; i >= head; i--) {
-            const o = olds[i - head];
-            const row = (next[i] = o < 0 ? create(key(items[i]), items[i], before) : old[o]);
-            if (i - head === keep) keep = prev[keep];
-            else if (o >= 0) nodes(row, (m) => at.parent.insertBefore(m, before));
-            before = row.first;
-          }
-        }
+      for (let i = head; i < oh; i++) if (!seen.has(old[i].k)) remove(old[i]);
+      let before = next[hi]?.first ?? at.before;
+      const olds = [...seen.values()];
+      let [keep, prev] = longest(olds);
+      for (let i = hi - 1; i >= head; i--) {
+        const o = olds[i - head];
+        const row = (next[i] = o < 0 ? create(keys[i - head], items[i], before) : old[o]);
+        if (i - head === keep) keep = prev[keep];
+        else if (o >= 0) nodes(row, (m) => at.parent.insertBefore(m, before));
+        before = row.first;
       }
       rows = next;
-      if (old.length) for (let i = 0; i < n; i++) {
+      for (let i = 0; i < n; i++) {
         const row = next[i];
         if (live) row.item.set(items[i]);
         else if (row.item !== items[i]) {
@@ -299,10 +300,10 @@ function longest(xs) {
       const mid = (lo + hi) >> 1;
       if (xs[ends[mid]] < xs[i]) lo = mid + 1; else hi = mid;
     }
-    prev[i] = lo ? ends[lo - 1] : -1;
+    prev[i] = ends[lo - 1];
     ends[lo] = i;
   }
-  return [ends.length ? ends[ends.length - 1] : -1, prev];
+  return [ends.at(-1), prev];
 }
 
 // The text inside an element whose only child is text. An empty one has no node after parsing; while hydrating it stays
