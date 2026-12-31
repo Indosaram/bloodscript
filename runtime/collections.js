@@ -52,7 +52,32 @@ export function setIndex(xs, i, v) {
   xs[i] = v;
 }
 
-const eqItems = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+const eqItems = (a, b) => {
+  const n = a.length;
+  if (n !== b.length) return false;
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return false;
+  return true;
+};
+const bufCompare = globalThis.Buffer?.compare;
+const eqByteArrays = (a, b) => {
+  if (a === b) return true;
+  const n = a.length;
+  if (n !== b.length) return false;
+  if (n >= 64) {
+    if (a[0] !== b[0]) return false;
+    if (bufCompare) return bufCompare(a, b) === 0;
+    if (((a.byteOffset | b.byteOffset) & 7) === 0) {
+      const n64 = n >>> 3;
+      const a64 = new BigUint64Array(a.buffer, a.byteOffset, n64);
+      const b64 = new BigUint64Array(b.buffer, b.byteOffset, n64);
+      for (let i = 0; i < n64; i++) if (a64[i] !== b64[i]) return false;
+      for (let i = n64 << 3; i < n; i++) if (a[i] !== b[i]) return false;
+      return true;
+    }
+  }
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return false;
+  return true;
+};
 const shower = (show) => ({ show, nested: show });
 export const eqMap = (dv) => ({
   eq(a, b) {
@@ -73,7 +98,7 @@ export const eqSet = () => ({
   },
 });
 export const showSet = (d) => shower((s) => "{" + Array.from(s, (v) => now(d).nested(v)).join(", ") + "}");
-export const eqBytes = { eq: eqItems };
+export const eqBytes = { eq: eqByteArrays };
 export const showBytes = /*#__PURE__*/ shower((b) => "[" + b.join(", ") + "]");
 export const eqF64Array = { eq: eqItems };
 export const showF64Array = /*#__PURE__*/ shower((a) => "[" + Array.from(a, (x) => showF64.show(x)).join(", ") + "]");
