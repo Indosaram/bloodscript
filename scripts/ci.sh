@@ -27,7 +27,7 @@ case "$mode" in
     blood check
     if [ ! -d "$BLS_PLAYWRIGHT/node_modules/playwright-core" ]; then
       npm install --silent --no-save --prefix "$BLS_PLAYWRIGHT" playwright-core@1.66.1
-      timeout 300 node "$BLS_PLAYWRIGHT/node_modules/playwright-core/cli.js" install --with-deps --only-shell chromium webkit firefox >/dev/null
+      timeout 300 node "$BLS_PLAYWRIGHT/node_modules/playwright-core/cli.js" install --with-deps --only-shell chromium webkit firefox
     fi
     [ -d "$HOME/tools/binaryen/node_modules/binaryen" ] || npm install --silent --no-save --prefix "$HOME/tools/binaryen" binaryen@134.0.0
     case "$filter" in t[3-9]_*) ;; *) blood build cli.main -o out/test-bls ;; esac
