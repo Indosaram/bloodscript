@@ -17,9 +17,9 @@ pub fn Entry.still_valid(e: Entry, answer: (str, str) -> str) -> bool {
 
 test "t3_reads_decide_reuse" {
     let r = Recorder.new()
-    r.note("sig", "a.bs#f", "1")
-    r.note("sig", "a.bs#f", "1")
-    r.note("name", "a.bs#g", "missing")
+    r.note("sig", "a.bls#f", "1")
+    r.note("sig", "a.bls#f", "1")
+    r.note("name", "a.bls#g", "missing")
     assert r.reads.len() == 2
     let e = Entry { reads: r.reads.clone(), value: "ok" }
     assert e.still_valid() { (kind: str, _key: str) -> str => if kind == "sig" { "1" } else { "missing" } }

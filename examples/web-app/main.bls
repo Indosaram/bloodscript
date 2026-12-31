@@ -1,6 +1,6 @@
-// The server: `bs build`, then `node out/main.js` or `bun out/main.js`. Only this file knows the database.
+// The server: `bls build`, then `node out/main.js` or `bun out/main.js`. Only this file knows the database.
 import { Db, DbError, Response } from "std/server"
-import { Race, Run, races_json, read_run, runs_json } from "./model.bs"
+import { Race, Run, races_json, read_run, runs_json } from "./model.bls"
 
 extern module "./memory_db.js" {
     async fn select(sql: str, args: List<str>) -> List<Map<str, str>> fails str
