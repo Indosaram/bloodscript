@@ -175,3 +175,104 @@ test("nested calls through callbacks preserve both buffers", () => {
   assert.equal(innerInput[65536], 0x7e ^ 0x55);
   assert.equal(innerInput[69999], 0x7e ^ 0x55);
 });
+
+test("from_text and to_text handle empty text without staging calls", () => {
+  const { calls, exports } = makeBulkExports();
+  const io = new FakeIo([]);
+  io.start(exports);
+  const imp = gc.gcImports(io);
+
+  const b = imp.from_text("");
+  assert.equal(b.length, 0);
+  assert.equal(calls.putnB, 0);
+  assert.equal(imp.to_text(b), "");
+  assert.equal(calls.getnB, 0);
+});
+
+test("from_text replaces lone surrogates with U+FFFD", () => {
+  const { exports } = makeBulkExports();
+  const io = new FakeIo([]);
+  io.start(exports);
+  const imp = gc.gcImports(io);
+  const enc = new TextEncoder();
+
+  for (const s of ["\uD800", "\uDC00", "a\uD800b", "\uDC00\uD800", "x".repeat(22000) + "\uD800y"]) {
+    assert.deepEqual(imp.from_text(s), enc.encode(s));
+  }
+});
+
+test("from_text and to_text handle 4-byte characters across 64 KiB boundary", () => {
+  const { calls, exports } = makeBulkExports();
+  const io = new FakeIo([]);
+  io.start(exports);
+  const imp = gc.gcImports(io);
+  const enc = new TextEncoder();
+
+  // Exact single-shot vs chunked threshold: 21845 * 3 = 65535 <= 65536, 21846 * 3 = 65538 > 65536
+  for (const s of ["한".repeat(21845), "한".repeat(21846)]) {
+    const b = imp.from_text(s);
+    assert.deepEqual(b, enc.encode(s));
+    assert.equal(imp.to_text(b), s);
+  }
+
+  // Place 4-byte emoji (F0 9F 98 80) straddling byte 65536 in every split position.
+  for (const pad of [65533, 65534, 65535]) {
+    const s = "a".repeat(pad) + "😀" + "z".repeat(10);
+    calls.putnB = calls.getnB = 0;
+    const b = imp.from_text(s);
+    assert.equal(calls.putnB, 2);
+    assert.deepEqual(b, enc.encode(s));
+    assert.equal(imp.to_text(b), s);
+    assert.equal(calls.getnB, 2);
+  }
+});
+
+test("to_text rejects invalid UTF-8 and preserves BOM", () => {
+  const { exports } = makeBulkExports();
+  const io = new FakeIo([]);
+  io.start(exports);
+  const imp = gc.gcImports(io);
+
+  // Single-chunk invalid UTF-8
+  assert.equal(imp.to_text(new Uint8Array([0xff])), null);
+  assert.equal(imp.to_text(new Uint8Array([0xc0, 0xaf])), null); // overlong
+  assert.equal(imp.to_text(new Uint8Array([0xed, 0xa0, 0x80])), null); // surrogate
+  assert.equal(imp.to_text(new Uint8Array([0xf0, 0x9f, 0x98])), null); // truncated 4-byte
+
+  // Multi-chunk invalid UTF-8 straddling byte 65536
+  const splitBad = new Uint8Array(65540).fill(0x61);
+  splitBad.set([0xf0, 0x9f, 0x00, 0x80], 65534);
+  assert.equal(imp.to_text(splitBad), null);
+
+  // Truncated 4-byte sequence right across EOF after chunk boundary
+  const trunc = new Uint8Array(65537).fill(0x61);
+  trunc[65535] = 0xf0;
+  trunc[65536] = 0x9f;
+  assert.equal(imp.to_text(trunc), null);
+
+  // Decoder state must stay clean after an error
+  assert.equal(imp.to_text(new Uint8Array([0x6f, 0x6b])), "ok");
+
+  // BOM is preserved (ignoreBOM: true)
+  assert.equal(imp.to_text(new Uint8Array([0xef, 0xbb, 0xbf, 0x61])), "\uFEFFa");
+});
+
+test("nested from_text and to_text calls do not clobber staging memory", () => {
+  let imp;
+  const { exports } = makeBulkExports({
+    outer(a) {
+      const inner = imp.from_text("a".repeat(65534) + "😀inner");
+      assert.equal(imp.to_text(inner), "a".repeat(65534) + "😀inner");
+      return a;
+    },
+  });
+  const io = new FakeIo([]);
+  io.start(exports);
+  imp = gc.gcImports(io);
+
+  const outerBytes = imp.from_text("b".repeat(65535) + "한outer");
+  const wrapOuter = gc.wrap(io, "outer", [gc.bytes(true)], gc.bytes(false));
+  const res = wrapOuter(outerBytes);
+  assert.equal(res, outerBytes);
+  assert.equal(imp.to_text(res), "b".repeat(65535) + "한outer");
+});

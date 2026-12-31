@@ -1,8 +1,10 @@
 // The same as wasm.js for a module whose values are objects of the engine. Text passes as it is. Everything else is made
 // and read by functions that the module exports, named by what the parts are: see `export_access` in wasm/layout.blood.
-import { Bytes_to_text } from "./collections.js";
 import { imports, instantiate, Io as MemoryIo, shared } from "./wasm.js";
 export { bool, f64, i32, i64, map, set, u32, u64, unit, wrap } from "./wasm.js";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 // (type (struct (field i32))) (func (param i32) (result i32) (struct.get 0 0 (struct.new 0 (local.get 0))))
 const PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 10, 2, 95, 1, 127, 0, 96, 1, 127, 1, 127, 3, 2, 1, 1, 10, 13, 1, 11, 0, 32, 0, 251, 0, 0, 251, 2, 0, 0, 11]);
@@ -113,18 +115,50 @@ export const list = (element, changes) => { let codec; return inArray(changes, (
 export const bytes = bulkArray(Uint8Array, "Bytes");
 export const floats = bulkArray(Float64Array, "F64Array");
 
-const gcImports = (io) => {
-  let utf8, bytes = [];
-  return {
-    ...imports(io, str),
-    i64_text: (n) => String(n),
-    u64_text: (n) => String(BigInt.asUintN(64, n)),
-    utf8: (s) => (utf8 = new TextEncoder().encode(s)).length,
-    utf8_at: (i) => utf8[i],
-    byte: (b) => { bytes.push(b); },
-    bytes_text() { const x = Bytes_to_text(Uint8Array.from(bytes)); bytes = []; return x.tag === 1 ? x._0 : null; },
-  };
-};
+export const gcImports = (io) => ({
+  ...imports(io, str),
+  i64_text: (n) => String(n),
+  u64_text: (n) => String(BigInt.asUintN(64, n)),
+  // Encode via the shared 64 KiB staging memory; fast single pass when worst-case UTF-8 fits.
+  from_text(s) {
+    const n = s.length, list = io.x["list Bytes"];
+    if (n === 0) return list(0);
+    const view = io.stage(Uint8Array), chunk = view.length, putn = io.x["putn Bytes"];
+    if (n * 3 <= chunk) {
+      const { written } = encoder.encodeInto(s, view);
+      const at = list(written);
+      putn(at, 0, written);
+      return at;
+    }
+    const b = encoder.encode(s), len = b.length, at = list(len);
+    for (let off = 0; off < len; off += chunk) {
+      const step = len - off < chunk ? len - off : chunk;
+      view.set(step === len ? b : b.subarray(off, off + step));
+      putn(at, off, step);
+    }
+    return at;
+  },
+  // Decode via staging memory; fresh streaming decoder handles multi-byte chars across 64 KiB chunks.
+  to_text(at) {
+    const n = io.x["len Bytes"](at);
+    if (n === 0) return "";
+    const view = io.stage(Uint8Array), chunk = view.length, getn = io.x["getn Bytes"];
+    if (n <= chunk) {
+      getn(at, 0, n);
+      try { return decoder.decode(n === chunk ? view : view.subarray(0, n)); } catch { return null; }
+    }
+    const sd = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    let out = "";
+    try {
+      for (let off = 0; off < n; off += chunk) {
+        const step = n - off < chunk ? n - off : chunk;
+        getn(at, off, step);
+        out += sd.decode(step === chunk ? view : view.subarray(0, step), { stream: off + step < n });
+      }
+      return out;
+    } catch { return null; }
+  },
+});
 
 // For engines that have the objects but not these functions, which replace them when they are there.
 const strings = {

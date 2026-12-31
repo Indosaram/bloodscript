@@ -182,36 +182,17 @@ fn object_push(mut w: Gen, v: Val) -> (Fn, types.Ty) {
     (f, .Unit)
 }
 
-/// from_text(text): JavaScript turns the text into bytes and hands them over one at a time.
-fn object_from_text(mut w: Gen) -> (Fn, types.Ty) {
-    let array = w.define([0x5E, 0x78, 1])
-    let f = Fn.new(true, "", [.Text], types.std_ty("Bytes", []))
-    let n = f.temp(.I32)
-    let out = f.temp(.Ref)
-    f.get(0); f.call(w.imported("utf8")); f.tee(n); f.object(0x07, array); f.set(out)
-    let done = f.open(0x02)
-    let again = f.open(0x03)
-    f.get(n); f.op(0x45); f.br_if(done)
-    f.get(n); f.i32(1); f.op(0x6B); f.set(n)
-    f.get(out); f.cast(array); f.get(n); f.get(n); f.call(w.imported("utf8_at")); f.object(0x0E, array)
-    f.br(again)
-    f.close(); f.close()
-    f.get(out)
-    (f, types.std_ty("Bytes", []))
-}
-fn object_to_text(mut w: Gen) -> (Fn, types.Ty) {
-    let array = w.define([0x5E, 0x78, 1])
-    let f = Fn.new(true, "", [.Ref], .Str)
-    let i = f.temp(.I32)
-    let done = f.open(0x02)
-    let again = f.open(0x03)
-    f.get(i); f.get(0); f.cast(array); f.op(0xFB); f.op(0x0F); f.op(0x4F); f.br_if(done)
-    f.get(0); f.cast(array); f.get(i); f.object(0x0D, array); f.call(w.imported("byte"))
-    f.get(i); f.i32(1); f.op(0x6A); f.set(i)
-    f.br(again)
-    f.close(); f.close()
-    f.call(w.imported("bytes_text"))
-    (f, .Str)
+/// Ensure `stage`, `list Bytes`, `len Bytes`, `putn Bytes`, and `getn Bytes` are exported for bulk Bytes and text conversion.
+fn ensure_bytes_exports(mut w: Gen) {
+    let ty = types.std_ty("Bytes", [])
+    let f = Fn.new(true, "", [.I32], ty)
+    f.get(0); f.object(0x07, w.array_of(ty))
+    export_as(mut w, "list Bytes", f)
+    let f = Fn.new(true, "", [.Ref], .I32)
+    f.get(0); get_length(mut w, mut f, ty)
+    export_as(mut w, "len Bytes", f)
+    w.out.stage = true
+    export_bulk(mut w, ty, "Bytes")
 }
 
 /// What JavaScript, which cannot look into the objects, uses to make and read values of the type. The names say what
@@ -225,7 +206,8 @@ fn export_access(p: Program, mut w: Gen, ty: types.Ty) {
         export_access(p, mut w, types.std_ty("List", [entry]))
         return
     }
-    if name is "List" | "Bytes" | "F64Array" {
+    if name == "Bytes" { ensure_bytes_exports(mut w); return }
+    if name is "List" | "F64Array" {
         let v = val_of(element_ty(ty))
         let of = if name == "List" { kind_name(v) } else { name.clone() }
         let f = Fn.new(true, "", [.I32], ty)
@@ -234,7 +216,7 @@ fn export_access(p: Program, mut w: Gen, ty: types.Ty) {
         let f = Fn.new(true, "", [.Ref], .I32)
         f.get(0); get_length(mut w, mut f, ty)
         export_as(mut w, "len $of", f)
-        if name is "Bytes" | "F64Array" {
+        if name == "F64Array" {
             w.out.stage = true
             export_bulk(mut w, ty, of)
             return
