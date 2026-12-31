@@ -24,10 +24,10 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - `f64` never traps. NaN is not equal to itself and signed zero is preserved. Converting `f64` to an integer truncates and traps on NaN or out-of-range values.
 
 ## Text
-- `len()` and positions count UTF-16 code units, the native unit of both JavaScript strings and `wasm:js-string`. Slicing through a surrogate pair traps. Text entering from JavaScript is made well-formed.
-- `<` on text compares code units. Interpolation needs `Show`.
-
+- `len()` and positions count UTF-16 code units, the native unit of both JavaScript strings and `wasm:js-string`. `code_unit(at)` and `slice(start, end)` trap with `index` out of range, and slicing through a surrogate pair traps with `surrogate`. Text entering from JavaScript is made well-formed.
+- `<` on text compares code units. Interpolation needs `Show`. `var` strings support `s += part` (binary `+` on `str` is a compile error; join text with interpolation instead).
 - `encode_url()` writes text as one part of a URL, like `encodeURIComponent`: spaces, `&`, `/`, and all but letters, digits, and `-_.!~*'()` are escaped.
+- `decode_url()` reverses `encode_url()` and returns `Option<str>`: `None` for broken percent codes or bytes that are not valid UTF-8. It does not turn `+` into a space.
 
 ## JSON
 - `Json.parse(text)` fails with a `str` that names the place, such as `JSON[0].cents: expected i32, got string`. The type wanted must be known, from the context or as `Json.parse<List<Todo>>(text)`. `Json.text(value)` writes.
@@ -37,12 +37,15 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 
 ## Binding and mutation
 - `let` cannot be reassigned; `var` can. A `signal` is assigned with the same syntax and read by name. `derived` and `resource` are read-only.
-- Struct, tuple, and enum fields never change; build a new value with `Name { x: 1, ..old }`. Collections change through methods and `xs[i] = v`. An out-of-range index traps.
+- Struct, tuple, and enum fields never change; build a new value with `Name { x: 1, ..old }`. Tuple fields are read with `t.0`, `t.1`, and so on. Collections and buffers change through methods and `xs[i] = v` (`+=`, `-=`, `*=`, `/=`, `%=` also work on numeric elements). An out-of-range index traps with `index`.
+- `Bytes` supports `b[i]` (element type `u32`, `i: i32`) and `b[i] = v`; an out-of-range index traps with `index`, writing a value above `255` traps with `convert`, and a negative length in `Bytes.new(len)` traps with `length`.
+- `F64Array` supports `a[i]` (element type `f64`, `i: i32`) and `a[i] = v`; an out-of-range index traps with `index`, and a negative length in `F64Array.new(len)` traps with `length`.
+- `for` iterates over `List<T>`, `Range<T>` (`a..b` exclusive and `a..=b` inclusive on integers), `Set<T>`, and `Map<K, V>` (yielding `(K, V)`). `Bytes` and `F64Array` are iterated by index (`for i in 0..b.len()`).
 - Collections are shared: two names may refer to one list. Changing a collection held in a signal does not notify; assign a new value to the signal.
 - Closures capture variables, not copies.
 
 ## Equality and order
-- `==` needs `Eq` and compares structs, enums, tuples, and lists by content. Functions, signals, and external objects have no `Eq`. A type with only `Eq` fields gets `Eq` and `Show` automatically; `Ord` is written by hand except for numbers and `str`.
+- `==` needs `Eq` and compares structs, enums, tuples, lists, maps, sets, `Bytes`, and `F64Array` by content. Functions, signals, and external objects have no `Eq`. A type with only `Eq` fields gets `Eq` and `Show` automatically; `Ord` is written by hand except for numbers and `str`.
 - Map and set keys need `Key`: `bool`, integers, `str`, and structs, tuples, or enums made only of those.
 
 ## Evaluation
