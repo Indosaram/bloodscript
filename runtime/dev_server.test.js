@@ -109,12 +109,30 @@ async function handle(req) {
   const results = [];
   const errors = [];
   for (const rel of targets) {
+    if (rel.startsWith("pages/") && rel.endsWith(".blsx")) {
+      const src = readFileSync(join(root, rel), "utf8");
+      const errMatch = src.match(/^\\/\\/ ERROR:\\s*(.+)$/m);
+      if (errMatch) {
+        errors.push({ file: rel, line: 1, column: 1, code: "E_TEST", message: errMatch[1].trim(), frame: src.split("\\n")[0] });
+      } else {
+        const jsRel = "server/modules/" + rel.replace(/\\.blsx?$/, ".js");
+        results.push({ jsRel, code: src });
+      }
+      continue;
+    }
     const r = compileOne(rel);
     if (r.error) errors.push(r.error);
-    else results.push(r);
+    else {
+      results.push(r);
+      const src = readFileSync(join(root, rel), "utf8");
+      if (/^\\/\\/ SERVER_MIRROR$/m.test(src)) {
+        results.push({ jsRel: "server/" + r.jsRel, code: r.code });
+      }
+    }
   }
+  const pages = sources.filter((s) => s.startsWith("pages/") && s.endsWith(".blsx") && existsSync(join(root, s))).sort();
   if (errors.length > 0) {
-    return { id: req.id, ok: false, errors, sources, ms: Date.now() - t0 };
+    return { id: req.id, ok: false, errors, pages, sources, ms: Date.now() - t0 };
   }
 
   const written = [];
@@ -132,7 +150,19 @@ async function handle(req) {
     }
   }
 
-  const currentJs = new Set(sources.filter((s) => existsSync(join(root, s))).map((s) => "modules/" + s.replace(/\\.blsx?$/, ".js")));
+  const currentJs = new Set();
+  for (const s of sources) {
+    if (!existsSync(join(root, s))) continue;
+    if (s.startsWith("pages/") && s.endsWith(".blsx")) {
+      currentJs.add("server/modules/" + s.replace(/\\.blsx?$/, ".js"));
+    } else {
+      currentJs.add("modules/" + s.replace(/\\.blsx?$/, ".js"));
+      const src = readFileSync(join(root, s), "utf8");
+      if (/^\\/\\/ SERVER_MIRROR$/m.test(src)) {
+        currentJs.add("server/modules/" + s.replace(/\\.blsx?$/, ".js"));
+      }
+    }
+  }
   for (const old of [...prevContent.keys()]) {
     if (!currentJs.has(old)) {
       prevContent.delete(old);
@@ -141,8 +171,10 @@ async function handle(req) {
     }
   }
 
-  const entry = currentJs.has("modules/app.js") ? "modules/app.js" : ([...currentJs][0] || "modules/app.js");
-  return { id: req.id, ok: true, entry, written, removed, sources, ms: Date.now() - t0 };
+  const entry = currentJs.has("modules/app.js")
+    ? "modules/app.js"
+    : (pages.length > 0 ? "" : ([...currentJs][0] || "modules/app.js"));
+  return { id: req.id, ok: true, entry, pages, written, removed, sources, ms: Date.now() - t0 };
 }
 
 let buf = "";
@@ -619,7 +651,7 @@ test("modules that an earlier run left on the disk are known: the first edit upd
     await writeFile(join(out, "modules/app.js"), 'import { Leaf } from "./leaf.js";\n$hot.module("app.blsx", { onlyViews: true });\n');
     await writeFile(join(out, "modules/leaf.js"), '$hot.module("leaf.blsx", { onlyViews: false });\n');
     await graph.applyCompile(out, { entry: "modules/app.js", written: [], removed: [] }, true);
-    assert.deepEqual(await graph.applyCompile(out, { entry: "modules/app.js", written: ["modules/leaf.js"], removed: [] }, false), { action: "update", modules: ["/modules/app.js?v=1"] });
+    assert.deepEqual(await graph.applyCompile(out, { entry: "modules/app.js", written: ["modules/leaf.js"], removed: [] }, false), { action: "update", modules: ["/modules/app.js?v=1"], serverChanged: false });
   } finally {
     await rm(out, { recursive: true, force: true });
   }
@@ -815,10 +847,10 @@ test("compile error keeps output unchanged and emits error then ok on fix", asyn
   });
 });
 
-test("static pages render on demand with client script injected and reload on change", async () => {
+test("static pages render via createDevPages with client script injected and reload on change", async () => {
   await withProject({
     "app.blsx": `export const App = "app";`,
-    "pages/about.blsx": `// ONLY_VIEWS: false\nexport const About = "v1";`,
+    "pages/about.blsx": `export const App = () => (out) => { out.push("<h1>About v1</h1>"); };\n`,
     "public/style.css": "body { color: red; }",
   }, async (dir, compilerPath) => {
     const srv = await startTestServer(dir, compilerPath);
@@ -827,29 +859,75 @@ test("static pages render on demand with client script injected and reload on ch
       await sse.ready;
       let cursor = (await sse.nextEvent((e) => e.type === "hello")).index + 1;
 
-      // Write a compiled server page module under .bls/dev/out/server/pages/about.js
-      const serverPageDir = join(dir, ".bls", "dev", "out", "server", "pages");
-      await mkdir(serverPageDir, { recursive: true });
-      await writeFile(
-        join(serverPageDir, "about.js"),
-        `export const render = () => "<!doctype html><html><body><h1>About</h1><script type=\\"module\\" src=\\"/about.js\\"></script></body></html>";\n`,
-      );
+      // Both app.blsx (at /) and static page (at /about) are served
+      const rootRes = await fetch(`${srv.url}/`);
+      assert.equal(rootRes.status, 200);
+      assert.match(await rootRes.text(), /import \* as \$entry from "\/modules\/app\.js"/);
 
       const res = await fetch(`${srv.url}/about`);
       assert.equal(res.status, 200);
       assert.equal(res.headers.get("cache-control"), "no-cache");
       const html = await res.text();
-      const clientIdx = html.indexOf(`<script type="module" src="/@bls/client.js?build=`);
-      const pageScriptIdx = html.indexOf(`src="/about.js"`);
-      assert.ok(clientIdx >= 0 && pageScriptIdx > clientIdx);
+      assert.ok(html.includes("<h1>About v1</h1>"));
+      assert.ok(html.includes(`<script type="module" src="/@bls/client.js?build=${srv.build}"></script>`));
 
-      // Editing a static page triggers reload
-      await writeFile(join(dir, "pages", "about.blsx"), `// ONLY_VIEWS: false\nexport const About = "v2";`);
+      // Editing a static page triggers reload and fresh render
+      await writeFile(join(dir, "pages", "about.blsx"), `export const App = () => (out) => { out.push("<h1>About v2</h1>"); };\n`);
       const ev1 = await sse.nextEvent((e) => e.type === "reload", { from: cursor });
       cursor = ev1.index + 1;
+      const res2 = await fetch(`${srv.url}/about`);
+      assert.equal(res2.status, 200);
+      assert.ok((await res2.text()).includes("<h1>About v2</h1>"));
 
       // Editing a public/ asset triggers reload
       await writeFile(join(dir, "public", "style.css"), "body { color: blue; }");
+      await sse.nextEvent((e) => e.type === "reload", { from: cursor });
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+test("pages-only project serves /islands/start.js, hot-updates island-only edits, and reloads on data file edits", async () => {
+  await withProject({
+    "pages/index.blsx": `export const App = () => (out) => { out.push("<h1>Home</h1>"); };\n`,
+    "counter.blsx": `// SERVER_MIRROR\nexport const Counter = () => "v1";\n`,
+    "data/items.txt": "alpha\n",
+  }, async (dir, compilerPath) => {
+    const srv = await startTestServer(dir, compilerPath);
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      let cursor = (await sse.nextEvent((e) => e.type === "hello")).index + 1;
+
+      // Pages-only project serves / without app.blsx
+      const home = await fetch(`${srv.url}/`);
+      assert.equal(home.status, 200);
+      assert.ok((await home.text()).includes("<h1>Home</h1>"));
+
+      // Write islands_start.js and verify /islands/start.js serves it with rewritten imports
+      await writeFile(
+        join(dir, ".bls", "dev", "out", "modules", "islands_start.js"),
+        `import { takeIslands } from "../runtime/index.js";\ntakeIslands({ "counter.blsx#Counter": () => import("../modules/counter.js").then((m) => m.Counter) });\n`,
+      );
+      const start1 = await fetch(`${srv.url}/islands/start.js`);
+      assert.equal(start1.status, 200);
+      assert.ok((await start1.text()).includes(`"../modules/counter.js"`));
+
+      // Editing only an island (which writes both modules/counter.js and server/modules/counter.js) emits hot update
+      await writeFile(join(dir, "counter.blsx"), `// SERVER_MIRROR\nexport const Counter = () => "v2";\n`);
+      const evUpdate = await sse.nextEvent((e) => e.type === "update", { from: cursor });
+      cursor = evUpdate.index + 1;
+      assert.ok(evUpdate.event.modules.includes("/modules/counter.js?v=1"));
+
+      // /islands/start.js now rewrites the island import to ?v=1
+      const start2 = await fetch(`${srv.url}/islands/start.js`);
+      assert.equal(start2.status, 200);
+      assert.ok((await start2.text()).includes(`"../modules/counter.js?v=1"`));
+
+      // Editing a non-source data file (e.g. read by paths()) reloads devPages and broadcasts reload
+      await writeFile(join(dir, "data", "items.txt"), "alpha\nbeta\n");
       await sse.nextEvent((e) => e.type === "reload", { from: cursor });
     } finally {
       sse.close();

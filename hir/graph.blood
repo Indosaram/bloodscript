@@ -471,8 +471,41 @@ pub fn load_open(root: str, entry: str, open: Map<str, str>) -> Graph needs { st
     }
 }
 
-/// Like `load`, reusing and updating `cache` for unchanged files and returning every watched path (including missing ones).
-pub fn load_cached(root: str, entry: str, mut cache: GraphCache, full_scan: bool, dirty: Set<str>) -> LoadedGraph needs { std.sys.Fs } {
+/// Drop cached modules not in `keep_files` and cached externs not in `keep_watched`.
+pub fn prune_cache(mut cache: GraphCache, keep_files: Set<str>, keep_watched: Set<str>) {
+    let drop_files: Vec<str> = []
+    for k in cache.files.keys_view() {
+        if !keep_files.contains(k) {
+            drop_files.push(k.clone())
+        }
+    }
+    for k in drop_files {
+        let _ = cache.files.remove(k)
+    }
+    let drop_externs: Vec<str> = []
+    for k in cache.extern_hashes.keys_view() {
+        if !keep_watched.contains(k) {
+            drop_externs.push(k.clone())
+        }
+    }
+    for k in drop_externs {
+        let _ = cache.extern_hashes.remove(k)
+        let _ = cache.extern_texts.remove(k)
+    }
+    let drop_texts: Vec<str> = []
+    for k in cache.extern_texts.keys_view() {
+        if !keep_watched.contains(k) {
+            drop_texts.push(k.clone())
+        }
+    }
+    for k in drop_texts {
+        let _ = cache.extern_texts.remove(k)
+    }
+}
+
+/// Like `load_cached`, but loads several `entries` into one graph sharing `cache`.
+/// Pass `prune = false` when multiple graphs share the same `cache`, then call `prune_cache` with their union.
+pub fn load_cached_many(root: str, entries: Vec<str>, mut cache: GraphCache, full_scan: bool, dirty: Set<str>, prune: bool) -> LoadedGraph needs { std.sys.Fs } {
     let state = GraphState {
         root: root.clone(),
         open: Map.new(),
@@ -488,27 +521,13 @@ pub fn load_cached(root: str, entry: str, mut cache: GraphCache, full_scan: bool
         diags: [],
         watched: Set.new(),
     }
-    graph_load_entry(mut state, mut cache, entry)
+    for entry in entries {
+        graph_load_entry(mut state, mut cache, entry)
+    }
 
-    // Drop what was not loaded, also a deleted file that is still watched, so that no later load finds an old text.
-    let drop_files: Vec<str> = []
-    for k in cache.files.keys_view() {
-        if !state.visited.contains(k) {
-            drop_files.push(k.clone())
-        }
-    }
-    for k in drop_files {
-        let _ = cache.files.remove(k)
-    }
-    let drop_externs: Vec<str> = []
-    for k in cache.extern_hashes.keys_view() {
-        if !state.watched.contains(k) {
-            drop_externs.push(k.clone())
-        }
-    }
-    for k in drop_externs {
-        let _ = cache.extern_hashes.remove(k)
-        let _ = cache.extern_texts.remove(k)
+    if prune {
+        // Drop what was not loaded, also a deleted file that is still watched, so that no later load finds an old text.
+        prune_cache(mut cache, state.visited, state.watched)
     }
 
     LoadedGraph {
@@ -519,4 +538,9 @@ pub fn load_cached(root: str, entry: str, mut cache: GraphCache, full_scan: bool
         },
         watched: state.watched,
     }
+}
+
+/// Like `load`, reusing and updating `cache` for unchanged files and returning every watched path (including missing ones).
+pub fn load_cached(root: str, entry: str, mut cache: GraphCache, full_scan: bool, dirty: Set<str>) -> LoadedGraph needs { std.sys.Fs } {
+    load_cached_many(root, [entry.clone()], mut cache, full_scan, dirty, true)
 }

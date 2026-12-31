@@ -310,3 +310,35 @@ test "t3_graph_load_cached_matches_load_diagnostics" {
         assert g_cached == g_plain
     }
 }
+
+test "t3_graph_load_cached_many_and_prune" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/pages")?
+        std.sys.write_text("/proj/shared.bls", "export fn s() -> i64 { 1 }\n")?
+        std.sys.write_text("/proj/app.bls", "import { s } from \"./shared\"\nexport fn a() -> i64 { s() }\n")?
+        std.sys.write_text("/proj/pages/one.bls", "import { s } from \"../shared\"\nexport fn p1() -> i64 { s() }\n")?
+        std.sys.write_text("/proj/pages/two.bls", "import { s } from \"../shared\"\nexport fn p2() -> i64 { s() }\n")?
+
+        let cache = new_cache()
+        let empty: Set<str> = Set.new()
+        let app_res = load_cached_many("/proj", ["app.bls"], mut cache, true, empty, false)
+        let page_res = load_cached_many("/proj", ["pages/one.bls", "pages/two.bls"], mut cache, false, empty, false)
+        assert app_res.graph.diags.is_empty()
+        assert page_res.graph.diags.is_empty()
+        // Shared module appears once in page_res before both pages, and app.bls stays cached.
+        assert page_res.graph.modules.len() == 3
+        assert page_res.graph.modules[0].path == "shared.bls"
+        assert cache.files.get_view("app.bls").is_some()
+        assert cache.files.get_view("pages/one.bls").is_some()
+        assert cache.files.get_view("pages/two.bls").is_some()
+
+        let keep: Set<str> = Set.new()
+        let _ = keep.insert("shared.bls")
+        let _ = keep.insert("pages/one.bls")
+        prune_cache(mut cache, keep, keep)
+        assert cache.files.get_view("app.bls").is_none()
+        assert cache.files.get_view("pages/two.bls").is_none()
+        assert cache.files.get_view("shared.bls").is_some()
+        assert cache.files.get_view("pages/one.bls").is_some()
+    }
+}

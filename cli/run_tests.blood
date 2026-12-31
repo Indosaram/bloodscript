@@ -695,6 +695,115 @@ EOF")?
     }
 }
 
+test "t22_dev_compile_pages" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev-compile-pages", "node - $$bls <<'EOF'
+const { spawn } = require(\"node:child_process\");
+const fs = require(\"node:fs\");
+const readline = require(\"node:readline\");
+const assert = require(\"node:assert/strict\");
+
+const bls = process.argv[2];
+
+async function start(cwd) {
+  const child = spawn(bls, [\"dev-compile\"], { cwd, stdio: [\"pipe\", \"pipe\", \"pipe\"] });
+  const rl = readline.createInterface({ input: child.stdout });
+  const nextLine = () => new Promise((res) => rl.once(\"line\", res));
+  let id = 0;
+  return {
+    req: async (changed) => {
+      const mine = ++id;
+      child.stdin.write(JSON.stringify({ id: mine, changed }) + \"\\n\");
+      const r = JSON.parse(await nextLine());
+      assert.equal(r.id, mine);
+      return r;
+    },
+    close: async () => {
+      child.stdin.end();
+      const code = await new Promise((res) => child.once(\"close\", res));
+      assert.equal(code, 0);
+    },
+  };
+}
+
+(async () => {
+  // 1. Pages-only project (no app.blsx) with an island
+  fs.mkdirSync(\"po/pages\", { recursive: true });
+  fs.writeFileSync(\"po/counter.blsx\", \"export view Counter() { signal n = 0\\n <button on:click={fn() { n = n + 1 }}>{n}</button> }\\n\");
+  fs.writeFileSync(\"po/pages/index.blsx\", \"import { Counter } from \\\"../counter.blsx\\\"\\nexport view App() { <main><h1>v1</h1><Island><Counter/></Island></main> }\\n\");
+  let p = await start(\"po\");
+  let r = await p.req([]);
+  assert.equal(r.ok, true);
+  assert.equal(r.entry, \"\");
+  assert.deepEqual(r.pages, [\"pages/index.blsx\"]);
+  assert.ok(r.written.includes(\"server/modules/pages/index.js\"));
+  assert.ok(r.written.includes(\"server/modules/counter.js\"));
+  assert.ok(r.written.includes(\"server/runtime/html.js\"));
+  assert.ok(r.written.includes(\"modules/counter.js\"));
+  assert.ok(r.written.includes(\"modules/islands_start.js\"));
+  assert.ok(r.written.includes(\"runtime/hot.js\"));
+  assert.ok(fs.readFileSync(\"po/.bls/dev/out/modules/islands_start.js\", \"utf8\").includes(\"../modules/counter.js\"));
+
+  // 2. Edit only the island -> writes modules/counter.js and server/modules/counter.js, not islands_start.js or pages/index.js
+  fs.writeFileSync(\"po/counter.blsx\", \"export view Counter() { signal n = 0\\n <button on:click={fn() { n = n + 1 }}>count {n}</button> }\\n\");
+  r = await p.req([\"counter.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, [\"modules/counter.js\", \"server/modules/counter.js\"]);
+
+  // 3. E_STATIC error -> fails, output untouched
+  const prevPage = fs.readFileSync(\"po/.bls/dev/out/server/modules/pages/index.js\", \"utf8\");
+  fs.writeFileSync(\"po/pages/index.blsx\", \"export view App() { <button on:click={fn() { }}>bad</button> }\\n\");
+  r = await p.req([\"pages/index.blsx\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_STATIC\"));
+  assert.equal(fs.readFileSync(\"po/.bls/dev/out/server/modules/pages/index.js\", \"utf8\"), prevPage);
+
+  // Restore page and add + delete a second page
+  fs.writeFileSync(\"po/pages/index.blsx\", \"import { Counter } from \\\"../counter.blsx\\\"\\nexport view App() { <main><h1>v1</h1><Island><Counter/></Island></main> }\\n\");
+  r = await p.req([\"pages/index.blsx\"]);
+  assert.equal(r.ok, true);
+
+  fs.writeFileSync(\"po/pages/about.blsx\", \"export view App() { <h1>about</h1> }\\n\");
+  r = await p.req([\"pages/about.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.pages, [\"pages/about.blsx\", \"pages/index.blsx\"]);
+  assert.ok(r.written.includes(\"server/modules/pages/about.js\"));
+
+  fs.unlinkSync(\"po/pages/about.blsx\");
+  r = await p.req([\"pages/about.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.pages, [\"pages/index.blsx\"]);
+  assert.ok(r.removed.includes(\"server/modules/pages/about.js\"));
+  assert.ok(!fs.existsSync(\"po/.bls/dev/out/server/modules/pages/about.js\"));
+  await p.close();
+
+  // 4. Both app.blsx and pages/ + 200 pages incremental edit writes only 1 server module
+  fs.mkdirSync(\"both/pages\", { recursive: true });
+  fs.writeFileSync(\"both/app.blsx\", \"export view App() { <p>app</p> }\\n\");
+  for (let i = 1; i <= 200; i++) {
+    const name = \"p\" + String(i).padStart(3, \"0\");
+    fs.writeFileSync(\"both/pages/\" + name + \".blsx\", \"export view App() { <h1>\" + name + \" v1</h1> }\\n\");
+  }
+  p = await start(\"both\");
+  r = await p.req([]);
+  assert.equal(r.ok, true);
+  assert.equal(r.entry, \"modules/app.js\");
+  assert.equal(r.pages.length, 200);
+
+  fs.writeFileSync(\"both/pages/p001.blsx\", \"export view App() { <h1>p001 v2</h1> }\\n\");
+  r = await p.req([\"pages/p001.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, [\"server/modules/pages/p001.js\"]);
+  assert.deepEqual(r.removed, []);
+  await p.close();
+
+  console.log(\"ok\");
+})();
+EOF")?
+        assert got == "ok\n"
+    }
+}
+
 /// Incremental writes: unchanged files are not rewritten, user edits/deletes in out/ are restored,
 /// untracked files in out/ stay untouched, removed/renamed modules leave no stale files,
 /// concurrent builds, dirty/killed index recovery, --out changes, target changes, and compiler version changes.
@@ -993,6 +1102,22 @@ function start(args, cwd) {
   assert.notEqual(fs.readFileSync(\"r7/.bls/dev/out/modules/app.js\", \"utf8\"), appCustom);
   await p.close();
 
+  // 8. Transitive ViewUse change (extern removed in helper -> shared -> page) propagates App.static = true
+  fs.mkdirSync(\"r8/src\", { recursive: true });
+  fs.mkdirSync(\"r8/pages\", { recursive: true });
+  fs.writeFileSync(\"r8/src/ext.js\", \"export function f(s) { return s + '!'; }\\n\");
+  fs.writeFileSync(\"r8/src/helper.bls\", \"extern module \\\"./ext.js\\\" { fn f(s: str) -> str }\\nexport fn h(s: str) -> str { f(s) }\\n\");
+  fs.writeFileSync(\"r8/src/shared.blsx\", \"import { h } from \\\"./helper.bls\\\"\\nexport view Card(t: str) { <p>{h(t)}</p> }\\n\");
+  fs.writeFileSync(\"r8/pages/index.blsx\", \"import { Card } from \\\"../src/shared.blsx\\\"\\nexport view App() { <main><Card t=\\\"hi\\\"/></main> }\\n\");
+  p = start([], \"r8\");
+  assert.equal((await p.req([])).ok, true);
+  assert.ok(!fs.readFileSync(\"r8/.bls/dev/out/server/modules/pages/index.js\", \"utf8\").includes(\"App.static = true;\"));
+  fs.writeFileSync(\"r8/src/helper.bls\", \"export fn h(s: str) -> str { s }\\n\");
+  r = await p.req([\"src/helper.bls\"]);
+  assert.equal(r.ok, true);
+  assert.ok(fs.readFileSync(\"r8/.bls/dev/out/server/modules/pages/index.js\", \"utf8\").includes(\"App.static = true;\"));
+  await p.close();
+
   console.log(\"ok\");
 })();
 EOF")?
@@ -1008,20 +1133,35 @@ test "t22_dev_compile_differential_fuzz" {
     }
 }
 
-/// `bls dev` with a real browser: `file` in fixtures/cli edits a project and looks at the page.
-priv fn dev_browser(file: str, browser: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+/// `bls dev` with a real browser: `file` in fixtures/cli edits a project and looks at the page. Returns what was printed
+/// when something is wrong.
+priv fn dev_browser(file: str, browser: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let got = cli_run("dev-$file-$browser", "node $$root/fixtures/cli/$file.mjs --bls $$bls --browser $browser; echo $$?")?
-    assert got.ends_with("ALL PASS ($browser)\n0\n")
+    if got.ends_with("ALL PASS ($browser)\n0\n") { "" } else { got }
 }
 
-test "t22_dev_in_chromium" { provide { std.sys.SystemProcess, std.sys.SystemFs } { dev_browser("dev", "chromium")? } }
+test "t22_dev_in_chromium" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev", "chromium")? == "" } }
 
-test "t22_dev_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { dev_browser("dev", "webkit")? } }
+test "t22_dev_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev", "webkit")? == "" } }
 
-test "t22_dev_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { dev_browser("dev", "firefox")? } }
+test "t22_dev_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev", "firefox")? == "" } }
 
-test "t22_dev_keeps_state_in_chromium" { provide { std.sys.SystemProcess, std.sys.SystemFs } { dev_browser("dev_hot_browser", "chromium")? } }
+test "t22_dev_keeps_state_in_chromium" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_hot_browser", "chromium")? == "" } }
 
-test "t22_dev_keeps_state_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { dev_browser("dev_hot_browser", "webkit")? } }
+test "t22_dev_keeps_state_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_hot_browser", "webkit")? == "" } }
 
-test "t22_dev_keeps_state_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { dev_browser("dev_hot_browser", "firefox")? } }
+test "t22_dev_keeps_state_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_hot_browser", "firefox")? == "" } }
+
+test "t22_dev_pages_in_chromium" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_pages_browser", "chromium")? == "" } }
+
+test "t22_dev_pages_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_pages_browser", "webkit")? == "" } }
+
+test "t22_dev_pages_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_pages_browser", "firefox")? == "" } }
+
+/// Seeded differential fuzzer for pages + islands + optional app.blsx projects.
+test "t22_dev_compile_site_differential_fuzz" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev-compile-site-fuzz", "node $$root/fixtures/cli/dev_fuzz.mjs --bls $$bls --seed 1 --seeds 4 --edits 25 --entry-mode site --jobs 2")?
+        assert got.starts_with("ok seeds=4 steps=104 ")
+    }
+}
