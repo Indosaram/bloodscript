@@ -576,7 +576,7 @@ test("deleted and recreated files and new directories", async () => {
   });
 });
 
-test("compiler that dies: error shown, compiler restarts, next save succeeds", async () => {
+test("compiler that dies: error shown, compiler restarts, the lost save is compiled", async () => {
   await withProject({
     "app.blsx": `export const App = "v1";`,
   }, async (dir, compilerPath) => {
@@ -596,26 +596,13 @@ test("compiler that dies: error shown, compiler restarts, next save succeeds", a
       assert.ok(evErr.event.errors.length >= 1);
       assert.match(evErr.event.errors[0].message, /compiler exited/i);
 
-      // Wait until a new compiler PID is spawned
-      await waitForFile(join(dir, ".compiler-pids"));
-      const waitRestart = async () => {
-        const deadline = Date.now() + 3000;
-        while (Date.now() < deadline) {
-          const pids = (await readFile(join(dir, ".compiler-pids"), "utf8")).trim().split("\n").map(Number);
-          if (pids.length >= 2 && pids[pids.length - 1] !== firstPid) return pids[pids.length - 1];
-          await new Promise((r) => setTimeout(r, 20));
-        }
-        throw new Error("compiler did not restart");
-      };
-      const secondPid = await waitRestart();
-      assert.notEqual(secondPid, firstPid);
-
-      // Save again -> restarted compiler compiles and recovers
-      await writeFile(join(dir, "app.blsx"), `export const App = "recovered";`);
-      const evOk = await sse.nextEvent((e) => e.type === "update" || e.type === "ok", { from: cursor });
+      const evOk = await sse.nextEvent((e) => e.type !== "error", { from: cursor });
       assert.ok(evOk.event.build > evErr.event.build);
       const code = await (await fetch(`${srv.url}/modules/app.js`)).text();
-      assert.match(code, /recovered/);
+      assert.match(code, /crash-trigger/);
+      const pids = (await readFile(join(dir, ".compiler-pids"), "utf8")).trim().split("\n").map(Number);
+      assert.equal(pids[0], firstPid);
+      assert.equal(pids.length, 2);
     } finally {
       sse.close();
       await srv.close();

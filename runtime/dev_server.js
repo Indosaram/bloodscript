@@ -671,7 +671,9 @@ export async function startDevServer(options = {}) {
         restartTimer = null;
         if (closing) return;
         spawnCompiler();
-        if (!compiling && (pendingFull || pendingChanged.size > 0)) {
+        // The request that was lost is sent again, unless the compiler dies from it every time.
+        if (!compiling && (consecutiveCrashes < 3 || pendingFull || pendingChanged.size > 0)) {
+          if (needsFullCompile) pendingFull = true;
           runCompileLoop();
         }
       }, delay);
@@ -1169,4 +1171,8 @@ if (isMain) {
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
+  process.once("SIGHUP", shutdown);
+  // No signal arrives when `bls dev` is killed at once.
+  const parent = process.ppid;
+  setInterval(() => { if (process.ppid !== parent) shutdown(); }, 500).unref();
 }
