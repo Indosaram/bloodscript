@@ -766,12 +766,14 @@ priv fn view_for(env: types.Env, mut g: Gen, each: types.TExpr, key: types.TExpr
     if key.ty is .Fn { sig } && !gen_is_prim(sig.view().ret) {
         call = "${dict_expr(env, mut g, sig.view().ret, types.std_id("Key"))}.key($call)"
     }
-    let each_fn = "$$.each"
+    let each_fn = if g.hot { "$$hot.each" } else { "$$.each" }
     let height = ""
+    let windowed = false
     if row_height is .Some(rh) {
         g.uses_window = true
         each_fn = "$$win.eachWindow"
         height = ", ${view_thunk(env, mut g, rh).code}"
+        windowed = true
     }
     if view_row(body) is .Some(r) {
         // The row reads its item through a signal, so a new item only updates what differs.
@@ -786,12 +788,28 @@ priv fn view_for(env: types.Env, mut g: Gen, each: types.TExpr, key: types.TExpr
         let sels = std.mem.take(mut g.selectors)
         g.selectors = old_sels
         for (src, name) in sels.entries() { g.line("const $name = $$.select(() => $src);") }
-        g.line("$each_fn($el, $start, ${list.code}, (x) => $call, ($item) => $.partFn(() => $row), true$height);")
+        if g.hot && windowed {
+            let kf = g.temp()
+            let rk = g.temp()
+            let rb = g.temp()
+            g.line("const $kf = (x) => $call;")
+            g.line("$each_fn($el, $start, ${list.code}, $kf, ($item) => { const $rk = $kf($$.untrack(() => $item.get())); return $$hot.withKey($rk, () => { const $rb = $$.partFn(() => $row); return (parent, before) => $$hot.withKey($rk, () => $rb(parent, before)); }); }, true$height);")
+        } else {
+            g.line("$each_fn($el, $start, ${list.code}, (x) => $call, ($item) => $.partFn(() => $row), true$height);")
+        }
         return
     }
     let f = expr(env, mut g, body)
     let row_fn = g.keep(f)
-    g.line("$each_fn($el, $start, ${list.code}, (x) => $call, (x) => $.partFn(() => $row_fn(${g.ctx}, x)), false$height);")
+    if g.hot && windowed {
+        let kf = g.temp()
+        let rk = g.temp()
+        let rb = g.temp()
+        g.line("const $kf = (x) => $call;")
+        g.line("$each_fn($el, $start, ${list.code}, $kf, (x) => { const $rk = $kf(x); return $$hot.withKey($rk, () => { const $rb = $$.partFn(() => $row_fn(${g.ctx}, x)); return (parent, before) => $$hot.withKey($rk, () => $rb(parent, before)); }); }, false$height);")
+    } else {
+        g.line("$each_fn($el, $start, ${list.code}, (x) => $call, (x) => $.partFn(() => $row_fn(${g.ctx}, x)), false$height);")
+    }
 }
 
 /// A prop expression cheap enough to read through a plain getter instead of a memo.
@@ -908,7 +926,7 @@ fn view_fn(env: types.Env, mut g: Gen, b: types.TBody, raw_name: str) {
     if g.hot { g.signal_counts = Map.new() }
     for p in b.params { g.reads.insert(p, "$$props.${gen_prop(b.locals[p].name)}") }
     if g.hot {
-        g.line("${gen_mark(b.body.span)}export const $name = $$hot.view(${gen_quote("${g.module}#$raw_name")}, function $name(__bls_ctx, $$props) {")
+        g.line("${gen_mark(b.body.span)}export const $name = $$hot.view(${gen_quote("${g.module}#$raw_name")}, function ${raw_name}$$$$hot(__bls_ctx, $$props) {")
     } else {
         g.line("${gen_mark(b.body.span)}export function $name(__bls_ctx, $$props) {")
     }

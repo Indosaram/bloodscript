@@ -180,7 +180,7 @@ fn stmt(env: types.Env, mut g: Gen, s: types.TStmt) {
                 .Signal => {
                     if g.hot {
                         let key = g.signal_key(g.locals[local].name)
-                        let ty = types.show_ty(g.locals[local].ty)
+                        let ty = hot_signal_type(env, g.locals[local].ty)
                         let init = view_thunk(env, mut g, value).code
                         g.line("const $name = $$hot.signal(${gen_quote(key)}, $init, ${gen_quote(ty)});")
                     } else {
