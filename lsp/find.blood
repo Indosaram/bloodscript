@@ -19,10 +19,15 @@ priv fn find_in_comment(m: hir.Module, at: u64) -> bool {
 
 priv fn find_nowhere(text: str) -> Found { Found { text: text.clone(), docs: [], module: "", span: syntax.Span { start: 0, end: 0 } } }
 
-/// The bodies of the definition around `at`.
+/// The bodies (and checked default expressions) of the definition around `at`.
 priv fn find_bodies(p: Program, m: hir.Module, at: u64) -> Vec<types.TBody> {
     for d in m.defs {
-        if d.item < m.file.items.len() && types.span_has(m.file.items[d.item].span, at) { return types.check_def(p.env, m, d).bodies.clone() }
+        if d.item < m.file.items.len() && types.span_has(m.file.items[d.item].span, at) {
+            let t = types.check_def(p.env, m, d)
+            let out = t.bodies.clone()
+            for def_body in t.defaults { out.push(def_body.clone()) }
+            return out
+        }
     }
     []
 }
@@ -260,6 +265,7 @@ fn suggest_names(p: Program, m: hir.Module, at: u64) -> Vec<Suggestion> {
     if find_in_comment(m, at) { return out }
     for b in find_bodies(p, m, at) {
         if types.expr_at(b, at, false) is .Some(e) { if e.kind is .Str { .. } && e.span.start < at && at < e.span.end { return out } }
+        if !types.span_has(b.body.span, at) { continue }
         let locals = types.locals_at(b, at)
         let i = locals.len()
         while i > 0 {

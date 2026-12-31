@@ -1180,3 +1180,125 @@ export async fn main() {
         }
     }
 }
+
+test "t8_rich_defaults_runtime_cross_module_json_view_wasm" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "out/test-rich-defaults"
+        std.sys.Fs.make_dir_all(root)?
+        let lib_src = """
+let SECRET: i32 = 40
+fn hidden_add(n: i32) -> i32 { SECRET + n }
+struct PrivPoint { x: i32, y: i32 }
+fn make_priv() -> i32 {
+    let p = PrivPoint { x: 2, y: 3 }
+    p.x + p.y
+}
+
+export struct Point { x: i32 = -1, y: i32 = 2 }
+export enum Tag { Empty, Labeled { name: str = "def", score: i32 = hidden_add(2) } }
+export struct Boxed<T> {
+    items: List<T> = [],
+    meta: Map<str, T> = Map.new(),
+    tags: Set<str> = Set.new(),
+    origin: Point = Point { x: 0, y: 0 },
+    tag: Tag = Tag.Labeled {},
+    nums: List<i32> = [1, 2, -3],
+    pair: (i32, str) = (-5, "ok"),
+    from_priv: i32 = make_priv(),
+}
+export struct JsonRec {
+    name: str,
+    meta: Map<str, i32> = Map.new(),
+    origin: Point = Point { x: 3, y: -4 },
+    nums: List<i32> = [7, 8],
+    pair: (i32, str) = (-2, "j"),
+    secret: i32 = hidden_add(5),
+    tag: Tag = Tag.Labeled { name: "auto" },
+}
+export fn with_defaults(
+    m: Map<str, i32> = Map.new(),
+    s: Set<i32> = Set.new(),
+    n: i32 = hidden_add(1),
+) -> (Map<str, i32>, Set<i32>, i32) {
+    (m, s, n)
+}
+export view Badge(p: Point = Point { x: 9, y: -1 }, n: i32 = hidden_add(3)) {
+    <span>{p.x}:{p.y}:{n}</span>
+}
+@wasm
+export fn wasm_add(x: i32, off: i32 = hidden_add(2)) -> i32 { x + off }
+@wasm
+export fn wasm_defaults() -> i32 {
+    let a: Boxed<i32> = Boxed {}
+    let b: Boxed<i32> = Boxed {}
+    a.meta.set("k", 99)
+    let _ = a.tags.add("t")
+    a.nums.push(10)
+    // b must have fresh collections
+    let sum = wasm_add(1) + a.origin.x + b.meta.len() + b.tags.len() + b.nums.len() + a.from_priv + a.pair.0
+    match a.tag {
+        Tag.Empty => 0
+        Tag.Labeled { score, .. } => sum + score
+    }
+}
+"""
+        let main_src = """
+import { Boxed, JsonRec, Point, Tag, Badge, with_defaults, wasm_add, wasm_defaults } from "./lib.blsx"
+
+export view App() {
+    <div><Badge /></div>
+}
+
+export fn main() {
+    // Fresh collections on struct defaults
+    let a: Boxed<i32> = Boxed {}
+    let b: Boxed<i32> = Boxed {}
+    a.meta.set("x", 1)
+    let _ = a.tags.add("a")
+    a.nums.push(99)
+    print("struct:$${a.meta.len()}:$${b.meta.len()}:$${a.tags.len()}:$${b.tags.len()}:$${a.nums.len()}:$${b.nums.len()}:$${a.origin.x}:$${a.origin.y}:$${a.pair.0}:$${a.pair.1}:$${a.from_priv}")
+    let tag_s = match a.tag { Tag.Empty => "e", Tag.Labeled { name, score } => "$${name}:$${score}" }
+    print("tag:$${tag_s}")
+
+    // Fresh collections on fn parameter defaults
+    let (m1, s1, n1) = with_defaults()
+    let (m2, s2, n2) = with_defaults()
+    m1.set("k", 1)
+    let _ = s1.add(1)
+    print("fn:$${m1.len()}:$${m2.len()}:$${s1.len()}:$${s2.len()}:$${n1}:$${n2}")
+
+    // Json.parse missing fields with rich defaults + fresh collections
+    let j1 = try { Json.parse<JsonRec>("{\\"name\\":\\"one\\"}")? } catch { _ => JsonRec { name: "err" } }
+    let j2 = try { Json.parse<JsonRec>("{\\"name\\":\\"two\\"}")? } catch { _ => JsonRec { name: "err" } }
+    j1.meta.set("a", 1)
+    j1.nums.push(9)
+    let jtag = match j1.tag { Tag.Empty => "e", Tag.Labeled { name, score } => "$${name}:$${score}" }
+    print("json:$${j1.meta.len()}:$${j2.meta.len()}:$${j1.nums.len()}:$${j2.nums.len()}:$${j1.origin.x}:$${j1.origin.y}:$${j1.pair.0}:$${j1.pair.1}:$${j1.secret}:$${jtag}")
+
+    // @wasm with defaults called from JS and from @wasm
+    print("wasm:$${wasm_add(8)}:$${wasm_defaults()}")
+}
+"""
+        std.sys.Fs.write("$root/lib.blsx", std.bytes.of_str(lib_src))?
+        std.sys.Fs.write("$root/main.blsx", std.bytes.of_str(main_src))?
+        let maps: Map<str, ModuleMap> = Map.new()
+        let problems = run_compile(root, "main.blsx", root, "../../runtime/index.js", false, mut maps)?
+        assert problems == ""
+        std.sys.Fs.write("$root/run.mjs", std.bytes.of_str(run_starter("main")))?
+        let want = "struct:1:0:1:0:4:3:0:0:-5:ok:5\ntag:def:42\nfn:1:0:1:0:41:41\njson:1:0:3:2:3:-4:-2:j:45:auto:42\nwasm:50:88\n"
+        assert run_program("node", ["$root/run.mjs"])? == want
+
+        // Also check SSR rendering of view props with rich defaults.
+        let ssr_root = "out/test-rich-defaults-ssr"
+        std.sys.Fs.make_dir_all(ssr_root)?
+        std.sys.Fs.write("$ssr_root/lib.blsx", std.bytes.of_str(lib_src))?
+        std.sys.Fs.write("$ssr_root/main.blsx", std.bytes.of_str(main_src))?
+        let ssr_maps: Map<str, ModuleMap> = Map.new()
+        let ssr_problems = run_compile(ssr_root, "main.blsx", ssr_root, "../../runtime/index.js", true, mut ssr_maps)?
+        assert ssr_problems == ""
+        let ssr_run = "import * as $$ from \"../../runtime/index.js\";\nimport { serverServices } from \"../../runtime/server.js\";\nimport { App } from \"./main.js\";\nconsole.log($$.renderToString(App, serverServices(), {}));\n"
+        std.sys.Fs.write("$ssr_root/ssr.mjs", std.bytes.of_str(ssr_run))?
+        let html = run_program("node", ["$ssr_root/ssr.mjs"])?
+        assert html.contains("9") && html.contains("-1") && html.contains("43") && html.contains("<span>")
+    }
+}

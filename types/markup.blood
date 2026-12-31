@@ -689,8 +689,7 @@ priv fn markup_check_view(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
             .None => {
                 match p.default {
                     .Some(def_expr) => {
-                        let want = subst(p.ty, subst_map, eff_map)
-                        let val = check_default(env, mut cx, def_expr, want)
+                        let val = check_default_use(env, mut cx, info.id.module, def_key(info.id), p.name, info.generics, info.bounds, .None, subst_map, def_expr, p.ty, el.tag.span)
                         props.push(TField { name: p.name.clone(), value: val })
                     }
                     .None => {

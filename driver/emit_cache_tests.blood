@@ -210,3 +210,46 @@ test "t3_emit_cache_damaged_and_old_never_wrong" {
         diff_check_both(root, "comp-v2")
     }
 }
+
+test "t5_edit_default_rebuilds_user_emit_cache" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let root = "/defemit"
+        std.sys.Fs.make_dir_all("$root/.bls")?
+        std.sys.Fs.write("$root/a.bls", std.bytes.of_str("""
+export struct Cfg { n: i32 = 111 }
+export fn f(x: i32 = 222) -> i32 { x }
+"""))?
+        std.sys.Fs.write("$root/b.bls", std.bytes.of_str("""
+import { Cfg, f } from "./a.bls"
+export fn main() {
+    let c = Cfg {}
+    let v = f()
+    let j = try { Json.parse<Cfg>("{}")? } catch { _ => Cfg {} }
+    print("$${c.n}:$${v}:$${j.n}")
+}
+"""))?
+        let g1 = hir.load(root, "b.bls")
+        let env1 = types.Env.build(g1)
+        let out1 = emit_all_cached(g1, env1, "out", "../runtime", .Server, EmitOpts { hot: false, need_maps: false }, "c1", "$root/.bls/emit.bin")
+        let fresh1 = emit_all(g1, "out", "../runtime", .Server, false)
+        assert_emitted_eq(out1, fresh1)
+        let b1 = ""
+        for f in out1.files { if f.path.ends_with("b.js") { b1 = f.text.clone() } }
+        assert b1.contains("111") && b1.contains("222")
+
+        // Edit defaults in a.bls: b.js must be rebuilt with the new default expressions.
+        std.sys.Fs.write("$root/a.bls", std.bytes.of_str("""
+export struct Cfg { n: i32 = 333 }
+export fn f(x: i32 = 444) -> i32 { x }
+"""))?
+        let g2 = hir.load(root, "b.bls")
+        let env2 = types.Env.build(g2)
+        let out2 = emit_all_cached(g2, env2, "out", "../runtime", .Server, EmitOpts { hot: false, need_maps: false }, "c1", "$root/.bls/emit.bin")
+        let fresh2 = emit_all(g2, "out", "../runtime", .Server, false)
+        assert_emitted_eq(out2, fresh2)
+        let b2 = ""
+        for f in out2.files { if f.path.ends_with("b.js") { b2 = f.text.clone() } }
+        assert b2.contains("333") && b2.contains("444")
+        assert !b2.contains("111") && !b2.contains("222")
+    }
+}
