@@ -864,20 +864,25 @@ test("static pages render via createDevPages with client script injected and rel
       assert.equal(rootRes.status, 200);
       assert.match(await rootRes.text(), /import \* as \$entry from "\/modules\/app\.js"/);
 
+      const buildBefore = srv.build;
       const res = await fetch(`${srv.url}/about`);
       assert.equal(res.status, 200);
       assert.equal(res.headers.get("cache-control"), "no-cache");
       const html = await res.text();
       assert.ok(html.includes("<h1>About v1</h1>"));
-      assert.ok(html.includes(`<script type="module" src="/@bls/client.js?build=${srv.build}"></script>`));
+      // macOS can report the files made before the start only now, which is one more reload.
+      const shown = Number(html.match(/<script type="module" src="\/@bls\/client\.js\?build=(\d+)"><\/script>/)?.[1]);
+      assert.ok(shown >= buildBefore && shown <= srv.build, `build ${shown} is not from ${buildBefore} to ${srv.build}`);
 
       // Editing a static page triggers reload and fresh render
       await writeFile(join(dir, "pages", "about.blsx"), `export const App = () => (out) => { out.push("<h1>About v2</h1>"); };\n`);
-      const ev1 = await sse.nextEvent((e) => e.type === "reload", { from: cursor });
-      cursor = ev1.index + 1;
-      const res2 = await fetch(`${srv.url}/about`);
-      assert.equal(res2.status, 200);
-      assert.ok((await res2.text()).includes("<h1>About v2</h1>"));
+      let edited = "";
+      while (!edited.includes("<h1>About v2</h1>")) {
+        cursor = (await sse.nextEvent((e) => e.type === "reload", { from: cursor })).index + 1;
+        const res2 = await fetch(`${srv.url}/about`);
+        assert.equal(res2.status, 200);
+        edited = await res2.text();
+      }
 
       // Editing a public/ asset triggers reload
       await writeFile(join(dir, "public", "style.css"), "body { color: blue; }");

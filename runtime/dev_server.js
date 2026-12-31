@@ -618,6 +618,7 @@ export async function startDevServer(options = {}) {
   let restartTimer = null;
   let debounceTimer = null;
   let settleTimer = null;
+  let lateTimer = null;
   let publicReloadTimer = null;
   let staticReloadTimer = null;
   const pendingChanged = new Set();
@@ -807,16 +808,32 @@ export async function startDevServer(options = {}) {
   // A file saved between its digest and the end of the compile may have been read by the compiler in another state than
   // the digest names, so its hash goes and the file is compiled again. There may be no event for it: on Linux, Bun
   // drops an event that comes about 1 ms after another one of the same file.
-  async function queueFilesSavedSince(files) {
+  // With `readByCompiler`, the compile that the digests belong to was over before the save, so they are still right.
+  async function queueFilesSavedSince(files, readByCompiler = false) {
     await runPool(files, 32, async (rel) => {
       const known = fileDigests.get(rel);
-      if (!known) return;
+      if (!known || isIgnoredRelPath(rel, outRelPrefix)) return;
       const now = await stat(join(realRoot, rel)).catch(() => null);
       if (now?.ctimeMs === known.ctimeMs) return;
       // The size stays, so that a file that is empty in the middle of a save is still waited for.
-      if (now) fileDigests.set(rel, { ...known, hash: null });
+      if (now && !readByCompiler) fileDigests.set(rel, { ...known, hash: null });
       pendingChanged.add(rel);
     });
+  }
+
+  // The same dropped event can also belong to a save that comes just after the compile, so its files are looked at once
+  // more when such an event would long have come.
+  function scheduleLateCheck(files) {
+    if (closing) return;
+    if (lateTimer) clearTimeout(lateTimer.id);
+    const all = new Set([...(lateTimer?.files ?? []), ...files]);
+    const id = setTimeout(async () => {
+      lateTimer = null;
+      await queueFilesSavedSince([...all], true);
+      if (!closing && pendingChanged.size > 0) runCompileLoop();
+    }, 30);
+    id.unref?.();
+    lateTimer = { id, files: all };
   }
 
   function scheduleSettleRecheck(delayMs) {
@@ -971,6 +988,7 @@ export async function startDevServer(options = {}) {
         updateWatchedSources(msg.sources);
         if (!isInitial) await queueFilesSavedSince(useFull ? [...fileDigests.keys()] : changed);
         await syncFileDigests(isInitial, sentAt);
+        scheduleLateCheck(useFull ? fileDigests.keys() : changed);
 
         if (msg.ok) {
           const hadError = lastErrors !== null;
@@ -1426,6 +1444,7 @@ export async function startDevServer(options = {}) {
     clearInterval(keepaliveTimer);
     if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
     if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
+    if (lateTimer) { clearTimeout(lateTimer.id); lateTimer = null; }
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
     if (publicReloadTimer) { clearTimeout(publicReloadTimer); publicReloadTimer = null; }
     if (staticReloadTimer) { clearTimeout(staticReloadTimer); staticReloadTimer = null; }
