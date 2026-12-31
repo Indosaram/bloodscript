@@ -106,8 +106,8 @@ test "contract types round-trip through JSON" {
     let fallback_comment = Comment { id: 0, author: ann, text: "", at_ms: 0.0 }
     assert_eq(Json.parse<Comment>(Json.text(comment)) ?? fallback_comment, comment)
 
-    let page = Page { tasks: [assigned, unassigned], total: 10000 }
-    let fallback_page = Page { tasks: [], total: 0 }
+    let page = TaskPage { tasks: [assigned, unassigned], total: 10000 }
+    let fallback_page = TaskPage { tasks: [], total: 0 }
     assert_eq(Json.parse<TaskPage>(Json.text(page)) ?? fallback_page, page)
 
     let nt_some = NewTask { title: "Ship it", text: "Today", assignee: Some(2) }

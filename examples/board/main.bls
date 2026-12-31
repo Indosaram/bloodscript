@@ -1,7 +1,7 @@
 // Server for the team board: routing, auth, validation, and SQL live here.
 import { Clock } from "std/shared"
 import { Db, DbError } from "std/server"
-import { Comment, Login, NewTask, Page, State, Task, User, check_login, check_task } from "./model.bls"
+import { Comment, Login, NewTask, TaskPage, State, Task, User, check_login, check_task } from "./model.bls"
 
 struct Req {
     method: str,
@@ -376,7 +376,7 @@ async fn handle_list_tasks(query_str: str) -> Reply needs { Db } fails DbError {
         None => 0
     }
     if limit == 0 {
-        return json_reply(200, Json.text(Page { tasks: [], total }))
+        return json_reply(200, Json.text(TaskPage { tasks: [], total }))
     }
     let list_args = filter_args.concat(["${limit}", "${offset}"])
     let task_rows = await Db.query(
@@ -384,7 +384,7 @@ async fn handle_list_tasks(query_str: str) -> Reply needs { Db } fails DbError {
         list_args
     )?
     let tasks = task_rows.map(row_to_task)
-    json_reply(200, Json.text(Page { tasks, total }))
+    json_reply(200, Json.text(TaskPage { tasks, total }))
 }
 
 async fn handle_create_task(body: str) -> Reply needs { Db, Clock } fails DbError {
@@ -717,10 +717,10 @@ test "full api flow against sqlite" {
         assert_eq(cs.status, 200)
         assert(cs.body.contains("Nice work"))
 
-        // List tasks with filter -> 200 Page
+        // List tasks with filter -> 200 TaskPage
         let list = await answer(req("GET", "/api/tasks", "", cookie, "state=doing&q=First&from=0&count=10"))
         assert_eq(list.status, 200)
-        let page = try { Json.parse<Page>(list.body)? } catch { _ => panic("bad page json") }
+        let page = try { Json.parse<TaskPage>(list.body)? } catch { _ => panic("bad page json") }
         assert_eq(page.total, 1)
         assert_eq(page.tasks.len(), 1)
         assert_eq(page.tasks[0].comments, 1)
