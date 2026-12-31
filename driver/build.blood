@@ -8,7 +8,7 @@ pub struct OutFile { pub path: str, pub text: str, pub data: Vec<u8> = [] }
 pub struct Emitted { pub files: Vec<OutFile>, pub maps: Map<str, js.ModuleMap>, pub diags: Vec<hir.ModuleDiag>, pub views: Vec<js.ViewUse> }
 
 /// Call only when `check_types` found nothing. Modules go below `dir`; `runtime` is relative to it.
-pub fn emit_all(g: hir.Graph, dir: str, runtime: str, mode: js.Mode) -> Emitted {
+pub fn emit_all(g: hir.Graph, dir: str, runtime: str, mode: js.Mode, hot: bool) -> Emitted {
     let env = types.Env.build(g)
     let out = Emitted { files: [], maps: Map.new(), diags: [], views: [] }
     let code: Option<js.WasmCode> = .None
@@ -24,7 +24,7 @@ pub fn emit_all(g: hir.Graph, dir: str, runtime: str, mode: js.Mode) -> Emitted 
     for m in g.modules {
         let defs: Vec<types.TypedDef> = []
         for d in m.defs { defs.push(types.check_def(env, m, d)) }
-        let made = js.emit_module(env, m, defs, runtime, mode, code, mut uses)
+        let made = js.emit_module(env, m, defs, runtime, mode, code, mut uses, hot)
         for x in made.diags { out.diags.push(hir.ModuleDiag { module: m.path.clone(), diag: x.clone() }) }
         for x in made.views { out.views.push(x.clone()) }
         let rendered = js.render_marked(made.code, m.source)
@@ -41,4 +41,23 @@ pub fn emit_all(g: hir.Graph, dir: str, runtime: str, mode: js.Mode) -> Emitted 
 priv fn build_file_name(path: str) -> str {
     let parts = path.split("/")
     parts[parts.len() - 1].clone()
+}
+
+test "t10_emit_all_hot_flag" {
+    provide { std.sys.SystemFs } {
+        let g = hir.load("bench", "app.blsx")
+        let plain = emit_all(g, "modules", "../runtime/index.js", js.Mode.Browser, false)
+        let hot = emit_all(g, "modules", "../runtime/index.js", js.Mode.Browser, true)
+        assert plain.diags.is_empty() && hot.diags.is_empty()
+        let plain_js = ""
+        let hot_js = ""
+        for f in plain.files { if f.path == "modules/app.js" { plain_js = f.text.clone() } }
+        for f in hot.files { if f.path == "modules/app.js" { hot_js = f.text.clone() } }
+        assert !plain_js.is_empty() && !plain_js.contains("$$hot")
+        assert hot_js.contains("import * as $$hot from \"./../runtime/hot.js\";")
+        assert hot_js.contains("export const App = $$hot.view(\"app.blsx#App\",")
+        assert hot_js.contains("$$hot.signal(\"items\",")
+        assert hot_js.contains("$$hot.module(\"app.blsx\", { onlyViews: true });")
+        assert hot_js.contains("//# sourceMappingURL=app.js.map")
+    }
 }

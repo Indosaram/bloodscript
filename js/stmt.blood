@@ -177,7 +177,17 @@ fn stmt(env: types.Env, mut g: Gen, s: types.TStmt) {
             g.bind(local)
             let name = g.local(local)
             match g.locals[local].kind {
-                .Signal => { let v = expr(env, mut g, value); g.line("const $name = $$.signal(${v.code});") }
+                .Signal => {
+                    if g.hot {
+                        let key = g.signal_key(g.locals[local].name)
+                        let ty = types.show_ty(g.locals[local].ty)
+                        let init = view_thunk(env, mut g, value).code
+                        g.line("const $name = $$hot.signal(${gen_quote(key)}, $init, ${gen_quote(ty)});")
+                    } else {
+                        let v = expr(env, mut g, value)
+                        g.line("const $name = $$.signal(${v.code});")
+                    }
+                }
                 .Derived => g.line("const $name = $$.derived(${view_thunk(env, mut g, value).code});"),
                 _ => {
                     use_dynamic(mut g)

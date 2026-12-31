@@ -16,9 +16,10 @@ pub fn output_path(module: str) -> str {
 /// What the code is for. `Test` is server code that also exports the tests.
 @derive(Copy, Eq, Show) pub enum Mode { Browser, Server, Test }
 
-pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, mode: Mode, code: Option<WasmCode>, mut uses: Map<str, ViewUse>) -> JsModule {
+pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, mode: Mode, code: Option<WasmCode>, mut uses: Map<str, ViewUse>, hot: bool) -> JsModule {
     let g = Gen.new(m.path)
     g.server = mode != .Browser
+    g.hot = hot && mode == .Browser
     g.wasm = code.clone()
     if mode == .Test { g.tests = .Some([]) }
     // Constants run when the module loads, so what they may read comes first.
@@ -54,8 +55,10 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
         }
     }
     if g.tests is .Some(list) { g.line("export const __bls_tests = [${std.text.join(list, ", ")}];") }
+    if g.hot { g.line("$$hot.module(${gen_quote(m.path)}, { onlyViews: ${module_only_views(m)} });") }
     let functions = g.close()
     let head = "import * as $$ from ${gen_quote(module_relative(m.path, runtime))};\n"
+    if g.hot { head.push("import * as $$hot from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "hot.js")))};\n") }
     if g.uses_window { head.push("import * as $$win from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "window.js")))};\n") }
     if code is .Some(c) { if g.uses_wasm { head.push("import * as $$w from ${gen_quote(module_relative(m.path, c.path))};\n") } }
     for i in 0..g.imports.len() {
@@ -78,6 +81,16 @@ pub fn check_emit(env: types.Env, m: hir.Module, d: hir.Def, typed: types.TypedD
 priv fn module_kind(m: hir.Module, d: types.TypedDef) -> hir.DefKind {
     for x in m.defs { if x.id == d.id { return x.kind } }
     .Test
+}
+
+/// True when the module exports at least one view and every export is a view.
+priv fn module_only_views(m: hir.Module) -> bool {
+    let has_view = false
+    for d in m.defs {
+        if !d.exported { continue }
+        if d.kind == .View { has_view = true } else { return false }
+    }
+    has_view
 }
 
 /// The path of `to` as written in `from`; both are relative to the project.
@@ -222,7 +235,7 @@ priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.Typed
             g.tests = .Some(list)
         }
         .View => {
-            for b in d.bodies { view_fn(env, mut g, b, gen_ident(d.id.name)) }
+            for b in d.bodies { view_fn(env, mut g, b, d.id.name) }
             if g.server { uses.insert(types.def_key(d.id), g.uses.clone()) }
         }
         _ => {}
