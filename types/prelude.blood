@@ -6,7 +6,10 @@ pub fn prelude_exports(source: str) -> Option<Vec<str>> {
     let shared: Vec<str> = ["Clock", "Http", "HttpError", "Random", "Response"]
     match source {
         "std/web" => { shared.push("Dom"); shared.push("Event"); shared.push("UnsafeJs"); .Some(shared) }
-        "std/server" => { shared.push("Crypto"); shared.push("Db"); shared.push("DbError"); shared.push("Env"); shared.push("Fs"); shared.push("FsError"); shared.push("Sqlite"); shared.push("UnsafeJs"); .Some(shared) }
+        "std/server" => {
+            for name in ["Crypto", "Db", "DbError", "Env", "Fs", "FsError", "Request", "ServeOptions", "Server", "ServerError", "Sqlite", "UnsafeJs"] { shared.push(name.clone()) }
+            .Some(shared)
+        }
         "std/shared" => .Some(shared),
         _ => .None,
     }
@@ -210,7 +213,29 @@ impl Event {
     fn stop_propagation(self: Event)
 }
 
-export struct Response { status: i32, body: str }
+export struct Response { status: i32, body: str, headers: List<(str, str)> = [], status_text: str = "" }
+export struct Request {
+    method: str,
+    path: str,
+    query: Map<str, str>,
+    headers: Map<str, str>,
+    cookies: Map<str, str>,
+    body: str,
+}
+export struct ServeOptions {
+    port: Option<i32> = None,
+    host: str = "127.0.0.1",
+    max_body_bytes: i32 = 65536,
+    request_timeout_ms: i32 = 30000,
+    page_routes: List<str> = [],
+    title: str = "",
+    description: str = "",
+    lang: str = "en",
+    styles: List<str> = [],
+    icon: str = "",
+    portals: List<str> = [],
+}
+export enum ServerError { Failed(str) }
 export enum HttpError { Network(str), Timeout }
 export enum DbError { Failed(str) }
 export enum FsError { NotFound, Failed(str) }
@@ -252,6 +277,12 @@ export trait Env {
 export trait Fs {
     async fn read_text(path: str) -> str fails FsError
     async fn write_text(path: str, text: str) fails FsError
+}
+export trait Server {
+    async fn serve<effect e>(
+        handler: async Fn(Request) -> Response needs e,
+        options: Option<ServeOptions> = None,
+    ) needs e fails ServerError
 }
 export trait UnsafeJs { fn eval(code: str) -> str }
 """
