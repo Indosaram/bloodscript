@@ -1,0 +1,30 @@
+import { Item } from "./types.bls"
+import { Middle } from "./middle.blsx"
+import { RowItem } from "./row.blsx"
+
+extern module "./async_data.js" {
+    async fn loadGreeting(name: str) -> str
+}
+
+export view App() {
+    signal count = 0
+    signal note = ""
+    signal items = [Item { id: 1, name: "alpha" }, Item { id: 2, name: "beta" }]
+    resource greeting = loadGreeting("dev")
+    <main id="app">
+        <h1 id="app-title">Dev Fixture</h1>
+        <span id="root-count">{count}</span>
+        <button id="root-inc" on:click={fn() { count = count + 1 }}>+root</button>
+        <input id="note-input" bind:value={note}/>
+        <span id="note-echo">{note}</span>
+        <Suspense fallback={<p id="suspense-fb">loading...</p>}>
+            <p id="suspense-val">{greeting.get() ?? "empty"}</p>
+        </Suspense>
+        <Middle/>
+        <ul id="item-list">
+            <For each={items} key={fn(it: Item) -> i32 { it.id }}>
+                {fn(it: Item) -> ViewNode { <RowItem item={it}/> }}
+            </For>
+        </ul>
+    </main>
+}

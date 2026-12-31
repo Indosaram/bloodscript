@@ -1,0 +1,11 @@
+import { Leaf } from "./leaf.blsx"
+
+export view Middle() {
+    signal count = 0
+    <section id="middle">
+        <h2 id="mid-text">Middle v1</h2>
+        <span id="mid-count">{count}</span>
+        <button id="mid-inc" on:click={fn() { count = count + 1 }}>+mid</button>
+        <Leaf title="ok"/>
+    </section>
+}
