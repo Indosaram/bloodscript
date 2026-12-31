@@ -100,7 +100,8 @@ other names, write `@json("name")` before the field or the variant. Limits such 
 ## Services
 Input and output go through services: `Clock`, `Http`, and `Random` from `"std/shared"`; also `Dom` from `"std/web"`, and `Crypto`, `Db`, `Env`, `Fs`,
 `Server`, and `Sqlite` from `"std/server"`. `Http` has `get`, `post`, and `request`; `Response.header(name)` reads a header case-insensitively, and a
-layer for `Http` may omit `request` (it then forwards `GET`/`POST` to `get`/`post`). `Server.serve(handler, options)` runs an HTTP server
+layer for `Http` may omit `request` (it then forwards `GET`/`POST` to `get`/`post`). To change the address without loading a page use
+`Dom.push_url` or `Dom.replace_url`, with `Dom.on_url(fn(url) { .. })` in an `effect` for Back and Forward. `Server.serve(handler, options)` runs an HTTP server
 for `/api/` routes, SSR pages, and `public/` files. Whoever calls a function lists its services too, up to `main`. Tests replace them:
 
 ```bls

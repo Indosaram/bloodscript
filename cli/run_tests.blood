@@ -1176,6 +1176,23 @@ test "t22_dev_pages_in_webkit" { provide { std.sys.SystemProcess, std.sys.System
 
 test "t22_dev_pages_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_pages_browser", "firefox")? == "" } }
 
+/// The board: accounts, SQLite, and pages from the server, with nothing but BloodScript.
+test "t24_board" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("board", "cp -R \"$$root/examples/board/.\" .
+$$bls check | grep -v '^no mistakes'
+$$bls test --all 2>&1 | grep -v '^ok\\|ExperimentalWarning\\|--trace-warnings'
+$$bls test --all --engine bun 2>&1 | grep -v '^ok'")?
+        assert got == "database: sqlite internal secret\n16 passed, 0 failed, 0 unchanged\ndatabase: sqlite internal secret\n16 passed, 0 failed, 0 unchanged\n"
+    }
+}
+
+test "t24_dev_app_server_in_chromium" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_app_server", "chromium")? == "" } }
+
+test "t24_dev_app_server_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_app_server", "webkit")? == "" } }
+
+test "t24_dev_app_server_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_app_server", "firefox")? == "" } }
+
 /// Seeded differential fuzzer for pages + islands + optional app.blsx projects.
 test "t22_dev_compile_site_differential_fuzz" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {

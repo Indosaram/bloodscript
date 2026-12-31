@@ -413,6 +413,8 @@ try {
 } catch (e) {
   console.error(e instanceof Fail ? \"main failed:\" : \"main stopped:\", e instanceof Fail ? e.value : e?.site ? e.stack : e);
   process.exitCode = 1;
+  // `bls dev` holds stdin open, which would keep a server that did not start.
+  if (process.env.BLS_WATCH_STDIN === \"1\") process.exit();
 }
 "
 }

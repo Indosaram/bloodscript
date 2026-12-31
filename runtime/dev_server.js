@@ -514,19 +514,22 @@ async function resolveSafeFile(baseDir, relPath) {
   }
 }
 
-function buildAppHtml(entryUrl, build) {
-  const stem = entryUrl ? posix.basename(entryUrl, posix.extname(entryUrl)) : "app";
-  const boot = entryUrl
-    ? `<script type="module">
-import * as $entry from ${JSON.stringify(entryUrl)};
-import { browserServices, hydrate, renderTo } from "/runtime/index.js";
+// Starts what the entry exports.
+const START = `import { browserServices, hydrate, renderTo } from "/runtime/index.js";
 if ($entry.App) {
   if (document.getElementById("app-state")) hydrate($entry.App, browserServices());
   else renderTo(document.getElementById("app"), $entry.App, browserServices(), $entry.App.takesUrl ? { url: location.pathname + location.search } : undefined);
 } else if ($entry.main) {
   $entry.main(browserServices());
 }
-</script>\n`
+`;
+
+function buildAppHtml(entryUrl, build) {
+  const stem = entryUrl ? posix.basename(entryUrl, posix.extname(entryUrl)) : "app";
+  const boot = entryUrl
+    ? `<script type="module">
+import * as $entry from ${JSON.stringify(entryUrl)};
+${START}</script>\n`
     : "";
   return `<!doctype html>
 <meta charset="utf-8">
@@ -542,14 +545,7 @@ function buildVirtualEntryShim(entryUrl, versions, build) {
   const spec = v > 0 ? `${entryUrl}?v=${v}` : entryUrl;
   return `import "/@bls/client.js?build=${build}";
 import * as $entry from ${JSON.stringify(spec)};
-import { browserServices, hydrate, renderTo } from "/runtime/index.js";
-if ($entry.App) {
-  if (document.getElementById("app-state")) hydrate($entry.App, browserServices());
-  else renderTo(document.getElementById("app"), $entry.App, browserServices());
-} else if ($entry.main) {
-  $entry.main(browserServices());
-}
-`;
+${START}`;
 }
 
 function isIgnoredRelPath(rel, outRelPrefix) {
@@ -672,7 +668,19 @@ export async function startDevServer(options = {}) {
   const watchers = new Map(); // dirPath -> { watcher, ino, dev }
   let recursiveWatch = false;
 
+  // What the terminal says after a save: how long it took, or what is wrong.
+  let sentAt = 0;
+  function report({ type, errors }) {
+    if (!options.log) return;
+    if (type !== "error") { options.log(`${type === "update" ? "updated" : type === "reload" ? "reloaded" : "no mistakes"} in ${Date.now() - sentAt} ms`); return; }
+    for (const e of errors) {
+      const at = e.file ? e.file + (e.line ? `:${e.line}:${e.column}` : "") + ": " : "";
+      options.log(`${at}${e.code} ${e.message}${e.frame ? "\n" + e.frame : ""}`);
+    }
+  }
+
   function broadcast(payload) {
+    report(payload);
     const line = `data: ${JSON.stringify(payload)}\n\n`;
     for (const res of sseClients) {
       try { res.write(line); } catch { sseClients.delete(res); }
@@ -1008,7 +1016,7 @@ export async function startDevServer(options = {}) {
         }
 
         let msg;
-        const sentAt = Date.now();
+        sentAt = Date.now();
         try {
           msg = await sendCompileRequest(changed);
         } catch (err) {
@@ -1048,12 +1056,7 @@ export async function startDevServer(options = {}) {
             devPages = null;
           }
 
-          const nextServerEntry = typeof msg.serverEntry === "string" ? msg.serverEntry : "";
-          if (!nextServerEntry) {
-            if (lastServerEntry) {
-              lastServerEntry = "";
-              await appServer.stop();
-            }
+          const tellBrowsers = () => {
             hasCompletedInitial = true;
             if (isInitial) {
               build++;
@@ -1068,6 +1071,14 @@ export async function startDevServer(options = {}) {
               build++;
               broadcast({ type: "ok", build });
             }
+          };
+          const nextServerEntry = typeof msg.serverEntry === "string" ? msg.serverEntry : "";
+          if (!nextServerEntry) {
+            if (lastServerEntry) {
+              lastServerEntry = "";
+              await appServer.stop();
+            }
+            tellBrowsers();
           } else {
             lastServerEntry = nextServerEntry;
             const serverChanged = msg.serverChanged !== undefined ? Boolean(msg.serverChanged) : res.serverChanged;
@@ -1106,20 +1117,7 @@ export async function startDevServer(options = {}) {
                 }
               }
             } else {
-              hasCompletedInitial = true;
-              if (isInitial) {
-                build++;
-                if (sseClients.size > 0) broadcast({ type: "reload", build });
-              } else if (res.action === "update") {
-                build++;
-                broadcast({ type: "update", build, modules: res.modules });
-              } else if (res.action === "reload" || pagesListChanged) {
-                build++;
-                broadcast({ type: "reload", build });
-              } else if (hadError) {
-                build++;
-                broadcast({ type: "ok", build });
-              }
+              tellBrowsers();
             }
           }
         } else {
@@ -1157,6 +1155,7 @@ export async function startDevServer(options = {}) {
     publicReloadTimer = setTimeout(() => {
       publicReloadTimer = null;
       if (closing) return;
+      sentAt = Date.now();
       build++;
       broadcast({ type: "reload", build });
     }, debounceMs);
@@ -1178,6 +1177,7 @@ export async function startDevServer(options = {}) {
     if (staticReloadTimer) clearTimeout(staticReloadTimer);
     staticReloadTimer = setTimeout(async () => {
       staticReloadTimer = null;
+      sentAt = Date.now();
       if (closing || currentPages.length === 0) return;
       if (devPages) await devPages.reload(currentPages);
       if (closing) return;
@@ -1736,6 +1736,7 @@ if (isMain) {
   }, 200).unref();
 
   const opts = parseCliArgs(process.argv.slice(2));
+  opts.log = (text) => process.stdout.write(text + "\n");
   try {
     srv = await startDevServer(opts);
   } catch (e) {

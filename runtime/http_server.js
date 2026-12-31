@@ -243,7 +243,7 @@ function matchesPageRoute(pathname, routes) {
   return false;
 }
 
-function buildHtmlHead(opts, nonce) {
+function buildHtmlHead(opts, nonce, script) {
   const lang = escapeHtml(opts.lang || "en");
   const lines = [
     "<!doctype html>",
@@ -258,7 +258,7 @@ function buildHtmlHead(opts, nonce) {
   for (const href of opts.styles || []) {
     lines.push(`<link rel="stylesheet" href="${escapeHtml(href)}">`);
   }
-  lines.push(`<link rel="modulepreload" href="/app.js" nonce="${nonce}">`);
+  lines.push(`<link rel="modulepreload" href="${script}" nonce="${nonce}">`);
   lines.push("</head>");
   lines.push("<body>");
   for (const id of opts.portals || []) {
@@ -486,6 +486,8 @@ export function createServerService({
           });
         };
 
+        // Under `bls dev` every page asks for the script anew: WebKit keeps modules in memory whatever the headers say.
+        const script = process.env.BLS_DEV ? `/app.js?${Date.now()}` : "/app.js";
         let headSent = false;
         let skipBody = false;
         const writeHeadAndShell = (status, location = null) => {
@@ -506,13 +508,13 @@ export function createServerService({
             skipBody = true;
             return;
           }
-          res.write(buildHtmlHead(opts, nonce));
+          res.write(buildHtmlHead(opts, nonce, script));
         };
         const pageProps = ssrTakesUrl ? { url: pageUrl } : {};
         const readable = ssrStream(pageProps, {
           services: { fetch: inProcessFetch },
           nonce,
-          script: "/app.js",
+          script,
           onHead: (head) => {
             writeHeadAndShell(head?.status ?? 200, head?.location ?? null);
             return !skipBody;
@@ -703,7 +705,8 @@ export function createServerService({
           const actualPort = typeof addr === "object" && addr ? addr.port : opts.port;
           const displayHost = opts.host === "127.0.0.1" ? "localhost" : (opts.host.includes(":") ? `[${opts.host}]` : opts.host);
           const url = `http://${displayHost}:${actualPort}/`;
-          if (!quiet) console.log(url);
+          // `bls dev` has an address of its own and passes requests on.
+          if (!quiet && !process.env.BLS_DEV) console.log(url);
           onListening?.({ port: actualPort, host: opts.host, url, close: stopServer });
         });
       });

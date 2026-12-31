@@ -83,6 +83,7 @@ To build `bls` itself, use Blood 0.0.28: `blood build cli.main --release -o out/
 ## Examples
 
 - [examples/web-app](examples/web-app) is a whole application: a streamed page, a form, a dialog, arithmetic in WebAssembly, and a server for Node and Bun. Run it with `bls build && node out/main.js` in that directory.
+- [examples/board](examples/board) is a task board for a team: accounts, sessions, SQLite, 10,000 tasks in a list, and every page from the server, with no JavaScript of its own. `bls dev` in that directory runs all of it.
 - [examples/site](examples/site) is a static site: `bls build` turns every file below `pages/` into HTML, one page per recipe, and only the parts inside `<Island>` get JavaScript. Put `out/site` on any static host.
 - [site](site) is the landing page, made the same way. Its demos are islands.
 
