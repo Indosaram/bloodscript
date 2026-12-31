@@ -161,6 +161,29 @@ test "t8_signal_tests_pass" {
     }
 }
 
+test "t8_window_unit_tests_pass" {
+    provide { std.sys.SystemProcess } {
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/window.test.js"])?.contains("# pass 3\n")
+        assert run_program("bun", ["test", "runtime/window.test.js"])?.contains(" 3 pass")
+    }
+}
+
+/// Windowed <For row_height={...}> in a real browser: scroll, mutations, focus, ARIA, SSR/hydrate, cleanup.
+priv fn run_window(browser: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+        let out = "out/test-window-$browser"
+        std.sys.Fs.make_dir_all("$out/server")?
+        std.sys.Fs.make_dir_all("$out/browser")?
+        let maps: Map<str, ModuleMap> = Map.new()
+        assert run_compile("fixtures/dom", "window.bsx", "$out/server", "../../../runtime/index.js", true, mut maps)? == ""
+        assert run_compile("fixtures/dom", "window.bsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
+        std.sys.Fs.write("$out/window.js", std.sys.Fs.read("fixtures/dom/window.js")?)?
+        let seen = run_browser(browser, ["scripts/dom.mjs", "$out/window.js"])?
+        assert !seen.contains("FAIL:") && !seen.contains("pageerror:") && seen.contains("ok: 100 rounds zero leaked listeners and observers")
+}
+test "t8_window_in_chromium" { provide { std.sys.SystemProcess, std.sys.SystemFs } { run_window("chromium")? } }
+test "t19_window_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { run_window("webkit")? } }
+test "t21_window_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { run_window("firefox")? } }
+
 /// A page rendered on Node and on Bun, and taken over by a browser without a change.
 priv fn run_take_over(browser: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
         let out = "out/test-ssr-$browser"

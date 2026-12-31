@@ -21,7 +21,7 @@ fn server_block(env: types.Env, mut g: Gen, nodes: Vec<types.TMarkup>) -> str {
     let p = Page { text: "" }
     g.open()
     if items.len() == 1 && items[0] is .View { .. } {
-        server_part(env, mut g, mut p, items[0])
+        server_part(env, mut g, mut p, items[0], "")
         return "((out) => {\n${g.close()}})"
     }
     server_children(env, mut g, mut p, items, "")
@@ -41,7 +41,7 @@ priv fn server_children(env: types.Env, mut g: Gen, mut p: Page, items: Vec<type
             }
             _ => {
                 p.text.push("<!--[-->")
-                server_part(env, mut g, mut p, i)
+                server_part(env, mut g, mut p, i, parent)
                 p.text.push("<!--]-->")
             }
         }
@@ -123,7 +123,7 @@ priv fn server_content(env: types.Env, mut g: Gen, mut p: Page, tag: str, items:
             return
         }
         if !(items[0] is .Element { .. }) {
-            server_part(env, mut g, mut p, items[0])
+            server_part(env, mut g, mut p, items[0], tag)
             return
         }
     }
@@ -144,7 +144,7 @@ priv fn server_text(env: types.Env, mut g: Gen, mut p: Page, items: Vec<types.TM
     }
 }
 
-priv fn server_part(env: types.Env, mut g: Gen, mut p: Page, n: types.TMarkup) {
+priv fn server_part(env: types.Env, mut g: Gen, mut p: Page, n: types.TMarkup, parent: str) {
     if n is .Dynamic { value } && view_is_text(value.ty) {
         server_text(env, mut g, mut p, [n.clone()])
         return
@@ -179,7 +179,19 @@ priv fn server_part(env: types.Env, mut g: Gen, mut p: Page, n: types.TMarkup) {
             }
             g.line("}")
         }
-        .For { each, key, body } => {
+        .For { each, key, body, row_height } => {
+            if row_height is .Some(rh) {
+                g.uses_window = true
+                let vals = operands(env, mut g, [each.clone(), key.clone(), body.clone(), rh.clone()])
+                let call = "${g.keep(vals[1])}(${g.ctx}, x)"
+                if key.ty is .Fn { sig } && !gen_is_prim(sig.view().ret) {
+                    call = "${dict_expr(env, mut g, sig.view().ret, types.std_id("Key"))}.key($call)"
+                }
+                let row = g.keep(vals[2])
+                let marks = if view_row(body) is .Some(r) && r.changes { "true" } else { "false" }
+                g.line("$$win.eachWindowOut(out, ${vals[0].code}, (x) => $call, (x) => $row(${g.ctx}, x), $marks, ${vals[3].code}, ${gen_quote(parent)});")
+                return
+            }
             let vals = operands(env, mut g, [each.clone(), key.clone(), body.clone()])
             let call = "${g.keep(vals[1])}(${g.ctx}, x)"
             if key.ty is .Fn { sig } && !gen_is_prim(sig.view().ret) {

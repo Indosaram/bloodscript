@@ -241,7 +241,12 @@ priv fn walk_markup(mut w: Walk, n: TMarkup) {
             walk_nodes(mut w, children)
         }
         .View { props, .. } => walk_fields(mut w, props),
-        .For { each, key, body } => { walk_expr(mut w, each); walk_expr(mut w, key); walk_expr(mut w, body) }
+        .For { each, key, body, row_height } => {
+            walk_expr(mut w, each)
+            walk_expr(mut w, key)
+            walk_expr(mut w, body)
+            if row_height is .Some(h) { walk_expr(mut w, h) }
+        }
         .Show { when, fallback, children } => {
             walk_expr(mut w, when)
             if fallback is .Some(f) { walk_expr(mut w, f) }

@@ -578,3 +578,20 @@ test "t7_trusted_extern_needs_unsafe" {
     assert !check_test_diags("${head}fn f() { let _ = raw(1) }\n").is_empty()
     assert !check_test_diags("${head}fn f() -> Fn(i32) -> i32 { raw }\n").is_empty()
 }
+
+test "t4_for_row_height_checks" {
+    let ok1 = "view V(xs: List<i32>) { <div><For each={xs} key={fn(x) { x }} row_height={32}>{fn(x) { <div>{x}</div> }}</For></div> }\n"
+    let ok2 = "view V(xs: List<i32>) { <div><For each={xs} key={fn(x) { x }} row_height={32.5}>{fn(x) { <div>{x}</div> }}</For></div> }\n"
+    let ok3 = "view V(xs: List<i32>, h: f64) { <div><For each={xs} key={fn(x) { x }} row_height={h}>{fn(x) { <div>{x}</div> }}</For></div> }\n"
+    assert check_test_diags(ok1).is_empty()
+    assert check_test_diags(ok2).is_empty()
+    assert check_test_diags(ok3).is_empty()
+    assert check_test_codes("view V(xs: List<i32>) { <div><For each={xs} key={fn(x) { x }} row_height={0}>{fn(x) { <div>{x}</div> }}</For></div> }\n").starts_with("E_TYPE")
+    assert check_test_codes("view V(xs: List<i32>) { <div><For each={xs} key={fn(x) { x }} row_height={0.0}>{fn(x) { <div>{x}</div> }}</For></div> }\n").starts_with("E_TYPE")
+    assert check_test_codes("view V(xs: List<i32>) { <div><For each={xs} key={fn(x) { x }} row_height={-32}>{fn(x) { <div>{x}</div> }}</For></div> }\n").starts_with("E_TYPE")
+    assert check_test_codes("view V(xs: List<i32>) { <div><For each={xs} key={fn(x) { x }} row_height={-0.5}>{fn(x) { <div>{x}</div> }}</For></div> }\n").starts_with("E_TYPE")
+    assert check_test_codes("view V(xs: List<i32>) { <div><For each={xs} key={fn(x) { x }} row_height=\"32\">{fn(x) { <div>{x}</div> }}</For></div> }\n").starts_with("E_TYPE")
+    assert check_test_codes("view V(xs: List<i32>) { <div><For each={xs} key={fn(x) { x }} row_height={true}>{fn(x) { <div>{x}</div> }}</For></div> }\n").starts_with("E_TYPE")
+    assert check_test_codes("view V(xs: List<i32>, h: i64) { <div><For each={xs} key={fn(x) { x }} row_height={h}>{fn(x) { <div>{x}</div> }}</For></div> }\n").starts_with("E_TYPE")
+}
+

@@ -1,0 +1,45 @@
+export struct Item { id: i32, text: str }
+
+export view TableList(rows: List<Item>, h: f64) {
+    <table style="border-collapse:collapse;width:100%">
+        <thead><tr><th>id</th><th>text</th></tr></thead>
+        <tbody>
+            <For each={rows} key={fn(r: Item) -> i32 { r.id }} row_height={h}>{fn(r: Item) -> ViewNode {
+                <tr data-id={r.id} style="height:32px;box-sizing:border-box">
+                    <td style="height:32px;padding:0">{r.id}</td>
+                    <td style="height:32px;padding:0">{r.text}</td>
+                </tr>
+            }}</For>
+        </tbody>
+    </table>
+}
+
+export view UlList(rows: List<Item>) {
+    <ul style="margin:0;padding:0;list-style:none">
+        <For each={rows} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{fn(r: Item) -> ViewNode {
+            <li data-id={r.id} style="height:32px;box-sizing:border-box">
+                <span>{r.text}</span>
+                <input type="text" value={r.text}/>
+            </li>
+        }}</For>
+    </ul>
+}
+
+export view TwoDivLists(first: List<Item>, second: List<Item>) {
+    <div>
+        <For each={first} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{fn(r: Item) -> ViewNode {
+            <div class="a" data-id={r.id} style="height:32px;box-sizing:border-box">{r.text}</div>
+        }}</For>
+        <For each={second} key={fn(r: Item) -> i32 { r.id }} row_height={32}>{fn(r: Item) -> ViewNode {
+            <div class="b" data-id={r.id} style="height:32px;box-sizing:border-box">{r.text}</div>
+        }}</For>
+    </div>
+}
+
+export view PlainList(rows: List<Item>) {
+    <ul>
+        <For each={rows} key={fn(r: Item) -> i32 { r.id }}>{fn(r: Item) -> ViewNode {
+            <li>{r.text}</li>
+        }}</For>
+    </ul>
+}

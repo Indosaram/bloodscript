@@ -34,7 +34,7 @@ A dictionary is an object with one function per trait method, taking (services i
 An async function is a JavaScript async function. `fail e` throws `new $.Fail(e)`. A trap throws `$.Trap` with a `code`; `try` and `??` never catch it.
 
 ## Runtime exports
-Traps: `Trap`, `trap(code)`, `Fail`, `noCtx`, and `failValue(caught)`, which returns the value of a `Fail` and throws anything else again. Codes: `overflow`, `divide_by_zero`, `index`, `convert`, `surrogate`, `panic`, `assert`, `length`, `boundary`, `js_error`, `reactive_cycle`, `duplicate_key`.
+Traps: `Trap`, `trap(code)`, `Fail`, `noCtx`, and `failValue(caught)`, which returns the value of a `Fail` and throws anything else again. Codes: `overflow`, `divide_by_zero`, `index`, `convert`, `surrogate`, `panic`, `assert`, `length`, `boundary`, `js_error`, `reactive_cycle`, `duplicate_key`, `row_height`.
 
 Integers, with `I32 U32 I64 U64` as suffix: `addI32 subI32 mulI32 divI32 remI32 negI32 shlI32 shrI32` and so on for each type (`negU32` and `negU64` do not exist). `& | ^` are `andI32 orI32 xorI32`. `f64` uses plain operators.
 
@@ -51,6 +51,8 @@ A built-in method is `Type_method`: `str_len(s)`, `i32_to_u32(x)`, `i64_wrapping
 
 ## Views
 A view is `(ctx, props) => block`; props that can change are getters. A block is `(parent, before) => first node` and always starts and ends with a node that stays. Its static HTML is a template; `<!--[-->` and `<!--]-->` enclose each part whose nodes can change, unless the part is all an element contains. `$.renderTo(element, view, ctx, props)` shows a view and returns a function that removes it.
+
+Modules that use `<For ... row_height={h}>` also import `runtime/window.js` as `$win` (`eachWindow` in the browser, `eachWindowOut` on the server, `SSR_ROWS = 40`). Modules that do not use `row_height` do not import `runtime/window.js` and compile to identical code.
 
 ## Server rendering
 For the server, the same view compiles to `(out) => void`, which adds HTML text to `out`; handlers and effects are left out. `renderToString(view, ctx, props, { id, nonce, script })` returns the page part: an element with the HTML, a JSON script with the props and the time of rendering, and the script that starts the app. Every inline or linked script carries the nonce.

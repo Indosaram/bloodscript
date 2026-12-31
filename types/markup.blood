@@ -274,11 +274,35 @@ priv fn markup_fn_ty(mut cx: Cx, param: Ty, ret: Ty) -> Ty {
     .Fn { sig: Box.new(FnTy { is_async: false, params: [param.clone()], ret: ret.clone(), needs, fails: .None }) }
 }
 
+priv fn markup_digits_zero(text: str, stop_at_exp: bool) -> bool {
+    let i: u64 = 0
+    if text.starts_with("0x") || text.starts_with("0X") || text.starts_with("0b") || text.starts_with("0B") || text.starts_with("0o") || text.starts_with("0O") {
+        i = 2
+    }
+    while i < text.len() {
+        let b = text.byte(i)
+        if stop_at_exp && (b == 101 || b == 69) { break }
+        if (b >= 49 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn markup_literal_not_positive(e: syntax.Expr) -> bool {
+    match e.kind {
+        .Unary { op, inner } => op == .Neg && (inner.view().kind is .Int { .. } | .Float { .. }),
+        .Int { text, .. } => markup_digits_zero(text, false),
+        .Float { text, .. } => markup_digits_zero(text, true),
+        _ => false,
+    }
+}
+
 priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
     let seen: Vec<str> = []
     let elem_ty = cx.fresh(.Any)
     let each_opt: Option<TExpr> = .None
     let key_expr_opt: Option<syntax.Expr> = .None
+    let row_height_opt: Option<TExpr> = .None
     let key_span = el.tag.span
     for attr in el.attrs {
         let key = markup_attr_key(attr.space, attr.name.text)
@@ -307,6 +331,25 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
                 .Flag | .Text { .. } => {
                     cx.error("E_KEY_TYPE", attr.span, "For 'key' expects a function expression")
                     key_span = attr.span
+                }
+            }
+        } else if attr.space == .Plain && attr.name.text == "row_height" {
+            match attr.value {
+                .Expr { value } => {
+                    if markup_literal_not_positive(value) {
+                        cx.error("E_TYPE", value.span, "For 'row_height' must be greater than 0")
+                    }
+                    let te = check_expr(env, mut cx, value, .None)
+                    let h = cx.infer.head(te.ty)
+                    if !(h is .I32 | .F64 | .Error | .Never | .Var { .. }) {
+                        let shown = show_ty(cx.infer.resolve(te.ty))
+                        cx.error("E_TYPE", te.span, "For 'row_height' expects i32 or f64, got $shown")
+                    }
+                    row_height_opt = .Some(te)
+                }
+                .Flag | .Text { .. } => {
+                    cx.error("E_TYPE", attr.span, "For 'row_height' expects an i32 or f64 expression")
+                    row_height_opt = .Some(TExpr.error(attr.span))
                 }
             }
         } else {
@@ -405,7 +448,7 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
         cx.error("E_CHILD_TYPE", el.span, "For requires exactly one child closure expression")
         TExpr.error(el.span)
     }
-    .For { each: each_te, key: key_te, body: body_te }
+    .For { each: each_te, key: key_te, body: body_te, row_height: row_height_opt }
 }
 
 priv fn markup_check_show(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {

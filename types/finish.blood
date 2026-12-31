@@ -318,10 +318,12 @@ priv fn finish_markup(mut cx: Cx, mut f: Finish, n: TMarkup) -> TMarkup {
             let args = finish_tys(mut cx, mut f, type_args, span)
             .View { id: id.clone(), type_args: args, props: finish_fields(mut cx, mut f, props), span }
         }
-        .For { each, key, body } => {
+        .For { each, key, body, row_height } => {
             let items = finish_expr(mut cx, mut f, each)
             let k = finish_expr(mut cx, mut f, key)
-            .For { each: items, key: k, body: finish_expr(mut cx, mut f, body) }
+            let b = finish_expr(mut cx, mut f, body)
+            let rh = finish_opt(mut cx, mut f, row_height)
+            .For { each: items, key: k, body: b, row_height: rh }
         }
         .Show { when, fallback, children } => {
             let w = finish_expr(mut cx, mut f, when)
