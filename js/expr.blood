@@ -258,6 +258,22 @@ priv fn expr_struct(
     gen_val("({ ${std.text.join(out, ", ")} })")
 }
 
+/// Fold `k & 63n` when a 64-bit shift count is a decimal integer literal.
+priv fn expr_shift_mask(right: types.TExpr) -> Option<str> {
+    let .Int { text } = right.kind else { return .None }
+    let neg = text.starts_with("-")
+    let start: u64 = if neg { 1 } else { 0 }
+    if start >= text.len() { return .None }
+    let rem: u64 = 0
+    for i in start..text.len() {
+        let ch = text.byte(i)
+        if ch < 48 || ch > 57 { return .None }
+        rem = (rem * 10 + (ch - 48).to_u64()) & 63
+    }
+    let masked = if neg { (64 - rem) & 63 } else { rem }
+    .Some("${masked}n")
+}
+
 /// Arithmetic on two values of a number type, or joining text for `+=`.
 fn expr_arith(op: syntax.BinOp, ty: types.Ty, a: str, b: str) -> str {
     let int = gen_int_suffix(ty)
@@ -266,7 +282,20 @@ fn expr_arith(op: syntax.BinOp, ty: types.Ty, a: str, b: str) -> str {
         .BitOr => ("|", "or"), .BitXor => ("^", "xor"), .BitAnd => ("&", "and"), .Shl => ("<<", "shl"), .Shr => (">>", "shr"),
         _ => ("", ""),
     }
-    if int.is_empty() { "($a $sign $b)" } else { "$$.$name$int($a, $b)" }
+    if int.is_empty() { return "($a $sign $b)" }
+    // Inline 64-bit bitwise and shift ops so V8 TurboFan can unbox BigInt64.
+    if ty is .I64 | .U64 {
+        match op {
+            .BitOr | .BitXor | .BitAnd => return "($a $sign $b)",
+            .Shr => return "($a >> ($b & 63n))",
+            .Shl => {
+                let wrap = if ty == .I64 { "BigInt.asIntN" } else { "BigInt.asUintN" }
+                return "$wrap(64, $a << ($b & 63n))"
+            }
+            _ => {}
+        }
+    }
+    "$$.$name$int($a, $b)"
 }
 
 priv fn expr_binary(env: types.Env, mut g: Gen, op: syntax.BinOp, left: types.TExpr, right: types.TExpr, e: types.TExpr) -> Val {
@@ -299,6 +328,16 @@ priv fn expr_binary(env: types.Env, mut g: Gen, op: syntax.BinOp, left: types.TE
             if gen_is_prim(left.ty) { return gen_val("($a $sign $b)") }
             let d = dict_expr(env, mut g, left.ty, types.std_id("Ord"))
             gen_val("($d.cmp($a, $b) $sign 0)")
+        }
+        .Shl | .Shr => {
+            if e.ty is .I64 | .U64 {
+                if expr_shift_mask(right) is .Some(mask) {
+                    if op == .Shr { return gen_val("${gen_mark(e.span)}($a >> $mask)") }
+                    let wrap = if e.ty == .I64 { "BigInt.asIntN" } else { "BigInt.asUintN" }
+                    return gen_val("${gen_mark(e.span)}$wrap(64, $a << $mask)")
+                }
+            }
+            gen_val("${gen_mark(e.span)}${expr_arith(op, e.ty, a, b)}")
         }
         _ => gen_val("${gen_mark(e.span)}${expr_arith(op, e.ty, a, b)}"),
     }

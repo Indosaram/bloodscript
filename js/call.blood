@@ -44,6 +44,19 @@ fn call_code(env: types.Env, mut g: Gen, callee: types.Callee, args: Vec<Val>, s
             g.item(owner.module, "${gen_impl_name(imp)}$$$name")
         }
         .Builtin { ty, name, type_args } => {
+            // Inline 64-bit wrapping ops so V8 TurboFan can unbox BigInt64.
+            if (ty == "i64" || ty == "u64") && args.len() == 2 {
+                let sign = match name {
+                    "wrapping_add" => "+",
+                    "wrapping_sub" => "-",
+                    "wrapping_mul" => "*",
+                    _ => "",
+                }
+                if !sign.is_empty() {
+                    let wrap = if ty == "i64" { "BigInt.asIntN" } else { "BigInt.asUintN" }
+                    return "$wrap(64, ${args[0].code} $sign ${args[1].code})"
+                }
+            }
             let .Some(found) = call_find_method(env, types.std_id(""), ty, name) else { return "undefined" }
             let (imp, m) = found
             if call_takes_ctx(m) { list.push(g.ctx.clone()) }

@@ -25,6 +25,41 @@ test("integers stay in range and are never -0", () => {
   ]) assert.deepStrictEqual(code(f), want, f.toString());
 });
 
+test("64-bit wrapping, bitwise, and masked shifts match helpers at edge values", () => {
+  const iVals = [0n, 1n, -1n, 9223372036854775807n, -9223372036854775808n];
+  const uVals = [0n, 1n, 9223372036854775807n, 9223372036854775808n, 18446744073709551615n];
+  const iShifts = [0n, 1n, 30n, 63n, 64n, 65n, -1n, -64n, -65n];
+  const uShifts = [0n, 1n, 30n, 63n, 64n, 65n, 18446744073709551615n];
+  for (const a of iVals) {
+    for (const b of iVals) {
+      assert.equal(BigInt.asIntN(64, a + b), $.i64_wrapping_add(a, b));
+      assert.equal(BigInt.asIntN(64, a - b), $.i64_wrapping_sub(a, b));
+      assert.equal(BigInt.asIntN(64, a * b), $.i64_wrapping_mul(a, b));
+      assert.equal(a & b, $.andI64(a, b));
+      assert.equal(a | b, $.orI64(a, b));
+      assert.equal(a ^ b, $.xorI64(a, b));
+    }
+    for (const s of iShifts) {
+      assert.equal(BigInt.asIntN(64, a << (s & 63n)), $.shlI64(a, s));
+      assert.equal(a >> (s & 63n), $.shrI64(a, s));
+    }
+  }
+  for (const a of uVals) {
+    for (const b of uVals) {
+      assert.equal(BigInt.asUintN(64, a + b), $.u64_wrapping_add(a, b));
+      assert.equal(BigInt.asUintN(64, a - b), $.u64_wrapping_sub(a, b));
+      assert.equal(BigInt.asUintN(64, a * b), $.u64_wrapping_mul(a, b));
+      assert.equal(a & b, $.andU64(a, b));
+      assert.equal(a | b, $.orU64(a, b));
+      assert.equal(a ^ b, $.xorU64(a, b));
+    }
+    for (const s of uShifts) {
+      assert.equal(BigInt.asUintN(64, a << (s & 63n)), $.shlU64(a, s));
+      assert.equal(a >> (s & 63n), $.shrU64(a, s));
+    }
+  }
+});
+
 test("floats print the same everywhere", () => {
   const text = [1, -0, 1e21, 1e20, 0.1, NaN, -Infinity].map($.showF64.show).join(" ");
   assert.equal(text, "1.0 -0.0 1e+21 100000000000000000000.0 0.1 NaN -Infinity");
