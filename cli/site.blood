@@ -1,4 +1,4 @@
-/// Static pages: each .bsx file below pages/ becomes an HTML file below site/ in the output directory. The build runs
+/// Static pages: each .blsx file below pages/ becomes an HTML file below site/ in the output directory. The build runs
 /// their code; the browser gets only what is inside <Island>.
 namespace cli
 
@@ -60,15 +60,15 @@ priv fn site_diag(module: str, code: str, span: syntax.Span, message: str) -> hi
     hir.ModuleDiag { module: module.clone(), diag: syntax.Diag { code: code.clone(), span, message: message.clone() } }
 }
 
-/// Why a page cannot be made, or "". pages/posts/[slug].bsx is made once for each value of its `paths`.
+/// Why a page cannot be made, or "". pages/posts/[slug].blsx is made once for each value of its `paths`.
 priv fn site_start(env: types.Env, exported: Set<str>, page: str) -> str {
     let parts = page.split("[")
     let .Some(.View { info: app }) = site_item(env, exported, "$page#App") else { return "a page must have `export view App`" }
     if parts.len() == 1 && !page.contains("]") {
-        return if app.params.is_empty() { "" } else { "`App` of a static page has no props, unless its file is named after one, like [slug].bsx" }
+        return if app.params.is_empty() { "" } else { "`App` of a static page has no props, unless its file is named after one, like [slug].blsx" }
     }
     let ends = parts[parts.len() - 1].split("]")
-    if parts.len() != 2 || parts[0].contains("]") || ends.len() != 2 || ends[0].is_empty() || ends[0].contains("/") { return "a page's path can have one name in brackets, like pages/posts/[slug].bsx" }
+    if parts.len() != 2 || parts[0].contains("]") || ends.len() != 2 || ends[0].is_empty() || ends[0].contains("/") { return "a page's path can have one name in brackets, like pages/posts/[slug].blsx" }
     let name = ends[0].clone()
     if app.params.len() != 1 || app.params[0].name != name || app.params[0].ty != .Str { return "this page needs `export view App($name: str)`" }
     let made = if site_item(env, exported, "$page#paths") is .Some(.Fn { info }) {

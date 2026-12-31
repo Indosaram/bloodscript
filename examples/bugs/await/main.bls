@@ -1,0 +1,8 @@
+async fn save(order: str) -> i32 fails str {
+    fail "${order} was not stored"
+}
+
+export async fn main() {
+    save("Order 42")
+    print("Thanks for your order")
+}

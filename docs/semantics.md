@@ -75,8 +75,8 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - `javascript:`, `data:`, and `vbscript:` URLs are refused, at compile time when written out (`E_URL`). Markup that a parser would rearrange is `E_HTML_NESTING`.
 
 ## Static pages
-- Every `.bsx` file below `pages/` exports a view `App` and becomes an HTML file when `bs build` runs: `pages/about.bsx` is `/about/`, `index.bsx` is its directory, and `404.bsx` is `404.html`. The files of `public/` are copied beside them. Views that are not pages belong outside `pages/`.
-- `pages/posts/[slug].bsx` is made once for every text that its `export fn paths() -> List<str>` returns, with `view App(slug: str)`. `paths` can be async, fail, and use services. A text may contain `/`.
+- Every `.blsx` file below `pages/` exports a view `App` and becomes an HTML file when `bls build` runs: `pages/about.blsx` is `/about/`, `index.blsx` is its directory, and `404.blsx` is `404.html`. The files of `public/` are copied beside them. Views that are not pages belong outside `pages/`.
+- `pages/posts/[slug].blsx` is made once for every text that its `export fn paths() -> List<str>` returns, with `view App(slug: str)`. `paths` can be async, fail, and use services. A text may contain `/`.
 - The build runs the page, so rendering may use what a server build provides, such as `Fs`. A page waits for everything it reads, also outside `<Suspense>`, and never shows a fallback. A `resource` that fails stops the build, even when there is an `error` to show.
 - A page has no JavaScript except for its islands. An event handler, binding, `effect`, or `<Portal>` in a view shown outside one would never run and is a mistake (`E_STATIC`).
 - An island is rendered by the build and taken over in the browser. Its code is loaded when the page is there (`on="load"`, the default), when the browser has nothing else to do (`"idle"`), or when it is first seen (`"visible"`). Each view is a file of its own, shared by all pages.
@@ -87,7 +87,7 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 ## Tests
 - `test "title" { .. }` passes unless it traps, fails, or something it spawned does. `property "title"(n: i32) { .. }` is tried with 100 sets of random values; a failure is reduced to simpler values and printed with its seed.
 - A test replaces a service with `provide Fake { .. }`. One that lists services in `needs` gets the real ones and runs every time.
-- `bs test` skips a test that passed when nothing it can reach has changed: definitions, impls of the types and traits they use, all constants, the compiler, the engine, imported JavaScript files, and package lock files. What imported JavaScript reads while running is not seen; use `--all` for that.
+- `bls test` skips a test that passed when nothing it can reach has changed: definitions, impls of the types and traits they use, all constants, the compiler, the engine, imported JavaScript files, and package lock files. What imported JavaScript reads while running is not seen; use `--all` for that.
 
 ## WebAssembly
 - `@wasm` compiles a function, and all it calls, to WebAssembly. Results, failures, traps, and output are those of the JavaScript version.
@@ -99,7 +99,7 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - When its values are mostly records or text, whose copying costs more than the calls, the loop stays in JavaScript, unless every round passes a whole collection.
 - Such a loop must have a number of rounds that is known when it starts, must not end early, print, or use services or imported JavaScript, and may change nothing from outside but variables and lists it only pushes to. Any other is a mistake (`E_WASM_LOOP`); `@allow_wasm_in_loop` before the function allows it. Tests, and loops that reach WebAssembly through another function, are not checked.
 - The second module's memory is reused by the next call from JavaScript and never freed during one. A single long call keeps everything it made until it returns.
-- `bs build` makes the modules smaller with `wasm-opt` 134 and warns when that is not installed.
+- `bls build` makes the modules smaller with `wasm-opt` 134 and warns when that is not installed.
 
 ## JavaScript imports
 - `extern module "./tools.js"` and `"package"` import a module's exports. `"global"` and `"global:Math"` read functions of `globalThis` or of an object in it.

@@ -86,7 +86,7 @@ fn Binary.write(mut b: Binary, globals: Vec<(str, u64)>, base: u64, texts: u64) 
     for i in 0..texts { put_name(mut imports, "text"); put_name(mut imports, "$i"); put_all(mut imports, [3, 0x6F, 0]) }
     for i in 0..b.imports.len() {
         let (name, params, has, result) = b.imports[i].clone()
-        put_name(mut imports, if name is "length" | "charCodeAt" | "concat" | "substring" | "equals" | "compare" { "wasm:js-string" } else { "bs" })
+        put_name(mut imports, if name is "length" | "charCodeAt" | "concat" | "substring" | "equals" | "compare" { "wasm:js-string" } else { "bls" })
         put_name(mut imports, name)
         imports.push(0)
         put_u(mut imports, b.type_of(params, has, result))

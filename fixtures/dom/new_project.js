@@ -1,4 +1,4 @@
-// The page of a fresh project. Beside it are the files `bs build` wrote.
+// The page of a fresh project. Beside it are the files `bls build` wrote.
 export default async function () {
   const button = () => document.querySelector("button");
   const first = button().textContent;
