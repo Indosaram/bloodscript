@@ -266,6 +266,7 @@ export const imports = (io, str) => ({
   quote: (s) => str.put(io, JSON.stringify(str.take(io, s))),
   lower: (s) => str.put(io, str.take(io, s).toLowerCase()),
   upper: (s) => str.put(io, str.take(io, s).toUpperCase()),
+  encode_url: (s) => str.put(io, encodeURIComponent(str.take(io, s))),
   parse_f64: (s) => { const x = str_parse_f64(str.take(io, s)); return x.tag === 1 ? x._0 : NaN; },
 });
 

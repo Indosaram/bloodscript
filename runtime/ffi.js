@@ -108,7 +108,8 @@ export const jsStruct = (name, fields) => ({
   out: (v, ctx) => fieldsOut({}, fields, v, ctx),
 });
 // A variant without fields is its name; others are { tag: name, ...fields }.
-export const jsEnum = (name, variants) => {
+// `read` makes the fields of a variant.
+export const jsEnum = (name, variants, read = fieldsIn) => {
   let index;
   return {
     in(v, where) {
@@ -123,7 +124,7 @@ export const jsEnum = (name, variants) => {
       if (tag === undefined) throw new BoundaryError(where, name, v);
       const fields = variants[tag][1];
       if (plain !== (fields.length === 0)) throw new BoundaryError(where, name, v);
-      return plain ? { tag } : fieldsIn({ tag }, fields, v, where);
+      return plain ? { tag } : read({ tag }, fields, v, where);
     },
     out(v, ctx) {
       const [n, fields] = variants[v.tag];

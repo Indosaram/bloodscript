@@ -71,6 +71,7 @@ fn call(p: Program, mut w: Gen, mut f: Fn, callee: types.Callee, args: Vec<types
             for imp in p.env.impls { if imp.id == owner { f.call(impl_instance(mut w, imp, name, tys)) } }
         }
         .Builtin { ty, name, type_args } => {
+            if ty == "Json" { w.fail(f, "E_WASM_EXTERN", e.span, "WebAssembly code cannot read or write JSON"); f.op(0x00); return }
             expr_all(p, mut w, mut f, args)
             if changes_it(ty, name) { w.note_change(mut f, args[0]) }
             let on = if args.is_empty() { types.Ty.Unit } else { f.ty(args[0].ty) }
@@ -248,6 +249,7 @@ priv fn call_builtin(p: Program, mut w: Gen, mut f: Fn, ty: str, name: str, tys:
         }
         ("str", "to_lower") => f.call(w.imported("lower")),
         ("str", "to_upper") => f.call(w.imported("upper")),
+        ("str", "encode_url") => f.call(w.imported("encode_url")),
         ("Option", "is_some") | ("Result", "is_err") => get_tag(mut w, mut f),
         ("Option", "is_none") | ("Result", "is_ok") => { get_tag(mut w, mut f); f.op(0x45) }
         ("List", "new") => list_new(mut w, mut f, [], tys[0])

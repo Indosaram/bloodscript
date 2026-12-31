@@ -106,6 +106,7 @@ export const str_trim = (s) => s.trim();
 export const str_join = (s, parts) => parts.join(s);
 export const str_to_lower = (s) => s.toLowerCase();
 export const str_to_upper = (s) => s.toUpperCase();
+export const str_encode_url = (s) => encodeURIComponent(s);
 export const str_replace = (s, from, to) => s.replaceAll(from, () => to);
 export function str_parse_i32(s) {
   if (!/^-?[0-9]+$/.test(s)) return None;
