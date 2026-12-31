@@ -5,15 +5,15 @@ namespace driver
 /// `data` is the content instead of `text` when there is any.
 pub struct OutFile { pub path: str, pub text: str, pub data: Vec<u8> = [] }
 /// `maps` is keyed by module output path, for `js.compose_bundle`.
-pub struct Emitted { pub files: Vec<OutFile>, pub maps: Map<str, js.ModuleMap>, pub diags: Vec<hir.ModuleDiag> }
+pub struct Emitted { pub files: Vec<OutFile>, pub maps: Map<str, js.ModuleMap>, pub diags: Vec<hir.ModuleDiag>, pub views: Vec<js.ViewUse> }
 
 /// Call only when `check_types` found nothing. Modules go below `dir`; `runtime` is relative to it.
 pub fn emit_all(g: hir.Graph, dir: str, runtime: str, mode: js.Mode) -> Emitted {
     let env = types.Env.build(g)
-    let out = Emitted { files: [], maps: Map.new(), diags: [] }
+    let out = Emitted { files: [], maps: Map.new(), diags: [], views: [] }
     let code: Option<js.WasmCode> = .None
     // Named after the entry, so that programs built side by side keep their own.
-    let entry = g.modules[g.modules.len() - 1].path.split(".")[0].replace("/", "_")
+    let entry = g.modules[g.modules.len() - 1].path.split(".")[0].replace("/", "_").replace("[", "").replace("]", "")
     if js.wasm_code(g, entry) is .Some(made) {
         for d in made.built.diags { out.diags.push(d.clone()) }
         for (name, data) in js.wasm_files(made, entry) { out.files.push(OutFile { path: "$dir/$name", text: "", data: data.clone() }) }
@@ -25,6 +25,7 @@ pub fn emit_all(g: hir.Graph, dir: str, runtime: str, mode: js.Mode) -> Emitted 
         for d in m.defs { defs.push(types.check_def(env, m, d)) }
         let made = js.emit_module(env, m, defs, runtime, mode, code)
         for x in made.diags { out.diags.push(hir.ModuleDiag { module: m.path.clone(), diag: x.clone() }) }
+        for x in made.views { out.views.push(x.clone()) }
         let rendered = js.render_marked(made.code, m.source)
         let name = build_file_name(made.path)
         let source = js.MapSource { path: m.path.clone(), text: m.source.clone() }

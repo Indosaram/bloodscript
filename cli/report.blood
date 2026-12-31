@@ -41,6 +41,7 @@ priv fn report_text(r: Report, written: Vec<str>) needs { std.sys.Stdio } fails 
         std.sys.Stdio.write_out("no mistakes in $total definitions (${r.reused} unchanged)\n")?
     } else {
         for f in written { if f.split("/").len() == 2 { std.sys.Stdio.write_out("wrote $f\n")? } }
+        if !r.site.is_empty() { std.sys.Stdio.write_out("${r.site}\n")? }
     }
 }
 
