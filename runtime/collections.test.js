@@ -179,6 +179,75 @@ describe("Bytes_* and F64Array_*", () => {
       (err) => err instanceof Trap && err.code === "length",
     );
   });
+
+  it("compares Bytes across lengths 0..16, word/tail boundaries, and odd offsets", () => {
+    for (let n = 0; n <= 16; n++) {
+      const a = new Uint8Array(n);
+      const b = new Uint8Array(n);
+      for (let i = 0; i < n; i++) a[i] = b[i] = (i * 17 + 3) & 255;
+      assert.equal(eqBytes.eq(a, b), true);
+      assert.equal(eqBytes.eq(a, a), true);
+      if (n > 0) {
+        b[0] ^= 1;
+        assert.equal(eqBytes.eq(a, b), false);
+        b[0] = a[0];
+        b[n - 1] ^= 1;
+        assert.equal(eqBytes.eq(a, b), false);
+      }
+      assert.equal(eqBytes.eq(a, new Uint8Array(n + 1)), false);
+    }
+
+    for (const n of [64, 65, 71, 72, 1000]) {
+      const a = new Uint8Array(n).fill(7);
+      const b = new Uint8Array(n).fill(7);
+      assert.equal(eqBytes.eq(a, b), true);
+      b[0] = 8;
+      assert.equal(eqBytes.eq(a, b), false);
+      b[0] = 7;
+      b[n >> 1] = 9;
+      assert.equal(eqBytes.eq(a, b), false);
+      b[n >> 1] = 7;
+      b[n - 1] = 10;
+      assert.equal(eqBytes.eq(a, b), false);
+    }
+
+    const backA = new Uint8Array(103).fill(11);
+    const backB = new Uint8Array(105).fill(11);
+    const oddA = backA.subarray(1, 100);
+    const oddB = backB.subarray(3, 102);
+    assert.equal(oddA.byteOffset & 7, 1);
+    assert.equal(oddB.byteOffset & 7, 3);
+    assert.equal(oddA.length, 99);
+    assert.equal(eqBytes.eq(oddA, oddB), true);
+    oddB[98] = 12;
+    assert.equal(eqBytes.eq(oddA, oddB), false);
+  });
+
+  it("compares F64Array preserving NaN != NaN, 0 == -0, lengths 0..16, and views", () => {
+    for (let n = 0; n <= 16; n++) {
+      const a = new Float64Array(n);
+      const b = new Float64Array(n);
+      for (let i = 0; i < n; i++) a[i] = b[i] = i + 0.25;
+      assert.equal(eqF64Array.eq(a, b), true);
+      assert.equal(eqF64Array.eq(a, a), true);
+      if (n > 0) {
+        b[0] = -1;
+        assert.equal(eqF64Array.eq(a, b), false);
+        b[0] = a[0];
+        b[n - 1] = NaN;
+        assert.equal(eqF64Array.eq(b, b), false);
+      }
+      assert.equal(eqF64Array.eq(a, new Float64Array(n + 1)), false);
+    }
+
+    const posZero = new Float64Array([0, 1.5, -0]);
+    const negZero = new Float64Array([-0, 1.5, 0]);
+    assert.equal(eqF64Array.eq(posZero, negZero), true);
+
+    const backingA = new Float64Array([9, 1, 2, 3, 9]);
+    const backingB = new Float64Array([8, 8, 1, 2, 3]);
+    assert.equal(eqF64Array.eq(backingA.subarray(1, 4), backingB.subarray(2, 5)), true);
+  });
 });
 
 describe("index, setIndex, and Range dictionaries", () => {
