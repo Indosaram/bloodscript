@@ -15,7 +15,7 @@ embed() {
 }
 {
   printf '/// Written by scripts/embed-runtime.sh from runtime/*.js. Run it again after changing them.\nnamespace cli\n\n'
-  embed runtime_files $(ls runtime/*.js | grep -vE '\.test\.js$|/(hot|serve|dev_[a-z]+)\.js$')
+  embed runtime_files $(ls runtime/*.js | grep -vE '\.test\.js$|/(hot|serve|proxy|dev_[a-z_]+)\.js$')
   printf '\n'
-  embed tool_files $(ls runtime/*.js | grep -v '\.test\.js$' | grep -E '/(hot|serve|dev_[a-z]+)\.js$')
+  embed tool_files $(ls runtime/*.js | grep -v '\.test\.js$' | grep -E '/(hot|serve|proxy|dev_[a-z_]+)\.js$')
 } > cli/runtime_files.blood
