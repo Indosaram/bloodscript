@@ -3,7 +3,7 @@
 import { onTaskError, trap } from "./core.js";
 
 const CHECK = 1, DIRTY = 2, GONE = 3;
-let watcher = null, owner = null, depth = 0, count = 0, queue = [], sorted = true;
+let watcher = null, owner = null, depth = 0, count = 0, queue = [], later = [];
 
 // A signal has no fn. An effect has a rank: rendering in creation order, so parents go before what is inside them,
 // then the effects written in views.
@@ -59,11 +59,8 @@ export function dispose(node) {
 }
 function mark(node, state) {
   if (node.to) for (const o of node.to) {
-    if (o.state >= state) continue;
     const was = o.state;
-    o.state = state;
-    if (was) continue;
-    if (o.rank) { queue.push(o); sorted = false; } else mark(o, CHECK);
+    if (was < state && ((o.state = state), !was)) o.rank ? queue.push(o) : mark(o, CHECK);
   }
 }
 function refresh(node) {
@@ -95,21 +92,17 @@ function inside(newOwner, newWatcher, f) {
   try { return f(); } finally { owner = o; watcher = w; }
 }
 function flush() {
-  let failed = false, error;
+  let failed = false, error, n = 0;
   const runs = new Map();
   depth++;
-  for (let i = 0; i < queue.length; i++) {
-    if (!sorted) {
-      queue = queue.slice(i).sort((a, b) => a.rank - b.rank);
-      i = 0;
-      sorted = true;
-    }
-    const node = queue[i], times = (runs.get(node) ?? 0) + 1;
-    if (times > 100) { queue = []; depth--; trap("reactive_cycle"); }
+  while (queue.length || (queue = later.reverse(), later = [], n = queue.length)) {
+    if (queue.length > n) queue.sort((a, b) => b.rank - a.rank);
+    n = queue.length - 1;
+    const node = queue.pop(), times = (runs.get(node) ?? 0) + 1;
+    if (times > 100) { queue = []; later = []; depth--; trap("reactive_cycle"); }
     runs.set(node, times);
     try { if (node.state !== GONE) refresh(node); } catch (e) { if (!failed) { failed = true; error = e; } }
   }
-  queue = [];
   depth--;
   if (failed) throw error;
 }
@@ -125,8 +118,7 @@ export const untrack = (f) => inside(owner, null, f);
 export function render(fn) { run(new Node(undefined, fn, ++count)); }
 // Runs once the page is up to date.
 export function effect(fn) {
-  queue.push(new Node(undefined, fn, ++count + 1e15));
-  sorted = false;
+  later.push(new Node(undefined, fn, ++count + 1e15));
   if (!depth) flush();
 }
 export function scope(f, free) {

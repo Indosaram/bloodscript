@@ -75,3 +75,147 @@ test("an effect that keeps changing what it reads is stopped", () => {
   b.set(1);
   assert.equal(runs, 2);
 });
+
+test("first error is thrown only after every queued effect has run", () => {
+  const a = $.signal(0);
+  const seen = [];
+  $.batch(() => {
+    $.render(() => { if (a.get()) { seen.push("r1"); throw new Error("first"); } });
+    $.render(() => { if (a.get()) { seen.push("r2"); throw new Error("second"); } });
+    $.render(() => { if (a.get()) seen.push("r3"); });
+    $.effect(() => { if (a.get()) seen.push("e1"); });
+  });
+  assert.throws(() => a.set(1), /^Error: first$/);
+  assert.deepEqual(seen, ["r1", "r2", "r3", "e1"]);
+  // Queue and depth are clean after a throwing flush.
+  seen.length = 0;
+  assert.throws(() => a.set(2), /^Error: first$/);
+  assert.deepEqual(seen, ["r1", "r2", "r3", "e1"]);
+});
+
+test("randomized flush order matches the slice-and-sort reference for fixed seeds", () => {
+  // Exact copy of the previous flush scheduling logic, driven by the same event log.
+  const runReference = (plan) => {
+    const sigs = Array.from({ length: plan.nSigs }, () => ({ v: 0, to: [] }));
+    const nodes = plan.nodes.map((spec, idx) => ({
+      id: idx,
+      rank: spec.kind === "effect" ? (idx + 1) + 1e15 : idx + 1,
+      reads: spec.reads,
+      writes: spec.writes,
+      state: 0,
+      kind: spec.kind,
+    }));
+    for (const n of nodes) for (const s of n.reads) sigs[s].to.push(n);
+    let queue = [], sorted = true;
+    const mark = (sig) => {
+      for (const o of sig.to) {
+        if (o.state >= 2) continue;
+        const was = o.state;
+        o.state = 2;
+        if (!was) { queue.push(o); sorted = false; }
+      }
+    };
+    const log = [];
+    const runs = new Map();
+    let failed = false, error;
+    for (const s of plan.initial) { sigs[s].v++; mark(sigs[s]); }
+    for (let i = 0; i < queue.length; i++) {
+      if (!sorted) {
+        queue = queue.slice(i).sort((a, b) => a.rank - b.rank);
+        i = 0;
+        sorted = true;
+      }
+      const node = queue[i], times = (runs.get(node) ?? 0) + 1;
+      if (times > 100) return { log, error: "reactive_cycle" };
+      runs.set(node, times);
+      if (node.state === 3) continue;
+      node.state = 0;
+      log.push(node.id);
+      try {
+        if (plan.throwsAt === node.id) throw new Error("boom-" + node.id);
+        for (const w of node.writes) {
+          const target = sigs[w.sig];
+          if (w.val > target.v) { target.v = w.val; mark(target); }
+        }
+      } catch (e) { if (!failed) { failed = true; error = e.message; } }
+    }
+    return { log, error };
+  };
+
+  const runActual = (plan) => {
+    const sigs = Array.from({ length: plan.nSigs }, () => $.signal(0));
+    const log = [];
+    let error;
+    $.scope(() => {
+      const register = (spec, idx) => {
+        const fn = () => {
+          for (const s of spec.reads) sigs[s].get();
+          if (spec.primed) {
+            log.push(idx);
+            if (plan.throwsAt === idx) throw new Error("boom-" + idx);
+            for (const w of spec.writes) {
+              if (w.val > $.untrack(() => sigs[w.sig].get())) sigs[w.sig].set(w.val);
+            }
+          }
+        };
+        if (spec.kind === "effect") $.effect(fn); else $.render(fn);
+      };
+      // Register without triggering the initial flush log.
+      const specs = plan.nodes.map((s) => ({ ...s, primed: false }));
+      $.batch(() => { specs.forEach(register); });
+      for (const s of specs) s.primed = true;
+      try {
+        $.batch(() => {
+          for (const s of plan.initial) sigs[s].set(sigs[s].get() + 1);
+        });
+      } catch (e) { error = e.code ?? e.message; }
+    }, true);
+    return { log, error };
+  };
+
+  const rng = (seed) => {
+    let x = seed >>> 0;
+    return () => ((x = (x * 1664525 + 1013904223) >>> 0) / 0x100000000);
+  };
+
+  for (let seed = 1; seed <= 25; seed++) {
+    const next = rng(seed);
+    const nSigs = 6 + Math.floor(next() * 10);
+    const nNodes = 12 + Math.floor(next() * 20);
+    const nodes = Array.from({ length: nNodes }, () => {
+      const reads = [Math.floor(next() * nSigs)];
+      if (next() < 0.5) reads.push(Math.floor(next() * nSigs));
+      const writes = [];
+      if (next() < 0.65) {
+        const sig = Math.floor(next() * nSigs);
+        if (!reads.includes(sig)) writes.push({ sig, val: 1 + Math.floor(next() * 3) });
+      }
+      return { kind: next() < 0.25 ? "effect" : "render", reads: [...new Set(reads)], writes };
+    });
+    const initial = [...new Set(Array.from({ length: 1 + Math.floor(next() * 4) }, () => Math.floor(next() * nSigs)))];
+    const throwsAt = next() < 0.4 ? Math.floor(next() * nNodes) : -1;
+    const plan = { nSigs, nodes, initial, throwsAt };
+    const want = runReference(plan);
+    const got = runActual(plan);
+    assert.deepEqual(got, want, "seed " + seed);
+  }
+});
+
+test("chained writes run interleaved in rank order, with effects last", () => {
+  const n = 200;
+  const s = $.signal(0);
+  const outs = Array.from({ length: n }, () => $.signal(0));
+  const seen = [];
+  $.scope(() => {
+    for (let i = 0; i < n; i++) {
+      $.render(() => { const v = s.get(); if (v) seen.push("r" + i); outs[i].set(v); });
+      $.render(() => { if (outs[i].get()) seen.push("w" + i); });
+    }
+    $.effect(() => { if (s.get()) seen.push("effect"); });
+  }, true);
+  s.set(1);
+  const expected = [];
+  for (let i = 0; i < n; i++) expected.push("r" + i, "w" + i);
+  expected.push("effect");
+  assert.deepEqual(seen, expected);
+});
