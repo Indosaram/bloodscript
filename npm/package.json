@@ -4,7 +4,7 @@
   "description": "A fast, type-safe language for the web that compiles to JavaScript and WebAssembly",
   "keywords": ["language", "compiler", "javascript", "webassembly", "typescript", "reactive"],
   "license": "MIT",
-  "homepage": "https://indosaram.github.io/bloodscript/",
+  "homepage": "https://blsx.dev/",
   "repository": { "type": "git", "url": "git+https://github.com/Indosaram/bloodscript.git" },
   "bugs": "https://github.com/Indosaram/bloodscript/issues",
   "type": "module",

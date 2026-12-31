@@ -1,5 +1,5 @@
 /// Where the page is published. `public/sitemap.xml` has it too.
-fn site() -> str { "https://indosaram.github.io/bloodscript/" }
+fn site() -> str { "https://blsx.dev/" }
 
 struct Tag { property: str, content: str }
 
