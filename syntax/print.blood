@@ -119,11 +119,15 @@ priv fn print_path(mut out: std.bytes.Bytes, path: Vec<Name>) {
 priv fn print_import(mut out: std.bytes.Bytes, imp: Import) {
     out.push_str("import { ")
     let i: u64 = 0
-    for name in imp.names {
+    for entry in imp.names {
         if i > 0 {
             out.push_str(", ")
         }
-        out.push_str(name.text)
+        out.push_str(entry.name.text)
+        if entry.alias is .Some(a) {
+            out.push_str(" as ")
+            out.push_str(a.text)
+        }
         i += 1
     }
     out.push_str(" } from ")

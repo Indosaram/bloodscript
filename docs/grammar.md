@@ -9,12 +9,12 @@ This file is the contract for the lexer, parser, and printer. `.bls` and `.blsx`
 - Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. Types, enum variants, services, and views start with an uppercase letter; everything else starts with lowercase or `_`.
 - Integers: decimal, `0x`, `0b`, with `_` separators. Floats need digits on both sides of the point; an exponent is optional. Suffixes: `i32`, `u32`, `i64`, `u64`, `f64`.
 - Strings: `"..."` with `\n \r \t \\ \" \$ \u{...}` escapes and `${expr}` interpolation. There are no single-quoted strings.
-- Keywords: `fn async await let var return if else match for in while break continue struct enum trait impl type import export extern module needs provide with view client signal derived effect resource test property fail fails try catch true false`. `effect`, `signal`, `derived`, `resource`, `module`, `client`, `with`, and `property` are keywords only where the grammar expects them.
+- Keywords: `fn async await let var return if else match for in while break continue struct enum trait impl type import export extern module needs provide with view client signal derived effect resource test property fail fails try catch true false`. `effect`, `signal`, `derived`, `resource`, `module`, `client`, `with`, `property`, and `as` are keywords only where the grammar expects them.
 
 ## Items
 ```text
 file       = { import } { item }
-import     = "import" "{" name { "," name } "}" "from" STRING
+import     = "import" "{" iname { "," iname } "}" "from" STRING       iname = name [ "as" name ]
 item       = { attr } [ "export" ] ( fn | struct | enum | trait | impl | alias | const | extern | layer | view | test )
 attr       = "@" IDENT [ "(" [ attr_arg { "," attr_arg } ] ")" ]      attr_arg = [ IDENT "=" ] literal
 fn         = [ "async" ] "fn" IDENT generics "(" params ")" [ "->" type ] effects block

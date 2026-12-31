@@ -401,11 +401,11 @@ priv fn graph_load_module(mut state: GraphState, mut cache: GraphCache, mod_path
                     } else if !state.visited.contains(target_path) {
                         graph_load_module(mut state, mut cache, target_path)
                     }
-                    for name in imp.names {
-                        if graph_find_exported_def(state, target_path, name.text) is .Some(def_id) {
-                            resolved_imports.push(ResolvedImport { name: name.clone(), target: move def_id })
+                    for entry in imp.names {
+                        if graph_find_exported_def(state, target_path, entry.name.text) is .Some(def_id) {
+                            resolved_imports.push(ResolvedImport { name: entry.local(), target: move def_id })
                         } else {
-                            graph_push_diag(mut state, mod_path, "E_IMPORT_NAME", name.span, "module '${target_path}' does not export '${name.text}'")
+                            graph_push_diag(mut state, mod_path, "E_IMPORT_NAME", entry.name.span, "module '${target_path}' does not export '${entry.name.text}'")
                         }
                     }
                 } else {

@@ -49,7 +49,7 @@ priv fn check_extern_fn(env: Env, mut cx: Cx, info: FnInfo, span: syntax.Span) {
 /// Why a type cannot cross, or "". `needs` is what the imported function itself needs: its callbacks get those.
 priv fn extern_problem(env: Env, mut cx: Cx, ty: Ty, needs: Needs, mut seen: Vec<Ty>) -> str {
     if seen.contains(ty) { return "" }
-    if seen.len() > 200 { return "`${show_ty(ty)}` grows without end" }
+    if seen.len() > 200 { return "`${env.show_ty_in(cx.module, ty)}` grows without end" }
     seen.push(ty.clone())
     let parts: Vec<Ty> = []
     let checked: Vec<str> = ["Option", "Result", "HttpError", "DbError", "FsError", "ServerError", "Response", "Request", "ServeOptions"]
@@ -66,14 +66,14 @@ priv fn extern_problem(env: Env, mut cx: Cx, ty: Ty, needs: Needs, mut seen: Vec
             parts.push(s.ret.clone())
             if s.fails is .Some(f) { parts.push(f.clone()) }
         }
-        .Param { .. } => return "values of type `${show_ty(ty)}` cannot be checked",
+        .Param { .. } => return "values of type `${env.show_ty_in(cx.module, ty)}` cannot be checked",
         .Named { id, args } => {
             if id.module == "std" && !checked.contains(id.name) {
-                if !buffers.contains(id.name) { return "a `${id.name}` cannot be passed to or from JavaScript" }
+                if !buffers.contains(id.name) { return "a `${env.display_name(cx.module, id)}` cannot be passed to or from JavaScript" }
                 for t in args { parts.push(t.clone()) }
             } else {
                 if id.name == "Option" && id.module == "std" && extern_is_absent(args[0]) {
-                    return "`${show_ty(ty)}` cannot be told apart in JavaScript, where None is undefined"
+                    return "`${env.show_ty_in(cx.module, ty)}` cannot be told apart in JavaScript, where None is undefined"
                 }
                 match env.get(mut cx, id) {
                     .Some(.Struct { info }) => {
@@ -85,7 +85,7 @@ priv fn extern_problem(env: Env, mut cx: Cx, ty: Ty, needs: Needs, mut seen: Vec
                         for v in info.variants { for f in v.fields { parts.push(subst(f.ty, map, Map.new())) } }
                     }
                     .Some(.ExternType { .. }) => {}
-                    _ => return "a `${id.name}` cannot be passed to or from JavaScript",
+                    _ => return "a `${env.display_name(cx.module, id)}` cannot be passed to or from JavaScript",
                 }
             }
         }

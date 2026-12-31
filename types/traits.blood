@@ -394,7 +394,7 @@ pub fn find_method(env: Env, mut cx: Cx, ty: Ty, name: str, span: syntax.Span) -
             return .Some(matches[0].clone())
         }
         if matches.len() > 1 {
-            cx.error("E_AMBIGUOUS_METHOD", span, "ambiguous method '${name}' on ${show_ty(rty)}")
+            cx.error("E_AMBIGUOUS_METHOD", span, "ambiguous method '${name}' on ${env.show_ty_in(cx.module, rty)}")
             return .None
         }
         return .None
@@ -465,7 +465,7 @@ pub fn find_method(env: Env, mut cx: Cx, ty: Ty, name: str, span: syntax.Span) -
         cx.infer = candidates[0].infer.snapshot()
         return .Some(candidates[0].result.clone())
     }
-    cx.error("E_AMBIGUOUS_METHOD", span, "ambiguous method '${name}' on ${show_ty(rty)}")
+    cx.error("E_AMBIGUOUS_METHOD", span, "ambiguous method '${name}' on ${env.show_ty_in(cx.module, rty)}")
     .None
 }
 
@@ -514,7 +514,7 @@ pub fn coerce(env: Env, mut cx: Cx, move e: TExpr, want: Ty) -> TExpr {
                         return TExpr { kind: .ToDyn { inner: Box.new(move e), owner: trait_id.clone() }, ty: expected.clone(), span: sp }
                     }
                     let sp = e.span
-                    cx.error("E_TYPE", sp, "expected ${show_ty(expected)}, found ${show_ty(actual)}")
+                    cx.error("E_TYPE", sp, "expected ${env.show_ty_in(cx.module, expected)}, found ${env.show_ty_in(cx.module, actual)}")
                     return TExpr { kind: e.kind, ty: .Error, span: sp }
                 }
             }
@@ -528,6 +528,6 @@ pub fn coerce(env: Env, mut cx: Cx, move e: TExpr, want: Ty) -> TExpr {
     }
     cx.infer = snap
     let sp = e.span
-    cx.error("E_TYPE", sp, "expected ${show_ty(expected)}, found ${show_ty(actual)}")
+    cx.error("E_TYPE", sp, "expected ${env.show_ty_in(cx.module, expected)}, found ${env.show_ty_in(cx.module, actual)}")
     TExpr { kind: e.kind, ty: .Error, span: sp }
 }

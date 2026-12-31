@@ -12,14 +12,14 @@ pub fn finish_body(env: Env, mut cx: Cx, move body: TBody) -> TBody {
         if cx.infer.lits[i] == .Int { cx.infer.binds[i] = .Some(.I32) }
         if cx.infer.lits[i] == .Float { cx.infer.binds[i] = .Some(.F64) }
     }
-    check_needs(mut cx)
+    check_needs(env, mut cx)
     // Checking one can leave more behind when it meets another unknown; those get E_INFER below.
     let pending = cx.infer.pending.clone()
     for p in pending {
         let ty = cx.infer.resolve(p.ty)
         if ty is .Var { .. } { continue }
         if !implements(env, mut cx, ty, p.trait_id) {
-            cx.error("E_BOUND", p.span, "`${show_ty(ty)}` does not implement `${p.trait_id.name}`")
+            cx.error("E_BOUND", p.span, "`${env.show_ty_in(cx.module, ty)}` does not implement `${env.display_name(cx.module, p.trait_id)}`")
         }
     }
     for i in 0..cx.locals.len() {

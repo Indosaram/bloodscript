@@ -89,3 +89,10 @@ test "t2_print_field_attributes" {
     assert out.contains("    @json(\"v\") V")
     assert out.contains("W { @json(\"n\") y: i32 }")
 }
+
+test "t2_print_import_as" {
+    let src = "import { Page as TaskPage, User } from \"./model.bls\"\nimport { Event as DomEvent } from \"std/web\"\n\nfn main() -> () {\n    ()\n}\n"
+    let out = print_assert_roundtrip(src, false)
+    assert out.contains("import { Page as TaskPage, User } from \"./model.bls\"")
+    assert out.contains("import { Event as DomEvent } from \"std/web\"")
+}
