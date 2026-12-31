@@ -20,7 +20,7 @@ test("static view omits state and scripts in renderToString and renderToStream",
   assert.ok(!html.includes("<script"));
   const streamed = await drain(renderToStream(Static, ctx, { title: "hi" }));
   assert.equal(streamed, '<div id="app"><h1>hi</h1></div>');
-  assert.ok(!streamed.includes("$bs="));
+  assert.ok(!streamed.includes("$bls="));
   assert.ok(!streamed.includes("<script"));
 });
 
@@ -33,7 +33,7 @@ test("explicit script option still emits state and script on a static view", asy
   const streamed = await drain(renderToStream(Static, ctx, { n: 3 }, { nonce: "abc", script: "./app.js" }));
   assert.ok(streamed.includes('id="app-state" nonce="abc"'));
   assert.ok(streamed.includes('import("./app.js")'));
-  assert.ok(streamed.includes("$bs="));
+  assert.ok(streamed.includes("$bls="));
 });
 
 test("non-static view keeps state even without script option", async () => {
@@ -43,7 +43,7 @@ test("non-static view keeps state even without script option", async () => {
   assert.ok(html.includes('"n":7'));
   const streamed = await drain(renderToStream(Live, ctx, { n: 7 }));
   assert.ok(streamed.includes('id="app-state"'));
-  assert.ok(streamed.includes("$bs="));
+  assert.ok(streamed.includes("$bls="));
 });
 
 test("hydrate throws a clear error when #id-state is missing on a static view", () => {

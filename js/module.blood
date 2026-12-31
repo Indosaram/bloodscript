@@ -4,7 +4,7 @@ namespace js
 /// `code` still has position marks, see `render_marked`. `imports` are module paths in the project.
 pub struct JsModule { pub path: str, pub code: str, pub imports: Vec<str>, pub diags: Vec<syntax.Diag>, pub views: Vec<ViewUse> }
 
-/// `a/b.bs` as `a/b.js`.
+/// `a/b.bls` as `a/b.js`.
 pub fn output_path(module: str) -> str {
     let dot = module.len()
     for i in 0..module.len() { if module.byte(i) == 46 { dot = i } }
@@ -53,7 +53,7 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
             }
         }
     }
-    if g.tests is .Some(list) { g.line("export const __bs_tests = [${std.text.join(list, ", ")}];") }
+    if g.tests is .Some(list) { g.line("export const __bls_tests = [${std.text.join(list, ", ")}];") }
     let functions = g.close()
     let head = "import * as $$ from ${gen_quote(module_relative(m.path, runtime))};\n"
     if code is .Some(c) { if g.uses_wasm { head.push("import * as $$w from ${gen_quote(module_relative(m.path, c.path))};\n") } }
@@ -207,7 +207,7 @@ priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.Typed
         .Test => {
             let .Some(list) = g.tests.clone() else { return }
             for b in d.bodies {
-                let name = "__bs_test$$${list.len()}"
+                let name = "__bls_test$$${list.len()}"
                 module_fn(env, mut g, name, true, [], [], b)
                 let names: Vec<str> = []
                 let kinds: Vec<str> = []
@@ -248,9 +248,9 @@ priv fn module_fn(
     g.locals = b.locals.clone()
     g.temps = 0
     g.dicts = []
-    g.ctx = if takes_ctx { "__bs_ctx" } else { "$$.noCtx" }
+    g.ctx = if takes_ctx { "__bls_ctx" } else { "$$.noCtx" }
     let params: Vec<str> = []
-    if takes_ctx { params.push("__bs_ctx") }
+    if takes_ctx { params.push("__bls_ctx") }
     for d in dict_params(mut g, outer) { params.push(d.clone()) }
     for d in dict_params(mut g, own) { params.push(d.clone()) }
     for p in b.params { params.push(g.local(p)) }

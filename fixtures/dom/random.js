@@ -1,4 +1,4 @@
-// Changes the state of random.bsx at random and checks after each step that the page shows what the state says, and that
+// Changes the state of random.blsx at random and checks after each step that the page shows what the state says, and that
 // whatever is still shown kept its element, typed text, count, and, if nothing moved, the focus.
 // The page is random.js?n=STEPS&seed=NUMBER.
 import * as $ from "../../runtime/index.js";

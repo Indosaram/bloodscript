@@ -54,7 +54,7 @@ export function hydrate(view, ctx, { id = "app" } = {}) {
 
 // `views` loads the view of each island by name. A view is not loaded before its island asks for it.
 export function takeIslands(views, ctx) {
-  const { now, islands } = stateIn(document.getElementById("bs-islands").textContent);
+  const { now, islands } = stateIn(document.getElementById("bls-islands").textContent);
   const starts = new Map(), walk = document.createTreeWalker(document.documentElement, 128);
   while (walk.nextNode()) if (walk.currentNode.data.startsWith("island:")) starts.set(walk.currentNode.data.slice(7), walk.currentNode);
   for (const island of islands) {

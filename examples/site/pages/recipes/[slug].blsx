@@ -1,7 +1,7 @@
-import { Amounts } from "../../amounts.bsx"
-import { all_recipes, find_recipe } from "../../content.bs"
-import { Layout } from "../../layout.bsx"
-import { Recipe } from "../../recipes.bs"
+import { Amounts } from "../../amounts.blsx"
+import { all_recipes, find_recipe } from "../../content.bls"
+import { Layout } from "../../layout.blsx"
+import { Recipe } from "../../recipes.bls"
 
 export async fn paths() -> List<str> fails str { (await all_recipes()?).map(fn(r) { r.slug }) }
 
