@@ -332,11 +332,24 @@ test "t6_unsupported_is_an_error" {
     }
 }
 
+/// What failed in a run of Node's or Bun's tests, with the reason, so that a failure in CI says what it was.
+priv fn run_failed(out: str) -> str {
+    let found: Vec<str> = []
+    for line in out.lines() {
+        if line.trim().starts_with("not ok") || line.starts_with("(fail)") || line.contains("timed out") || line.trim().starts_with("error:") && out.contains("\n(fail)") {
+            found.push(line.clone())
+        }
+    }
+    std.text.join(found, "\n")
+}
+
 test "t6_runtime_tests_pass" {
     provide { std.sys.SystemProcess } {
         let node = run_program("node", ["--test", "--test-reporter=tap", "runtime/**/*.test.js"])?
+        assert run_failed(node) == ""
         assert node.contains("# fail 0") && !node.contains("# pass 0")
         let bun = run_program("bun", ["test", "runtime"])?
+        assert run_failed(bun) == ""
         assert bun.contains(" 0 fail")
     }
 }
