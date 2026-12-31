@@ -12,7 +12,7 @@ namespace wasm
 struct Func { name: str, params: Vec<Val>, locals: Vec<Val>, code: Vec<u8>, patches: Vec<u64> }
 /// Every function gives one value. With `gc`, the program's `texts` are imported as constants. `table` and `funcs` hold function numbers, which start after the imports.
 struct Binary {
-    gc: bool,
+    gc: bool, stage: bool,
     imports: Vec<(str, Vec<Val>, bool, Val)>, funcs: Vec<Func>, results: Vec<Val>, table: Vec<u64>, data: Vec<u8>, exports: Vec<(str, u64)>,
     types: Map<str, u64>, type_bytes: Vec<Vec<u8>>,
 }
@@ -103,11 +103,12 @@ fn Binary.write(mut b: Binary, globals: Vec<(str, u64)>, base: u64, texts: u64) 
     for t in b.type_bytes { put_all(mut types, t) }
     let table: Vec<u8> = [1, 0x70, 0]
     put_u(mut table, b.table.len())
-    // At most 65,535 pages, so that sizes in bytes fit in 32 bits.
+    // At most 65,535 pages, so that sizes in bytes fit in 32 bits. A GC module only gets a 1-page staging buffer when needed.
+    let has_mem = !b.gc || b.stage
     let pages = (base + b.data.len()) / 65536 + 1
     let memory: Vec<u8> = [1, 1]
-    put_u(mut memory, pages)
-    put_u(mut memory, 65535)
+    put_u(mut memory, if b.gc { 1 } else { pages })
+    put_u(mut memory, if b.gc { 1 } else { 65535 })
     let global: Vec<u8> = []
     put_u(mut global, globals.len() + (if b.gc { 3 } else { 1 }))
     for (_, value) in globals {
@@ -118,8 +119,9 @@ fn Binary.write(mut b: Binary, globals: Vec<(str, u64)>, base: u64, texts: u64) 
     put_all(mut global, [0x7E, 1, 0x42, 0, 0x0B])
     if b.gc { put_all(mut global, [0x6D, 1, 0xD0, 0x6D, 0x0B, 0x6F, 1, 0xD0, 0x6F, 0x0B]) }
     let exports: Vec<u8> = []
-    put_u(mut exports, b.exports.len() + globals.len() + (if b.gc { 3 } else { 2 }))
+    put_u(mut exports, b.exports.len() + globals.len() + (if b.gc { 3 } else { 1 }) + (if has_mem { 1 } else { 0 }))
     if !b.gc { put_name(mut exports, "memory"); exports.push(2); exports.push(0) }
+    else if b.stage { put_name(mut exports, "stage"); exports.push(2); exports.push(0) }
     for i in 0..globals.len() { put_name(mut exports, globals[i].0); exports.push(3); put_u(mut exports, texts + i) }
     put_name(mut exports, "failed"); exports.push(3); put_u(mut exports, texts + globals.len())
     if b.gc {
@@ -163,7 +165,7 @@ fn Binary.write(mut b: Binary, globals: Vec<(str, u64)>, base: u64, texts: u64) 
     binary_section(mut out, 2, imports)
     binary_section(mut out, 3, kinds)
     binary_section(mut out, 4, table)
-    if !b.gc { binary_section(mut out, 5, memory) }
+    if has_mem { binary_section(mut out, 5, memory) }
     binary_section(mut out, 6, global)
     binary_section(mut out, 7, exports)
     if !b.table.is_empty() { binary_section(mut out, 9, elems) }

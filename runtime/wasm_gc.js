@@ -9,9 +9,15 @@ const PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 10, 2, 95, 1, 127,
 export function supported() { try { return WebAssembly.validate(PROBE); } catch { return false; } }
 
 class Io extends MemoryIo {
-  start(exports) { this.x = exports; }
+  start(exports) { this.x = exports; this.u8 = this.f64 = null; }
   id(at) { return at; }
   clear() { this.x.failing.value = 0; }
+  // Fixed 1-page staging memory for bulk Bytes / F64Array copies; never grows so views stay attached.
+  stage(Type) {
+    return Type === Uint8Array
+      ? (this.u8 ??= new Uint8Array(this.x.stage.buffer))
+      : (this.f64 ??= new Float64Array(this.x.stage.buffer));
+  }
   failure(codec) {
     if (codec.wasm !== "ref" && codec.wasm !== "text") return super.failure(codec);
     const from = this.x["failed_" + codec.wasm], value = from.value;
@@ -74,10 +80,38 @@ const inArray = (changes, make, name, element) => ({
   }),
   wasm: "ref",
 });
-const number = { put: (io, x) => x, take: (io, x) => x };
+
+// Bulk copy Bytes / F64Array in 64 KiB chunks via staging memory.
+const bulkArray = (Type, of) => (changes) => ({
+  ...shared(changes, {
+    make: (io, at) => new Type(io.x["len " + of](at)),
+    fill(io, xs, me) {
+      const n = xs.length, at = io.x["list " + of](n), putn = io.x["putn " + of];
+      io.share(xs, at, me);
+      const view = io.stage(Type), chunk = view.length;
+      for (let off = 0; off < n; off += chunk) {
+        const len = n - off < chunk ? n - off : chunk;
+        view.set(len === n ? xs : xs.subarray(off, off + len));
+        putn(at, off, len);
+      }
+      return at;
+    },
+    update(io, xs, at) {
+      const n = io.x["len " + of](at), getn = io.x["getn " + of];
+      const view = io.stage(Type), chunk = view.length;
+      for (let off = 0; off < n; off += chunk) {
+        const len = n - off < chunk ? n - off : chunk;
+        getn(at, off, len);
+        xs.set(len === chunk ? view : view.subarray(0, len), off);
+      }
+    },
+  }),
+  wasm: "ref",
+});
+
 export const list = (element, changes) => { let codec; return inArray(changes, () => [], (c) => c.wasm, () => (codec ??= element())); };
-export const bytes = (changes) => inArray(changes, (io, at) => new Uint8Array(io.x["len Bytes"](at)), () => "Bytes", () => number);
-export const floats = (changes) => inArray(changes, (io, at) => new Float64Array(io.x["len F64Array"](at)), () => "F64Array", () => number);
+export const bytes = bulkArray(Uint8Array, "Bytes");
+export const floats = bulkArray(Float64Array, "F64Array");
 
 const gcImports = (io) => {
   let utf8, bytes = [];

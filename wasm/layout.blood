@@ -234,6 +234,11 @@ fn export_access(p: Program, mut w: Gen, ty: types.Ty) {
         let f = Fn.new(true, "", [.Ref], .I32)
         f.get(0); get_length(mut w, mut f, ty)
         export_as(mut w, "len $of", f)
+        if name is "Bytes" | "F64Array" {
+            w.out.stage = true
+            export_bulk(mut w, ty, of)
+            return
+        }
         let f = Fn.new(true, "", [.Ref, .I32], element_ty(ty))
         element_at(mut w, mut f, ty, 0, 1); element_load(mut w, mut f, ty)
         export_as(mut w, "at $of", f)
@@ -267,6 +272,42 @@ fn export_access(p: Program, mut w: Gen, ty: types.Ty) {
             export_as(mut w, "tag", f)
         }
     }
+}
+/// Copy `count` elements at `off` between staging memory (byte 0) and a `Bytes` or `F64Array` array.
+priv fn export_bulk(mut w: Gen, ty: types.Ty, of: str) {
+    let small = of == "Bytes"
+    let arr = w.array_of(ty)
+    let f = Fn.new(true, "", [.Ref, .I32, .I32], .Unit)
+    let i = f.temp(.I32)
+    let done = f.open(0x02)
+    let again = f.open(0x03)
+    f.get(i); f.get(2); f.op(0x4F); f.br_if(done)
+    f.get(0); f.cast(arr)
+    f.get(1); f.get(i); f.op(0x6A)
+    f.get(i)
+    if small { f.ops([0x2D, 0, 0]) } else { f.i32(3); f.op(0x74); f.ops([0x2B, 3, 0]) }
+    f.object(0x0E, arr)
+    f.get(i); f.i32(1); f.op(0x6A); f.set(i)
+    f.br(again)
+    f.close(); f.close()
+    f.i32(0)
+    export_as(mut w, "putn $of", f)
+    let f = Fn.new(true, "", [.Ref, .I32, .I32], .Unit)
+    let i = f.temp(.I32)
+    let done = f.open(0x02)
+    let again = f.open(0x03)
+    f.get(i); f.get(2); f.op(0x4F); f.br_if(done)
+    f.get(i)
+    if !small { f.i32(3); f.op(0x74) }
+    f.get(0); f.cast(arr)
+    f.get(1); f.get(i); f.op(0x6A)
+    f.object(if small { 0x0D } else { 0x0B }, arr)
+    if small { f.ops([0x3A, 0, 0]) } else { f.ops([0x39, 3, 0]) }
+    f.get(i); f.i32(1); f.op(0x6A); f.set(i)
+    f.br(again)
+    f.close(); f.close()
+    f.i32(0)
+    export_as(mut w, "getn $of", f)
 }
 priv fn export_as(mut w: Gen, name: str, f: Fn) {
     let key = "export $name"

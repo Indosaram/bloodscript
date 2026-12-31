@@ -161,6 +161,13 @@ test "t8_signal_tests_pass" {
     }
 }
 
+test "t8_wasm_gc_tests_pass" {
+    provide { std.sys.SystemProcess } {
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/wasm_gc.test.js"])?.contains("# pass 6\n")
+        assert run_program("bun", ["test", "runtime/wasm_gc.test.js"])?.contains(" 6 pass")
+    }
+}
+
 /// A page rendered on Node and on Bun, and taken over by a browser without a change.
 priv fn run_take_over(browser: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
         let out = "out/test-ssr-$browser"
