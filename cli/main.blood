@@ -8,6 +8,7 @@ priv const USAGE: str = "usage:
   bls new DIR                      start a project
   bls check [FILE] [options]       report mistakes
   bls build [FILE] [options]       check, then write JavaScript
+  bls dev [FILE] [options]         run the development server
   bls test [FILE...] [options]     run the tests that a change can affect
   bls lsp                          run the language server for an editor
   bls --version
@@ -19,6 +20,8 @@ options:
   --target browser|server|shared  where the code runs; .blsx files default to browser, others to server
   --out DIR                       where bls build writes (default: out)
   --format text|json              how to report
+  --port N                        port for bls dev (default: 5173)
+  --host H                        host for bls dev (default: 127.0.0.1)
   --engine node|bun               what runs the tests (default: node)
   --seed N                        try properties with these values only
   --all                           also run tests that nothing has changed for
@@ -47,9 +50,10 @@ priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             if args.len() != 2 || args[1].starts_with("-") { return main_failed("bls new takes one directory") }
             let problem = new_project(args[1])?
             if !problem.is_empty() { return main_failed(problem) }
-            std.sys.Stdio.write_out("created ${args[1]}\n\n  cd ${args[1]}\n  bls build\n  node out/main.js\n")?
+            std.sys.Stdio.write_out("created ${args[1]}\n\n  cd ${args[1]}\n  bls dev\n  bls build\n  node out/main.js\n")?
             return 0
         }
+        "dev" => { return dev_command(args)? }
         "lsp" => { return lsp.serve(SOURCE_HASH)? }
         "check" | "build" | "test" => {}
         other => { return main_failed("unknown command `$other`\n${USAGE}") }

@@ -1,0 +1,175 @@
+/// `bls dev`.
+namespace cli
+
+priv const DEV_SERVER_DIR: str = ".bls/dev/server"
+
+priv struct DevOptions { file: str, host: str, port: str }
+
+fn dev_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let o = DevOptions { file: "", host: "127.0.0.1", port: "" }
+    let problem = dev_options(args, mut o)
+    if !problem.is_empty() { return main_failed(problem) }
+
+    let check = std.sys.command("bun")
+    std.sys.arg(mut check, "--version")
+    let has_bun = try { Option.Some(std.sys.Process.run_status(check)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    if has_bun.is_none() { return main_failed(BUN_MISSING) }
+
+    write_dev_server_files()?
+    let script = "$DEV_SERVER_DIR/dev_server.js"
+    if !std.sys.Fs.exists(script)? { return main_failed("dev server is not available in this build") }
+
+    let bls_path = std.sys.Process.self_path()?
+    let root_dir = std.sys.Fs.resolve(".")?
+
+    let cmd = std.sys.command("bun")
+    for a in [script, "--bls", bls_path, "--root", root_dir, "--host", o.host] { std.sys.arg(mut cmd, a) }
+    if !o.port.is_empty() {
+        std.sys.arg(mut cmd, "--port")
+        std.sys.arg(mut cmd, o.port)
+    }
+    if !o.file.is_empty() { std.sys.arg(mut cmd, o.file) }
+
+    run_inherited(cmd)?
+}
+
+/// Read what follows `bls dev`. Returns what is wrong, or "".
+priv fn dev_options(args: Vec<str>, mut o: DevOptions) -> str {
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("-") {
+            if !o.file.is_empty() { return "only one file can be named" }
+            if !(a.ends_with(".bls") || a.ends_with(".blsx")) { return "`$a` is not a .bls or .blsx file" }
+            o.file = a
+            continue
+        }
+        if a != "--port" && a != "--host" { return "unknown option `$a`" }
+        if i == args.len() { return "`$a` needs a value" }
+        let v = args[i].clone()
+        i += 1
+        if a == "--port" {
+            if !valid_port(v) { return "`--port` needs a number from 1 to 65535" }
+            o.port = v
+        } else {
+            if v.is_empty() { return "`--host` needs a host" }
+            o.host = v
+        }
+    }
+    ""
+}
+
+priv fn valid_port(s: str) -> bool {
+    if s.is_empty() || s.len() > 5 { return false }
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) {
+        if b < 48 || b > 57 { return false }
+        n = n * 10 + (b - 48).to_u64()
+    }
+    n >= 1 && n <= 65535
+}
+
+priv fn write_dev_server_files() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(DEV_SERVER_DIR)?
+    write_if_changed("package.json", "{ \"type\": \"module\" }\n")?
+    for (name, text) in runtime_files() {
+        write_if_changed(name, text)?
+    }
+}
+
+priv fn write_if_changed(rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$DEV_SERVER_DIR/$rel"
+    let bytes = std.bytes.of_str(text)
+    if std.sys.Fs.exists(path)? {
+        let same = try { std.sys.Fs.read(path)? == bytes } catch { std.sys.IoError { .. } => false }
+        if same { return }
+    }
+    build_write(DEV_SERVER_DIR, driver.OutFile { path: rel.clone(), text: text.clone() })?
+}
+
+/// Run `cmd` with inherited stdio, forwarding SIGINT/SIGTERM/SIGHUP and the exit code, leaving no child process behind.
+priv fn run_inherited(cmd: std.sys.Command) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    provide { std.sys.Signals.Live } {
+        let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+        let opts = std.sys.SpawnOptions {
+            stdin: .Inherit,
+            stdout: .Inherit,
+            stderr: .Inherit,
+            own_group: true,
+            reset_sigpipe: false,
+        }
+        let started = try { Option.Some(std.sys.spawn_io(cmd, opts)?) } catch { std.sys.IoError { .. } => Option<std.sys.IoChild>.None }
+        let .Some(child) = move started else {
+            watcher.close()?
+            return main_failed("cannot start bun")
+        }
+        let exit: Option<std.sys.Exit> = .None
+        let signaled: Option<std.sys.Signal> = .None
+        let grace_steps: u64 = 0
+        while exit.is_none() {
+            let sig = try { std.sys.Signals.try_recv(watcher)? } catch { std.sys.IoError { .. } => Option<std.sys.Signal>.None }
+            if sig is .Some(s) {
+                if signaled.is_some() { break }
+                signaled = .Some(s)
+                let pid = child.pid()
+                if pid > 0 {
+                    let _ = try { std.sys.Process.kill(pid.to_u64(), s.number())?; true } catch { std.os.Errno { .. } => false }
+                }
+            }
+            let wait_res = try {
+                Option.Some(child.wait_within(25_000_000)?)
+            } catch {
+                e => if e.is_interrupted() { Option.Some(Option<std.sys.Exit>.None) } else { Option<Option<std.sys.Exit>>.None }
+            }
+            match wait_res {
+                .Some(.Some(e)) => {
+                    exit = .Some(e)
+                    break
+                }
+                .Some(.None) => {}
+                .None => { break }
+            }
+            if signaled.is_some() {
+                grace_steps += 1
+                if grace_steps >= 80 { break }
+            }
+        }
+        child.abort()
+        watcher.close()?
+        match exit {
+            .Some(std.sys.Exit.Code { code }) => code,
+            .Some(std.sys.Exit.Signal { number }) => if number < 128 { 128 + number } else { 1 },
+            .Some(std.sys.Exit.Unknown) => 1,
+            .None => match signaled {
+                .Some(s) => {
+                    let n = s.number()
+                    if n > 0 && n < 128 { (128 + n).to_u8() } else { 130 }
+                }
+                .None => 1,
+            }
+        }
+    }
+}
+
+test "t22_dev_options" {
+    let o = DevOptions { file: "", host: "127.0.0.1", port: "" }
+    assert dev_options(["dev"], mut o) == ""
+    assert o.file == "" && o.host == "127.0.0.1" && o.port == ""
+
+    let o2 = DevOptions { file: "", host: "127.0.0.1", port: "" }
+    assert dev_options(["dev", "app.blsx", "--port", "3000", "--host", "0.0.0.0"], mut o2) == ""
+    assert o2.file == "app.blsx" && o2.host == "0.0.0.0" && o2.port == "3000"
+
+    let o3 = DevOptions { file: "", host: "127.0.0.1", port: "" }
+    assert dev_options(["dev", "--port", "0"], mut o3) == "`--port` needs a number from 1 to 65535"
+    assert dev_options(["dev", "--port", "70000"], mut o3) == "`--port` needs a number from 1 to 65535"
+    assert dev_options(["dev", "--port", "abc"], mut o3) == "`--port` needs a number from 1 to 65535"
+    assert dev_options(["dev", "--port"], mut o3) == "`--port` needs a value"
+    assert dev_options(["dev", "--host"], mut o3) == "`--host` needs a value"
+    assert dev_options(["dev", "--host", ""], mut o3) == "`--host` needs a host"
+    assert dev_options(["dev", "--out", "dist"], mut o3) == "unknown option `--out`"
+    assert dev_options(["dev", "foo.js"], mut o3) == "`foo.js` is not a .bls or .blsx file"
+    let o4 = DevOptions { file: "", host: "127.0.0.1", port: "" }
+    assert dev_options(["dev", "a.blsx", "b.blsx"], mut o4) == "only one file can be named"
+}

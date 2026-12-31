@@ -89,6 +89,7 @@ cd $$root && node scripts/dom.mjs out/test-cli/new/demo/out/page.js out/test-cli
         assert got == "created demo
 
   cd demo
+  bls dev
   bls build
   node out/main.js
 no mistakes in 3 definitions (0 unchanged)
@@ -194,5 +195,96 @@ test "t10_embedded_runtime_is_current" {
         let count: u64 = 0
         for e in std.sys.Fs.list("runtime")? { if !e.name.ends_with(".test.js") { count += 1 } }
         assert count == runtime_files().len()
+    }
+}
+
+/// `bls dev`: help, options, missing bun, embedded files, args, inherited stdio, exit code, Ctrl+C, no leaked child.
+test "t22_dev_command" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev", "$$bls --help | grep -E 'bls dev|--port|--host'
+$$bls dev --port 0; echo $$?
+$$bls dev --port abc; echo $$?
+$$bls dev --host; echo $$?
+$$bls dev --out dist; echo $$?
+$$bls dev a.blsx b.blsx; echo $$?
+$$bls dev foo.js; echo $$?
+PATH=/usr/bin:/bin $$bls dev; echo $$?
+mkdir -p .bls/dev/server
+cat > .bls/dev/server/dev_server.js <<'EOF'
+import { existsSync, writeFileSync } from \"node:fs\";
+const args = process.argv.slice(2);
+const mode = process.env.DEV_MODE || \"args\";
+if (mode === \"args\") {
+  const bi = args.indexOf(\"--bls\");
+  const ri = args.indexOf(\"--root\");
+  const blsOk = bi >= 0 && args[bi + 1] === process.env.EXPECT_BLS;
+  const rootOk = ri >= 0 && args[ri + 1] === process.env.EXPECT_ROOT;
+  const rest = args.filter((_, i) => i !== bi && i !== bi + 1 && i !== ri && i !== ri + 1);
+  console.log(\"bls=\" + blsOk + \" root=\" + rootOk + \" pkg=\" + existsSync(new URL(\"./package.json\", import.meta.url)) + \" idx=\" + existsSync(new URL(\"./index.js\", import.meta.url)) + \" rest=\" + rest.join(\" \"));
+  if (process.env.ERR_MSG) console.error(process.env.ERR_MSG);
+  process.exit(Number(process.env.EXIT_CODE || 0));
+} else if (mode === \"sigint\") {
+  const sub = Bun.spawn([\"sleep\", \"60\"]);
+  process.on(\"SIGINT\", () => { console.log(\"GOT_SIGINT\"); process.exit(0); });
+  writeFileSync(\"ready.fifo\", String(sub.pid) + \"\\n\");
+  setInterval(() => {}, 1000);
+} else if (mode === \"stubborn\") {
+  const sub = Bun.spawn([\"sleep\", \"60\"]);
+  process.on(\"SIGINT\", () => { writeFileSync(\"sig.fifo\", \"IGNORED\\n\"); });
+  writeFileSync(\"ready2.fifo\", String(sub.pid) + \"\\n\");
+  setInterval(() => {}, 1000);
+}
+EOF
+real_bls=\"$$(cd \"$$(dirname \"$$bls\")\" && pwd -P)/$$(basename \"$$bls\")\"
+real_pwd=\"$$(pwd -P)\"
+EXPECT_BLS=\"$$real_bls\" EXPECT_ROOT=\"$$real_pwd\" $$bls dev; echo $$?
+EXPECT_BLS=\"$$real_bls\" EXPECT_ROOT=\"$$real_pwd\" ERR_MSG=STDERR_OK EXIT_CODE=7 $$bls dev app.blsx --host 0.0.0.0 --port 4321; echo $$?
+mkfifo ready.fifo
+DEV_MODE=sigint $$bls dev > sig.out 2>&1 &
+dev_pid=$$!
+read -r sub_pid < ready.fifo
+kill -INT \"$$dev_pid\"
+wait \"$$dev_pid\"; echo \"sig_exit=$$?\"
+cat sig.out
+if kill -0 \"$$sub_pid\" 2>/dev/null; then echo \"LEAKED_1\"; kill -9 \"$$sub_pid\"; else echo \"CLEAN_1\"; fi
+mkfifo ready2.fifo sig.fifo
+DEV_MODE=stubborn $$bls dev > stub.out 2>&1 &
+dev_pid=$$!
+read -r sub_pid2 < ready2.fifo
+kill -INT \"$$dev_pid\"
+read -r sig_ack < sig.fifo
+echo \"ack=$$sig_ack\"
+kill -INT \"$$dev_pid\"
+wait \"$$dev_pid\"; echo \"stub_exit=$$?\"
+if kill -0 \"$$sub_pid2\" 2>/dev/null; then echo \"LEAKED_2\"; kill -9 \"$$sub_pid2\"; else echo \"CLEAN_2\"; fi")?
+        assert got == "  bls dev [FILE] [options]         run the development server
+  --port N                        port for bls dev (default: 5173)
+  --host H                        host for bls dev (default: 127.0.0.1)
+2
+2
+2
+2
+2
+2
+2
+bls=true root=true pkg=true idx=true rest=--host 127.0.0.1
+0
+bls=true root=true pkg=true idx=true rest=--host 0.0.0.0 --port 4321 app.blsx
+7
+sig_exit=0
+GOT_SIGINT
+CLEAN_1
+ack=IGNORED
+stub_exit=130
+CLEAN_2
+bls: `--port` needs a number from 1 to 65535
+bls: `--port` needs a number from 1 to 65535
+bls: `--host` needs a value
+bls: unknown option `--out`
+bls: only one file can be named
+bls: `foo.js` is not a .bls or .blsx file
+bls: Bun is needed to build for the browser: https://bun.sh
+STDERR_OK
+"
     }
 }
