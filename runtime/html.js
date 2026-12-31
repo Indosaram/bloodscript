@@ -477,7 +477,11 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
 export function islandOut(out, name, on, view, ctx, props) {
   const { stream } = part;
   if (!stream?.islands) return partOut(out, (o) => view(ctx, props)(o));
-  const b = logged((id) => newPart(id, { ...stream, islands: null }, true));
+  const b = logged((id) => {
+    const data = {};
+    // Keep chunks on the island itself so packing does not scan every resource on the page.
+    return Object.assign(newPart(id, { ...stream, islands: null, chunk: (k, v) => { data[k] = v; } }, true), { data });
+  });
   if (b.done) { out.push(b.html); return; }
   if (b.wait && !b.wait.state && !b.pending.length) { part.pending.push(b); return; }
   // Props can be getters, and what they read can be missing.
@@ -487,7 +491,7 @@ export function islandOut(out, name, on, view, ctx, props) {
   b.done = true;
   b.html = "<!--island:" + b.id + "-->" + sub.join("") + "<!--]-->";
   out.push(b.html);
-  stream.islands.set(b.id, { name, on, props: read });
+  stream.islands.set(b.id, { name, on, props: read, data: b.data });
 }
 
 // A whole document, made once everything it loads has arrived. A load that fails fails the page: a mistake must not be
@@ -499,14 +503,14 @@ function before(a, b) {
   return xs.length < ys.length;
 }
 export async function renderToStatic(view, ctx, props = {}, { title = "", script } = {}) {
-  const sent = new Map(), islands = new Map(), tasks = [], errors = [];
+  const islands = new Map(), tasks = [], errors = [];
   let stopped = false;
   const loader = makeLoader(() => {}, () => {}, () => stopped);
   const stream = {
     whole: true,
     islands,
     load(f) { const work = loader.load(f); tasks.push(work); return work; },
-    chunk: (key, v) => sent.set(key, v),
+    chunk() {},
     failed(error, id) {
       errors.push({ error, id });
       stopped = true;
@@ -554,7 +558,9 @@ export async function renderToStatic(view, ctx, props = {}, { title = "", script
     html = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>' + textOut(title) + "</title></head><body>" + html + "</body></html>";
   }
   if (islands.size) {
-    const state = [...html.matchAll(/<!--island:([\d.]+)-->/g)].filter(([, id]) => islands.has(id)).map(([, id]) => [id, islands.get(id)]).map(([id, i]) => ({ id, ...i, data: Object.fromEntries([...sent].filter(([k]) => k.startsWith("r" + id + "."))) }));
+    // The markers give the order on the page, and leave out islands that are not on it.
+    const state = [];
+    for (const [, id] of html.matchAll(/<!--island:([\d.]+)-->/g)) if (islands.has(id)) state.push({ id, ...islands.get(id) });
     const end = html.lastIndexOf("</body>"), at = end < 0 ? html.length : end;
     html = html.slice(0, at) + '<script type="application/json" id="bls-islands">' + stateOut({ now, islands: state }) + '</script><script type="module"' + attrOut("src", script) + "></script>" + html.slice(at);
   }
