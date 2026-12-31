@@ -120,7 +120,8 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
             let .Some(.Layer { info }) = env.get(mut cx, d.id) else { return }
             check_method_names(mut cx, methods)
             if env.get(mut cx, info.service) is .Some(.Trait { info: of }) && !service.is_empty() {
-                check_conforms(mut cx, of.methods, info.methods, methods, Map.new(), service[0].span)
+                let optional: Vec<str> = if info.service == std_id("Http") { ["request"] } else { [] }
+                check_conforms(mut cx, of.methods, info.methods, methods, Map.new(), optional, service[0].span)
             }
             check_methods(env, mut cx, info.methods, methods, mut bodies)
         }
@@ -381,11 +382,11 @@ priv fn check_impl_of(env: Env, mut cx: Cx, m: hir.Module, info: ImplInfo, of: T
     let types: Map<str, Ty> = Map.new()
     types.insert("Self", info.self_ty.clone())
     for i in 0..std.num.min(t.generics.len(), args.len()) { types.insert(t.generics[i].clone(), args[i].clone()) }
-    check_conforms(mut cx, t.methods, info.methods, decls, types, at)
+    check_conforms(mut cx, t.methods, info.methods, decls, types, [], at)
 }
 
 /// Compare the methods written with the methods required. `types` replaces the trait's own parameters.
-priv fn check_conforms(mut cx: Cx, wanted: Vec<FnInfo>, found: Vec<FnInfo>, decls: Vec<syntax.FnDecl>, types: Map<str, Ty>, at: syntax.Span) {
+priv fn check_conforms(mut cx: Cx, wanted: Vec<FnInfo>, found: Vec<FnInfo>, decls: Vec<syntax.FnDecl>, types: Map<str, Ty>, optional: Vec<str>, at: syntax.Span) {
     for w in wanted {
         let present = false
         for i in 0..std.num.min(found.len(), decls.len()) {
@@ -395,7 +396,7 @@ priv fn check_conforms(mut cx: Cx, wanted: Vec<FnInfo>, found: Vec<FnInfo>, decl
                 cx.error("E_IMPL_SIGNATURE", decls[i].name.span, "`${w.name}` must be `${show_ty(Ty.Fn { sig: Box.new(subst_sig(w.sig, types, Map.new())) })}`")
             }
         }
-        if !present { cx.error("E_IMPL_MISSING", at, "missing `${w.name}`") }
+        if !present && !optional.contains(w.name) { cx.error("E_IMPL_MISSING", at, "missing `${w.name}`") }
     }
     for d in decls {
         let known = false

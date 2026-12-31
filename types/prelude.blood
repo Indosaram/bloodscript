@@ -228,7 +228,15 @@ impl Event {
     fn stop_propagation(self: Event)
 }
 
-export struct Response { status: i32, body: str, headers: List<(str, str)> = [], status_text: str = "" }
+export struct Response {
+    status: i32,
+    body: str,
+    headers: List<(str, str)> = [],
+    status_text: str = "",
+}
+impl Response {
+    fn header(self: Response, name: str) -> Option<str>
+}
 export struct Request {
     method: str,
     path: str,
@@ -250,10 +258,10 @@ export struct ServeOptions {
     icon: str = "",
     portals: List<str> = [],
 }
-export enum ServerError { Failed(str) }
 export enum HttpError { Network(str), Timeout }
 export enum DbError { Failed(str) }
 export enum FsError { NotFound, Failed(str) }
+export enum ServerError { Failed(str) }
 
 export trait Clock {
     fn now_ms() -> f64
@@ -263,6 +271,12 @@ export trait Random { fn next_f64() -> f64 }
 export trait Http {
     async fn get(url: str) -> Response fails HttpError
     async fn post(url: str, body: str) -> Response fails HttpError
+    async fn request(
+        method: str,
+        url: str,
+        headers: List<(str, str)> = [],
+        body: str = "",
+    ) -> Response fails HttpError
 }
 export trait Dom {
     fn set_title(title: str)

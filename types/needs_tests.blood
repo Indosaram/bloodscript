@@ -169,4 +169,13 @@ test "t5_targets_limit_entries" {
     let view = "import { Dom } from \"std/web\"\nexport view App() client needs { Dom } { <i/> }\n"
     assert needs_test_target(view, .Browser) == "" && needs_test_target(view, .Server) == ""
     assert needs_test_target(view, .Shared) == "E_TARGET E_TARGET"
+    // Server is available only on the Server target.
+    let srv = "import { Request, Response, Server, ServerError } from \"std/server\"\nasync fn answer(req: Request) -> Response { Response { status: 200, body: req.path } }\nexport async fn main() needs { Server } fails ServerError { await Server.serve(answer)? }\n"
+    assert needs_test_target(srv, .Server) == "" && needs_test_target(srv, .Browser) == "E_TARGET E_TARGET"
+    assert needs_test_target(srv, .Shared) == "E_TARGET E_TARGET"
+    // Server.serve propagates handler needs through <effect e>.
+    let srv_db_ok = "import { Db, Request, Response, Server, ServerError } from \"std/server\"\nasync fn answer(req: Request) -> Response needs { Db } { let _ = await Db.execute(\"x\", []) ?? 0\n Response { status: 200, body: \"\" } }\nexport async fn main() needs { Db, Server } fails ServerError { await Server.serve(answer)? }\n"
+    assert needs_test_codes(srv_db_ok) == ""
+    let srv_db_missing = "import { Db, Request, Response, Server, ServerError } from \"std/server\"\nasync fn answer(req: Request) -> Response needs { Db } { let _ = await Db.execute(\"x\", []) ?? 0\n Response { status: 200, body: \"\" } }\nexport async fn main() needs { Server } fails ServerError { await Server.serve(answer)? }\n"
+    assert needs_test_codes(srv_db_missing).starts_with("E_NEEDS")
 }
