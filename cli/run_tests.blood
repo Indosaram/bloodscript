@@ -320,3 +320,23 @@ JS
         assert got == "all incremental checks ok\n"
     }
 }
+
+/// JavaScript that a program uses can import a package, whose update must reach the next build.
+test "t22_updated_package_is_bundled" {
+    provide { std.sys.SystemProcess } {
+        let got = cli_run("package", "mkdir -p node_modules/dep
+echo '{\"name\":\"dep\",\"type\":\"module\",\"main\":\"i.js\"}' > node_modules/dep/package.json
+echo 'export const v = () => \"first-one\";' > node_modules/dep/i.js
+echo 'export { v } from \"dep\";' > x.js
+printf 'extern module \"./x.js\" { fn v() -> str }\nexport view App() { <p>{v()}</p> }\n' > app.blsx
+$$bls build > /dev/null
+grep -o 'first-one\\|second-one' out/app.js
+echo 'export const v = () => \"second-one\";' > node_modules/dep/i.js
+$$bls build > /dev/null
+grep -o 'first-one\\|second-one' out/app.js
+")?
+        assert got == "first-one
+second-one
+"
+    }
+}

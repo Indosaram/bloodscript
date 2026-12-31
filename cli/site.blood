@@ -145,7 +145,7 @@ ${std.text.join(loads, "")}}, browserServices());
 "
     })
     let synced = sync_dir(browser_stage, browser_idx, browser_files, SyncMode { verify_disk: false, clean_if_no_index: true })?
-    let need_bundle = synced.changed || !synced.index.bundle_ok || !std.sys.Fs.exists("$browser_stage/bundle")?
+    let need_bundle = !s.graph.externs.is_empty() || synced.changed || !synced.index.bundle_ok || !std.sys.Fs.exists("$browser_stage/bundle")?
     let problem = build_bundle(browser_stage, "start.js", made, "site/islands/", ["--splitting", "--chunk-naming=[name]-[hash].[ext]"], need_bundle, mut files)?
     if problem.is_empty() && need_bundle {
         let ok_idx = synced.index

@@ -330,7 +330,8 @@ main(browserServices());
     }
     stage_files.push(driver.OutFile { path: "$stem.js", text: start })
     let synced = sync_dir(stage, stage_idx, stage_files, SyncMode { verify_disk: false, clean_if_no_index: true })?
-    let need_bundle = synced.changed || !synced.index.bundle_ok || !std.sys.Fs.exists("$stage/bundle")?
+    // JavaScript of the program can import packages, which the stage does not hold.
+    let need_bundle = !g.externs.is_empty() || synced.changed || !synced.index.bundle_ok || !std.sys.Fs.exists("$stage/bundle")?
     let problem = build_bundle(stage, "$stem.js", made, "", [], need_bundle, mut files)?
     if !problem.is_empty() { return problem }
     if need_bundle {
