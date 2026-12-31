@@ -367,7 +367,7 @@ test("HTTP serves /, /@bls/client.js, /modules, /runtime, public/, no-cache, and
       const etag = rootRes.headers.get("etag");
       assert.ok(etag);
       const html = await rootRes.text();
-      const clientIdx = html.indexOf(`<script type="module" src="/@bls/client.js"></script>`);
+      const clientIdx = html.indexOf(`<script type="module" src="/@bls/client.js?build=`);
       const appIdx = html.indexOf(`"/modules/app.js"`);
       assert.ok(clientIdx >= 0 && appIdx > clientIdx, "client script must appear before app");
 
@@ -412,7 +412,8 @@ test("version propagation: onlyViews boundary vs full reload and SSE keepalive",
     try {
       await sse.ready;
       const { event: hello, index: hIdx } = await sse.nextEvent((e) => e.type === "hello");
-      assert.equal(hello.build, 1);
+      const html = await (await fetch(srv.url)).text();
+      assert.equal(html.match(/client\.js\?build=(\d+)/)[1], String(hello.build));
 
       // Verify SSE keepalive comment line is emitted
       const comment = await sse.nextComment();
@@ -824,7 +825,7 @@ test("static pages render on demand with client script injected and reload on ch
       assert.equal(res.status, 200);
       assert.equal(res.headers.get("cache-control"), "no-cache");
       const html = await res.text();
-      const clientIdx = html.indexOf(`<script type="module" src="/@bls/client.js"></script>`);
+      const clientIdx = html.indexOf(`<script type="module" src="/@bls/client.js?build=`);
       const pageScriptIdx = html.indexOf(`src="/about.js"`);
       assert.ok(clientIdx >= 0 && pageScriptIdx > clientIdx);
 

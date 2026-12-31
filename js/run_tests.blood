@@ -370,6 +370,13 @@ test "t8_dev_pages_tests_pass" {
     }
 }
 
+test "t8_dev_client_tests_pass" {
+    provide { std.sys.SystemProcess } {
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_client.test.js"])?.contains("# pass 10\n")
+        assert run_program("bun", ["test", "runtime/dev_client.test.js"])?.contains(" 10 pass")
+    }
+}
+
 test "t9_html_tests_pass" {
     provide { std.sys.SystemProcess } {
         assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 61\n")
@@ -675,5 +682,26 @@ test "t10_hot_mode_codegen" {
         assert run_compile_mode("bench", "app.blsx", "$c6/srv_off", "../../../../runtime/index.js", Mode.Server, false, mut m6)? == ""
         assert run_compile_mode("bench", "app.blsx", "$c6/srv_on", "../../../../runtime/index.js", Mode.Server, true, mut m6)? == ""
         assert std.sys.Fs.read_text("$c6/srv_off/app.js")? == std.sys.Fs.read_text("$c6/srv_on/app.js")?
+    }
+}
+
+test "t8_serve_tests_pass" {
+    provide { std.sys.SystemProcess } {
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/serve.test.js"])?.contains("# pass 11\n")
+        assert run_program("bun", ["test", "runtime/serve.test.js"])?.contains(" 11 pass")
+    }
+}
+
+test "t8_dev_server_tests_pass" {
+    provide { std.sys.SystemProcess } {
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_server.test.js"])?.contains("# pass 13\n")
+        assert run_program("bun", ["test", "runtime/dev_server.test.js"])?.contains(" 13 pass")
+    }
+}
+
+test "t8_hot_tests_pass" {
+    provide { std.sys.SystemProcess } {
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/hot.test.js"])?.contains("# pass 12\n")
+        assert run_program("bun", ["test", "runtime/hot.test.js"])?.contains(" 12 pass")
     }
 }

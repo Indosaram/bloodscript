@@ -31,7 +31,7 @@ const MIME = {
 const IGNORED_DIRS = new Set([".bls", ".git", "node_modules"]);
 const REGEX_PREV = new Set(["return", "typeof", "in", "of", "case", "throw", "new", "void", "delete", "yield", "await"]);
 const ONLY_VIEWS_RE = /\$hot\.module\s*\([^,]+,\s*\{\s*onlyViews\s*:\s*(true|false)\s*\}\s*\)/;
-const CLIENT_TAG = `<script type="module" src="/@bls/client.js"></script>`;
+const clientTag = (build) => `<script type="module" src="/@bls/client.js?build=${build}"></script>`;
 
 const isIdentStart = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
 const isIdentPart = (c) => isIdentStart(c) || (c >= 48 && c <= 57);
@@ -470,7 +470,7 @@ async function resolveSafeFile(baseDir, relPath) {
   }
 }
 
-function buildAppHtml(entryUrl) {
+function buildAppHtml(entryUrl, build) {
   const stem = entryUrl ? posix.basename(entryUrl, posix.extname(entryUrl)) : "app";
   const boot = entryUrl
     ? `<script type="module">
@@ -489,16 +489,17 @@ if ($entry.App) {
 <meta name="viewport" content="width=device-width">
 <title>${stem}</title>
 <div id="app"></div>
-${CLIENT_TAG}
+${clientTag(build)}
 ${boot}`;
 }
 
-function injectClientScript(html) {
+function injectClientScript(html, build) {
+  const tag = clientTag(build);
   const scriptIdx = html.search(/<script\b/i);
-  if (scriptIdx >= 0) return html.slice(0, scriptIdx) + CLIENT_TAG + "\n" + html.slice(scriptIdx);
+  if (scriptIdx >= 0) return html.slice(0, scriptIdx) + tag + "\n" + html.slice(scriptIdx);
   const bodyIdx = html.search(/<\/body>/i);
-  if (bodyIdx >= 0) return html.slice(0, bodyIdx) + CLIENT_TAG + "\n" + html.slice(bodyIdx);
-  return html + "\n" + CLIENT_TAG + "\n";
+  if (bodyIdx >= 0) return html.slice(0, bodyIdx) + tag + "\n" + html.slice(bodyIdx);
+  return html + "\n" + tag + "\n";
 }
 
 function isIgnoredRelPath(rel, outRelPrefix) {
@@ -557,7 +558,8 @@ export async function startDevServer(options = {}) {
 
   const graph = createModuleGraph();
   const sseClients = new Set();
-  let build = 0;
+  // Counts up from the time of the start, so that a page from before a restart sees another number.
+  let build = Date.now();
   let lastErrors = null;
   let closing = false;
 
@@ -920,7 +922,7 @@ export async function startDevServer(options = {}) {
     if (typeof options.renderPage === "function") {
       const html = await options.renderPage(pathname);
       if (typeof html === "string") {
-        sendWithEtag(req, res, 200, MIME[".html"], injectClientScript(html));
+        sendWithEtag(req, res, 200, MIME[".html"], injectClientScript(html, build));
         return true;
       }
       return false;
@@ -935,7 +937,7 @@ export async function startDevServer(options = {}) {
           const mod = await import(`${pathToFileURL(found.path).href}?t=${build}`);
           if (typeof mod.render === "function") {
             const html = await mod.render();
-            sendWithEtag(req, res, 200, MIME[".html"], injectClientScript(html));
+            sendWithEtag(req, res, 200, MIME[".html"], injectClientScript(html, build));
             return true;
           }
         } catch (e) {
@@ -1039,7 +1041,7 @@ export async function startDevServer(options = {}) {
       // Root HTML page (or static page if present)
       if (pathname === "/" || pathname === "/index.html") {
         if (await tryRenderStaticPage(req, res, pathname)) return;
-        const html = buildAppHtml(graph.entry);
+        const html = buildAppHtml(graph.entry, build);
         sendWithEtag(req, res, 200, MIME[".html"], html);
         return;
       }
