@@ -512,3 +512,60 @@ test("linear tuple.take caches parts() and preserves field values and order", ()
   // parts() must be resolved once for take, not once per tuple.
   assert.equal(partCalls - afterPutCalls, 1);
 });
+
+test("all field types, nested structs, nested options, and empty lists round-trip cleanly", () => {
+  const raw = {};
+  addStructExports(raw, 1, "i32,i32,i32,i64,i64,f64,text,i32", 8);
+  addStructExports(raw, 1, "ref,ref,ref,ref", 4);
+  addStructExports(raw, 1, "#ref", 1, true);
+  addStructExports(raw, 1, "#i32", 1, true);
+  addStructExports(raw, 1, "#", 0, true);
+  addStructExports(raw, 1, "", 0);
+  const t = makeTrackedExports(1, raw);
+  const io = new FakeIo([]);
+  io.start(t.exports);
+
+  const allPrims = gc.record(() => [
+    ["b", 0, gc.bool],
+    ["i", 4, gc.i32],
+    ["u", 8, gc.u32],
+    ["i64v", 16, gc.i64],
+    ["u64v", 24, gc.u64],
+    ["f", 32, gc.f64],
+    ["s", 40, gc.str],
+    ["z", 44, gc.unit],
+  ]);
+  const emptyRec = gc.record(() => []);
+  const optI32 = gc.choice(() => [[[], 4], [[["_0", 4, gc.i32]], 8]]);
+  const optOptI32 = gc.choice(() => [[[], 4], [[["_0", 4, optI32]], 8]]);
+  const listAll = gc.list(() => allPrims, false);
+  const outer = gc.record(() => [
+    ["inner", 0, allPrims],
+    ["opt", 4, optOptI32],
+    ["items", 8, listAll],
+    ["zero", 12, emptyRec],
+  ]);
+
+  const sample = {
+    inner: { b: false, i: -2147483648, u: 4294967295, i64v: -9007199254740993n, u64v: 18446744073709551615n, f: -0, s: "한🚀", z: undefined },
+    opt: { tag: 1, _0: { tag: 1, _0: -42 } },
+    items: [],
+    zero: {},
+  };
+  const out = outer.take(io, outer.put(io, sample));
+  assert.deepEqual(out, sample);
+  assert.ok(Object.is(out.inner.f, -0));
+
+  const noneSample = {
+    inner: { b: true, i: 0, u: 0, i64v: 0n, u64v: 0n, f: Number.NaN, s: "", z: undefined },
+    opt: { tag: 0 },
+    items: [],
+    zero: {},
+  };
+  const noneOut = outer.take(io, outer.put(io, noneSample));
+  assert.ok(Number.isNaN(noneOut.inner.f));
+  assert.deepEqual({ ...noneOut.inner, f: 0 }, { ...noneSample.inner, f: 0 });
+  assert.deepEqual(noneOut.opt, { tag: 0 });
+  assert.deepEqual(noneOut.items, []);
+  assert.deepEqual(noneOut.zero, {});
+});

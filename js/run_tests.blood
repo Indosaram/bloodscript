@@ -163,8 +163,8 @@ test "t8_signal_tests_pass" {
 
 test "t8_wasm_gc_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/wasm_gc.test.js"])?.contains("# pass 16\n")
-        assert run_program("bun", ["test", "runtime/wasm_gc.test.js"])?.contains(" 16 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/wasm_gc.test.js"])?.contains("# pass 17\n")
+        assert run_program("bun", ["test", "runtime/wasm_gc.test.js"])?.contains(" 17 pass")
     }
 }
 

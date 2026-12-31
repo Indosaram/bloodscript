@@ -38,72 +38,51 @@ const perInstance = (build) => {
   let lastX, cached, byX;
   return (x) => {
     if (x === lastX) return cached;
-    if (byX) {
-      const hit = byX.get(x);
-      if (hit) { lastX = x; return (cached = hit); }
-    } else if (lastX) {
-      byX = new WeakMap([[lastX, cached]]);
+    let entry = byX?.get(x);
+    if (!entry) {
+      if (lastX) byX ??= new WeakMap([[lastX, cached]]);
+      entry = build(x);
+      byX?.set(x, entry);
     }
-    const entry = build(x);
-    if (byX) byX.set(x, entry);
     lastX = x;
     return (cached = entry);
   };
 };
 
-// Specialized put/take closures for one struct or tuple shape and one module instance.
-function bindFields(fields, key, x, asTuple) {
-  const n = fields.length, mk = x["new " + key];
-  const names = fields.map(([name], i) => (asTuple && name === String(i) ? i : name));
-  const cs = fields.map(([, , c]) => (isId(c) ? null : c));
-  const gs = fields.map((_, i) => x["get" + i + " " + key]);
-  const [n0, n1, n2, n3] = names, [c0, c1, c2, c3] = cs, [g0, g1, g2, g3] = gs;
-
-  let put;
-  if (n === 0) put = () => mk();
-  else if (n === 1) put = (io, v) => mk(c0 ? c0.put(io, v[n0]) : v[n0]);
-  else if (n === 2) put = (io, v) => mk(c0 ? c0.put(io, v[n0]) : v[n0], c1 ? c1.put(io, v[n1]) : v[n1]);
-  else if (n === 3) put = (io, v) => mk(c0 ? c0.put(io, v[n0]) : v[n0], c1 ? c1.put(io, v[n1]) : v[n1], c2 ? c2.put(io, v[n2]) : v[n2]);
-  else if (n === 4) put = (io, v) => mk(c0 ? c0.put(io, v[n0]) : v[n0], c1 ? c1.put(io, v[n1]) : v[n1], c2 ? c2.put(io, v[n2]) : v[n2], c3 ? c3.put(io, v[n3]) : v[n3]);
-  else put = (io, v) => { const a = new Array(n); for (let i = 0; i < n; i++) { const c = cs[i], f = v[names[i]]; a[i] = c ? c.put(io, f) : f; } return mk(...a); };
-
-  let take;
-  if (asTuple) {
-    if (n === 0) take = () => [];
-    else if (n === 1) take = (io, at) => [c0 ? c0.take(io, g0(at)) : g0(at)];
-    else if (n === 2) take = (io, at) => [c0 ? c0.take(io, g0(at)) : g0(at), c1 ? c1.take(io, g1(at)) : g1(at)];
-    else if (n === 3) take = (io, at) => [c0 ? c0.take(io, g0(at)) : g0(at), c1 ? c1.take(io, g1(at)) : g1(at), c2 ? c2.take(io, g2(at)) : g2(at)];
-    else if (n === 4) take = (io, at) => [c0 ? c0.take(io, g0(at)) : g0(at), c1 ? c1.take(io, g1(at)) : g1(at), c2 ? c2.take(io, g2(at)) : g2(at), c3 ? c3.take(io, g3(at)) : g3(at)];
-    else take = (io, at) => { const a = new Array(n); for (let i = 0; i < n; i++) { const c = cs[i], r = gs[i](at); a[i] = c ? c.take(io, r) : r; } return a; };
-  } else if (n === 0) take = () => ({});
-  else if (n === 1) take = (io, at) => ({ [n0]: c0 ? c0.take(io, g0(at)) : g0(at) });
-  else if (n === 2) take = (io, at) => ({ [n0]: c0 ? c0.take(io, g0(at)) : g0(at), [n1]: c1 ? c1.take(io, g1(at)) : g1(at) });
-  else if (n === 3) take = (io, at) => ({ [n0]: c0 ? c0.take(io, g0(at)) : g0(at), [n1]: c1 ? c1.take(io, g1(at)) : g1(at), [n2]: c2 ? c2.take(io, g2(at)) : g2(at) });
-  else if (n === 4) take = (io, at) => ({ [n0]: c0 ? c0.take(io, g0(at)) : g0(at), [n1]: c1 ? c1.take(io, g1(at)) : g1(at), [n2]: c2 ? c2.take(io, g2(at)) : g2(at), [n3]: c3 ? c3.take(io, g3(at)) : g3(at) });
-  else take = (io, at) => { const o = {}; for (let i = 0; i < n; i++) { const c = cs[i], r = gs[i](at); o[names[i]] = c ? c.take(io, r) : r; } return o; };
-  return { put, take };
-}
-
-function bindVariant(tag, fields, key, x) {
-  const n = fields.length, mk = x["new " + key];
-  const names = fields.map(([name]) => name);
-  const cs = fields.map(([, , c]) => (isId(c) ? null : c));
-  const gs = fields.map((_, i) => x["get" + i + " " + key]);
-  const [n0, n1, n2] = names, [c0, c1, c2] = cs, [g0, g1, g2] = gs;
-
-  let put;
-  if (n === 0) put = () => mk(tag);
-  else if (n === 1) put = (io, v) => mk(tag, c0 ? c0.put(io, v[n0]) : v[n0]);
-  else if (n === 2) put = (io, v) => mk(tag, c0 ? c0.put(io, v[n0]) : v[n0], c1 ? c1.put(io, v[n1]) : v[n1]);
-  else if (n === 3) put = (io, v) => mk(tag, c0 ? c0.put(io, v[n0]) : v[n0], c1 ? c1.put(io, v[n1]) : v[n1], c2 ? c2.put(io, v[n2]) : v[n2]);
-  else put = (io, v) => { const a = new Array(n); for (let i = 0; i < n; i++) { const c = cs[i], f = v[names[i]]; a[i] = c ? c.put(io, f) : f; } return mk(tag, ...a); };
-
-  let take;
-  if (n === 0) take = () => ({ tag });
-  else if (n === 1) take = (io, at) => ({ tag, [n0]: c0 ? c0.take(io, g0(at)) : g0(at) });
-  else if (n === 2) take = (io, at) => ({ tag, [n0]: c0 ? c0.take(io, g0(at)) : g0(at), [n1]: c1 ? c1.take(io, g1(at)) : g1(at) });
-  else if (n === 3) take = (io, at) => ({ tag, [n0]: c0 ? c0.take(io, g0(at)) : g0(at), [n1]: c1 ? c1.take(io, g1(at)) : g1(at), [n2]: c2 ? c2.take(io, g2(at)) : g2(at) });
-  else take = (io, at) => { const o = { tag }; for (let i = 0; i < n; i++) { const c = cs[i], r = gs[i](at); o[names[i]] = c ? c.take(io, r) : r; } return o; };
+// Specialized put/take closures for one struct, tuple, or enum variant on one module instance.
+function bindStruct(fields, key, x, asTuple, tag) {
+  const n = fields.length, mk = x["new " + key], tagged = tag !== undefined;
+  const ns = fields.map(([name], i) => (asTuple && name === String(i) ? i : name));
+  const ps = fields.map(([, , c], i) => { const k = ns[i]; return isId(c) ? (_, v) => v[k] : (io, v) => c.put(io, v[k]); });
+  const ts = fields.map(([, , c], i) => { const g = x["get" + i + " " + key]; return isId(c) ? (_, at) => g(at) : (io, at) => c.take(io, g(at)); });
+  const [n0, n1, n2, n3] = ns, [t0, t1, t2, t3] = ts;
+  if (tagged) ps.unshift(() => tag);
+  const m = ps.length, [p0, p1, p2, p3] = ps;
+  const put = m === 0 ? () => mk()
+    : m === 1 ? (io, v) => mk(p0(io, v))
+    : m === 2 ? (io, v) => mk(p0(io, v), p1(io, v))
+    : m === 3 ? (io, v) => mk(p0(io, v), p1(io, v), p2(io, v))
+    : m === 4 ? (io, v) => mk(p0(io, v), p1(io, v), p2(io, v), p3(io, v))
+    : (io, v) => { const a = new Array(m); for (let i = 0; i < m; i++) a[i] = ps[i](io, v); return mk(...a); };
+  const take = asTuple
+    ? n === 0 ? () => []
+    : n === 1 ? (io, at) => [t0(io, at)]
+    : n === 2 ? (io, at) => [t0(io, at), t1(io, at)]
+    : n === 3 ? (io, at) => [t0(io, at), t1(io, at), t2(io, at)]
+    : n === 4 ? (io, at) => [t0(io, at), t1(io, at), t2(io, at), t3(io, at)]
+    : (io, at) => { const a = new Array(n); for (let i = 0; i < n; i++) a[i] = ts[i](io, at); return a; }
+    : tagged
+    ? n === 0 ? () => ({ tag })
+    : n === 1 ? (io, at) => ({ tag, [n0]: t0(io, at) })
+    : n === 2 ? (io, at) => ({ tag, [n0]: t0(io, at), [n1]: t1(io, at) })
+    : n === 3 ? (io, at) => ({ tag, [n0]: t0(io, at), [n1]: t1(io, at), [n2]: t2(io, at) })
+    : (io, at) => { const o = { tag }; for (let i = 0; i < n; i++) o[ns[i]] = ts[i](io, at); return o; }
+    : n === 0 ? () => ({})
+    : n === 1 ? (io, at) => ({ [n0]: t0(io, at) })
+    : n === 2 ? (io, at) => ({ [n0]: t0(io, at), [n1]: t1(io, at) })
+    : n === 3 ? (io, at) => ({ [n0]: t0(io, at), [n1]: t1(io, at), [n2]: t2(io, at) })
+    : n === 4 ? (io, at) => ({ [n0]: t0(io, at), [n1]: t1(io, at), [n2]: t2(io, at), [n3]: t3(io, at) })
+    : (io, at) => { const o = {}; for (let i = 0; i < n; i++) o[ns[i]] = ts[i](io, at); return o; };
   return { put, take };
 }
 
@@ -111,10 +90,11 @@ const structCodec = (parts, asTuple) => {
   let fields, key;
   const bind = perInstance((x) => {
     if (!fields) { fields = parts(); key = describe(fields); }
-    return bindFields(fields, key, x, asTuple);
+    return bindStruct(fields, key, x, asTuple);
   });
   return {
     wasm: "ref",
+    _bind: bind,
     put(io, x) { return bind(io.x).put(io, x); },
     take(io, at) { return bind(io.x).take(io, at); },
   };
@@ -125,36 +105,39 @@ export function choice(parts) {
   let specs;
   const bind = perInstance((x) => {
     specs ??= parts().map(([fields], tag) => ({ tag, fields, key: "#" + describe(fields) }));
-    return { tag: x.tag, vs: specs.map((s) => bindVariant(s.tag, s.fields, s.key, x)) };
+    const tag = x.tag, vs = specs.map((s) => bindStruct(s.fields, s.key, x, false, s.tag));
+    return { put: (io, v) => vs[v.tag].put(io, v), take: (io, at) => vs[tag(at)].take(io, at) };
   });
   return {
     wasm: "ref",
-    put(io, x) { return bind(io.x).vs[x.tag].put(io, x); },
-    take(io, at) { const b = bind(io.x); return b.vs[b.tag(at)].take(io, at); },
+    _bind: bind,
+    put(io, x) { return bind(io.x).put(io, x); },
+    take(io, at) { return bind(io.x).take(io, at); },
   };
 }
 
-const inArray = (changes, make, name, element) => {
-  let codec, of, id;
+export const list = (element, changes) => {
+  let codec, id;
   const bind = perInstance((x) => {
-    if (!codec) { codec = element(); of = name(codec); id = isId(codec); }
+    if (!codec) { codec = element(); id = isId(codec); }
+    const of = codec.wasm;
     return { mk: x["list " + of], put: x["put " + of], len: x["len " + of], get: x["at " + of] };
   });
   return {
     ...shared(changes, {
-      make,
+      make: () => [],
       fill(io, xs, me) {
         const { mk, put } = bind(io.x), n = xs.length, at = mk(n);
         io.share(xs, at, me);
-        if (id) { for (let i = 0; i < n; i++) put(at, i, xs[i]); }
-        else { for (let i = 0; i < n; i++) put(at, i, codec.put(io, xs[i])); }
+        if (id) for (let i = 0; i < n; i++) put(at, i, xs[i]);
+        else { const fn = codec._bind ? codec._bind(io.x).put : codec.put; for (let i = 0; i < n; i++) put(at, i, fn(io, xs[i])); }
         return at;
       },
       update(io, xs, at) {
         const { len, get } = bind(io.x), n = len(at);
         if (xs.length !== n) xs.length = n;
-        if (id) { for (let i = 0; i < n; i++) xs[i] = get(at, i); }
-        else { for (let i = 0; i < n; i++) xs[i] = codec.take(io, get(at, i)); }
+        if (id) for (let i = 0; i < n; i++) xs[i] = get(at, i);
+        else { const fn = codec._bind ? codec._bind(io.x).take : codec.take; for (let i = 0; i < n; i++) xs[i] = fn(io, get(at, i)); }
       },
     }),
     wasm: "ref",
@@ -189,7 +172,6 @@ const bulkArray = (Type, of) => (changes) => ({
   wasm: "ref",
 });
 
-export const list = (element, changes) => { let codec; return inArray(changes, () => [], (c) => c.wasm, () => (codec ??= element())); };
 export const bytes = bulkArray(Uint8Array, "Bytes");
 export const floats = bulkArray(Float64Array, "F64Array");
 
