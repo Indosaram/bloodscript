@@ -82,12 +82,12 @@ export const resourceOut = (load) => logged((id) => {
   if (stream) r.arrived = stream.task(async () => {
     try {
       r.value = { tag: 1, _0: await load() };
-      stream.chunk("r" + id, stateOut({ v: r.value }));
+      stream.chunk("r" + id, { v: r.value });
       r.state = 1;
     } catch (e) {
       r.value = None;
       r.state = 2;
-      stream.chunk("r" + id, stateOut({}));
+      stream.chunk("r" + id, {});
       onTaskError(e);
     }
   });
@@ -149,44 +149,101 @@ const reveal = "$bs=(a,k)=>{const e=document.getElementById(a),t=document.getEle
   "while((n=m.nextSibling)&&(d||n.data!=']'||n.nodeType!=8)){if(n.nodeType==8)d+=n.data=='['?1:n.data==']'?-1:0;n.remove()}" +
   "m.data=(t.dataset.bad==null?'!':'x')+i;m.after(t.content)}";
 
+const encoder = new TextEncoder();
+const BATCH = 16384;
+
 // The page at once with fallbacks, then each boundary when its data is there. A ReadableStream of UTF-8.
 export function renderToStream(view, ctx, props = {}, options = {}) {
-  const encoder = new TextEncoder();
-  let open = 0, closed = false, control, made;
+  let open = 0, closed = false, scheduled = false, draining = false, head = 0, control, made;
+  const pending = [];
   const write = (text) => { if (!closed) control.enqueue(encoder.encode(text)); };
   const ran = (key) => "<script" + made.mark + ">$bs(" + JSON.stringify(made.id).replace(/</g, "\\u003c") + "," + JSON.stringify(key) + ")</script>";
+  const tryClose = () => {
+    if (!closed && !open && head === pending.length) {
+      closed = true;
+      control.close();
+    }
+  };
+  // Encode and enqueue queued resources and ready boundaries only while the reader wants more.
+  const drain = () => {
+    scheduled = false;
+    if (draining || closed) return;
+    draining = true;
+    try {
+      while (!closed && control.desiredSize > 0 && head < pending.length) {
+        let out = "";
+        while (!closed && head < pending.length && out.length < BATCH) {
+          const item = pending[head];
+          pending[head++] = null;
+          if (head === pending.length) { pending.length = 0; head = 0; }
+          if (Array.isArray(item)) {
+            const [key, data] = item;
+            try {
+              out += '<script type="application/json"' + attrOut("id", made.id + "-" + key) + made.mark + ">" + stateOut(data) + "</script>" + ran(key);
+            } catch (e) { onTaskError(e); }
+          } else {
+            let done;
+            try { done = attempt(item); } catch (e) { onTaskError(e); open--; continue; }
+            if (!done) { watch(item); continue; }
+            out += "<template" + attrOut("id", made.id + "-b" + item.id) + (done.kind === "x" ? " data-bad" : "") + ">" + done.html + "</template>" + ran("b" + item.id);
+            follow(item.waiting);
+            open--;
+          }
+        }
+        if (out) write(out);
+      }
+      tryClose();
+    } finally {
+      draining = false;
+    }
+  };
+  const schedule = () => {
+    if (!scheduled && !closed && control.desiredSize > 0) {
+      scheduled = true;
+      queueMicrotask(drain);
+    }
+  };
   const stream = {
-    // The stream stays open until every task has ended.
+    // The stream stays open until every task has ended and all queued items have been sent.
     task(f) {
       open++;
       // Later than the shell, which is still being made.
       const work = Promise.resolve().then(f).catch(onTaskError);
-      work.then(() => { if (!--open && !closed) { closed = true; control.close(); } });
+      work.then(() => { open--; tryClose(); });
       return work;
     },
-    chunk(key, json) {
-      write('<script type="application/json"' + attrOut("id", made.id + "-" + key) + made.mark + ">" + json + "</script>" + ran(key));
+    chunk(key, data) {
+      if (closed) return;
+      pending.push([key, data]);
+      schedule();
     },
   };
-  const follow = (boundaries) => {
-    for (const b of boundaries) stream.task(async () => {
-      let done = null;
-      while (!done && !closed) {
-        await b.missing.arrived;
-        done = attempt(b);
-      }
+  const watch = (b) => {
+    b.missing.arrived.then(() => {
       if (closed) return;
-      write("<template" + attrOut("id", made.id + "-b" + b.id) + (done.kind === "x" ? " data-bad" : "") + ">" + done.html + "</template>" + ran("b" + b.id));
-      follow(b.waiting);
+      pending.push(b);
+      schedule();
     });
+  };
+  const follow = (boundaries) => {
+    for (const b of boundaries) {
+      open++;
+      watch(b);
+    }
   };
   return new ReadableStream({
     start(c) {
       control = c;
       made = shell(view, ctx, props, options, stream);
       write(made.html);
-      stream.task(() => follow(made.page.waiting));
+      follow(made.page.waiting);
+      tryClose();
     },
-    cancel() { closed = true; },
+    pull() { drain(); },
+    cancel() {
+      closed = true;
+      pending.length = 0;
+      head = 0;
+    },
   });
 }
