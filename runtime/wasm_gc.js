@@ -10,7 +10,9 @@ const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 10, 2, 95, 1, 127, 0, 96, 1, 127, 1, 127, 3, 2, 1, 1, 10, 13, 1, 11, 0, 32, 0, 251, 0, 0, 251, 2, 0, 0, 11]);
 export function supported() { try { return WebAssembly.validate(PROBE); } catch { return false; } }
 
-class Io extends MemoryIo {
+export class Io extends MemoryIo {
+  // WasmGC has no linear heap to reset; failing calls clear `failing` in enter().
+  constructor(sites) { super(sites); this.noHeapClear = true; }
   start(exports) { this.x = exports; this.u8 = this.f64 = null; }
   id(at) { return at; }
   clear() { this.x.failing.value = 0; }
@@ -28,7 +30,7 @@ class Io extends MemoryIo {
   }
 }
 
-export const str = { wasm: "text", plain: true, put: (io, s) => s, take: (io, s) => s };
+export const str = { wasm: "text", plain: true, id: true, put: (io, s) => s, take: (io, s) => s };
 
 const isId = (c) => c === i32 || c === i64 || c === f64 || c === str;
 const describe = (fields) => fields.map(([, , codec]) => codec.wasm).join(",");
