@@ -322,7 +322,7 @@ export function createModuleGraph() {
     }
 
     const jsWritten = writtenUrls.filter((u) => u.endsWith(".js") || u.endsWith(".mjs"));
-    await runPool(jsWritten, 32, async (url) => {
+    const learn = async (url) => {
       try {
         const code = await readFile(join(outDir, url.slice(1)), "utf8");
         const meta = parseModuleMeta(code, url);
@@ -332,7 +332,17 @@ export function createModuleGraph() {
       } catch {
         // File might have been deleted right after compile; ignore.
       }
-    });
+    };
+    await runPool(jsWritten, 32, learn);
+    // The compiler names only what it wrote; what an earlier run left on the disk is found from the entry.
+    let reached = entry ? [entry] : [];
+    const seen = new Set(reached);
+    while (reached.length > 0) {
+      await runPool(reached.filter((u) => !modules.has(u)), 32, learn);
+      const next = [];
+      for (const u of reached) for (const d of modules.get(u)?.imports ?? []) if (!seen.has(d)) { seen.add(d); next.push(d); }
+      reached = next;
+    }
 
     if (isInitial) return { action: "initial" };
     if (writtenUrls.length === 0 && removedUrls.length === 0) return { action: "ok" };

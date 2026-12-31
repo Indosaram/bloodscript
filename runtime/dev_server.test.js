@@ -7,7 +7,7 @@ import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseModuleMeta, rewriteImports, startDevServer } from "./dev_server.js";
+import { createModuleGraph, parseModuleMeta, rewriteImports, startDevServer } from "./dev_server.js";
 
 const DEV_SERVER_PATH = fileURLToPath(new URL("./dev_server.js", import.meta.url));
 
@@ -609,6 +609,20 @@ test("compiler that dies: error shown, compiler restarts, the lost save is compi
       await srv.close();
     }
   });
+});
+
+test("modules that an earlier run left on the disk are known: the first edit updates in place", async () => {
+  const graph = createModuleGraph();
+  const out = await mkdtemp(join(tmpdir(), "bls-warm-"));
+  try {
+    await mkdir(join(out, "modules"));
+    await writeFile(join(out, "modules/app.js"), 'import { Leaf } from "./leaf.js";\n$hot.module("app.blsx", { onlyViews: true });\n');
+    await writeFile(join(out, "modules/leaf.js"), '$hot.module("leaf.blsx", { onlyViews: false });\n');
+    await graph.applyCompile(out, { entry: "modules/app.js", written: [], removed: [] }, true);
+    assert.deepEqual(await graph.applyCompile(out, { entry: "modules/app.js", written: ["modules/leaf.js"], removed: [] }, false), { action: "update", modules: ["/modules/app.js?v=1"] });
+  } finally {
+    await rm(out, { recursive: true, force: true });
+  }
 });
 
 test("path traversal: /../, %2e%2e, and symlinks out of the project are blocked", async () => {
