@@ -355,6 +355,46 @@ test("2. $hot.mount reuses child instance and DOM in place when propKey matches"
   }
 });
 
+test("an element's only child view goes away when the new code leaves the element empty", () => {
+  const { host, restore } = setupDom();
+  try {
+    let cleanups = 0;
+    const Child = $hot.view("only.blsx#Child", () => {
+      $.adopt(() => { cleanups++; });
+      const tpl = $.template("<em>child</em>", true);
+      return (parent, before) => {
+        const el = $hot.open(tpl);
+        return $hot.close(el, el, parent, before);
+      };
+    });
+    const parentView = (withChild) => $hot.view("only.blsx#Parent", (ctx) => {
+      const tpl = $.template("<section></section>", true);
+      return (parent, before) => {
+        const el = $hot.open(tpl);
+        if (withChild) $hot.mount(el, null, () => $.partFn(() => Child(ctx, {})), "only.blsx#Child|");
+        return $hot.close(el, el, parent, before);
+      };
+    });
+    const stop = mount(parentView(true), host, {});
+    const section = host.childNodes.find((n) => n.nodeType === 1);
+    assert.equal(section.textContent, "child");
+
+    parentView(false);
+    $hot.apply();
+    assert.strictEqual(host.childNodes.find((n) => n.nodeType === 1), section);
+    assert.equal(section.childNodes.length, 0);
+    assert.equal(cleanups, 1);
+
+    parentView(true);
+    $hot.apply();
+    assert.equal(section.textContent, "child");
+    stop();
+    assert.equal(cleanups, 2);
+  } finally {
+    restore();
+  }
+});
+
 test("3. $hot.mount remounts child on propKey change, preserving signal & focus, disposing old propScope", () => {
   const { doc, host, restore } = setupDom();
   try {

@@ -645,7 +645,9 @@ function patchTree(liveEl, tplEl, undo, preserved) {
   let tc = tplEl.firstChild;
   if (!tc) {
     if (liveEl.$hotMount) {
-      if (liveEl.firstChild?.$hotStart) preserved.add(liveEl.firstChild.$hotStart);
+      // The new template looks the same whether the element holds one view or nothing: see dropRemoved.
+      const inst = liveEl.firstChild?.$hotStart;
+      if (inst) { preserved.add(inst); undo.sole.push({ el: liveEl, inst }); }
     } else if (liveEl.firstChild) {
       stashSlot(liveEl, null, null, undo, liveEl);
     }
@@ -673,6 +675,15 @@ function patchTree(liveEl, tplEl, undo, preserved) {
       tc = tc.nextSibling;
       lc = lc.nextSibling;
     }
+  }
+}
+
+// Take out the only view of an element when the new code put nothing in its place.
+function dropRemoved(undo) {
+  for (const { el, inst } of undo.sole) {
+    if (inst._wasReused || el.firstChild?.$hotStart !== inst) continue;
+    stashSlot(el, null, null, undo, el, true);
+    el.$hotMount = false;
   }
 }
 
@@ -900,7 +911,7 @@ function reloadInstance(inst) {
         active: false,
         winScroll: null,
         preserved: new Set(),
-        undo: { stashed: [], texts: [], attrs: [], clicks: [], mountFlags: [], scrolls: [] },
+        undo: { stashed: [], texts: [], attrs: [], clicks: [], mountFlags: [], scrolls: [], sole: [] },
       }
     : null;
 
@@ -971,6 +982,7 @@ function reloadInstance(inst) {
       }
 
       if (patch?.active) {
+        dropRemoved(patch.undo);
         inst.scope = newScope;
         inst.signals = nextInst.signals;
         inst.children = nextInst.children;
