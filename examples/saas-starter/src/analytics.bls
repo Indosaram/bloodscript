@@ -1,0 +1,20 @@
+/// Pure numeric analytics compiled to WebAssembly.
+@wasm
+export fn velocity_score(points: List<f64>) -> f64 {
+    if points.is_empty() {
+        return 0.0
+    }
+    var sum = 0.0
+    var peak = 0.0
+    for p in points {
+        sum = sum + p
+        peak = peak.max(p)
+    }
+    let avg = sum / points.len().to_f64()
+    ((avg * 0.7 + peak * 0.3) * 10.0).round() / 10.0
+}
+
+test "velocity score computes deterministic weighted average" {
+    assert_eq(velocity_score([]), 0.0)
+    assert_eq(velocity_score([10.0, 20.0, 30.0]), 23.0)
+}

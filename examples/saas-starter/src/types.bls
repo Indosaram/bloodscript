@@ -1,0 +1,91 @@
+import { Db, DbError, DbValue, Fs, Path } from "std/server"
+
+export struct User {
+    id: i64
+    email: str
+    name: str
+    role: str
+}
+
+export struct Metric {
+    label: str
+    value: f64
+    delta: f64
+}
+
+export struct WebhookPayload {
+    event: str
+    org_id: str
+    amount_cents: i64
+}
+
+export trait BlobStore {
+    async fn put(key: str, data: Bytes) fails str
+    async fn get(key: str) -> Option<Bytes> fails str
+}
+
+export provide FsBlobStore(root: str) for BlobStore needs { Fs } {
+    async fn put(key: str, data: Bytes) fails str {
+        let dest = match Path.resolve_within(root, key) {
+            Some(p) => p
+            None => {
+                fail "invalid key"
+            }
+        }
+        try {
+            await Fs.mkdir_all(Path.dirname(dest))?
+            await Fs.write_bytes(dest, data)?
+        } catch {
+            _ => {
+                fail "storage write failed"
+            }
+        }
+    }
+    async fn get(key: str) -> Option<Bytes> fails str {
+        let dest = match Path.resolve_within(root, key) {
+            Some(p) => p
+            None => {
+                return None
+            }
+        }
+        try {
+            let exists = await Fs.exists(dest)?
+            if !exists {
+                return None
+            }
+            Some(await Fs.read_bytes(dest)?)
+        } catch {
+            _ => {
+                fail "storage read failed"
+            }
+        }
+    }
+}
+
+export provide DbBlobStore for BlobStore needs { Db } {
+    async fn put(key: str, data: Bytes) fails str {
+        try {
+            let _ = await Db.execute("INSERT OR REPLACE INTO blobs (key, data) VALUES (?, ?)", [DbValue.Text(key), DbValue.Bytes(data)])?
+        } catch {
+            _ => {
+                fail "db blob write failed"
+            }
+        }
+    }
+    async fn get(key: str) -> Option<Bytes> fails str {
+        try {
+            let rows = await Db.query("SELECT data FROM blobs WHERE key = ?", [DbValue.Text(key)])?
+            if rows.is_empty() {
+                return None
+            }
+            match rows[0].bytes("data") {
+                Ok(b) => Some(b)
+                Err(_) => None
+            }
+        } catch {
+            _ => {
+                fail "db blob read failed"
+            }
+        }
+    }
+}

@@ -2,6 +2,9 @@
 namespace types
 
 pub fn check_markup(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
+    if el.tag.text.is_empty() {
+        return .Fragment { children: markup_check_children(env, mut cx, el.children) }
+    }
     if markup_is_upper(el.tag.text) {
         match el.tag.text {
             "For" => markup_check_for(env, mut cx, el),
@@ -9,6 +12,10 @@ pub fn check_markup(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
             "Suspense" => markup_check_suspense(env, mut cx, el),
             "Portal" => markup_check_portal(env, mut cx, el),
             "Island" => markup_check_island(env, mut cx, el),
+            "Key" => markup_check_key(env, mut cx, el),
+            "ErrorBoundary" => markup_check_error_boundary(env, mut cx, el),
+            "Head" => markup_check_head(env, mut cx, el),
+            "JsonLd" => markup_check_json_ld(env, mut cx, el),
             _ => markup_check_view(env, mut cx, el),
         }
     } else {
@@ -22,12 +29,21 @@ priv fn markup_is_upper(s: str) -> bool {
     b >= 65 && b <= 90
 }
 
+priv fn markup_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(std.text.ascii_lower(s.byte(i))) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 priv fn markup_attr_key(space: syntax.AttrSpace, name: str) -> str {
     match space {
         .Plain => "plain:$name",
         .On => "on:$name",
         .Bind => "bind:$name",
         .Class => "class:$name",
+        .Style => "style:$name",
+        .Prop => "prop:$name",
+        .Spread => "spread:$name",
     }
 }
 
@@ -162,16 +178,70 @@ priv fn markup_check_event_attr(env: Env, mut cx: Cx, attr: syntax.MarkupAttr) -
     }
 }
 
+priv fn markup_check_bind_inner_ty(mut cx: Cx, kind: str, inner: Ty, span: syntax.Span) {
+    if inner is .Error | .Never | .Var { .. } { return }
+    match kind {
+        "value" => {
+            let ok = inner is .Str | .F64 | .I32
+                || (inner is .Named { id, args } && id == std_id("Option") && args.len() == 1 && (args[0] is .I32 | .F64))
+            if !ok {
+                let shown = show_ty(cx.infer.resolve(inner))
+                cx.error("E_BIND_TARGET", span, "bind:value requires a Signal of str, f64, i32, i32?, or f64?, got $shown")
+            }
+        }
+        "checked" | "open" => {
+            if !(inner is .Bool) {
+                let shown = show_ty(cx.infer.resolve(inner))
+                cx.error("E_BIND_TARGET", span, "bind:$kind requires a Signal of bool, got $shown")
+            }
+        }
+        "group" => {
+            let ok = if inner is .Str {
+                true
+            } else if inner is .Named { id, args } && id == std_id("List") && args.len() == 1 {
+                let elem = cx.infer.head(args[0].clone())
+                elem is .Str | .Error | .Never || (elem is .Var { .. } && cx.infer.unify(args[0].clone(), .Str))
+            } else {
+                false
+            }
+            if !ok {
+                let shown = show_ty(cx.infer.resolve(inner))
+                cx.error("E_BIND_TARGET", span, "bind:group requires a Signal of str or List<str>, got $shown")
+            }
+        }
+        "values" => {
+            let ok = inner is .Named { id, args } && id == std_id("List") && args.len() == 1 && args[0] == .Str
+            if !ok {
+                let shown = show_ty(cx.infer.resolve(inner))
+                cx.error("E_BIND_TARGET", span, "bind:values requires a Signal of List<str>, got $shown")
+            }
+        }
+        "files" => {
+            let ok = inner is .Named { id, args } && id == std_id("List") && args.len() == 1 && args[0] == std_ty("File", [])
+            if !ok {
+                let shown = show_ty(cx.infer.resolve(inner))
+                cx.error("E_BIND_TARGET", span, "bind:files requires a Signal of List<File>, got $shown")
+            }
+        }
+        _ => {}
+    }
+}
+
 priv fn markup_check_bind_attr(env: Env, mut cx: Cx, attr: syntax.MarkupAttr) -> TExpr {
-    let is_value = attr.name.text == "value"
-    let is_checked = attr.name.text == "checked"
-    if !is_value && !is_checked {
-        cx.error("E_BIND_TARGET", attr.name.span, "unsupported bind attribute 'bind:${attr.name.text}'")
+    let bname = attr.name.text.clone()
+    if !(bname == "value" || bname == "checked" || bname == "values" || bname == "group" || bname == "files" || bname == "open") {
+        cx.error("E_BIND_TARGET", attr.name.span, "unsupported bind attribute 'bind:$bname'")
         return TExpr.error(attr.span)
     }
     match attr.value {
         .Expr { value } => {
             let te = check_expr(env, mut cx, value, .None)
+            // First-class Signal<T> expression (e.g., store.email or props.sig)
+            let th = cx.infer.head(te.ty)
+            if th is .Named { id, args } && id == std_id("Signal") && args.len() == 1 {
+                markup_check_bind_inner_ty(mut cx, bname, cx.infer.head(args[0].clone()), value.span)
+                return te
+            }
             match value.kind {
                 .Path { segments } => {
                     if segments.len() == 1 {
@@ -190,33 +260,22 @@ priv fn markup_check_bind_attr(env: Env, mut cx: Cx, attr: syntax.MarkupAttr) ->
                                     return te
                                 }
                                 let inner = markup_unwrap_signal_ty(cx.infer, loc_ty)
-                                if inner is .Error | .Never | .Var { .. } {
-                                    return te
-                                }
-                                if is_value {
-                                    if !(inner is .Str | .F64 | .I32) {
-                                        let shown = show_ty(cx.infer.resolve(inner))
-                                        cx.error("E_BIND_TARGET", value.span, "bind:value requires a Signal of str, f64, or i32, got $shown")
-                                    }
-                                } else if !(inner is .Bool) {
-                                    let shown = show_ty(cx.infer.resolve(inner))
-                                    cx.error("E_BIND_TARGET", value.span, "bind:checked requires a Signal of bool, got $shown")
-                                }
+                                markup_check_bind_inner_ty(mut cx, bname, inner, value.span)
                                 return te
                             }
                         }
                     }
-                    cx.error("E_BIND_TARGET", value.span, "bind target must be a signal local")
+                    cx.error("E_BIND_TARGET", value.span, "bind target must be a signal local or Signal<T>")
                     te
                 }
                 _ => {
-                    cx.error("E_BIND_TARGET", value.span, "bind target must be a signal local")
+                    cx.error("E_BIND_TARGET", value.span, "bind target must be a signal local or Signal<T>")
                     te
                 }
             }
         }
         .Flag | .Text { .. } => {
-            cx.error("E_BIND_TARGET", attr.span, "bind:${attr.name.text} requires a signal local")
+            cx.error("E_BIND_TARGET", attr.span, "bind:$bname requires a signal")
             TExpr.error(attr.span)
         }
     }
@@ -226,27 +285,59 @@ priv fn markup_check_element(env: Env, mut cx: Cx, el: syntax.Element) -> TMarku
     let seen: Vec<str> = []
     let tattrs: Vec<TAttr> = []
     for attr in el.attrs {
-        let key = markup_attr_key(attr.space, attr.name.text)
-        if seen.contains(key) {
-            cx.error("E_ATTR_DUPLICATE", attr.span, "duplicate attribute '${attr.name.text}'")
-            continue
+        if attr.space != .Spread {
+            let key = markup_attr_key(attr.space, attr.name.text)
+            if seen.contains(key) {
+                cx.error("E_ATTR_DUPLICATE", attr.span, "duplicate attribute '${attr.name.text}'")
+                continue
+            }
+            seen.push(move key)
         }
-        seen.push(move key)
+        let mods: Vec<str> = []
+        for m in attr.modifiers {
+            if !(m.text == "passive" || m.text == "capture" || m.text == "once") {
+                cx.error("E_EVENT_HANDLER", m.span, "unknown event modifier '${m.text}'; use passive, capture, or once")
+            }
+            mods.push(m.text.clone())
+        }
         let val = match attr.space {
             .Plain => {
-                if attr.name.text.starts_with("on") {
-                    cx.error("E_ATTR_EVENT", attr.name.span, "event attribute '${attr.name.text}' must use 'on:'")
-                }
-                match attr.value {
-                    .Flag => TExpr { kind: .Bool { value: true }, ty: .Bool, span: attr.span },
-                    .Text { value } => TExpr { kind: .Str { value: value.clone() }, ty: .Str, span: attr.span },
-                    .Expr { value } => {
-                        let te = check_expr(env, mut cx, value, .None)
-                        if !markup_is_plain_attr_ty(cx.infer, te.ty) {
-                            let shown = show_ty(cx.infer.resolve(te.ty))
-                            cx.error("E_TYPE", te.span, "attribute '${attr.name.text}' has invalid type $shown")
+                if attr.name.text == "ref" {
+                    match attr.value {
+                        .Expr { value } => {
+                            let want = Ty.Fn { sig: Box.new(FnTy { is_async: false, params: [std_ty("DomNode", [])], ret: .Unit, needs: cx.fresh_needs(), fails: .None }) }
+                            let te = check_as(env, mut cx, value, want)
+                            if cx.infer.head(te.ty) is .Fn { sig } { cx.use_needs(sig.view().needs, cx.client, te.span) }
+                            te
                         }
-                        te
+                        .Flag | .Text { .. } => {
+                            cx.error("E_TYPE", attr.span, "`ref` expects `fn(el: DomNode) { ... }`")
+                            TExpr.error(attr.span)
+                        }
+                    }
+                } else if attr.name.text == "html" {
+                    match attr.value {
+                        .Expr { value } => check_as(env, mut cx, value, std_ty("TrustedHtml", [])),
+                        .Flag | .Text { .. } => {
+                            cx.error("E_TYPE", attr.span, "`html` requires a `TrustedHtml` value")
+                            TExpr.error(attr.span)
+                        }
+                    }
+                } else {
+                    if attr.name.text.starts_with("on") {
+                        cx.error("E_ATTR_EVENT", attr.name.span, "event attribute '${attr.name.text}' must use 'on:'")
+                    }
+                    match attr.value {
+                        .Flag => TExpr { kind: .Bool { value: true }, ty: .Bool, span: attr.span },
+                        .Text { value } => TExpr { kind: .Str { value: value.clone() }, ty: .Str, span: attr.span },
+                        .Expr { value } => {
+                            let te = check_expr(env, mut cx, value, .None)
+                            if !markup_is_plain_attr_ty(cx.infer, te.ty) {
+                                let shown = show_ty(cx.infer.resolve(te.ty))
+                                cx.error("E_TYPE", te.span, "attribute '${attr.name.text}' has invalid type $shown")
+                            }
+                            te
+                        }
                     }
                 }
             }
@@ -262,8 +353,53 @@ priv fn markup_check_element(env: Env, mut cx: Cx, el: syntax.Element) -> TMarku
                     }
                 }
             }
+            .Style => {
+                match attr.value {
+                    .Text { value } => TExpr { kind: .Str { value: value.clone() }, ty: .Str, span: attr.span },
+                    .Expr { value } => {
+                        let te = check_expr(env, mut cx, value, .None)
+                        if !markup_is_plain_attr_ty(cx.infer, te.ty) {
+                            let shown = show_ty(cx.infer.resolve(te.ty))
+                            cx.error("E_TYPE", te.span, "style:${attr.name.text} has invalid type $shown")
+                        }
+                        te
+                    }
+                    .Flag => {
+                        cx.error("E_TYPE", attr.span, "style:${attr.name.text} requires a value")
+                        TExpr.error(attr.span)
+                    }
+                }
+            }
+            .Prop => {
+                let pname = attr.name.text.clone()
+                let lower = markup_ascii_lower(pname)
+                if lower == "innerhtml" || lower == "outerhtml" || lower == "srcdoc" {
+                    cx.error("E_PROP_UNSAFE", attr.name.span, "cannot set `prop:$pname`; use `html={TrustedHtml}` instead")
+                } else if lower.starts_with("on") {
+                    cx.error("E_ATTR_EVENT", attr.name.span, "event property `prop:$pname` must use `on:`")
+                } else if lower == "__proto__" || lower == "constructor" || lower == "prototype" {
+                    cx.error("E_PROP_UNSAFE", attr.name.span, "cannot set reserved property `prop:$pname`")
+                } else if lower == "href" || lower == "src" || lower == "action" || lower == "formaction" || lower == "xlinkhref"
+                    || lower == "data" || lower == "poster" || lower == "ping" || lower == "cite"
+                    || lower == "background" || lower == "srcset" || lower == "imagesrcset" {
+                    cx.error("E_PROP_UNSAFE", attr.name.span, "cannot set URL property `prop:$pname`; use the plain attribute instead")
+                } else if lower == "style" || lower == "is" {
+                    cx.error("E_PROP_UNSAFE", attr.name.span, "cannot set unsafe property `prop:$pname`")
+                }
+                match attr.value {
+                    .Flag => TExpr { kind: .Bool { value: true }, ty: .Bool, span: attr.span },
+                    .Text { value } => TExpr { kind: .Str { value: value.clone() }, ty: .Str, span: attr.span },
+                    .Expr { value } => check_expr(env, mut cx, value, .None),
+                }
+            }
+            .Spread => {
+                match attr.value {
+                    .Expr { value } => check_as(env, mut cx, value, std_ty("Map", [.Str, .Str])),
+                    _ => TExpr.error(attr.span),
+                }
+            }
         }
-        tattrs.push(TAttr { space: attr.space, name: attr.name.text.clone(), value: val, span: attr.span })
+        tattrs.push(TAttr { space: attr.space, name: attr.name.text.clone(), value: val, span: attr.span, modifiers: move mods })
     }
     let tchildren = markup_check_children(env, mut cx, el.children)
     .Element { tag: el.tag.text.clone(), attrs: tattrs, children: tchildren, span: el.span }
@@ -303,6 +439,7 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
     let each_opt: Option<TExpr> = .None
     let key_expr_opt: Option<syntax.Expr> = .None
     let row_height_opt: Option<TExpr> = .None
+    let fallback_opt: Option<TExpr> = .None
     let key_span = el.tag.span
     for attr in el.attrs {
         let key = markup_attr_key(attr.space, attr.name.text)
@@ -331,6 +468,14 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
                 .Flag | .Text { .. } => {
                     cx.error("E_KEY_TYPE", attr.span, "For 'key' expects a function expression")
                     key_span = attr.span
+                }
+            }
+        } else if attr.space == .Plain && attr.name.text == "fallback" {
+            match attr.value {
+                .Expr { value } => fallback_opt = .Some(check_as(env, mut cx, value, std_ty("ViewNode", []))),
+                .Flag | .Text { .. } => {
+                    cx.error("E_TYPE", attr.span, "For 'fallback' expects ViewNode")
+                    fallback_opt = .Some(TExpr.error(attr.span))
                 }
             }
         } else if attr.space == .Plain && attr.name.text == "row_height" {
@@ -387,11 +532,10 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
                         cx.error("E_KEY_TYPE", kte.span, "For key must take one item parameter, got $shown")
                     } else {
                         let ret_ty = cx.infer.head(sig.view().ret.clone())
-                        if !(ret_ty is .Error | .Never | .Var { .. }) {
-                            if !implements(env, mut cx, ret_ty, std_id("Key")) {
-                                let shown = show_ty(cx.infer.resolve(ret_ty))
-                                cx.error("E_KEY_TYPE", kte.span, "For key type $shown does not implement Key")
-                            }
+                        cx.infer.at = kte.span
+                        if !implements(env, mut cx, ret_ty, std_id("Key")) {
+                            let shown = show_ty(cx.infer.resolve(ret_ty))
+                            cx.error("E_KEY_TYPE", kte.span, "For key type $shown does not implement Key")
                         }
                     }
                     kte
@@ -413,14 +557,20 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
     let body_te = if el.children.len() == 1 {
         match el.children[0] {
             .Expr { value } => {
-                let body_want = markup_fn_ty(mut cx, elem_ty, std_ty("ViewNode", []))
+                let is_two = if value.kind is .Closure { params, .. } { params.len() == 2 } else { false }
+                let body_want = if is_two {
+                    Ty.Fn { sig: Box.new(FnTy { is_async: false, params: [elem_ty.clone(), .I32], ret: std_ty("ViewNode", []), needs: cx.fresh_needs(), fails: .None }) }
+                } else {
+                    markup_fn_ty(mut cx, elem_ty, std_ty("ViewNode", []))
+                }
                 let bte = check_expr(env, mut cx, value, .Some(body_want))
                 let bh = cx.infer.head(bte.ty)
                 match bh {
                     .Error | .Never => bte,
                     .Fn { sig } => {
                         cx.use_needs(sig.view().needs, cx.frame_needs(), bte.span)
-                        let ok_param = sig.view().params.len() == 1 && cx.infer.unify(sig.view().params[0].clone(), elem_ty)
+                        let ok_param = (sig.view().params.len() == 1 && cx.infer.unify(sig.view().params[0].clone(), elem_ty))
+                            || (sig.view().params.len() == 2 && cx.infer.unify(sig.view().params[0].clone(), elem_ty) && cx.infer.unify(sig.view().params[1].clone(), .I32))
                         let ok_ret = cx.infer.unify(sig.view().ret.clone(), std_ty("ViewNode", []))
                         if !ok_param || !ok_ret {
                             let shown = show_ty(cx.infer.resolve(bte.ty))
@@ -448,7 +598,7 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
         cx.error("E_CHILD_TYPE", el.span, "For requires exactly one child closure expression")
         TExpr.error(el.span)
     }
-    .For { each: each_te, key: key_te, body: body_te, row_height: row_height_opt }
+    .For { each: each_te, key: key_te, body: body_te, row_height: row_height_opt, fallback: fallback_opt }
 }
 
 priv fn markup_check_show(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
@@ -507,9 +657,24 @@ priv fn markup_check_suspense(env: Env, mut cx: Cx, el: syntax.Element) -> TMark
         seen.push(move key)
         if attr.space == .Plain && attr.name.text == "error" {
             if attr.value is .Expr { value } {
-                error_opt = .Some(check_as(env, mut cx, value, std_ty("ViewNode", [])))
+                let retry_fn = Ty.Fn { sig: Box.new(FnTy { is_async: false, params: [], ret: .Unit, needs: Needs.none(), fails: .None }) }
+                let fn_want = Ty.Fn { sig: Box.new(FnTy { is_async: false, params: [std_ty("ResourceError", []), retry_fn], ret: std_ty("ViewNode", []), needs: cx.fresh_needs(), fails: .None }) }
+                if value.kind is .Closure { .. } {
+                    let te = check_as(env, mut cx, value, fn_want)
+                    if cx.infer.head(te.ty) is .Fn { sig } { cx.use_needs(sig.view().needs, cx.frame_needs(), te.span) }
+                    error_opt = .Some(te)
+                } else {
+                    let te = check_expr(env, mut cx, value, .None)
+                    if cx.infer.head(te.ty) is .Fn { .. } {
+                        let c = coerce(env, mut cx, move te, fn_want)
+                        if cx.infer.head(c.ty) is .Fn { sig } { cx.use_needs(sig.view().needs, cx.frame_needs(), c.span) }
+                        error_opt = .Some(c)
+                    } else {
+                        error_opt = .Some(coerce(env, mut cx, move te, std_ty("ViewNode", [])))
+                    }
+                }
             } else {
-                cx.error("E_TYPE", attr.span, "Suspense 'error' expects ViewNode")
+                cx.error("E_TYPE", attr.span, "Suspense 'error' expects ViewNode or Fn(ResourceError, Fn() -> ()) -> ViewNode")
             }
         } else if attr.space == .Plain && attr.name.text == "fallback" {
             match attr.value {
@@ -583,7 +748,8 @@ priv fn markup_check_island(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup
         }
         if !on.is_empty() { cx.error("E_ATTR_DUPLICATE", attr.span, "duplicate attribute 'on'") }
         on = if attr.value is .Text { value } { value.clone() } else { "" }
-        if !(on is "load" | "idle" | "visible") { cx.error("E_TYPE", attr.span, "Island 'on' must be \"load\", \"idle\", or \"visible\"") }
+        let ok_on = on is "load" | "idle" | "visible" | "interaction" | "client_only" || on.starts_with("media:")
+        if !ok_on { cx.error("E_TYPE", attr.span, "Island 'on' must be \"load\", \"idle\", \"visible\", \"interaction\", \"client_only\", or \"media:...\"") }
     }
     if on.is_empty() { on = "load" }
     let children = markup_check_children(env, mut cx, el.children)
@@ -598,6 +764,121 @@ priv fn markup_check_island(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup
         }
     }
     .Island { on, view: Box.new(children[0].clone()) }
+}
+
+priv fn markup_check_key(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
+    let by_opt: Option<TExpr> = .None
+    for attr in el.attrs {
+        if attr.space == .Plain && attr.name.text == "by" {
+            if attr.value is .Expr { value } {
+                let te = check_expr(env, mut cx, value, .None)
+                cx.infer.at = te.span
+                if !implements(env, mut cx, te.ty, std_id("Key")) {
+                    cx.error("E_KEY_TYPE", te.span, "Key 'by' type `${show_ty(cx.infer.resolve(te.ty))}` does not implement Key")
+                }
+                by_opt = .Some(te)
+            } else {
+                cx.error("E_TYPE", attr.span, "Key 'by' expects an expression")
+            }
+        } else {
+            cx.error("E_PROP_UNKNOWN", attr.name.span, "unknown prop '${attr.name.text}' on Key")
+        }
+    }
+    let by_te = match by_opt {
+        .Some(te) => te.clone(),
+        .None => {
+            cx.error("E_PROP_MISSING", el.tag.span, "missing required prop 'by' on Key")
+            TExpr.error(el.tag.span)
+        }
+    }
+    let tchildren = markup_check_children(env, mut cx, el.children)
+    .Key { by: by_te, children: tchildren }
+}
+
+priv fn markup_check_error_boundary(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
+    let fb_opt: Option<TExpr> = .None
+    for attr in el.attrs {
+        if attr.space == .Plain && attr.name.text == "fallback" {
+            if attr.value is .Expr { value } {
+                let reset_fn = Ty.Fn { sig: Box.new(FnTy { is_async: false, params: [], ret: .Unit, needs: Needs.none(), fails: .None }) }
+                let want = Ty.Fn { sig: Box.new(FnTy { is_async: false, params: [std_ty("TrapInfo", []), reset_fn], ret: std_ty("ViewNode", []), needs: cx.fresh_needs(), fails: .None }) }
+                let te = check_as(env, mut cx, value, want)
+                if cx.infer.head(te.ty) is .Fn { sig } { cx.use_needs(sig.view().needs, cx.frame_needs(), te.span) }
+                fb_opt = .Some(te)
+            } else {
+                cx.error("E_TYPE", attr.span, "ErrorBoundary 'fallback' expects Fn(TrapInfo, Fn() -> ()) -> ViewNode")
+            }
+        } else {
+            cx.error("E_PROP_UNKNOWN", attr.name.span, "unknown prop '${attr.name.text}' on ErrorBoundary")
+        }
+    }
+    let fb_te = match fb_opt {
+        .Some(te) => te.clone(),
+        .None => {
+            cx.error("E_PROP_MISSING", el.tag.span, "missing required prop 'fallback' on ErrorBoundary")
+            TExpr.error(el.tag.span)
+        }
+    }
+    let tchildren = markup_check_children(env, mut cx, el.children)
+    .ErrorBoundary { fallback: fb_te, children: tchildren }
+}
+
+priv fn markup_check_head_children(mut cx: Cx, children: Vec<TMarkup>) {
+    for ch in children {
+        match ch {
+            .Element { tag, span, .. } => {
+                if !(tag == "title" || tag == "meta" || tag == "link") {
+                    cx.error("E_CHILD_TYPE", span, "Head only allows <title>, <meta>, and <link> elements, got <$tag>")
+                }
+            }
+            .Fragment { children: inner } => markup_check_head_children(mut cx, inner),
+            _ => {}
+        }
+    }
+}
+
+priv fn markup_check_head(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
+    for attr in el.attrs {
+        cx.error("E_PROP_UNKNOWN", attr.name.span, "unknown prop '${attr.name.text}' on Head")
+    }
+    let tchildren = markup_check_children(env, mut cx, el.children)
+    markup_check_head_children(mut cx, tchildren)
+    .Head { children: tchildren }
+}
+
+priv fn markup_check_json_ld(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
+    let data_opt: Option<TExpr> = .None
+    let key_opt: Option<TExpr> = .None
+    for attr in el.attrs {
+        if attr.space == .Plain && attr.name.text == "data" {
+            if attr.value is .Expr { value } {
+                let te = check_expr(env, mut cx, value, .None)
+                cx.infer.at = te.span
+                if !implements(env, mut cx, te.ty, std_id("Json")) {
+                    cx.error("E_BOUND", te.span, "`${show_ty(cx.infer.resolve(te.ty))}` does not implement `Json`")
+                }
+                data_opt = .Some(te)
+            } else {
+                cx.error("E_TYPE", attr.span, "JsonLd 'data' expects an expression implementing Json")
+            }
+        } else if attr.space == .Plain && attr.name.text == "key" {
+            match attr.value {
+                .Text { value } => key_opt = .Some(TExpr { kind: .Str { value: value.clone() }, ty: .Str, span: attr.span }),
+                .Expr { value } => key_opt = .Some(check_as(env, mut cx, value, .Str)),
+                .Flag => cx.error("E_TYPE", attr.span, "JsonLd 'key' expects str"),
+            }
+        } else {
+            cx.error("E_PROP_UNKNOWN", attr.name.span, "unknown prop '${attr.name.text}' on JsonLd")
+        }
+    }
+    let data_te = match data_opt {
+        .Some(te) => te.clone(),
+        .None => {
+            cx.error("E_PROP_MISSING", el.tag.span, "missing required prop 'data' on JsonLd")
+            TExpr.error(el.tag.span)
+        }
+    }
+    .JsonLd { data: data_te, key: key_opt }
 }
 
 priv fn markup_find_param(params: Vec<ParamInfo>, name: str) -> Option<u64> {
@@ -702,4 +983,27 @@ priv fn markup_check_view(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
         }
     }
     .View { id: info.id.clone(), type_args, props, span: el.span }
+}
+
+priv fn markup_test_codes(src: str) -> str {
+    let r = syntax.parse(src, true)
+    let defs_diags: Vec<hir.ModuleDiag> = []
+    let defs = hir.module_defs("a.blsx", src, r.file, mut defs_diags)
+    let m = hir.Module { path: "a.blsx", source: src.clone(), file: r.file, imports: [], defs }
+    let env = Env.build(hir.Graph { modules: [m.clone()], externs: [], diags: [] })
+    let codes: Vec<str> = []
+    for d in r.diags { codes.push(d.code.clone()) }
+    for d in env.diags { codes.push(d.diag.code.clone()) }
+    for d in m.defs { for x in check_def(env, m, d).diags { codes.push(x.code.clone()) } }
+    std.text.join(codes, ",")
+}
+
+test "t4_prop_unsafe_and_head_children" {
+    for bad in ["data", "poster", "ping", "cite", "background", "srcset", "imagesrcset", "imageSrcset", "style", "is"] {
+        assert markup_test_codes("view V() { <div prop:$bad=\"x\"/> }\n").contains("E_PROP_UNSAFE")
+    }
+    assert markup_test_codes("view V() { <Head><title>Hi</title><meta name=\"d\" content=\"c\"/><link rel=\"canonical\" href=\"/a\"/><JsonLd data={1}/></Head> }\n") == ""
+    for bad in ["<script>x</script>", "<style>x</style>", "<base href=\"/\"/>", "<div>x</div>", "<><script>x</script></>"] {
+        assert markup_test_codes("view V() { <Head>$bad</Head> }\n").contains("E_CHILD_TYPE")
+    }
 }

@@ -2,10 +2,11 @@
 // a node that stays, so whoever mounts one can remove or move it.
 import { onTaskError, trap } from "./core.js";
 
-const CHECK = 1, DIRTY = 2, GONE = 3;
+// Node states: 0 = clean, 1 = check, 2 = dirty, 3 = gone.
 // `waiting` is the boundary whose content is being made, which nodes made in it remember for when they run again.
 export let waiting = null;
-let watcher = null, owner = null, depth = 0, count = 0, queue = [], later = [];
+let watcher = null, owner = null, depth = 0, count = 0, queue = [], later = [], errHandler;
+const errOwners = /*#__PURE__*/ new WeakMap();
 
 // A signal has no fn. An effect has a rank: rendering in creation order, so parents go before what is inside them,
 // then the effects written in views.
@@ -14,20 +15,21 @@ class Node {
     this.v = v;
     this.fn = fn;
     this.rank = rank;
-    this.state = fn ? DIRTY : 0;
+    this.state = fn ? 2 : 0;
     this.waiting = waiting;
     this.from = this.fromAt = this.to = this.toAt = this.kids = null;
     if (fn) adopt(this);
+    if (errHandler) errOwners.set(this, errHandler);
   }
   get() {
     if (this.state) refresh(this);
-    if (watcher && this.state !== GONE) link(this, watcher);
+    if (watcher && this.state !== 3) link(this, watcher);
     return this.v;
   }
   set(v) {
     if (Object.is(v, this.v)) return;
     this.v = v;
-    mark(this, DIRTY);
+    mark(this, 2);
     if (!depth) flush();
   }
 }
@@ -42,10 +44,13 @@ function link(source, node) {
   if (to) { to.push(node); toAt.push(i); } else { source.to = [node]; source.toAt = [i]; }
 }
 function clear(node) {
+  let failed;
   if (node.kids) {
     const kids = node.kids;
     node.kids = null;
-    for (const kid of kids) typeof kid === "function" ? kid() : dispose(kid);
+    inside(null, null, () => {
+      for (const kid of kids) try { typeof kid === "function" ? kid() : dispose(kid); } catch (e) { failed ??= [e]; }
+    });
   }
   while (node.from?.length) {
     const { to, toAt } = node.from.pop(), at = node.fromAt.pop(), last = to.pop(), lastAt = toAt.pop();
@@ -55,61 +60,66 @@ function clear(node) {
       last.fromAt[lastAt] = at;
     }
   }
+  if (failed) throw failed[0];
 }
 export function dispose(node) {
-  node.state = GONE;
+  node.state = 3;
   clear(node);
 }
 function mark(node, state) {
   if (node.to) for (const o of node.to) {
     const was = o.state;
-    if (was < state && ((o.state = state), !was)) o.rank ? queue.push(o) : mark(o, CHECK);
+    if (was < state && ((o.state = state), !was)) o.rank ? queue.push(o) : mark(o, 1);
   }
 }
 function refresh(node) {
-  if (node.state === CHECK) {
+  if (node.state === 1) {
     for (const s of node.from) {
       if (s.state) refresh(s);
-      if (node.state === DIRTY) break;
+      if (node.state === 2) break;
     }
   }
-  if (node.state === DIRTY) run(node); else if (node.state === CHECK) node.state = 0;
+  if (node.state === 2) run(node); else if (node.state === 1) node.state = 0;
 }
 function run(node) {
   clear(node);
   node.state = 0;
   let v;
-  try { v = inside(node, node, node.fn, node.waiting ?? waiting); } catch (e) {
-    if (!node.rank && node.state !== GONE) node.state = DIRTY;
+  try { v = inside(node, node, node.fn, node.waiting ?? waiting, errOwners.get(node) ?? errHandler); } catch (e) {
+    if (!node.rank && node.state !== 3) node.state = 2;
     throw e;
   }
   if (!node.rank && !Object.is(v, node.v)) {
     node.v = v;
-    if (node.to) for (const o of node.to) if (o.state === CHECK) o.state = DIRTY;
+    if (node.to) for (const o of node.to) if (o.state === 1) o.state = 2;
   }
 }
-function inside(newOwner, newWatcher, f, newWaiting = waiting) {
-  const o = owner, w = watcher, b = waiting;
+function inside(newOwner, newWatcher, f, newWaiting = waiting, newErr = errHandler) {
+  const o = owner, w = watcher, b = waiting, e = errHandler;
   owner = newOwner;
   watcher = newWatcher;
   waiting = newWaiting;
-  try { return f(); } finally { owner = o; watcher = w; waiting = b; }
+  errHandler = newErr;
+  try { return f(); } finally { owner = o; watcher = w; waiting = b; errHandler = e; }
 }
 export const withWaiting = (w, f) => inside(owner, watcher, f, w);
+export const withError = (h, f) => inside(owner, watcher, f, waiting, h);
+const onErr = (n, e) => { const h = errOwners.get(n); if (h) return h(e), 1; };
 function flush() {
-  let failed = false, error, n = 0;
+  let failed, n = 0;
   const runs = new Map();
   depth++;
-  while (queue.length || (queue = later.reverse(), later = [], n = queue.length)) {
-    if (queue.length > n) queue.sort((a, b) => b.rank - a.rank);
-    n = queue.length - 1;
-    const node = queue.pop(), times = (runs.get(node) ?? 0) + 1;
-    if (times > 100) { queue = []; later = []; depth--; trap("reactive_cycle"); }
-    runs.set(node, times);
-    try { if (node.state !== GONE) refresh(node); } catch (e) { if (!failed) { failed = true; error = e; } }
-  }
-  depth--;
-  if (failed) throw error;
+  try {
+    while (queue.length || (queue = later.reverse(), later = [], n = queue.length)) {
+      if (queue.length > n) queue.sort((a, b) => b.rank - a.rank);
+      n = queue.length - 1;
+      const node = queue.pop(), times = (runs.get(node) ?? 0) + 1;
+      if (times > 100) { queue = []; later = []; trap("reactive_cycle"); }
+      runs.set(node, times);
+      try { if (node.state !== 3) refresh(node); } catch (e) { if (!onErr(node, e)) failed ??= [e]; }
+    }
+  } finally { depth--; }
+  if (failed) throw failed[0];
 }
 
 export const signal = (v) => new Node(v);
@@ -119,19 +129,16 @@ export function batch(f) {
   try { return f(); } finally { if (!--depth) flush(); }
 }
 export const untrack = (f) => inside(owner, null, f);
-// Runs now and again whenever something it read changes.
-export function render(fn) { run(new Node(undefined, fn, ++count)); }
+export function render(fn) { const n = new Node(undefined, fn, ++count); try { run(n); } catch (e) { if (!onErr(n, e)) throw e; } }
 // Runs once the page is up to date. Rank 1e15 is before every effect written in a view.
 export function effect(fn, rank = ++count + 1e15) {
   later.push(new Node(undefined, fn, rank));
   if (!depth) flush();
 }
 export function scope(f, free) {
-  const node = new Node(), o = owner, w = watcher;
+  const node = new Node();
   if (!free) adopt(node);
-  owner = node;
-  watcher = null;
-  try { f(node); } finally { owner = o; watcher = w; }
+  inside(node, null, () => f(node));
   return node;
 }
 // While hydrating, cursor is the next existing node to take over; otherwise it is undefined.
@@ -219,10 +226,10 @@ function remove(row) {
   nodes(row, (n) => n.remove());
 }
 // With live set, body takes the item as a signal and rows survive a new item with the same key.
-export function each(el, start, list, key, body, live) {
+export function each(el, start, list, key, body, live, fb) {
   const at = place(el, start);
-  let rows = [];
-  adopt(() => { for (const row of rows) dispose(row.scope); });
+  let rows = [], fbScope;
+  adopt(() => { for (const row of rows) dispose(row.scope); if (fbScope) dispose(fbScope); });
   const create = (k, item, before) => {
     const row = { k, item: live ? signal(item) : item, first: null, last: null, scope: null };
     row.scope = scope(() => {
@@ -237,8 +244,8 @@ export function each(el, start, list, key, body, live) {
       const old = rows, n = items.length;
       if (!n) {
         rows = [];
-        for (const row of old) dispose(row.scope);
-        at.empty();
+        if (old.length) { for (const row of old) dispose(row.scope); at.empty(); }
+        if (fb) fbScope ??= scope(() => insert(el, start, fb), true);
         return;
       }
       const seen = new Map();
@@ -249,7 +256,7 @@ export function each(el, start, list, key, body, live) {
         return k;
       };
       if (!old.length) {
-        rows = items.map(add).map((k, i) => create(k, items[i], at.before));
+        rows = items.map(add).map((k, i) => (fbScope && (fbScope = dispose(fbScope), at.empty()), create(k, items[i], at.before)));
         return;
       }
       const next = new Array(n);
@@ -329,60 +336,28 @@ export function prop(el, name, v) { if (el[name] !== v) el[name] = v; }
 export function on(el, name, f, ctx) {
   const call = (e) => batch(() => {
     const r = f(ctx, e);
-    if (r instanceof Promise) r.catch((e) => onTaskError(e));
+    if (r instanceof Promise) r.catch(onTaskError);
   });
   if (name === "click") {
     // Tables have thousands of these, so the document listens once for all.
-    if (!clicks) document.addEventListener("click", click);
-    clicks = true;
-    const by = owner;
-    el.$click = (e) => { if (by?.state !== GONE) call(e); };
-    return;
+    if (!clicks) document.addEventListener("click", click), clicks = 1;
+    const s = (el.$c ??= new Set()).add(call);
+    return adopt(() => s.delete(call));
   }
   el.addEventListener(name, call);
   adopt(() => el.removeEventListener(name, call));
 }
-let clicks = false;
+let clicks;
 function click(e) {
   for (const el of e.composedPath()) {
-    try { if (!el.disabled) el.$click?.(e); } catch (error) { reportError(error); }
+    if (!el.disabled && el.$c) for (const f of el.$c) try { f(e); } catch (error) { reportError(error); }
     if (e.cancelBubble) return;
   }
-}
-// Show a view in an element. Returns a function that takes it away.
-export function renderTo(el, view, ctx, props = {}, done) {
-  let root;
-  try {
-    batch(() => {
-      scope((node) => {
-        root = node;
-        view(ctx, props)(el, null);
-      });
-      done?.();
-    });
-  } catch (e) {
-    if (root) dispose(root);
-    throw e;
-  }
-  return () => {
-    dispose(root);
-    el.textContent = "";
-  };
-}
-// The same, with the nodes the server already made.
-export function hydrateIn(el, view, ctx, props, done) {
-  cursor = el.firstChild;
-  try {
-    return renderTo(el, view, ctx, props, () => {
-      if (cursor) throw new Error("extra nodes");
-      cursor = undefined;
-      done();
-    });
-  } finally { cursor = undefined; }
 }
 export const nextNode = () => cursor;
 // Run f taking over nodes from the given one, or making new ones when it is undefined.
 export function withCursor(node, f) {
+  if (!f) return (cursor = node);
   const c = cursor;
   cursor = node;
   try { return f(); } finally { cursor = c; }

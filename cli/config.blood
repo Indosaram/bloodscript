@@ -1,0 +1,335 @@
+/// Project manifest (`bls.toml`) parser and configuration hash.
+namespace cli
+
+pub struct Config {
+    pub name: str,
+    pub version: str,
+    pub out: str,
+    pub base_path: str,
+    pub adapter: str,
+    pub sourcemap: str,
+    pub bundle_server: bool,
+    pub server_external: Vec<str>,
+    pub paths: Map<str, str>,
+    pub css: Vec<str>,
+    pub public_dir: str,
+    pub migrations: str,
+    pub db_url: str,
+    pub raw_hash: str,
+}
+
+pub fn default_config() -> Config {
+    Config {
+        name: "",
+        version: "0.1.0",
+        out: "out",
+        base_path: "/",
+        adapter: "node",
+        sourcemap: "",
+        bundle_server: true,
+        server_external: [],
+        paths: Map.new(),
+        css: [],
+        public_dir: "public",
+        migrations: "migrations",
+        db_url: "",
+        raw_hash: "",
+    }
+}
+
+priv fn strip_comment(line: str) -> str {
+    let in_str = false
+    let escaped = false
+    let i: u64 = 0
+    while i < line.len() {
+        let ch = line[i..i + 1]
+        if in_str {
+            if escaped { escaped = false }
+            else if ch == "\\" { escaped = true }
+            else if ch == "\"" { in_str = false }
+        } else {
+            if ch == "\"" { in_str = true }
+            else if ch == "#" { return line[0..i].clone() }
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+priv fn split_key_value(line: str) -> (str, str, bool) {
+    let in_str = false
+    let escaped = false
+    let i: u64 = 0
+    while i < line.len() {
+        let ch = line[i..i + 1]
+        if in_str {
+            if escaped { escaped = false }
+            else if ch == "\\" { escaped = true }
+            else if ch == "\"" { in_str = false }
+        } else {
+            if ch == "\"" { in_str = true }
+            else if ch == "=" {
+                return (line[0..i].trim().clone(), line[i + 1..line.len()].trim().clone(), true)
+            }
+        }
+        i += 1
+    }
+    ("", "", false)
+}
+
+priv fn parse_toml_string(raw: str) -> (str, str) {
+    let s = raw.trim()
+    if s.len() < 2 || !s.starts_with("\"") || !s.ends_with("\"") {
+        return ("", "expected quoted string, got '$s'")
+    }
+    let parts: Vec<str> = []
+    let i: u64 = 1
+    let end = s.len() - 1
+    while i < end {
+        let ch = s[i..i + 1]
+        if ch == "\\" {
+            if i + 1 >= end { return ("", "unterminated escape in string") }
+            let esc = s[i + 1..i + 2]
+            if esc == "\"" { parts.push("\"") }
+            else if esc == "\\" { parts.push("\\") }
+            else if esc == "n" { parts.push("\n") }
+            else if esc == "t" { parts.push("\t") }
+            else { return ("", "invalid escape '\\$esc'") }
+            i += 2
+        } else if ch == "\"" {
+            return ("", "unescaped quote inside string")
+        } else {
+            parts.push(ch.clone())
+            i += 1
+        }
+    }
+    (std.text.join(parts, ""), "")
+}
+
+priv fn parse_toml_key(raw: str) -> (str, str) {
+    let k = raw.trim()
+    if k.is_empty() { return ("", "empty key") }
+    if k.starts_with("\"") { return parse_toml_string(k) }
+    (k.clone(), "")
+}
+
+priv fn parse_toml_bool(raw: str) -> (bool, str) {
+    let v = raw.trim()
+    if v == "true" { return (true, "") }
+    if v == "false" { return (false, "") }
+    (false, "expected boolean 'true' or 'false', got '$v'")
+}
+
+priv fn parse_string_array(raw: str) -> (Vec<str>, str) {
+    let s = raw.trim()
+    if s.len() < 2 || !s.starts_with("[") || !s.ends_with("]") {
+        return ([], "expected string array, got '$s'")
+    }
+    let inner = s[1..s.len() - 1].trim()
+    let items: Vec<str> = []
+    if inner.is_empty() { return (items, "") }
+    let in_str = false
+    let escaped = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < inner.len() {
+        let ch = inner[i..i + 1]
+        if in_str {
+            if escaped { escaped = false }
+            else if ch == "\\" { escaped = true }
+            else if ch == "\"" { in_str = false }
+        } else if ch == "\"" {
+            in_str = true
+        } else if ch == "," {
+            let tok = inner[start..i].trim()
+            if !tok.is_empty() {
+                let (val, err) = parse_toml_string(tok)
+                if !err.is_empty() { return ([], err) }
+                items.push(val)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if in_str { return ([], "unterminated string in array") }
+    let tail = inner[start..inner.len()].trim()
+    if !tail.is_empty() {
+        let (val, err) = parse_toml_string(tail)
+        if !err.is_empty() { return ([], err) }
+        items.push(val)
+    }
+    (items, "")
+}
+
+priv fn is_valid_adapter(a: str) -> bool {
+    a == "node" || a == "bun" || a == "cloudflare" || a == "static" || a == "vercel" || a == "deno"
+}
+
+priv fn is_valid_sourcemap(s: str) -> bool {
+    s == "none" || s == "linked" || s == "hidden" || s == "external"
+}
+
+priv fn compute_config_hash(cfg: Config) -> str {
+    let parts: Vec<str> = [
+        "name=${cfg.name}", "version=${cfg.version}", "out=${cfg.out}",
+        "base_path=${cfg.base_path}", "adapter=${cfg.adapter}",
+        "sourcemap=${cfg.sourcemap}", "public_dir=${cfg.public_dir}",
+        "migrations=${cfg.migrations}", "db_url=${cfg.db_url}",
+        if cfg.bundle_server { "bundle_server=true" } else { "bundle_server=false" },
+    ]
+    for ext in cfg.server_external { parts.push("ext:$ext") }
+    for c in cfg.css { parts.push("css:$c") }
+    let keys: Vec<str> = []
+    for (k, _) in cfg.paths.entries() { keys.push(k.clone()) }
+    keys.sort()
+    for k in keys {
+        if cfg.paths.lookup(k) is .Some(v) { parts.push("path:$k=$v") }
+    }
+    hir.hash_parts(parts)
+}
+
+priv fn apply_field(mut cfg: Config, section: str, key: str, val: str) -> str {
+    if section == "project" {
+        let (s, err) = parse_toml_string(val)
+        if !err.is_empty() { return err }
+        if key == "name" { cfg.name = s }
+        else if key == "version" { cfg.version = s }
+        else { return "unknown key '$key' in [project]" }
+    } else if section == "build" {
+        if key == "bundle_server" {
+            let (b, err) = parse_toml_bool(val)
+            if !err.is_empty() { return err }
+            cfg.bundle_server = b
+        } else if key == "server_external" {
+            let (xs, err) = parse_string_array(val)
+            if !err.is_empty() { return err }
+            cfg.server_external = xs
+        } else {
+            let (s, err) = parse_toml_string(val)
+            if !err.is_empty() { return err }
+            if key == "out" { cfg.out = s }
+            else if key == "base_path" { cfg.base_path = s }
+            else if key == "adapter" {
+                if !is_valid_adapter(s) { return "unknown adapter '$s'" }
+                cfg.adapter = s
+            } else if key == "sourcemap" {
+                if !is_valid_sourcemap(s) { return "invalid sourcemap '$s'" }
+                cfg.sourcemap = s
+            } else { return "unknown key '$key' in [build]" }
+        }
+    } else if section == "paths" {
+        let (s, err) = parse_toml_string(val)
+        if !err.is_empty() { return err }
+        cfg.paths.insert(key.clone(), s)
+    } else if section == "assets" {
+        if key == "css" {
+            let (xs, err) = parse_string_array(val)
+            if !err.is_empty() { return err }
+            cfg.css = xs
+        } else if key == "public_dir" {
+            let (s, err) = parse_toml_string(val)
+            if !err.is_empty() { return err }
+            cfg.public_dir = s
+        } else { return "unknown key '$key' in [assets]" }
+    } else if section == "db" {
+        let (s, err) = parse_toml_string(val)
+        if !err.is_empty() { return err }
+        if key == "migrations" { cfg.migrations = s }
+        else if key == "url" || key == "path" { cfg.db_url = s }
+        else { return "unknown key '$key' in [db]" }
+    } else {
+        return "key '$key' outside of valid [section]"
+    }
+    ""
+}
+
+pub fn parse_config(text: str) -> (Config, str) {
+    let cfg = default_config()
+    let section = ""
+    let in_array = false
+    let pending_key = ""
+    let pending_val = ""
+    for line in text.split("\n") {
+        let clean = strip_comment(line).trim().clone()
+        if clean.is_empty() { continue }
+        if in_array {
+            pending_val = "$pending_val $clean"
+            if clean.ends_with("]") {
+                in_array = false
+                let err = apply_field(mut cfg, section, pending_key, pending_val)
+                if !err.is_empty() { return (cfg, err) }
+            }
+            continue
+        }
+        if clean.starts_with("[") {
+            if !clean.ends_with("]") { return (cfg, "invalid section header '$clean'") }
+            section = clean[1..clean.len() - 1].trim().clone()
+            if section != "project" && section != "build" && section != "paths" && section != "assets" && section != "db" {
+                return (cfg, "unknown section '[$section]'")
+            }
+            continue
+        }
+        let (raw_k, raw_v, ok) = split_key_value(clean)
+        if !ok { return (cfg, "invalid TOML line '$clean'") }
+        let (key, kerr) = parse_toml_key(raw_k)
+        if !kerr.is_empty() { return (cfg, kerr) }
+        if raw_v.starts_with("[") && !raw_v.ends_with("]") {
+            in_array = true
+            pending_key = key
+            pending_val = raw_v
+            continue
+        }
+        let err = apply_field(mut cfg, section, key, raw_v)
+        if !err.is_empty() { return (cfg, err) }
+    }
+    if in_array { return (cfg, "unterminated array for key '$pending_key'") }
+    cfg.raw_hash = compute_config_hash(cfg)
+    (cfg, "")
+}
+
+pub fn load_config(root: str) -> (Config, str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = if root != "." && !root.is_empty() { "$root/bls.toml" } else { "bls.toml" }
+    if !std.sys.Fs.exists(path)? { return (default_config(), "") }
+    let text = std.sys.Fs.read_text(path)?
+    parse_config(text)
+}
+
+test "t10_config_defaults" {
+    let cfg = default_config()
+    assert cfg.name == "" && cfg.version == "0.1.0" && cfg.out == "out"
+    assert cfg.base_path == "/" && cfg.adapter == "node" && cfg.sourcemap == ""
+    assert cfg.bundle_server && cfg.public_dir == "public" && cfg.migrations == "migrations"
+    assert cfg.db_url == "" && cfg.raw_hash == ""
+}
+
+test "t10_config_parse_and_hash" {
+    let toml = "# comment\n[project]\nname = \"demo\"\nversion = \"1.2.3\"\n[build]\nout = \"dist\"\nbase_path = \"/app\"\nadapter = \"cloudflare\"\nsourcemap = \"external\"\nbundle_server = false\nserver_external = [\n  \"pg-native\", # inline\n  \"sqlite3\",\n]\n[paths]\n\"@\" = \"src\"\n[assets]\ncss = [\"src/app.css\"]\npublic_dir = \"static\"\n[db]\nmigrations = \"sql/migrations\"\n"
+    let (cfg, err) = parse_config(toml)
+    assert err == "" && cfg.name == "demo" && cfg.version == "1.2.3" && cfg.out == "dist"
+    assert cfg.adapter == "cloudflare" && cfg.sourcemap == "external" && !cfg.bundle_server
+    assert cfg.server_external.len() == 2 && cfg.css.len() == 1 && cfg.migrations == "sql/migrations"
+    assert cfg.paths.lookup("@") == .Some("src")
+    assert !cfg.raw_hash.is_empty()
+    let (cfg2, err2) = parse_config("$toml\n[db]\nmigrations = \"db/mig\"\n")
+    assert err2 == "" && cfg2.raw_hash != cfg.raw_hash
+}
+
+test "t10_config_rejects_invalid_values" {
+    let (_, err1) = parse_config("[build]\nadapter = \"lambda\"\n")
+    assert err1.contains("adapter")
+    let (_, err2) = parse_config("[build]\nsourcemap = \"inline\"\n")
+    assert err2.contains("sourcemap")
+}
+
+test "t10_config_db_url" {
+    let (base, err0) = parse_config("[db]\nmigrations = \"migrations\"\n")
+    assert err0 == "" && base.migrations == "migrations" && base.db_url == ""
+    let (with_url, err1) = parse_config("[db]\nmigrations = \"migrations\"\nurl = \"sqlite:./data.db\"\n")
+    assert err1 == "" && with_url.db_url == "sqlite:./data.db" && with_url.raw_hash != base.raw_hash
+    let (with_path, err2) = parse_config("[db]\npath = \"app.db\"\n")
+    assert err2 == "" && with_path.db_url == "app.db" && with_path.raw_hash != base.raw_hash
+    let (with_pg, err3) = parse_config("[db]\nurl = \"postgres://user:pass@localhost:5432/app?sslmode=require\"\n")
+    assert err3 == "" && with_pg.db_url == "postgres://user:pass@localhost:5432/app?sslmode=require"
+    let (_, err4) = parse_config("[db]\nunknown = \"x\"\n")
+    assert err4.contains("unknown key")
+}

@@ -5,7 +5,7 @@ namespace hir
 /// `name` is the item name. An impl is named "impl Trait for Type" or "impl Type"; a test is "test Title".
 @derive(Eq, Hash, Show) pub struct DefId { pub module: str, pub name: str }
 
-@derive(Copy, Eq, Show) pub enum DefKind { Fn, Struct, Enum, Trait, Impl, Alias, Const, Extern, Layer, View, Test }
+@derive(Copy, Eq, Show) pub enum DefKind { Fn, Struct, Enum, Trait, Impl, Alias, Const, Extern, ExternFn, ExternType, Layer, View, Test }
 
 /// `sig_hash` covers everything a caller can observe. `body_hash` covers the exact source text of the item, so
 /// cached diagnostics may use offsets relative to `start`.

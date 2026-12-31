@@ -26,6 +26,9 @@ struct Gen {
     temps: u64,
     /// The expression for the services available here.
     ctx: str,
+    /// Outer services captured by a parameterized/needs-bearing layer factory.
+    outer_ctx: str,
+    outer_services: Vec<str>,
     dicts: Vec<DictParam>,
     /// How to read a local that is not a plain variable: a prop, a row's item.
     reads: Map<u64, str>,
@@ -50,19 +53,30 @@ struct Gen {
     diags: Vec<syntax.Diag>,
     /// The program's WebAssembly, whether this module needs it, and the loops already written that can run there.
     wasm: Option<WasmCode>, uses_wasm: bool, uses_window: bool, lifted: Set<str>,
+    uses_std: bool, uses_react: bool, uses_dom: bool, uses_head: bool, uses_err: bool, uses_http: bool, uses_sql: bool, uses_rt: bool,
     /// Definitions reached by each cached dictionary maker.
     maker_uses: Map<str, Vec<str>>,
 }
 
 fn Gen.new(module: str) -> Gen {
     Gen {
-        module: module.clone(), imports: [], externs: [], bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", dicts: [], reads: Map.new(), arms: [], deps: [], row_id: .None, selectors: Map.new(), server: false, tests: .None,
+        module: module.clone(), imports: [], externs: [], bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", outer_ctx: "", outer_services: [], dicts: [], reads: Map.new(), arms: [], deps: [], row_id: .None, selectors: Map.new(), server: false, tests: .None,
         uses: view_use(module, ""), views: [],
         templates: "", template_count: 0,
         autos: Map.new(), maker_code: "", shared_code: "", diags: [], wasm: .None, uses_wasm: false, uses_window: false, lifted: Set.new(),
+        uses_std: false, uses_react: false, uses_dom: false, uses_head: false, uses_err: false, uses_http: false, uses_sql: false, uses_rt: false,
         maker_uses: Map.new(),
     }
 }
+
+fn Gen.aux_std(mut g: Gen) -> str { g.uses_std = true; "$$std" }
+fn Gen.aux_react(mut g: Gen) -> str { g.uses_react = true; "$$react" }
+fn Gen.aux_dom(mut g: Gen) -> str { g.uses_dom = true; "$$dom" }
+fn Gen.aux_head(mut g: Gen) -> str { g.uses_head = true; "$$head" }
+fn Gen.aux_err(mut g: Gen) -> str { g.uses_err = true; "$$err" }
+fn Gen.aux_http(mut g: Gen) -> str { g.uses_http = true; "$$http" }
+fn Gen.aux_sql(mut g: Gen) -> str { g.uses_sql = true; "$$sql" }
+fn Gen.aux_rt(mut g: Gen) -> str { g.uses_rt = true; "$$rt" }
 
 fn Gen.open(mut g: Gen) { g.bufs.push("") }
 fn Gen.close(mut g: Gen) -> str { g.bufs.pop() ?? "" }

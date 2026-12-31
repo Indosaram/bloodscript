@@ -9,10 +9,12 @@ priv enum GraphResolve {
 priv struct GraphState {
     root: str,
     open: Map<str, str>,
+    paths: Map<str, str>,
     visited: Set<str>,
     visiting: Vec<str>,
     modules: Vec<Module>,
     defs_by_mod: Map<str, Vec<Def>>,
+    reexports_by_mod: Map<str, Map<str, DefId>>,
     externs: Vec<ExternFile>,
     seen_externs: Set<str>,
     diags: Vec<ModuleDiag>,
@@ -92,7 +94,7 @@ priv fn graph_dir_parts(mod_path: str) -> Vec<str> {
     parts
 }
 
-priv fn graph_resolve_specifier(from_mod: str, spec: str) -> GraphResolve {
+priv fn graph_resolve_specifier(from_mod: str, spec: str, paths: Map<str, str>) -> GraphResolve {
     if spec.starts_with("./") || spec.starts_with("../") {
         let base = graph_dir_parts(from_mod)
         graph_normalize_parts(move base, spec)
@@ -100,6 +102,30 @@ priv fn graph_resolve_specifier(from_mod: str, spec: str) -> GraphResolve {
         let base: Vec<str> = []
         graph_normalize_parts(move base, spec)
     } else {
+        // Resolve configured [paths] aliases such as "@" -> "src" (matching "@/foo" or "@").
+        // Exact match wins; otherwise longest matching prefix wins deterministically.
+        if paths.get_view(spec) is .Some(target) {
+            let base: Vec<str> = []
+            return graph_normalize_parts(move base, target.to_owned())
+        }
+        let best_alias = ""
+        let best_target = ""
+        let found = false
+        for (alias, target) in paths.entries() {
+            let prefix = "$alias/"
+            if spec.starts_with(prefix) && (!found || alias.len() > best_alias.len()) {
+                best_alias = alias.clone()
+                best_target = target.clone()
+                found = true
+            }
+        }
+        if found {
+            let prefix_len = best_alias.len() + 1
+            let rest = spec[prefix_len..spec.len()].clone()
+            let joined = if best_target.is_empty() || best_target == "." { rest } else { "$best_target/$rest" }
+            let base: Vec<str> = []
+            return graph_normalize_parts(move base, joined)
+        }
         .Invalid
     }
 }
@@ -180,7 +206,7 @@ priv fn graph_handle_externs(mut state: GraphState, mod_path: str, file: syntax.
     for item in file.items {
         if item.kind is .Extern { source, .. } {
             if source.starts_with("./") || source.starts_with("../") {
-                match graph_resolve_specifier(mod_path, source) {
+                match graph_resolve_specifier(mod_path, source, state.paths) {
                     .Ok { path } => {
                         let full = graph_full_path(state.root, path)
                         if graph_read_bytes_opt(full) is .Some(bytes) {
@@ -204,12 +230,44 @@ priv fn graph_handle_externs(mut state: GraphState, mod_path: str, file: syntax.
     }
 }
 
+priv fn graph_std_exports(source: str) -> Option<Vec<str>> {
+    let shared: Vec<str> = ["Clock", "Http", "HttpError", "Random", "Response", "Log", "Task"]
+    match source {
+        "std/shared" => .Some(shared),
+        "std/web" => {
+            for n in ["Dom", "Event", "DomNode", "Rect", "File", "FormData", "TrustedHtml", "ResourceError", "TrapInfo", "on_cleanup", "batch", "untrack", "use_id", "WebSocket", "Router", "UnsafeJs"] {
+                shared.push(n.clone())
+            }
+            .Some(shared)
+        }
+        "std/server" => {
+            for n in ["Db", "DbError", "DbRow", "DbValue", "ExecResult", "FromRow", "Fs", "FsError", "FsStat", "Path", "Env", "EnvError", "Sse", "Ssr", "WebSocket", "UnsafeJs"] {
+                shared.push(n.clone())
+            }
+            .Some(shared)
+        }
+        "std/json" => .Some(["Json", "JsonError", "JsonValue", "JsonWriter", "JsonRaw"]),
+        "std/url" => .Some(["Url", "Query"]),
+        "std/crypto" => .Some(["Crypto", "CryptoError", "timing_safe_eq"]),
+        "std/time" => .Some(["Clock", "DateTime"]),
+        "std/regex" => .Some(["Regex", "RegexMatch"]),
+        "std/http" => .Some(["Method", "Body", "BodyError", "ByteStream", "Headers", "Request", "HttpRequest", "HttpResponse", "Response", "Http", "HttpError", "Cookie", "SetCookie", "SameSite", "MultipartPart", "Csrf", "Cors", "Csp"]),
+        "std/sql" => .Some(["Db", "DbRow", "DbValue", "ExecResult", "DbError", "FromRow"]),
+        _ => .None,
+    }
+}
+
 priv fn graph_find_exported_def(state: GraphState, target_mod: str, name: str) -> Option<DefId> {
     if state.defs_by_mod.get_view(target_mod) is .Some(defs) {
         for d in defs {
             if d.id.name == name && d.exported {
                 return .Some(d.id.clone())
             }
+        }
+    }
+    if state.reexports_by_mod.get_view(target_mod) is .Some(reexps) {
+        if reexps.get_view(name) is .Some(id) {
+            return .Some(id.to_owned())
         }
     }
     .None
@@ -238,11 +296,22 @@ priv fn graph_load_module(mut state: GraphState, mod_path: str) needs { std.sys.
     state.defs_by_mod.insert(mod_path.clone(), defs.clone())
 
     let resolved_imports: Vec<ResolvedImport> = []
+    let mod_reexports: Map<str, DefId> = Map.new()
     for imp in parsed.file.imports {
         if imp.source.starts_with("std/") {
+            if imp.is_export {
+                if graph_std_exports(imp.source) is .Some(allowed) {
+                    for entry in imp.names {
+                        if allowed.contains(entry.name.text) {
+                            let local_name = entry.alias ?? entry.name
+                            mod_reexports.insert(local_name.text.clone(), DefId { module: "std", name: entry.name.text.clone() })
+                        }
+                    }
+                }
+            }
             continue
         }
-        match graph_resolve_specifier(mod_path, imp.source) {
+        match graph_resolve_specifier(mod_path, imp.source, state.paths) {
             .RootEscape => {
                 graph_push_diag(mut state, mod_path, "E_IMPORT_ROOT", imp.span, "import leaves project root: ${imp.source}")
             }
@@ -257,11 +326,15 @@ priv fn graph_load_module(mut state: GraphState, mod_path: str) needs { std.sys.
                     } else if !state.visited.contains(target_path) {
                         graph_load_module(mut state, target_path)
                     }
-                    for name in imp.names {
-                        if graph_find_exported_def(state, target_path, name.text) is .Some(def_id) {
-                            resolved_imports.push(ResolvedImport { name: name.clone(), target: move def_id })
+                    for entry in imp.names {
+                        let local_name = entry.alias ?? entry.name
+                        if graph_find_exported_def(state, target_path, entry.name.text) is .Some(def_id) {
+                            if imp.is_export {
+                                mod_reexports.insert(local_name.text.clone(), def_id.clone())
+                            }
+                            resolved_imports.push(ResolvedImport { name: local_name.clone(), target: move def_id })
                         } else {
-                            graph_push_diag(mut state, mod_path, "E_IMPORT_NAME", name.span, "module '${target_path}' does not export '${name.text}'")
+                            graph_push_diag(mut state, mod_path, "E_IMPORT_NAME", entry.name.span, "module '${target_path}' does not export '${entry.name.text}'")
                         }
                     }
                 } else {
@@ -269,6 +342,9 @@ priv fn graph_load_module(mut state: GraphState, mod_path: str) needs { std.sys.
                 }
             }
         }
+    }
+    if !mod_reexports.is_empty() {
+        state.reexports_by_mod.insert(mod_path.clone(), move mod_reexports)
     }
 
     graph_handle_externs(mut state, mod_path, parsed.file)
@@ -285,17 +361,24 @@ priv fn graph_load_module(mut state: GraphState, mod_path: str) needs { std.sys.
 }
 
 /// Load `entry` and everything it imports. Paths are relative to `root`. Problems become diagnostics.
-pub fn load(root: str, entry: str) -> Graph needs { std.sys.Fs } { load_open(root, entry, Map.new()) }
+pub fn load(root: str, entry: str) -> Graph needs { std.sys.Fs } { load_with_paths(root, entry, Map.new(), Map.new()) }
 
 /// Like `load`, but modules in `open` have that text instead of what is on disk.
 pub fn load_open(root: str, entry: str, open: Map<str, str>) -> Graph needs { std.sys.Fs } {
+    load_with_paths(root, entry, open, Map.new())
+}
+
+/// Like `load_open`, with optional `[paths]` alias mappings from `bls.toml`.
+pub fn load_with_paths(root: str, entry: str, open: Map<str, str>, paths: Map<str, str>) -> Graph needs { std.sys.Fs } {
     let state = GraphState {
         root: root.clone(),
         open: open.clone(),
+        paths: paths.clone(),
         visited: Set.new(),
         visiting: [],
         modules: [],
         defs_by_mod: Map.new(),
+        reexports_by_mod: Map.new(),
         externs: [],
         seen_externs: Set.new(),
         diags: [],
@@ -321,4 +404,20 @@ pub fn load_open(root: str, entry: str, open: Map<str, str>) -> Graph needs { st
         externs: state.externs,
         diags: state.diags,
     }
+}
+
+test "t3_graph_paths_longest_prefix_and_exact" {
+    let p1: Map<str, str> = Map.new()
+    p1.insert("@", "src")
+    p1.insert("@/ui", "packages/ui/src")
+    assert graph_resolve_specifier("app.bls", "@/ui/button", p1) is .Ok { path: "packages/ui/src/button" }
+    assert graph_resolve_specifier("app.bls", "@/other", p1) is .Ok { path: "src/other" }
+    assert graph_resolve_specifier("app.bls", "@/ui", p1) is .Ok { path: "packages/ui/src" }
+
+    let p2: Map<str, str> = Map.new()
+    p2.insert("@/ui", "packages/ui/src")
+    p2.insert("@", "src")
+    assert graph_resolve_specifier("app.bls", "@/ui/button", p2) is .Ok { path: "packages/ui/src/button" }
+    assert graph_resolve_specifier("app.bls", "@/other", p2) is .Ok { path: "src/other" }
+    assert graph_resolve_specifier("app.bls", "@/ui", p2) is .Ok { path: "packages/ui/src" }
 }

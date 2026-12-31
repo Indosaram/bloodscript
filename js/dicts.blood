@@ -51,8 +51,10 @@ fn dict_params(mut g: Gen, bounds: Vec<types.Bound>) -> Vec<str> {
     out
 }
 
-/// Automatic Eq, Ord, Show, and Key.
+/// Automatic Eq, Ord, Show, Key, Json, and FromRow.
 priv fn dict_auto(env: types.Env, mut g: Gen, ty: types.Ty, trait_id: hir.DefId) -> str {
+    if trait_id.name == "Json" { return dict_auto_json(env, mut g, ty) }
+    if trait_id.name == "FromRow" { return dict_auto_from_row(env, mut g, ty) }
     let kind = dict_kind(trait_id.name)
     match ty {
         .Bool | .I32 | .U32 | .I64 | .U64 | .F64 | .Str | .Unit => dict_prim(ty, kind),
@@ -174,7 +176,9 @@ priv fn dict_maker(env: types.Env, mut g: Gen, id: hir.DefId, trait_id: hir.DefI
     }
     let body = match meaning {
         .Some(.Struct { info }) => {
-            if kind == "eq" {
+            if info.builtin {
+                "undefined"
+            } else if kind == "eq" {
                 let checks = dict_eq_checks(env, mut g, info.fields, trait_id)
                 if checks.is_empty() { "$$.eqUnit" } else { "{ eq: (a, b) => ${std.text.join(checks, " && ")} }" }
             } else if kind == "show" {
@@ -255,4 +259,267 @@ priv fn dict_fields(env: types.Env, mut g: Gen, fields: Vec<types.FieldInfo>, tr
         out.push("[${gen_quote(gen_prop(f.name))}, $lazy]")
     }
     "[${std.text.join(out, ", ")}]"
+}
+
+priv fn dict_auto_json(env: types.Env, mut g: Gen, ty: types.Ty) -> str {
+    let jtr = types.std_id("Json")
+    match ty {
+        .Bool => "$$.jsonBool",
+        .I32 => "$$.jsonI32",
+        .U32 => "$$.jsonU32",
+        .I64 => "$$.jsonI64",
+        .U64 => "$$.jsonU64",
+        .F64 => "$$.jsonF64",
+        .Str => "$$.jsonStr",
+        .Unit => "$$.jsonUnit",
+        .Tuple { items } => {
+            let parts: Vec<str> = []
+            for t in items { parts.push(dict_expr(env, mut g, t, jtr)) }
+            dict_once(mut g, ty, "json", "$$.jsonTuple([${std.text.join(parts, ", ")}])")
+        }
+        .Named { id, args } => {
+            if id.module == "std" {
+                match id.name {
+                    "JsonValue" => return "$$.jsonValue",
+                    "Bytes" => return "$$.jsonBytes",
+                    "Option" => return dict_once(mut g, ty, "json", "$$.jsonOption(${dict_expr(env, mut g, args[0], jtr)})"),
+                    "List" => return dict_once(mut g, ty, "json", "$$.jsonList(${dict_expr(env, mut g, args[0], jtr)})"),
+                    "Map" => return dict_once(mut g, ty, "json", "$$.jsonMapStr(${dict_expr(env, mut g, args[1], jtr)})"),
+                    "Set" => {
+                        let dk = dict_expr(env, mut g, args[0], types.std_id("Key"))
+                        let dj = dict_expr(env, mut g, args[0], jtr)
+                        return dict_once(mut g, ty, "json", "$$.jsonSet($dk, $dj)")
+                    }
+                    _ => {}
+                }
+            }
+            let parts: Vec<str> = []
+            for t in args { parts.push(dict_expr(env, mut g, t, jtr)) }
+            let key_params = dict_json_key_params(env, id)
+            if !key_params.is_empty() {
+                let generics: Vec<str> = match env.meanings.get_view(types.def_key(id)) {
+                    .Some(m) => match m.to_owned() {
+                        .Struct { info } => info.generics.clone(),
+                        .Enum { info } => info.generics.clone(),
+                        _ => [],
+                    }
+                    .None => [],
+                }
+                let ktr = types.std_id("Key")
+                for i in 0..std.num.min(generics.len(), args.len()) {
+                    if key_params.contains(generics[i]) {
+                        parts.push(dict_expr(env, mut g, args[i], ktr))
+                    }
+                }
+            }
+            let list = std.text.join(parts, ", ")
+            let maker = dict_json_maker(env, mut g, id)
+            if args.is_empty() { maker } else { dict_once(mut g, ty, "json", "$maker($list)") }
+        }
+        _ => "undefined",
+    }
+}
+
+priv fn dict_collect_params(ty: types.Ty, mut out: Set<str>) {
+    match ty {
+        .Param { name } => { let _ = out.insert(name.clone()) }
+        .Tuple { items } => { for t in items { dict_collect_params(t, mut out) } }
+        .Named { args, .. } => { for a in args { dict_collect_params(a, mut out) } }
+        _ => {}
+    }
+}
+
+priv fn dict_collect_json_key_params(env: types.Env, ty: types.Ty, mut out: Set<str>, mut visited: Vec<hir.DefId>) {
+    match ty {
+        .Tuple { items } => { for t in items { dict_collect_json_key_params(env, t, mut out, mut visited) } }
+        .Named { id, args } => {
+            if id.module == "std" {
+                if id.name == "Set" && args.len() == 1 {
+                    dict_collect_params(args[0], mut out)
+                } else if id.name == "Option" || id.name == "List" || id.name == "Result" {
+                    for a in args { dict_collect_json_key_params(env, a, mut out, mut visited) }
+                } else if id.name == "Map" && args.len() == 2 {
+                    dict_collect_json_key_params(env, args[1], mut out, mut visited)
+                }
+                return
+            }
+            if types.find_impl(env, ty, types.std_id("Json")) is .User { at, type_args } {
+                let imp = env.impls[at]
+                let map = types.zip_types(imp.generics, type_args)
+                let ktr = types.std_id("Key")
+                let jtr = types.std_id("Json")
+                for b in imp.bounds {
+                    let sub = types.subst(types.Ty.Param { name: b.param.clone() }, map, Map.new())
+                    for t in b.traits {
+                        if t is .Named { id: tid, .. } {
+                            if tid == ktr { dict_collect_params(sub, mut out) }
+                            else if tid == jtr { dict_collect_json_key_params(env, sub, mut out, mut visited) }
+                        }
+                    }
+                }
+                return
+            }
+            for a in args { dict_collect_json_key_params(env, a, mut out, mut visited) }
+            let inner_keys = dict_json_key_params_rec(env, id, mut visited)
+            if inner_keys.is_empty() { return }
+            let generics: Vec<str> = match env.meanings.get_view(types.def_key(id)) {
+                .Some(m) => match m.to_owned() {
+                    .Struct { info } => info.generics.clone(),
+                    .Enum { info } => info.generics.clone(),
+                    _ => [],
+                }
+                .None => [],
+            }
+            for i in 0..std.num.min(generics.len(), args.len()) {
+                if inner_keys.contains(generics[i]) {
+                    dict_collect_params(args[i], mut out)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn dict_json_key_params_rec(env: types.Env, id: hir.DefId, mut visited: Vec<hir.DefId>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if visited.contains(id) { return out }
+    let .Some(m) = env.meanings.get_view(types.def_key(id)) else { return out }
+    visited.push(id.clone())
+    match m.to_owned() {
+        .Struct { info } => {
+            if !info.builtin {
+                for f in info.fields { dict_collect_json_key_params(env, f.ty, mut out, mut visited) }
+            }
+        }
+        .Enum { info } => {
+            for v in info.variants {
+                for f in v.fields { dict_collect_json_key_params(env, f.ty, mut out, mut visited) }
+            }
+        }
+        _ => {}
+    }
+    let _ = visited.pop() ?? id
+    out
+}
+
+priv fn dict_json_key_params(env: types.Env, id: hir.DefId) -> Set<str> {
+    let visited: Vec<hir.DefId> = []
+    dict_json_key_params_rec(env, id, mut visited)
+}
+
+priv fn dict_json_maker(env: types.Env, mut g: Gen, id: hir.DefId) -> str {
+    let jtr = types.std_id("Json")
+    let key = "json_maker ${types.def_key(id)}"
+    if g.autos.get_view(key) is .Some(name) {
+        if g.maker_uses.get_view(key) is .Some(rs) { for r in rs.to_owned() { use_ref(mut g, r) } }
+        return name.to_owned()
+    }
+    let name = dict_reserve(mut g, key)
+    let before = g.uses.refs.len()
+    let meaning: Option<types.Meaning> = if env.meanings.get_view(types.def_key(id)) is .Some(m) { Option.Some(m.to_owned()) } else { Option<types.Meaning>.None }
+    let outer = g.dicts.clone()
+    let generics: Vec<str> = match meaning {
+        .Some(.Struct { info }) => info.generics.clone(),
+        .Some(.Enum { info }) => info.generics.clone(),
+        _ => [],
+    }
+    let ktr = types.std_id("Key")
+    let key_params = dict_json_key_params(env, id)
+    g.dicts = []
+    let params: Vec<str> = []
+    for i in 0..generics.len() {
+        let p = generics[i]
+        let at = "$$p$i"
+        g.dicts.push(DictParam { param: p.clone(), trait_id: jtr.clone(), name: at.clone() })
+        params.push(at)
+    }
+    for i in 0..generics.len() {
+        let p = generics[i]
+        if key_params.contains(p) {
+            let kt = "$$k$i"
+            g.dicts.push(DictParam { param: p.clone(), trait_id: ktr.clone(), name: kt.clone() })
+            params.push(kt)
+        }
+    }
+    let made = match meaning {
+        .Some(.Struct { info }) => {
+            if info.builtin {
+                "undefined"
+            } else {
+                let fs: Vec<str> = []
+                for f in info.fields {
+                    let d = dict_expr(env, mut g, f.ty, jtr)
+                    let theirs = gen_quote(f.json ?? f.name)
+                    let ours = gen_quote(gen_prop(f.name))
+                    let def_part = if f.default is .Some(dv) { ", () => ${json_default(env, dv, f.ty)}" } else { "" }
+                    fs.push("[$theirs, $ours, () => $d$def_part]")
+                }
+                "$$.jsonStruct(${gen_quote(id.name)}, [${std.text.join(fs, ", ")}])"
+            }
+        }
+        .Some(.Enum { info }) => {
+            let vs: Vec<str> = []
+            for v in info.variants {
+                let fs: Vec<str> = []
+                for f in v.fields {
+                    let d = dict_expr(env, mut g, f.ty, jtr)
+                    let theirs = gen_quote(f.json ?? (if v.shape == .Tuple { gen_prop(f.name) } else { f.name }))
+                    let ours = gen_quote(gen_prop(f.name))
+                    let def_part = if f.default is .Some(dv) { ", () => ${json_default(env, dv, f.ty)}" } else { "" }
+                    fs.push("[$theirs, $ours, () => $d$def_part]")
+                }
+                vs.push("[${gen_quote(v.json ?? v.name)}, [${std.text.join(fs, ", ")}]]")
+            }
+            let tag_part = if info.tag is .Some(tk) { ", ${gen_quote(tk)}" } else { "" }
+            "$$.jsonEnum(${gen_quote(id.name)}, [${std.text.join(vs, ", ")}]$tag_part)"
+        }
+        _ => "undefined",
+    }
+    g.dicts = outer
+    let added: Vec<str> = []
+    for i in before..g.uses.refs.len() { added.push(g.uses.refs[i].clone()) }
+    g.maker_uses.insert(key, move added)
+    if params.is_empty() {
+        g.maker_code.push("const $name = /*#__PURE__*/ $made;\n")
+    } else {
+        g.maker_code.push("const $name = (${std.text.join(params, ", ")}) => ($made);\n")
+    }
+    name
+}
+
+priv fn dict_from_row_kind(ty: types.Ty) -> str {
+    match ty {
+        .I64 => "i64",
+        .I32 => "i32",
+        .F64 => "f64",
+        .Bool => "bool",
+        .Str => "str",
+        .Named { id, args } => {
+            if id.module == "std" && id.name == "Bytes" { return "bytes" }
+            if id.module == "std" && id.name == "Option" && args.len() == 1 {
+                return "opt_${dict_from_row_kind(args[0])}"
+            }
+            "str"
+        }
+        _ => "str",
+    }
+}
+
+priv fn dict_auto_from_row(env: types.Env, mut g: Gen, ty: types.Ty) -> str {
+    let .Named { id, args } = ty else { return "undefined" }
+    let key = "from_row $ty"
+    if g.autos.get_view(key) is .Some(name) { return name.to_owned() }
+    let .Some(meaning) = env.meanings.get_view(types.def_key(id)) else { return "undefined" }
+    let .Struct { info } = meaning.to_owned() else { return "undefined" }
+    let map = types.zip_types(info.generics, args)
+    let fs: Vec<str> = []
+    for f in info.fields {
+        let ft = types.subst(f.ty, map, Map.new())
+        let col = gen_quote(f.json ?? f.name)
+        let prop = gen_quote(gen_prop(f.name))
+        let kind = gen_quote(dict_from_row_kind(ft))
+        fs.push("[$col, $prop, $kind]")
+    }
+    let sql = g.aux_sql()
+    dict_shared(mut g, key, "$sql.fromRowStruct(${gen_quote(id.name)}, [${std.text.join(fs, ", ")}])")
 }

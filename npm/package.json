@@ -10,7 +10,12 @@
   "type": "module",
   "bin": { "bls": "bls.js" },
   "files": ["bls.js", "bin"],
-  "os": ["darwin", "linux"],
-  "cpu": ["arm64", "x64"],
+  "optionalDependencies": {
+    "@bloodscript/darwin-arm64": "0.1.0",
+    "@bloodscript/darwin-x64": "0.1.0",
+    "@bloodscript/linux-arm64": "0.1.0",
+    "@bloodscript/linux-x64": "0.1.0",
+    "@bloodscript/win32-x64": "0.1.0"
+  },
   "engines": { "node": ">=18" }
 }

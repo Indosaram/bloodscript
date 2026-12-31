@@ -72,3 +72,82 @@ Markup starts where an expression may start and `<` is followed directly by a le
 
 ## Diagnostics and recovery
 Every diagnostic has a stable code, a span, and a message. Codes: `E_LEX_CHAR`, `E_LEX_STRING`, `E_LEX_NUMBER`, `E_EXPECTED`, `E_UNCLOSED`, `E_TAG_MISMATCH`, `E_VIEW_FILE`, `E_CHAINED_OP`, `E_TOO_DEEP`. After an error the parser skips to the next statement, item keyword, or matching closer. Nesting deeper than 256 reports `E_TOO_DEEP`. The parser never traps.
+
+
+## 0.2.0 Grammar Additions
+
+### Import Aliases & Re-Exports
+
+Named imports and re-exports support optional `as` aliasing.
+
+```ebnf
+ImportDecl       ::= "import" "{" ImportSpec ("," ImportSpec)* ","? "}" "from" StringLit
+ImportSpec       ::= Ident ("as" Ident)?
+
+ReexportDecl     ::= "export" "{" ExportSpec ("," ExportSpec)* ","? "}" "from" StringLit
+ExportSpec       ::= Ident ("as" Ident)?
+```
+
+```bls
+import { A as B, C } from "./mod.bls"
+export { X, Y as Z } from "./mod.bls"
+```
+
+### Parameterized `provide` Layers
+
+A `provide` declaration may accept runtime parameters and declare transitive service dependencies via `needs`. A call-site `provide` expression accepts one or more comma-separated layer applications (or bare layer names) before its scoped block.
+
+```ebnf
+ProvideDecl      ::= "export"? "provide" Ident ParamList?
+                     "for" TypeRef NeedsClause? "{" FnDecl* "}"
+
+NeedsClause      ::= "needs" "{" TypeRef ("," TypeRef)* ","? "}"
+
+ProvideExpr      ::= "provide" ProvideItem ("," ProvideItem)* Block
+ProvideItem      ::= Ident ArgList?
+```
+
+```bls
+provide DbPool(url: str) for Db needs { Log } {
+    // service method implementations
+}
+
+provide DbPool(env_url), StdLog {
+    run_app()
+}
+```
+
+### Rich `extern module` Declarations
+
+`extern module` declarations may be exported and contain attributed function bindings, constructor bindings, instance methods, property bindings, and branded JS class handle types.
+
+```ebnf
+ExternModuleDecl ::= "export"? "extern" "module" StringLit "{" ExternItem* "}"
+
+ExternItem       ::= ExternFnDecl
+                   | ExternNewDecl
+                   | ExternMethodDecl
+                   | ExternPropDecl
+                   | ExternTypeDecl
+
+ExternAttr       ::= "@" "js_name" "(" StringLit ")"
+                   | "@" "default"
+                   | "@" "trusted_extern"
+
+ExternFnDecl     ::= ExternAttr* "async"? "fn" Ident TypeParams? ParamList
+                     ("->" TypeRef)? FailsClause?
+ExternNewDecl    ::= ExternAttr* "new" "fn" Ident TypeParams? ParamList
+                     "->" TypeRef FailsClause?
+ExternMethodDecl ::= ExternAttr* "async"? "method" "fn" Ident TypeParams?
+                     "(" "self" ":" TypeRef ("," Param)* ","? ")"
+                     ("->" TypeRef)? FailsClause?
+ExternPropDecl   ::= ExternAttr* "prop" "fn" Ident "(" ")" "->" TypeRef FailsClause?
+ExternTypeDecl   ::= ("@" "js_class" "(" StringLit ")")? "type" Ident TypeParams?
+```
+
+### Markup 0.2.0
+
+- **Hyphen-digit names**: Tag names, attribute names, and directive suffixes permit ASCII digits immediately following hyphens (e.g., `<my-2d-chart>`, `class:mt-4`, `data-step-1`).
+- **XML/SVG colon attributes**: Colon-qualified `xlink:*` and `xml:*` attributes (`xlink:href`, `xml:lang`, `xml:space`) are parsed as namespaced XML/SVG attributes rather than BloodScript directives.
+- **Fragments, directives & spreads**: `<>...</>` fragments, `style:*` (including CSS custom properties `style:--var`), `prop:*`, attribute spreads `{...attrs}`, and event listeners with pipe-delimited modifiers `on:event|passive|capture|once`.
+- **Built-in control & document elements**: `<Key value={expr}>`, `<ErrorBoundary fallback={fn(err) { ... }}>`, `<Head>`, `<JsonLd data={expr}/>`, `<For each={items} key={...} fallback={...}>{fn(item, i) { ... }}</For>`, `<Suspense error={fn(err, retry) { ... }}>`, and `<Island on="interaction"|"media:..."|"client_only">`.

@@ -121,3 +121,47 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 
 ## Names
 The prelude provides `Option Some None Result Ok Err List Map Set Json Eq Ord Show Key print assert spawn`. A variant is written `Enum.Name`, or just `Name` where the type is already known: from a declared type, a parameter, or the value being matched. Service modules come from `std/web` and `std/server`. A local name may shadow an outer local but not a parameter of the same function, an item, or an import.
+
+
+## 0.2.0 Semantics Additions
+
+### Dual-`ctx` Parameterized `provide` & SSR→Browser Serialized Boundary Contract
+
+1. **Call-site `needs` enforcement (`E_NEEDS`)**: At every `provide Name(arg), Other { ... }` site, each service listed in `Name`'s `needs` clause must be satisfied by either the enclosing capability context or an earlier layer in the same `provide` list.
+2. **Dual-`ctx` separation**: The layer captures the outer `ctx` at the `provide` site and resolves its own `needs` services exclusively through that outer `ctx`. When a caller invokes a method on the provided service, caller-supplied callbacks (`effect e`) run under the caller's `ctx`.
+3. **SSR→Browser Serialized Boundary Contract**: Every value crossing between server execution and browser execution (`.server.bls` loader payloads, `<Island>` props, Server Action arguments/results) must implement `Json`. Opaque JS handles (`@js_class`), closures, and capability contexts are rejected.
+
+### Function Subtyping Coercion (`fails: None <: Some(E)`)
+
+An infallible function or closure (`fails: None`) coerces implicitly wherever a fallible function type (`fails: Some(E)`) with compatible parameter and return types is expected. The reverse direction (`Some(E) <: None`) is rejected.
+
+### Auto-Derived `trait Json` & `trait FromRow`
+
+- **`trait Json`**: Ordinary trait (`json_write`, `json_read`) automatically derived for primitives, `Option<T>`, `List<T>`, `Map<str, T>`, `Bytes`, tuples, structs, and enums whose fields satisfy `Json`. Supports `@rename("wire")` / `@json("wire")` and `@tag("type")`. Use `Json.encode(v)`, `Json.decode<T>(s)`, and `Json.decode_bytes<T>(b)` for zero-AST serialization.
+- **`trait FromRow`**: Ordinary trait (`from_row`) automatically derived for structs whose fields map to SQL columns; decoded via `row.decode<T>()`.
+
+### `std/*` Module Registry & `node:*` Target Guard (`E_TARGET`)
+
+| Module | Allowed Targets | Scope |
+| --- | --- | --- |
+| `std/shared`, `std/json`, `std/url`, `std/crypto`, `std/time`, `std/regex`, `std/http` | `Shared`, `Browser`, `Server` | Portable stdlib & Web/HTTP types |
+| `std/web` | `Browser`, `Server` (SSR) | DOM, reactivity helpers (`on_cleanup`, `batch`, `untrack`, `use_id`), `Router`, `WebSocket` |
+| `std/server`, `std/sql` | `Server` | `Db`, `Fs`, `Env`, `Sse`, `Ssr`, `FromRow` |
+
+`extern module "node:*"` is permitted only on `Server`; referencing it from `Browser` or `Shared` emits `E_TARGET`.
+
+### Stateful Server Lifecycle under `E_CONST`
+
+Under `E_CONST`, module-level mutable state is disallowed. Server entrypoints manage persistent state through `setup() -> State`, `fetch(req: Request, state: State) -> Response`, and `shutdown(state: State)`.
+
+### Hybrid Routing, SPA Data Protocol, Server Actions, Two-Phase SSR & `<Island>` Slots
+
+- Physical `.server.bls` / `.blsx` route pairing under `routes/` ensures server-only code never enters client bundles.
+- Client `<Link>` navigations send `Accept: application/x-bls-data` to fetch loader payloads directly for in-place SPA transitions.
+- Two-phase SSR (`Ssr.render_async` / `Ssr.stream`) runs loaders before streaming HTML so 404/302/cookies and `<Head>`/`<JsonLd>` settle before the shell flushes.
+- `<Island>` static children preserve server-rendered DOM inside `<!--island-slot:ID-->` comment markers during client hydration.
+
+### 4-Way Wasm Parity & `E_WASM_STD` Guard
+
+- `f64.trunc`, `f64.min`, `f64.max`, `f64.is_finite`, and `str.is_empty` lower to native Wasm instructions; `f64.pow`, `f64.exp`, `f64.ln`, and `f64.round` use host imports for exact IEEE-754 / ECMA-262 parity across JS, linear Wasm, and WasmGC.
+- JS-only stdlib calls inside `@wasm` fail at compile time with `E_WASM_STD`.

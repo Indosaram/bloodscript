@@ -1,4 +1,4 @@
-no mistakes in 36 definitions (12 unchanged)
+no mistakes in 37 definitions (12 unchanged)
 ok   recipes.bls: amounts are rounded to what a scale is good for
 ok   recipes.bls: every word has to be found
 2 passed, 0 failed, 0 unchanged
@@ -7,24 +7,24 @@ wrote out/site (pages: 6, islands: 3)
 ./site/404.html
 ./site/index.html
 ./site/islands/0-HASH.js
-./site/islands/0-HASH.js.map
 ./site/islands/1-HASH.js
-./site/islands/1-HASH.js.map
 ./site/islands/2-HASH.js
-./site/islands/2-HASH.js.map
 ./site/islands/pages_recipes_slug.gc.wasm
 ./site/islands/pages_recipes_slug.wasm
 ./site/islands/start-HASH.js
 ./site/islands/start-HASH.js
-./site/islands/start-HASH.js.map
-./site/islands/start-HASH.js.map
 ./site/islands/start.js
-./site/islands/start.js.map
 ./site/lab/index.html
 ./site/recipes/flatbread/index.html
 ./site/recipes/focaccia/index.html
 ./site/recipes/rye-loaf/index.html
 ./site/style.css
+./sourcemaps/site/islands/0-HASH.js.map
+./sourcemaps/site/islands/1-HASH.js.map
+./sourcemaps/site/islands/2-HASH.js.map
+./sourcemaps/site/islands/start-HASH.js.map
+./sourcemaps/site/islands/start-HASH.js.map
+./sourcemaps/site/islands/start.js.map
 build only: 0
 == /
 loaded: /islands/0-HASH.js /islands/start-HASH.js /islands/start-HASH.js /islands/start.js
@@ -61,7 +61,7 @@ pages/bad.blsx:1:45: E_STATIC this only runs in the browser, but the static page
   view Button(on_press: Fn() -> ()) { <button on:click={on_press}>x</button> }
                                               ^^^^^^^^^^^^^^^^^^^
 1 mistake
-pages/bad.blsx:4:45: E_TYPE Island 'on' must be "load", "idle", or "visible"
+pages/bad.blsx:4:45: E_TYPE Island 'on' must be "load", "idle", "visible", "interaction", "client_only", or "media:..."
   export view App() needs { Db } { <p><Island on="hover"><Save done={fn() { }}/></Island><Island><Row/></Island><Island><b/></Island></p> }
                                               ^^^^^^^^^^
 pages/bad.blsx:4:96: E_ISLAND_SERVICE `Row` needs `Db`, which the browser does not provide; load it outside and pass the result
@@ -71,17 +71,11 @@ pages/bad.blsx:4:111: E_CHILD_TYPE Island requires exactly one view as its child
   export view App() needs { Db } { <p><Island on="hover"><Save done={fn() { }}/></Island><Island><Row/></Island><Island><b/></Island></p> }
                                                                                                                 ^^^^^^^^^^^^^^^^^^^^^
 3 mistakes
-pages/bad.blsx:3:32: E_ISLAND_PROP `children` is sent to the browser with the page, so it must be data, not ViewNode
-  export view App() { <p><Island><Save data={Data { more: [], n: 1 }}>text</Save></Island></p> }
-                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-1 mistake
+wrote out/site (pages: 5, islands: 3)
 pages/bad.blsx:3:44: E_ISLAND_PROP `data` is sent to the browser with the page, so it must be data, not Data
   export view App() { <p><Island><Save data={Data { more: [], n: 1 }}>text</Save></Island></p> }
                                              ^^^^^^^^^^^^^^^^^^^^^^^
-pages/bad.blsx:3:32: E_ISLAND_PROP `children` is sent to the browser with the page, so it must be data, not ViewNode
-  export view App() { <p><Island><Save data={Data { more: [], n: 1 }}>text</Save></Island></p> }
-                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-2 mistakes
+1 mistake
 bls: a page could not be made
 pages/bad.blsx: failed with 'no data'
 
@@ -95,4 +89,3 @@ bls: a page could not be made
 pages/recipes/[slug].blsx: Error: pages/[x].blsx makes recipes/focaccia/index.html too
 bls: public/index.html and a page both make index.html
 bls: the pages of a site are built together; run `bls build` without a file
-nothing was written

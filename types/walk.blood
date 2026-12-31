@@ -221,7 +221,10 @@ priv fn walk_expr(mut w: Walk, e: TExpr) {
             w.scopes.push(e.span)
             walk_closure(mut w, body, false)
         }
-        .Provide { body, .. } => walk_block(mut w, body),
+        .Provide { layers, body } => {
+            for l in layers { walk_all(mut w, l.args) }
+            walk_block(mut w, body)
+        }
         .Try { body, arms, .. } => { w.loops.tries += 1; walk_block(mut w, body); w.loops.tries -= 1; walk_arms(mut w, arms) }
         .Block { block } => walk_block(mut w, block),
         .Markup { node } => walk_markup(mut w, node.view()),
@@ -241,11 +244,12 @@ priv fn walk_markup(mut w: Walk, n: TMarkup) {
             walk_nodes(mut w, children)
         }
         .View { props, .. } => walk_fields(mut w, props),
-        .For { each, key, body, row_height } => {
+        .For { each, key, body, row_height, fallback } => {
             walk_expr(mut w, each)
             walk_expr(mut w, key)
             walk_expr(mut w, body)
             if row_height is .Some(h) { walk_expr(mut w, h) }
+            if fallback is .Some(fb) { walk_expr(mut w, fb) }
         }
         .Show { when, fallback, children } => {
             walk_expr(mut w, when)
@@ -259,5 +263,9 @@ priv fn walk_markup(mut w: Walk, n: TMarkup) {
         }
         .Portal { target, children } => { walk_expr(mut w, target); walk_nodes(mut w, children) }
         .Island { view, .. } => walk_markup(mut w, view.view()),
+        .Key { by, children } => { walk_expr(mut w, by); walk_nodes(mut w, children) }
+        .ErrorBoundary { fallback, children } => { walk_expr(mut w, fallback); walk_nodes(mut w, children) }
+        .Head { children } => walk_nodes(mut w, children),
+        .JsonLd { data, key } => { walk_expr(mut w, data); if key is .Some(k) { walk_expr(mut w, k) } }
     }
 }

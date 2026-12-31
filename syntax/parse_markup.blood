@@ -23,15 +23,40 @@ priv fn parse_markup_element_inner(mut p: Parser, start: u64) -> Element {
         p.error("E_VIEW_FILE", Span { start, end: p.tok.span.end }, "markup is only allowed in .blsx files")
     }
     let _ = p.expect_punct("<")
-    let tag = parse_markup_tag_name(mut p)
+    let is_fragment = p.at_punct(">")
+    let tag = if is_fragment {
+        Name { text: "", span: Span { start, end: start + 1 } }
+    } else {
+        parse_markup_tag_name(mut p)
+    }
     let attrs: Vec<MarkupAttr> = []
 
-    while !p.at_eof() && !p.at_punct(">") && !p.at_punct("/>") && !p.at_punct("/") {
+    while !is_fragment && !p.at_eof() && !p.at_punct(">") && !p.at_punct("/>") && !p.at_punct("/") {
         let before = p.tok.span.start
         if p.at_punct("<") {
             break
         }
-        if p.tok.kind is .Ident | .Keyword | .Upper {
+        if p.at_punct("{") {
+            let sp_start = p.tok.span.start
+            p.bump()
+            if p.eat_punct("...") || (p.eat_punct("..") && p.eat_punct(".")) {
+                let expr = parse_expr(mut p)
+                if !p.eat_punct("}") {
+                    p.error("E_UNCLOSED", p.tok.span, "expected `}` to close attribute spread")
+                }
+                attrs.push(MarkupAttr {
+                    space: .Spread,
+                    name: Name { text: "...", span: Span { start: sp_start, end: sp_start + 4 } },
+                    value: .Expr { value: move expr },
+                    span: p.span_from(sp_start),
+                    modifiers: [],
+                })
+            } else {
+                p.error("E_EXPECTED", p.tok.span, "expected `...` in attribute spread")
+                let _ = parse_expr(mut p)
+                let _ = p.eat_punct("}")
+            }
+        } else if p.tok.kind is .Ident | .Keyword | .Upper {
             let attr = parse_markup_attr(mut p)
             attrs.push(move attr)
         } else {
@@ -118,7 +143,11 @@ priv fn parse_markup_element_inner(mut p: Parser, start: u64) -> Element {
                 p.bump()
                 p.bump()
             }
-            let close_tag = parse_markup_tag_name(mut p)
+            let close_tag = if p.at_punct(">") {
+                Name { text: "", span: Span { start: close_start, end: p.tok.span.start } }
+            } else {
+                parse_markup_tag_name(mut p)
+            }
             if p.at_punct(">") {
                 let close_end = p.tok.span.end
                 p.prev_end = close_end
@@ -126,14 +155,16 @@ priv fn parse_markup_element_inner(mut p: Parser, start: u64) -> Element {
             } else {
                 p.error("E_UNCLOSED", p.tok.span, "expected `>` to close `</${close_tag.text}`")
             }
-            if !close_tag.text.is_empty() && close_tag.text != tag.text {
+            if close_tag.text != tag.text && !(tag.text.is_empty() && close_tag.text.is_empty()) {
                 p.error("E_TAG_MISMATCH", Span { start: close_start, end: p.prev_end }, "closing tag `</${close_tag.text}>` does not match opening tag `<${tag.text}>`")
             }
             break
         }
 
         if p.at_punct("<") {
-            if parse_markup_is_ascii_letter_at(p.src, p.tok.span.end) {
+            let after_lt = p.tok.span.end
+            let starts_elem = parse_markup_is_ascii_letter_at(p.src, after_lt) || (after_lt < p.src.len() && p.src.byte(after_lt) == 62)
+            if starts_elem {
                 let child_elem = parse_element(mut p)
                 let next_pos = child_elem.span.end
                 children.push(.Element { element: move child_elem })
@@ -200,6 +231,32 @@ priv fn parse_markup_element_inner(mut p: Parser, start: u64) -> Element {
     }
 }
 
+priv fn parse_markup_is_name_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+/// Scans `-segment` continuations directly from `p.src` bytes so digit-leading segments
+/// (`<my-2d-chart>`, `class:mt-4`, `data-step-1`, `class:col-2xl`) never trigger E_LEX_NUMBER.
+priv fn parse_markup_scan_hyphens(mut p: Parser, start: u64, end_init: u64, what: str) -> Name {
+    let end = end_init
+    while end < p.src.len() && p.src.byte(end) == 45 {
+        if end + 1 < p.src.len() && parse_markup_is_name_byte(p.src.byte(end + 1)) {
+            end += 2
+            while end < p.src.len() && parse_markup_is_name_byte(p.src.byte(end)) {
+                end += 1
+            }
+        } else {
+            p.prev_end = end + 1
+            p.seek(end + 1)
+            p.error("E_EXPECTED", p.tok.span, "expected identifier after `-` in $what")
+            return Name { text: p.src[start..end + 1].clone(), span: Span { start, end: end + 1 } }
+        }
+    }
+    p.prev_end = end
+    p.seek(end)
+    Name { text: p.src[start..end].clone(), span: Span { start, end } }
+}
+
 priv fn parse_markup_tag_name(mut p: Parser) -> Name {
     let start = p.tok.span.start
     if p.tok.kind is .Upper {
@@ -209,23 +266,8 @@ priv fn parse_markup_tag_name(mut p: Parser) -> Name {
         return Name { text: move text, span }
     }
     if p.tok.kind is .Ident | .Keyword {
-        let text = p.tok.text.clone()
         let end = p.tok.span.end
-        p.bump()
-        while p.at_punct("-") && p.tok.span.start == end {
-            text.push("-")
-            end = p.tok.span.end
-            p.bump()
-            if (p.tok.kind is .Ident | .Keyword) && p.tok.span.start == end {
-                text.push(p.tok.text)
-                end = p.tok.span.end
-                p.bump()
-            } else {
-                p.error("E_EXPECTED", p.tok.span, "expected identifier after `-` in tag name")
-                break
-            }
-        }
-        return Name { text: move text, span: Span { start, end } }
+        return parse_markup_scan_hyphens(mut p, start, end, "tag name")
     }
     p.error("E_EXPECTED", p.tok.span, "expected tag name")
     Name { text: "", span: Span { start, end: start } }
@@ -237,59 +279,70 @@ priv fn parse_markup_attr_ident(mut p: Parser) -> Name {
         p.error("E_EXPECTED", p.tok.span, "expected attribute name")
         return Name { text: "", span: Span { start, end: start } }
     }
-    let text = p.tok.text.clone()
     let end = p.tok.span.end
-    p.bump()
-    while p.at_punct("-") && p.tok.span.start == end {
-        text.push("-")
-        end = p.tok.span.end
-        p.bump()
-        if (p.tok.kind is .Ident | .Keyword | .Upper) && p.tok.span.start == end {
-            text.push(p.tok.text)
-            end = p.tok.span.end
-            p.bump()
+    parse_markup_scan_hyphens(mut p, start, end, "attribute name")
+}
+
+priv fn parse_markup_scan_style_name(mut p: Parser, start: u64) -> Name {
+    let end = start
+    while end < p.src.len() {
+        let b = p.src.byte(end)
+        if parse_markup_is_name_byte(b) || b == 45 {
+            end += 1
         } else {
-            p.error("E_EXPECTED", p.tok.span, "expected identifier after `-` in attribute name")
             break
         }
     }
-    Name { text: move text, span: Span { start, end } }
+    if end == start {
+        p.error("E_EXPECTED", p.tok.span, "expected CSS property name after `style:`")
+        return Name { text: "", span: Span { start, end: start } }
+    }
+    p.prev_end = end
+    p.seek(end)
+    Name { text: p.src[start..end].clone(), span: Span { start, end } }
 }
 
 priv fn parse_markup_attr(mut p: Parser) -> MarkupAttr {
     let attr_start = p.tok.span.start
     let first_text = p.tok.text.clone()
     let first_end = p.tok.span.end
-    p.bump()
 
     let space: AttrSpace = .Plain
-    let name = if (first_text == "on" || first_text == "bind" || first_text == "class") && p.at_punct(":") {
+    let modifiers: Vec<Name> = []
+    let has_colon = first_end < p.src.len() && p.src.byte(first_end) == 58
+    let name = if (first_text == "on" || first_text == "bind" || first_text == "class" || first_text == "style" || first_text == "prop") && has_colon {
         space = if first_text == "on" {
             .On
         } else if first_text == "bind" {
             .Bind
-        } else {
+        } else if first_text == "class" {
             .Class
+        } else if first_text == "style" {
+            .Style
+        } else {
+            .Prop
         }
-        p.bump()
-        parse_markup_attr_ident(mut p)
-    } else {
-        let text = move first_text
-        let end = first_end
-        while p.at_punct("-") && p.tok.span.start == end {
-            text.push("-")
-            end = p.tok.span.end
-            p.bump()
-            if (p.tok.kind is .Ident | .Keyword | .Upper) && p.tok.span.start == end {
-                text.push(p.tok.text)
-                end = p.tok.span.end
-                p.bump()
-            } else {
-                p.error("E_EXPECTED", p.tok.span, "expected identifier after `-` in attribute name")
-                break
+        p.prev_end = first_end + 1
+        p.seek(first_end + 1)
+        if space == .Style {
+            parse_markup_scan_style_name(mut p, first_end + 1)
+        } else {
+            let nm = parse_markup_attr_ident(mut p)
+            if space == .On {
+                while p.eat_punct("|") {
+                    modifiers.push(p.expect_name())
+                }
             }
+            nm
         }
-        Name { text: move text, span: Span { start: attr_start, end } }
+    } else if (first_text == "xlink" || first_text == "xml") && has_colon && first_end + 1 < p.src.len() && parse_markup_is_name_byte(p.src.byte(first_end + 1)) {
+        let end = first_end + 2
+        while end < p.src.len() && parse_markup_is_name_byte(p.src.byte(end)) {
+            end += 1
+        }
+        parse_markup_scan_hyphens(mut p, attr_start, end, "attribute name")
+    } else {
+        parse_markup_scan_hyphens(mut p, attr_start, first_end, "attribute name")
     }
 
     let value: AttrValue = if p.eat_punct("=") {
@@ -310,7 +363,7 @@ priv fn parse_markup_attr(mut p: Parser) -> MarkupAttr {
         .Flag
     }
 
-    MarkupAttr { space, name: move name, value: move value, span: p.span_from(attr_start) }
+    MarkupAttr { space, name: move name, value: move value, span: p.span_from(attr_start), modifiers: move modifiers }
 }
 
 priv fn parse_markup_str_to_attr_value(move expr: Expr) -> AttrValue {

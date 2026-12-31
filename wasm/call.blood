@@ -72,6 +72,15 @@ fn call(p: Program, mut w: Gen, mut f: Fn, callee: types.Callee, args: Vec<types
         }
         .Builtin { ty, name, type_args } => {
             if ty == "Json" { w.fail(f, "E_WASM_EXTERN", e.span, "WebAssembly code cannot read or write JSON"); f.op(0x00); return }
+            match ty {
+                "i32" | "u32" | "i64" | "u64" | "f64" | "str" | "bool"
+                | "Option" | "Result" | "List" | "Map" | "Set" | "Bytes" | "F64Array" | "Range" => {}
+                _ => {
+                    w.fail(f, "E_WASM_STD", e.span, "WebAssembly code cannot use `$ty.$name`")
+                    f.op(0x00)
+                    return
+                }
+            }
             expr_all(p, mut w, mut f, args)
             if changes_it(ty, name) { w.note_change(mut f, args[0]) }
             let on = if args.is_empty() { types.Ty.Unit } else { f.ty(args[0].ty) }
@@ -153,7 +162,8 @@ priv fn call_std(p: Program, mut w: Gen, mut f: Fn, name: str, args: Vec<types.T
             f.close()
             f.i32(0)
         }
-        _ => { w.fail(f, "E_WASM_ASYNC", e.span, "WebAssembly code cannot start tasks"); f.op(0x00) }
+        "spawn" => { w.fail(f, "E_WASM_ASYNC", e.span, "WebAssembly code cannot start tasks"); f.op(0x00) }
+        _ => { w.fail(f, "E_WASM_STD", e.span, "WebAssembly code cannot call `$name`"); f.op(0x00) }
     }
 }
 
@@ -234,8 +244,22 @@ priv fn call_builtin(p: Program, mut w: Gen, mut f: Fn, ty: str, name: str, tys:
         ("f64", "sqrt") => f.op(0x9F),
         ("f64", "floor") => f.op(0x9C),
         ("f64", "ceil") => f.op(0x9B),
+        ("f64", "trunc") => f.op(0x9D),
+        ("f64", "min") => f.op(0xA4),
+        ("f64", "max") => f.op(0xA5),
+        ("f64", "pow") => f.call(w.imported("f64_pow")),
+        ("f64", "exp") => f.call(w.imported("f64_exp")),
+        ("f64", "ln") => f.call(w.imported("f64_ln")),
+        ("f64", "round") => f.call(w.imported("f64_round")),
         ("f64", "is_nan") => { let x = f.keep(.F64); f.get(x); f.get(x); f.op(0x62) }
+        ("f64", "is_finite") => {
+            let x = f.keep(.F64)
+            f.get(x); f.get(x); f.op(0xA1)
+            let d = f.keep(.F64)
+            f.get(d); f.get(d); f.op(0x61)
+        }
         ("str", "len") | ("List", "len") | ("Bytes", "len") | ("F64Array", "len") => get_length(mut w, mut f, on),
+        ("str", "is_empty") => { get_length(mut w, mut f, on); f.op(0x45) }
         ("str", "code_unit") => {
             let i = f.keep(.I32)
             let s = f.keep(.Text)
@@ -270,7 +294,13 @@ priv fn call_builtin(p: Program, mut w: Gen, mut f: Fn, ty: str, name: str, tys:
         ("Bytes", "from_text") => f.call(if f.gc { helper(mut w, "from_text") } else { w.imported("from_text") }),
         _ => {
             if name is "slice" | "insert" | "remove" { f.i32(w.site(p, f, span)); f.set_global(global_site()) }
-            f.call(std_fn(p, mut w, "${ty}_$name", tys))
+            let target = std_fn(p, mut w, "${ty}_$name", tys)
+            if target == 0 {
+                w.fail(f, "E_WASM_STD", span, "WebAssembly code does not support `$ty.$name`")
+                f.op(0x00)
+                return
+            }
+            f.call(target)
         }
     }
 }

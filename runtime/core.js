@@ -87,6 +87,8 @@ export const f64_to_u32 = (x) => f64Whole(x, 0, 4294967295);
 export const f64_to_i64 = (x) => (x >= -9223372036854775808 && x < 9223372036854775808 ? BigInt(Math.trunc(x)) : trap("convert"));
 export const f64_to_u64 = (x) => (x > -1 && x < 18446744073709551616 ? BigInt(Math.trunc(x)) : trap("convert"));
 export const f64_abs = Math.abs, f64_sqrt = Math.sqrt, f64_floor = Math.floor, f64_ceil = Math.ceil, f64_is_nan = Number.isNaN;
+export const f64_trunc = Math.trunc, f64_min = Math.min, f64_max = Math.max, f64_is_finite = Number.isFinite;
+export const f64_pow = Math.pow, f64_exp = Math.exp, f64_ln = Math.log, f64_round = Math.round;
 
 // A cut at i would leave half of a pair on each side.
 const cutsPair = (s, i) => i > 0 && i < s.length && (s.charCodeAt(i) & 0xfc00) === 0xdc00 && (s.charCodeAt(i - 1) & 0xfc00) === 0xd800;
@@ -115,6 +117,15 @@ export function str_parse_i32(s) {
   return n === (n | 0) ? some(n) : None;
 }
 export const str_parse_f64 = (s) => (/^-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$/.test(s) ? some(Number(s)) : None);
+export const str_is_empty = (s) => s.length === 0;
+export const str_trim_start = (s) => s.trimStart();
+export const str_trim_end = (s) => s.trimEnd();
+export const str_last_index_of = (s, p) => { const i = s.lastIndexOf(p); return i < 0 ? None : some(i); };
+export const str_split_once = (s, p) => { const i = s.indexOf(p); return i < 0 ? None : some([s.slice(0, i), s.slice(i + p.length)]); };
+const UINT_RE = /^[0-9]+$/, INT_RE = /^-?[0-9]+$/;
+export const str_parse_u32 = (s) => { if (!UINT_RE.test(s)) return None; const n = Number(s); return n <= 4294967295 ? some(n) : None; };
+export const str_parse_i64 = (s) => { if (!INT_RE.test(s)) return None; const n = BigInt(s); return n >= -9223372036854775808n && n <= 9223372036854775807n ? some(n) : None; };
+export const str_parse_u64 = (s) => { if (!UINT_RE.test(s)) return None; const n = BigInt(s); return n <= 18446744073709551615n ? some(n) : None; };
 
 // Dictionaries. A field's dictionary may be a function returning it, because recursive types refer to themselves.
 const now = (d) => (typeof d === "function" ? d() : d);
@@ -214,9 +225,14 @@ export const showList = (d) => shower((a) => "[" + a.map((x) => now(d).nested(x)
 export const Option_is_some = (o) => o.tag === 1;
 export const Option_is_none = (o) => o.tag === 0;
 export const Option_map = (c, o, f) => (o.tag === 1 ? some(f(c, o._0)) : None);
+export const Option_and_then = (c, o, f) => (o.tag === 1 ? f(c, o._0) : None);
+export const Option_ok_or = (o, e) => (o.tag === 1 ? { tag: 0, _0: o._0 } : { tag: 1, _0: e });
 export const Result_is_ok = (r) => r.tag === 0;
 export const Result_is_err = (r) => r.tag === 1;
+export const Result_ok = (r) => (r.tag === 0 ? some(r._0) : None);
+export const Result_err = (r) => (r.tag === 1 ? some(r._0) : None);
 export const Result_map = (c, r, f) => (r.tag === 0 ? { tag: 0, _0: f(c, r._0) } : r);
+export const Result_and_then = (c, r, f) => (r.tag === 0 ? f(c, r._0) : r);
 export const Result_map_err = (c, r, f) => (r.tag === 1 ? { tag: 1, _0: f(c, r._0) } : r);
 
 const at = (xs, i) => (i >= 0 && i < xs.length ? i : trap("index"));
@@ -240,6 +256,22 @@ export const List_any = (c, xs, f) => xs.some((x) => f(c, x));
 export const List_all = (c, xs, f) => xs.every((x) => f(c, x));
 export const List_fold = (c, xs, start, f) => { for (const x of xs) start = f(c, start, x); return start; };
 export const List_sort_by = (c, xs, f) => xs.slice().sort((a, b) => f(c, a, b));
+export const List_flat_map = (c, xs, f) => {
+  const out = [];
+  for (let i = 0; i < xs.length; i++) {
+    const ys = f(c, xs[i]);
+    for (let j = 0; j < ys.length; j++) out.push(ys[j]);
+  }
+  return out;
+};
+export const List_contains = (dEq, xs, v) => {
+  for (let i = 0; i < xs.length; i++) if (dEq.eq(xs[i], v)) return true;
+  return false;
+};
+export const List_index_of = (dEq, xs, v) => {
+  for (let i = 0; i < xs.length; i++) if (dEq.eq(xs[i], v)) return some(i);
+  return None;
+};
 
 export const print = (text) => { console.log(text); };
 export const panic = (message) => trap("panic", message);
@@ -251,4 +283,8 @@ export function assert_eq(dEq, dShow, actual, expected) {
 export let onTaskError = (error) => { console.error("a spawned task failed:", error instanceof Fail ? error.value : error); };
 export const setTaskErrorHandler = (f) => { onTaskError = f; };
 export let spawnCount = 0;
-export const spawn = (promise) => { spawnCount++; promise.catch((error) => onTaskError(error)); };
+export const spawn = (promise, ctx) => {
+  spawnCount++;
+  const tracked = promise.catch((error) => onTaskError(error));
+  ctx?.waitUntil?.(tracked);
+};

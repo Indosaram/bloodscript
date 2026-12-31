@@ -76,17 +76,23 @@ priv fn server_children(env: types.Env, mut g: Gen, mut p: Page, items: Vec<type
 priv fn server_element(
     env: types.Env, mut g: Gen, mut p: Page, tag: str, attrs: Vec<types.TAttr>, children: Vec<types.TMarkup>, span: syntax.Span,
 ) {
-    view_attr_rules(mut g, attrs)
+    view_attr_rules(mut g, tag, attrs)
     p.text.push("<$tag")
     let toggles: Vec<types.TAttr> = []
     for a in attrs { if a.space == .Class { toggles.push(a.clone()) } }
     let content: Option<types.TExpr> = .None
+    let raw_html: Option<types.TExpr> = .None
     let chosen: Option<types.TExpr> = .None
     let class: Option<types.TExpr> = .None
+    let has_option_value = false
     for a in attrs {
         let is_value = a.name == "value" && a.space is .Plain | .Bind
-        if a.space is .On | .Bind { view_browser_only(mut g, a.span) }
-        if a.space is .On | .Class { continue }
+        if is_value && tag == "option" { has_option_value = true }
+        if a.space is .On | .Bind | .Prop | .Style | .Spread { view_browser_only(mut g, a.span) }
+        if a.space is .On | .Class | .Prop | .Style | .Spread { continue }
+        if a.space == .Plain && a.name == "ref" { view_browser_only(mut g, a.span); continue }
+        if a.space == .Plain && a.name == "html" { raw_html = .Some(a.value.clone()); continue }
+        if a.space == .Bind && !(a.name == "value" || a.name == "checked") { continue }
         if a.space == .Plain && a.name == "class" && !toggles.is_empty() { class = .Some(a.value.clone()); continue }
         // A textarea shows its content and a select its chosen option.
         if is_value && tag == "textarea" { content = .Some(a.value.clone()); continue }
@@ -102,34 +108,38 @@ priv fn server_element(
         if is_value && tag == "option" {
             p.flush(mut g)
             let v = expr(env, mut g, a.value)
-            let text = view_attr_text(mut g, g.keep(v), a.value.ty, a.name)
+            let vcode = if a.space == .Bind && a.value.ty is .Named { id, .. } && id == types.std_id("Signal") { "${v.code}.get()" } else { v.code.clone() }
+            let vty = if a.space == .Bind && a.value.ty is .Named { id, args } && id == types.std_id("Signal") && args.len() == 1 { args[0].clone() } else { a.value.ty.clone() }
+            let text = view_attr_text_tag(mut g, tag, g.keep(gen_val(vcode)), vty, a.name)
             g.line("out.push($$.selectedOut(out, $text) + $$.attrOut(${gen_quote(a.name)}, $text));")
             continue
         }
         let v = server_expr(env, mut g, mut p, a.value)
-        match a.value.ty {
+        let vcode = if a.space == .Bind && a.value.ty is .Named { id, .. } && id == types.std_id("Signal") { "${v.code}.get()" } else { v.code.clone() }
+        let vty = if a.space == .Bind && a.value.ty is .Named { id, args } && id == types.std_id("Signal") && args.len() == 1 { args[0].clone() } else { a.value.ty.clone() }
+        match vty {
             .I32 | .U32 | .I64 | .U64 => {
                 p.text.push(" ${a.name}=\"")
-                p.add(v.code, false)
+                p.add(vcode, false)
                 p.text.push("\"")
             }
             .F64 => {
                 p.text.push(" ${a.name}=\"")
-                p.add("$$.showF64.show(${v.code})", true)
+                p.add("$$.showF64.show($vcode)", true)
                 p.text.push("\"")
             }
             .Bool => {
                 if html_is_true_false(a.name) {
                     p.text.push(" ${a.name}=\"")
-                    p.add(v.code, false)
+                    p.add(vcode, false)
                     p.text.push("\"")
                 } else {
-                    p.add("(${v.code} ? ${gen_quote(" ${a.name}")} : \"\")", true)
+                    p.add("($vcode ? ${gen_quote(" ${a.name}")} : \"\")", true)
                 }
             }
             _ => {
                 g.open()
-                let text = view_attr_text(mut g, v.code, a.value.ty, a.name)
+                let text = view_attr_text_tag(mut g, tag, vcode, vty, a.name)
                 let before = g.close()
                 if !before.is_empty() { p.flush(mut g); g.put(before) }
                 p.add("$$.attrOut(${gen_quote(a.name)}, $text)", true)
@@ -157,17 +167,36 @@ priv fn server_element(
             p.add("$$.attrOut(\"class\", $text)", true)
         }
     }
-    p.text.push(">")
     let items: Vec<types.TMarkup> = []
     view_flatten(children, mut items)
-    if content is .Some(c) {
+    if tag == "option" && !has_option_value && items.len() == 1 {
+        if items[0] is .Text { value } {
+            p.flush(mut g)
+            g.line("out.push($$.selectedOut(out, ${gen_quote(value)}));")
+        }
+    }
+    p.text.push(">")
+    if raw_html is .Some(h) {
+        p.flush(mut g)
+        let v = expr(env, mut g, h)
+        let dom = g.aux_dom()
+        g.line("out.push($dom.htmlOut(${v.code}));")
+    } else if content is .Some(c) {
         p.text.push("\n")
-        server_text(env, mut g, mut p, [types.TMarkup.Dynamic { value: c }])
+        if c.ty is .Named { id, args } && id == types.std_id("Signal") && args.len() == 1 {
+            p.flush(mut g)
+            let v = expr(env, mut g, c)
+            g.line("out.push($$.textOut(${view_show("${v.code}.get()", args[0])}));")
+        } else {
+            server_text(env, mut g, mut p, [types.TMarkup.Dynamic { value: c }])
+        }
     } else {
         if chosen is .Some(c) {
             p.flush(mut g)
             let v = expr(env, mut g, c)
-            g.line("out.select.push(${view_attr_text(mut g, v.code, c.ty, "value")});")
+            let vcode = if c.ty is .Named { id, .. } && id == types.std_id("Signal") { "${v.code}.get()" } else { v.code.clone() }
+            let vty = if c.ty is .Named { id, args } && id == types.std_id("Signal") && args.len() == 1 { args[0].clone() } else { c.ty.clone() }
+            g.line("out.select.push(${view_attr_text(mut g, vcode, vty, "value")});")
         }
         server_content(env, mut g, mut p, tag, items, span)
         if chosen.is_some() {
@@ -255,7 +284,7 @@ priv fn server_part(env: types.Env, mut g: Gen, mut p: Page, n: types.TMarkup, p
             }
             g.line("}")
         }
-        .For { each, key, body, row_height } => {
+        .For { each, key, body, row_height, fallback } => {
             let parts: Vec<types.TExpr> = [each.clone(), key.clone(), body.clone()]
             if row_height is .Some(h) {
                 // The other rows are made in the browser.
@@ -264,28 +293,74 @@ priv fn server_part(env: types.Env, mut g: Gen, mut p: Page, n: types.TMarkup, p
                 parts.push(h.clone())
             }
             let vals = operands(env, mut g, parts)
+            let xs = g.keep(vals[0])
             let call = "${g.keep(vals[1])}(${g.ctx}, x)"
             if key.ty is .Fn { sig } && !gen_is_prim(sig.view().ret) {
                 call = "${dict_expr(env, mut g, sig.view().ret, types.std_id("Key"))}.key($call)"
             }
             let row = g.keep(vals[2])
-            let changes = if view_row(body) is .Some(r) { r.changes } else { false }
-            if row_height.is_some() {
-                g.line("$$win.eachWindowOut(out, ${vals[0].code}, (x) => $call, (x) => $row(${g.ctx}, x), $changes, ${vals[3].code}, ${gen_quote(parent)});")
-                return
+            let is_two = if body.ty is .Fn { sig } { sig.view().params.len() == 2 } else { false }
+            let changes = if view_row(body) is .Some(r) { r.changes } else { is_two }
+            if fallback is .Some(fb) {
+                g.line("if ($xs.length === 0) {")
+                let fbv = expr(env, mut g, fb)
+                g.line("$$.putOut(out, ${fbv.code});")
+                g.line("} else {")
             }
-            let marks = if changes { ", true" } else { "" }
-            g.line("$$.eachOut(out, ${vals[0].code}, (x) => $call, (x) => $row(${g.ctx}, x)$marks);")
+            if row_height.is_some() {
+                if is_two {
+                    g.line("$$win.eachWindowOut(out, $xs.map((item, idx) => [item, idx]), (p) => ((x) => $call)(p[0]), (p) => $row(${g.ctx}, p[0], p[1]), $changes, ${vals[3].code}, ${gen_quote(parent)});")
+                } else {
+                    g.line("$$win.eachWindowOut(out, $xs, (x) => $call, (x) => $row(${g.ctx}, x), $changes, ${vals[3].code}, ${gen_quote(parent)});")
+                }
+            } else if is_two {
+                let marks = if changes { ", true" } else { "" }
+                g.line("$$.eachOut(out, $xs.map((item, idx) => [item, idx]), (p) => ((x) => $call)(p[0]), (p) => $row(${g.ctx}, p[0], p[1])$marks);")
+            } else {
+                let marks = if changes { ", true" } else { "" }
+                g.line("$$.eachOut(out, $xs, (x) => $call, (x) => $row(${g.ctx}, x)$marks);")
+            }
+            if fallback.is_some() { g.line("}") }
         }
         .Suspense { fallback, error, children } => {
             use_dynamic(mut g)
             let content = server_block(env, mut g, children)
             let waiting = view_thunk(env, mut g, fallback).code
-            let failed = if error is .Some(e) { ", ${view_thunk(env, mut g, e).code}" } else { "" }
+            let failed = if error is .Some(e) {
+                if e.ty is .Fn { .. } {
+                    let fn_code = expr(env, mut g, e).code
+                    ", (err, retry) => ($fn_code)(${g.ctx}, err, () => retry())"
+                } else {
+                    ", ${view_thunk(env, mut g, e).code}"
+                }
+            } else { "" }
             g.line("$$.suspenseOut(out, $content, $waiting$failed);")
         }
         // The browser fills portals.
         .Portal { target, .. } => view_browser_only(mut g, target.span),
+        .Key { by, children } => {
+            into(env, mut g, by, .Discard)
+            g.line("${server_block(env, mut g, children)}(out);")
+        }
+        .ErrorBoundary { fallback, children } => {
+            use_dynamic(mut g)
+            let eb = g.aux_err()
+            let content = server_block(env, mut g, children)
+            let fb = expr(env, mut g, fallback).code
+            g.line("$eb.errorBoundaryOut(out, $content, (err, reset) => ($fb)(${g.ctx}, err, () => reset()));")
+        }
+        .Head { children } => {
+            let hd = g.aux_head()
+            let tags = view_head_tags(env, mut g, children)
+            g.line("$hd.headOut(out, [$tags]);")
+        }
+        .JsonLd { data, key } => {
+            let hd = g.aux_head()
+            let d = dict_expr(env, mut g, data.ty, types.std_id("Json"))
+            let val = expr(env, mut g, data).code
+            let k = if key is .Some(ke) { expr(env, mut g, ke).code } else { "\"jsonld\"" }
+            g.line("$hd.jsonLdOut(out, $k, $$.Json_encode($d, $val));")
+        }
         _ => {}
     }
 }

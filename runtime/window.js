@@ -1,7 +1,7 @@
 // Windowed <For row_height={...}>: keeps only rows near the visible viewport in the DOM.
 import { trap } from "./core.js";
-import { eachOut, staysStatic } from "./html.js";
-import { adopt, attr, batch, close, dispose, effect, nextNode, place, render, scope, signal, untrack } from "./ui.js";
+import { eachOut, putOut, staysStatic } from "./html.js";
+import { adopt, attr, batch, close, dispose, effect, insert, nextNode, place, render, scope, signal, untrack } from "./ui.js";
 
 // Number of rows rendered on the server before the trailing spacer.
 export const SSR_ROWS = 40;
@@ -45,13 +45,40 @@ function spacerKind(tag) {
 
 function spacerHtml(kind, h) {
   if (kind === "tr") {
-    const d = h > 0 ? "" : ";display:none";
-    return '<tr aria-hidden="true" role="presentation" style="height:' + h + 'px;padding:0;border:0;margin:0;overflow-anchor:none' + d + '"><td colspan="1000" style="height:' + h + 'px;padding:0;border:0;margin:0;line-height:0;font-size:0"></td></tr>';
+    const ht = h > 0 ? ' height="' + h + '"' : "";
+    return '<tr aria-hidden="true" role="presentation" data-bls-h="' + h + '"><td colspan="1000"' + ht + '></td></tr>';
   }
   if (kind === "li") {
-    return '<li aria-hidden="true" role="presentation" style="height:' + h + 'px;list-style:none;padding:0;margin:0;border:0;overflow:hidden;overflow-anchor:none"></li>';
+    return '<li aria-hidden="true" role="presentation" data-bls-h="' + h + '"></li>';
   }
-  return '<div aria-hidden="true" style="height:' + h + 'px;padding:0;margin:0;border:0;overflow:hidden;overflow-anchor:none"></div>';
+  return '<div aria-hidden="true" data-bls-h="' + h + '"></div>';
+}
+
+function initSpacerStyle(el, kind) {
+  const s = el.style;
+  s.height = "0px";
+  s.padding = "0";
+  s.border = "0";
+  s.margin = "0";
+  s.overflowAnchor = "none";
+  if (kind === "tr") {
+    s.display = "none";
+    const td = el.firstChild;
+    if (td && td.style) {
+      const ts = td.style;
+      ts.height = "0px";
+      ts.padding = "0";
+      ts.border = "0";
+      ts.margin = "0";
+      ts.lineHeight = "0";
+      ts.fontSize = "0";
+    }
+  } else if (kind === "li") {
+    s.listStyle = "none";
+    s.overflow = "hidden";
+  } else {
+    s.overflow = "hidden";
+  }
 }
 
 function makeSpacer(kind) {
@@ -59,17 +86,13 @@ function makeSpacer(kind) {
   el.setAttribute("aria-hidden", "true");
   if (kind === "tr") {
     el.setAttribute("role", "presentation");
-    el.style.cssText = "height:0px;padding:0;border:0;margin:0;overflow-anchor:none;display:none";
     const td = document.createElement("td");
     td.colSpan = 1000;
-    td.style.cssText = "height:0px;padding:0;border:0;margin:0;line-height:0;font-size:0";
     el.appendChild(td);
   } else if (kind === "li") {
     el.setAttribute("role", "presentation");
-    el.style.cssText = "height:0px;list-style:none;padding:0;margin:0;border:0;overflow:hidden;overflow-anchor:none";
-  } else {
-    el.style.cssText = "height:0px;padding:0;margin:0;border:0;overflow:hidden;overflow-anchor:none";
   }
+  initSpacerStyle(el, kind);
   return el;
 }
 
@@ -80,7 +103,10 @@ function setSpacer(el, kind, h) {
   el.style.height = px;
   if (kind === "tr") {
     el.style.display = h > 0 ? "" : "none";
-    if (el.firstChild) el.firstChild.style.height = px;
+    if (el.firstChild) {
+      el.firstChild.removeAttribute("height");
+      el.firstChild.style.height = px;
+    }
   }
 }
 
@@ -116,8 +142,12 @@ function rowHasFocus(row, active) {
 }
 
 // Server rendering: checks duplicate_key for the whole list, emits first SSR_ROWS and spacers.
-export function eachWindowOut(out, items, key, body, marks, rowHeight, parentTag) {
+export function eachWindowOut(out, items, key, body, marks, rowHeight, parentTag, fb) {
   const h = checkHeight(rowHeight);
+  if (!items.length && fb) {
+    putOut(out, fb());
+    return;
+  }
   // No code runs on a static page outside its islands, so nothing could draw the other rows.
   if (staysStatic()) return eachOut(out, items, key, body, marks);
   const seen = new Set();
@@ -134,7 +164,7 @@ export function eachWindowOut(out, items, key, body, marks, rowHeight, parentTag
 }
 
 // Browser rendering: mounts only rows near the intersection of all clipping ancestors and the window.
-export function eachWindow(el, start, list, key, body, live, rowHeight) {
+export function eachWindow(el, start, list, key, body, live, rowHeight, fb) {
   const at = place(el, start);
   const parent = at.parent;
   const parentTag = parent.localName;
@@ -154,6 +184,7 @@ export function eachWindow(el, start, list, key, body, live, rowHeight) {
   let topSpacer = null;
   let midSpacer = null;
   let bottomSpacer = null;
+  let fbScope = null;
   let resizeObserver = null;
   let tableEl = null;
   let disposed = false;
@@ -506,6 +537,10 @@ export function eachWindow(el, start, list, key, body, live, rowHeight) {
     for (const row of mounted.values()) dispose(row.scope);
     rendered = [];
     mounted.clear();
+    if (fbScope) {
+      dispose(fbScope);
+      fbScope = null;
+    }
   });
 
   render(() => {
@@ -513,6 +548,25 @@ export function eachWindow(el, start, list, key, body, live, rowHeight) {
     const nextH = checkHeight(getHeight());
     untrack(() => {
       const n = nextItems.length;
+      if (!n && fb) {
+        items = nextItems;
+        keys = [];
+        h = nextH;
+        if (topSpacer) {
+          for (const row of mounted.values()) removeRow(row);
+          rendered = [];
+          mounted.clear();
+          topSpacer.remove();
+          if (midSpacer) midSpacer.remove();
+          bottomSpacer.remove();
+          topSpacer = midSpacer = bottomSpacer = null;
+          startIdx = endIdx = topH = botH = 0;
+          pinnedIdx = -1;
+          at.empty();
+        }
+        if (!fbScope) fbScope = scope(() => insert(el, start, fb), true);
+        return;
+      }
       const nextKeys = new Array(n);
       const seen = new Set();
       for (let i = 0; i < n; i++) {
@@ -520,6 +574,11 @@ export function eachWindow(el, start, list, key, body, live, rowHeight) {
         if (seen.has(k)) trap("duplicate_key", String(k));
         seen.add(k);
         nextKeys[i] = k;
+      }
+      if (fbScope) {
+        dispose(fbScope);
+        fbScope = null;
+        at.empty();
       }
       items = nextItems;
       keys = nextKeys;
@@ -531,7 +590,8 @@ export function eachWindow(el, start, list, key, body, live, rowHeight) {
           const ts = nextNode();
           if (!ts || ts.nodeType !== 1 || ts.localName !== kind) throw new Error("expected spacer " + kind);
           topSpacer = ts;
-          topSpacer._h = "0px";
+          initSpacerStyle(topSpacer, kind);
+          setSpacer(topSpacer, kind, 0);
           close(topSpacer, topSpacer, parent, at.before);
 
           const count = Math.min(n, SSR_ROWS);
@@ -550,7 +610,8 @@ export function eachWindow(el, start, list, key, body, live, rowHeight) {
           const bs = nextNode();
           if (!bs || bs.nodeType !== 1 || bs.localName !== kind) throw new Error("expected spacer " + kind);
           bottomSpacer = bs;
-          bottomSpacer._h = botH + "px";
+          initSpacerStyle(bottomSpacer, kind);
+          setSpacer(bottomSpacer, kind, botH);
           close(bottomSpacer, bottomSpacer, parent, at.before);
 
           const headerRows = updateAriaTable();

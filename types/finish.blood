@@ -226,7 +226,7 @@ priv fn finish_callee(mut cx: Cx, mut f: Finish, c: Callee, span: syntax.Span) -
         .Builtin { ty, name, type_args } => {
             let args = finish_tys(mut cx, mut f, type_args, span)
             if ty == "Page" && name == "open" && !cx.in_test { cx.error("E_PAGE", span, "`Page.open` can only be used directly in a test") }
-            if ty == "Json" { for a in args { f.json.push((a.clone(), span)) } }
+            if ty == "Json" && (name == "parse" || name == "text") { for a in args { f.json.push((a.clone(), span)) } }
             .Builtin { ty: ty.clone(), name: name.clone(), type_args: args }
         }
         .Bound { owner, name, self_ty, type_args } => {
@@ -294,7 +294,13 @@ priv fn finish_expr(mut cx: Cx, mut f: Finish, e: TExpr) -> TExpr {
             let s = finish_sig(mut cx, mut f, sig.view(), e.span)
             TExprKind.Closure { params: params.clone(), sig: Box.new(s), body: finish_block(mut cx, mut f, body) }
         }
-        .Provide { layers, body } => TExprKind.Provide { layers: layers.clone(), body: finish_block(mut cx, mut f, body) },
+        .Provide { layers, body } => {
+            let out_layers: Vec<LayerUse> = []
+            for l in layers {
+                out_layers.push(LayerUse { layer: l.layer.clone(), service: l.service.clone(), args: finish_exprs(mut cx, mut f, l.args) })
+            }
+            TExprKind.Provide { layers: out_layers, body: finish_block(mut cx, mut f, body) }
+        }
         .Try { body, error, arms } => {
             let b = finish_block(mut cx, mut f, body)
             let err = finish_ty(mut cx, mut f, error, e.span)
@@ -320,19 +326,20 @@ priv fn finish_markup(mut cx: Cx, mut f: Finish, n: TMarkup) -> TMarkup {
         .Dynamic { value } => .Dynamic { value: finish_expr(mut cx, mut f, value) },
         .Element { tag, attrs, children, span } => {
             let out: Vec<TAttr> = []
-            for a in attrs { out.push(TAttr { space: a.space, name: a.name.clone(), value: finish_expr(mut cx, mut f, a.value), span: a.span }) }
+            for a in attrs { out.push(TAttr { space: a.space, name: a.name.clone(), value: finish_expr(mut cx, mut f, a.value), span: a.span, modifiers: a.modifiers.clone() }) }
             .Element { tag: tag.clone(), attrs: out, children: finish_nodes(mut cx, mut f, children), span }
         }
         .View { id, type_args, props, span } => {
             let args = finish_tys(mut cx, mut f, type_args, span)
             .View { id: id.clone(), type_args: args, props: finish_fields(mut cx, mut f, props), span }
         }
-        .For { each, key, body, row_height } => {
+        .For { each, key, body, row_height, fallback } => {
             let items = finish_expr(mut cx, mut f, each)
             let k = finish_expr(mut cx, mut f, key)
             let b = finish_expr(mut cx, mut f, body)
             let rh = finish_opt(mut cx, mut f, row_height)
-            .For { each: items, key: k, body: b, row_height: rh }
+            let fb = finish_opt(mut cx, mut f, fallback)
+            .For { each: items, key: k, body: b, row_height: rh, fallback: fb }
         }
         .Show { when, fallback, children } => {
             let w = finish_expr(mut cx, mut f, when)
@@ -346,6 +353,10 @@ priv fn finish_markup(mut cx: Cx, mut f: Finish, n: TMarkup) -> TMarkup {
         }
         .Portal { target, children } => .Portal { target: finish_expr(mut cx, mut f, target), children: finish_nodes(mut cx, mut f, children) },
         .Island { on, view } => .Island { on: on.clone(), view: Box.new(finish_markup(mut cx, mut f, view.view())) },
+        .Key { by, children } => .Key { by: finish_expr(mut cx, mut f, by), children: finish_nodes(mut cx, mut f, children) },
+        .ErrorBoundary { fallback, children } => .ErrorBoundary { fallback: finish_expr(mut cx, mut f, fallback), children: finish_nodes(mut cx, mut f, children) },
+        .Head { children } => .Head { children: finish_nodes(mut cx, mut f, children) },
+        .JsonLd { data, key } => .JsonLd { data: finish_expr(mut cx, mut f, data), key: finish_opt(mut cx, mut f, key) },
     }
 }
 

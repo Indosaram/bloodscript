@@ -30,7 +30,20 @@ fn into(env: types.Env, mut g: Gen, e: types.TExpr, dest: Dest) {
             let inner = "$$ctx${g.temps}"
             g.line("{")
             let parts: Vec<str> = []
-            for l in layers { parts.push("${gen_service(l.service)}: ${g.item(l.layer.module, l.layer.name)}") }
+            for l in layers {
+                let item_ref = g.item(l.layer.module, l.layer.name)
+                let is_factory = if env.meanings.get_view(types.def_key(l.layer)) is .Some(m) {
+                    if m.to_owned() is .Layer { info } { !info.params.is_empty() || info.needs != types.Needs.none() } else { false }
+                } else { false }
+                if is_factory {
+                    let vals = operands(env, mut g, l.args)
+                    let call_args: Vec<str> = [outer.clone()]
+                    for v in vals { call_args.push(v.code.clone()) }
+                    parts.push("${gen_service(l.service)}: $item_ref(${std.text.join(call_args, ", ")})")
+                } else {
+                    parts.push("${gen_service(l.service)}: $item_ref")
+                }
+            }
             g.line("const $inner = Object.freeze({ ...$outer, ${std.text.join(parts, ", ")} });")
             g.ctx = move inner
             block(env, mut g, body, dest)
@@ -181,15 +194,27 @@ fn stmt(env: types.Env, mut g: Gen, s: types.TStmt) {
                 .Derived => g.line("const $name = $$.derived(${view_thunk(env, mut g, value).code});"),
                 _ => {
                     use_dynamic(mut g)
-                    let load = view_thunk(env, mut g, value).code
                     if g.server {
+                        let load = view_thunk(env, mut g, value).code
                         g.line("const $name = $$.resourceOut($load);")
-                    } else if value.kind is .Call { args, .. } {
-                        // Reads what the call depends on without calling, for when the server has sent the result.
-                        let inputs = types.TExpr { kind: .Tuple { items: args.clone() }, ty: value.ty.clone(), span: value.span }
-                        g.line("const $name = $$.resource($load, ${view_thunk(env, mut g, inputs).code});")
                     } else {
-                        g.line("const $name = $$.resource($load);")
+                        let prev_ctx = g.ctx.clone()
+                        g.ctx = "__bls_rctx"
+                        g.open()
+                        into(env, mut g, value, .Return)
+                        let body = g.close()
+                        g.ctx = prev_ctx
+                        let lines = body.split("\n")
+                        let load = if lines.len() == 2 && body.starts_with("return ") {
+                            "(__bls_rctx) => ${body[7..body.len() - 2]}"
+                        } else {
+                            "(__bls_rctx) => {\n$body}"
+                        }
+                        let seen: Vec<u64> = []
+                        let reads: Vec<str> = []
+                        stmt_collect_reactive_deps(g, value, mut seen, mut reads)
+                        let track = if reads.is_empty() { "() => {}" } else { "() => { ${std.text.join(reads, "; ")}; }" }
+                        g.line("const $name = $$.resource(${g.ctx}, $load, $track);")
                     }
                 }
             }
@@ -326,4 +351,81 @@ priv fn stmt_for(env: types.Env, mut g: Gen, pattern: types.TPattern, iter: type
     }
     block(env, mut g, body, .Discard)
     g.line("}")
+}
+
+/// Statically collect reactive local/prop reads inside a `resource` RHS without executing calls.
+priv fn stmt_collect_reactive_deps(g: Gen, e: types.TExpr, mut seen: Vec<u64>, mut out: Vec<str>) {
+    match e.kind {
+        .Local { id } => {
+            if seen.contains(id) { return }
+            if g.reads.get_view(id) is .Some(r) {
+                seen.push(id)
+                out.push(r.to_owned())
+            } else if id < g.locals.len() {
+                match g.locals[id].kind {
+                    .Signal | .Derived => { seen.push(id); out.push("${g.local(id)}.get()") }
+                    .Resource => { seen.push(id); out.push("${g.local(id)}.get()") }
+                    _ => {}
+                }
+            }
+        }
+        .Binary { left, right, .. } | .Coalesce { left, right, .. } => {
+            stmt_collect_reactive_deps(g, left.view(), mut seen, mut out)
+            stmt_collect_reactive_deps(g, right.view(), mut seen, mut out)
+        }
+        .Await { inner } | .Propagate { inner, .. } | .Not { inner } | .Neg { inner } | .ToDyn { inner, .. } => {
+            stmt_collect_reactive_deps(g, inner.view(), mut seen, mut out)
+        }
+        .Field { target, .. } => {
+            stmt_collect_reactive_deps(g, target.view(), mut seen, mut out)
+        }
+        .Index { target, index } => {
+            stmt_collect_reactive_deps(g, target.view(), mut seen, mut out)
+            stmt_collect_reactive_deps(g, index.view(), mut seen, mut out)
+        }
+        .Call { callee, args, .. } => {
+            if callee is .Value { callee: target } { stmt_collect_reactive_deps(g, target.view(), mut seen, mut out) }
+            for a in args { stmt_collect_reactive_deps(g, a, mut seen, mut out) }
+        }
+        .List { items } | .Tuple { items } => { for x in items { stmt_collect_reactive_deps(g, x, mut seen, mut out) } }
+        .Struct { fields, base, .. } => {
+            for f in fields { stmt_collect_reactive_deps(g, f.value, mut seen, mut out) }
+            if base is .Some(b) { stmt_collect_reactive_deps(g, b.view(), mut seen, mut out) }
+        }
+        .Variant { fields, .. } => { for f in fields { stmt_collect_reactive_deps(g, f.value, mut seen, mut out) } }
+        .Interp { parts } => { for p in parts { if p is .Show { value } { stmt_collect_reactive_deps(g, value, mut seen, mut out) } } }
+        .If { cond, then, otherwise } => {
+            match cond.view() {
+                .Expr { value } => stmt_collect_reactive_deps(g, value, mut seen, mut out),
+                .Let { value, .. } => stmt_collect_reactive_deps(g, value, mut seen, mut out),
+            }
+            stmt_collect_block_deps(g, then, mut seen, mut out)
+            if otherwise is .Some(o) { stmt_collect_reactive_deps(g, o.view(), mut seen, mut out) }
+        }
+        .Match { subject, arms } => {
+            stmt_collect_reactive_deps(g, subject.view(), mut seen, mut out)
+            for a in arms {
+                if a.guard is .Some(guard) { stmt_collect_reactive_deps(g, guard, mut seen, mut out) }
+                stmt_collect_reactive_deps(g, a.body, mut seen, mut out)
+            }
+        }
+        .Block { block: b } | .Provide { body: b, .. } => stmt_collect_block_deps(g, b, mut seen, mut out),
+        .Try { body: b, arms, .. } => {
+            stmt_collect_block_deps(g, b, mut seen, mut out)
+            for a in arms { stmt_collect_reactive_deps(g, a.body, mut seen, mut out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn stmt_collect_block_deps(g: Gen, b: types.TBlock, mut seen: Vec<u64>, mut out: Vec<str>) {
+    for s in b.stmts {
+        match s.kind {
+            .Let { value, .. } | .Expr { value } => stmt_collect_reactive_deps(g, value, mut seen, mut out),
+            .Return { value } => { if value is .Some(v) { stmt_collect_reactive_deps(g, v, mut seen, mut out) } }
+            .Fail { value } => stmt_collect_reactive_deps(g, value, mut seen, mut out),
+            _ => {}
+        }
+    }
+    if b.tail is .Some(t) { stmt_collect_reactive_deps(g, t.view(), mut seen, mut out) }
 }

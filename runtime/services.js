@@ -1,55 +1,542 @@
-// Services that work wherever fetch and timers do, and the browser's own.
-import { Fail, trap } from "./core.js";
+import { Fail, None, trap } from "./core.js";
 
 export const message = (e) => String(e?.message ?? e);
-// Internal symbols so renderToStream can abort open GET requests without changing std$Http's shape.
-export const abortSignal = Symbol("bls.abortSignal");
-export const aborted = Symbol("bls.aborted");
+export const abortSignal = /*#__PURE__*/ Symbol("bls.abortSignal");
+export const aborted = /*#__PURE__*/ Symbol("bls.aborted");
+export const waitUntilSym = /*#__PURE__*/ Symbol("bls.waitUntil");
 
-// A server gives its own "fetch" to answer requests to itself, which have no host, without the network.
-export function sharedServices({ httpTimeoutMs = 30000, fetch = (...args) => globalThis.fetch(...args) } = {}) {
-  const request = async (url, init, outer) => {
-    const timeout = AbortSignal.timeout(httpTimeoutMs);
-    const signal = outer ? AbortSignal.any([timeout, outer]) : timeout;
+const Some = (x) => ({ tag: 1, _0: x });
+
+export const checkUrl = (url) => {
+  const raw = String(url);
+  if (/^(?:javascript|vbscript|data):/i.test(raw.replace(/[\u0000-\u0020\u007f]+/g, ""))) trap("panic", "refused URL " + raw);
+  return raw;
+};
+
+export const withUnsafeJs = (ctx) => Object.freeze({ ...ctx, std$UnsafeJs: { eval: (c) => String((0, eval)(c)).toWellFormed() } });
+
+const isWebHeaders = (raw) =>
+  raw !== null &&
+  typeof raw === "object" &&
+  typeof raw.get === "function" &&
+  typeof raw.has === "function" &&
+  typeof raw.entries === "function";
+
+const lookupPlainObjectHeader = (raw, name, lower) => {
+  if (Object.prototype.hasOwnProperty.call(raw, lower)) return raw[lower];
+  if (name !== lower && Object.prototype.hasOwnProperty.call(raw, name)) return raw[name];
+  for (const key of Object.keys(raw)) {
+    if (key.toLowerCase() === lower) return raw[key];
+  }
+  return undefined;
+};
+
+export class BsHeaders {
+  constructor(raw = null) {
+    if (raw instanceof BsHeaders) {
+      this._raw = raw._raw;
+      this._isWeb = raw._isWeb;
+      if (raw._map !== null) {
+        const cloned = new Map();
+        for (const [k, vals] of raw._map.entries()) cloned.set(k, vals.slice());
+        this._map = cloned;
+      } else {
+        this._map = null;
+      }
+      return;
+    }
+    this._raw = raw ?? null;
+    this._isWeb = isWebHeaders(this._raw);
+    this._map = null;
+  }
+
+  get isMaterialized() {
+    return this._map !== null;
+  }
+
+  _materialize() {
+    if (this._map !== null) return this._map;
+    const map = new Map();
+    const raw = this._raw;
+    if (raw !== null) {
+      if (this._isWeb) {
+        const hasGetSetCookie = typeof raw.getSetCookie === "function";
+        for (const [k, v] of raw.entries()) {
+          const lower = k.toLowerCase();
+          if (hasGetSetCookie && lower === "set-cookie") continue;
+          const existing = map.get(lower);
+          if (existing) existing.push(String(v));
+          else map.set(lower, [String(v)]);
+        }
+        if (hasGetSetCookie) {
+          const cookies = raw.getSetCookie();
+          if (cookies && cookies.length > 0) map.set("set-cookie", cookies.map(String));
+        }
+      } else if (typeof raw === "object") {
+        for (const key of Object.keys(raw)) {
+          const val = raw[key];
+          if (val === undefined) continue;
+          const lower = key.toLowerCase();
+          const existing = map.get(lower);
+          if (Array.isArray(val)) {
+            if (val.length === 0) continue;
+            if (existing) {
+              for (const item of val) existing.push(String(item));
+            } else {
+              map.set(lower, val.map(String));
+            }
+          } else {
+            if (existing) existing.push(String(val));
+            else map.set(lower, [String(val)]);
+          }
+        }
+      }
+    }
+    this._map = map;
+    this._raw = null;
+    this._isWeb = false;
+    return map;
+  }
+
+  clone() {
+    return new BsHeaders(this);
+  }
+
+  get(name) {
+    const lower = String(name).toLowerCase();
+    if (this._map !== null) {
+      const vals = this._map.get(lower);
+      if (!vals || vals.length === 0) return None;
+      return Some(vals.length === 1 ? vals[0] : vals.join(", "));
+    }
+    if (this._raw === null) return None;
+    if (this._isWeb) {
+      const v = this._raw.get(name);
+      return v === null ? None : Some(v);
+    }
+    const v = lookupPlainObjectHeader(this._raw, String(name), lower);
+    if (v === undefined) return None;
+    if (Array.isArray(v)) return v.length === 0 ? None : Some(v.join(", "));
+    return Some(String(v));
+  }
+
+  getAll(name) {
+    const lower = String(name).toLowerCase();
+    if (this._map !== null) {
+      const vals = this._map.get(lower);
+      return vals ? vals.slice() : [];
+    }
+    if (this._raw === null) return [];
+    if (this._isWeb) {
+      if (lower === "set-cookie" && typeof this._raw.getSetCookie === "function") {
+        return this._raw.getSetCookie().map(String);
+      }
+      const v = this._raw.get(name);
+      return v === null ? [] : [v];
+    }
+    const v = lookupPlainObjectHeader(this._raw, String(name), lower);
+    if (v === undefined) return [];
+    if (Array.isArray(v)) return v.map(String);
+    return [String(v)];
+  }
+
+  getSetCookie() {
+    return this.getAll("set-cookie");
+  }
+
+  set(name, value) {
+    const map = this._materialize();
+    map.set(String(name).toLowerCase(), [String(value)]);
+    return this;
+  }
+
+  append(name, value) {
+    const map = this._materialize();
+    const lower = String(name).toLowerCase();
+    const existing = map.get(lower);
+    if (existing) existing.push(String(value));
+    else map.set(lower, [String(value)]);
+    return this;
+  }
+
+  delete(name) {
+    const map = this._materialize();
+    map.delete(String(name).toLowerCase());
+    return this;
+  }
+
+  has(name) {
+    const lower = String(name).toLowerCase();
+    if (this._map !== null) {
+      const vals = this._map.get(lower);
+      return vals !== undefined && vals.length > 0;
+    }
+    if (this._raw === null) return false;
+    if (this._isWeb) return this._raw.has(name);
+    const v = lookupPlainObjectHeader(this._raw, String(name), lower);
+    if (v === undefined) return false;
+    if (Array.isArray(v)) return v.length > 0;
+    return true;
+  }
+
+  entries() {
+    const out = [];
+    if (this._map !== null) {
+      for (const [k, vals] of this._map.entries()) {
+        for (const v of vals) out.push([k, v]);
+      }
+      return out;
+    }
+    if (this._raw === null) return out;
+    if (this._isWeb) {
+      const hasGetSetCookie = typeof this._raw.getSetCookie === "function";
+      for (const [k, v] of this._raw.entries()) {
+        const lower = k.toLowerCase();
+        if (hasGetSetCookie && lower === "set-cookie") continue;
+        out.push([lower, String(v)]);
+      }
+      if (hasGetSetCookie) {
+        for (const c of this._raw.getSetCookie()) out.push(["set-cookie", String(c)]);
+      }
+      return out;
+    }
+    for (const key of Object.keys(this._raw)) {
+      const val = this._raw[key];
+      if (val === undefined) continue;
+      const lower = key.toLowerCase();
+      if (Array.isArray(val)) {
+        for (const item of val) out.push([lower, String(item)]);
+      } else {
+        out.push([lower, String(val)]);
+      }
+    }
+    return out;
+  }
+}
+
+const METHOD_NAMES = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+
+const toMethodStr = (m) => {
+  if (m == null) return "GET";
+  if (typeof m === "string") return m.toUpperCase();
+  if (typeof m === "object" && typeof m.tag === "number") {
+    if (m.tag >= 0 && m.tag < 7) return METHOD_NAMES[m.tag];
+    if (m.tag === 7) return String(m._0);
+  }
+  return trap("http", `Invalid Method tag: ${m?.tag}`);
+};
+
+const toBodyInit = (b) => {
+  if (b == null) return { body: undefined, duplex: false };
+  if (typeof b === "string" || b instanceof Uint8Array) return { body: b, duplex: false };
+  if (typeof b === "object" && "tag" in b) {
+    switch (b.tag) {
+      case 0: return { body: undefined, duplex: false };
+      case 1: return { body: String(b._0), duplex: false };
+      case 2: return { body: b._0 instanceof Uint8Array ? b._0 : new Uint8Array(b._0), duplex: false };
+      case 3: return { body: b._0, duplex: true };
+      default: return trap("http", `Invalid Body tag: ${b.tag}`);
+    }
+  }
+  return { body: b, duplex: false };
+};
+
+const unwrapOpt = (v) =>
+  v != null && typeof v === "object" && "tag" in v ? (v.tag === 1 ? v._0 : undefined) : v;
+
+const toHeaders = (h) => {
+  if (!h) return undefined;
+  if (h instanceof Headers) return h;
+  const out = new Headers();
+  if (h instanceof BsHeaders) {
+    for (const [k, v] of h.entries()) out.append(k, v);
+    return out;
+  }
+  if (h instanceof Map || Array.isArray(h)) {
+    for (const pair of h) {
+      const k = Array.isArray(pair) ? pair[0] : pair._0;
+      const v = Array.isArray(pair) ? pair[1] : pair._1;
+      out.append(String(k), String(v));
+    }
+    return out;
+  }
+  if (typeof h.entries === "function") {
+    for (const [k, v] of h.entries()) out.append(String(k), String(v));
+    return out;
+  }
+  for (const [k, v] of Object.entries(h)) {
+    if (v === undefined || v === null) continue;
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i++) out.append(String(k), String(v[i]));
+    } else {
+      out.append(String(k), String(v));
+    }
+  }
+  return out;
+};
+
+const makeHttpBase = (fetchImpl, ms, outer) => {
+  const run = async (url, init, timeoutMs = ms, read) => {
+    const to = timeoutMs > 0 && Number.isFinite(timeoutMs) ? AbortSignal.timeout(timeoutMs) : undefined;
+    const signal = outer && to ? AbortSignal.any([outer, to]) : (outer ?? to);
+    let res, onAbort;
     try {
-      const r = await fetch(url, { ...init, signal });
-      return { status: r.status, body: (await r.text()).toWellFormed() };
+      const work = Promise.resolve(fetchImpl(url, signal ? { ...init, signal } : (init ?? {}))).then((r) => (res = r, read ? read(r) : r));
+      if (!signal) return await work;
+      work.catch(() => {});
+      if (signal.aborted) throw signal.reason;
+      return await Promise.race([work, new Promise((_, rej) => { onAbort = () => rej(signal.reason); signal.addEventListener("abort", onAbort, { once: true }); })]);
     } catch (e) {
-      const err = new Fail(timeout.aborted ? { tag: 1 } : { tag: 0, _0: message(e) });
-      if (outer?.aborted && !timeout.aborted) err[aborted] = true;
+      if (signal?.aborted) res?.body?.cancel?.().catch?.(() => {});
+      const err = new Fail(to?.aborted ? { tag: 1 } : { tag: 0, _0: message(e) });
+      if (outer?.aborted && !to?.aborted) err[aborted] = true;
       throw err;
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
     }
   };
+  const text = (url, init) =>
+    run(url, init, ms, async (r) => ({ status: r.status, body: (await r.text()).toWellFormed() }));
+  const post = (url, body) => text(url, { method: "POST", body });
   return {
-    std$Clock: {
-      now_ms: () => Date.now(),
-      sleep_ms: (ms) => new Promise((done) => { setTimeout(done, ms); }),
+    run,
+    svc: {
+      [abortSignal]: (next) => ({ get: makeHttpBase(fetchImpl, ms, next).svc.get, post }),
+      get: text,
+      post,
     },
-    std$Random: { next_f64: () => Math.random() },
-    std$Http: {
-      get: (url) => request(url),
-      post: (url, body) => request(url, { method: "POST", body }),
-      [abortSignal]: (outer) => ({
-        get: (url) => request(url, undefined, outer),
-        post: (url, body) => request(url, { method: "POST", body }),
-      }),
-    },
-    std$UnsafeJs: { eval: (code) => String((0, eval)(code)).toWellFormed() },
   };
-}
+};
 
-// Browsers ignore control characters and spaces when they read a scheme.
-export function checkUrl(url) {
-  if (/^(javascript|data|vbscript):/i.test(url.replace(/[\u0000-\u0020\u007f-\u00a0]/g, ""))) trap("panic", "refused URL " + url);
-  return url;
-}
+const makeHttp = (fetchImpl, ms, outer) => {
+  const { run, svc } = makeHttpBase(fetchImpl, ms, outer);
+  const send = async (req) => {
+    const m = toMethodStr(req?.method);
+    const init = { method: m };
+    if (req?.headers) init.headers = toHeaders(req.headers);
+    if (m !== "GET" && m !== "HEAD") {
+      const { body, duplex } = toBodyInit(req?.body);
+      if (body !== undefined) {
+        init.body = body;
+        if (duplex) init.duplex = "half";
+      }
+    }
+    const reqTimeout = unwrapOpt(req?.timeout_ms);
+    const timeoutMs = typeof reqTimeout === "number" ? reqTimeout : ms;
+    return await run(String(req?.url ?? ""), init, timeoutMs, async (r) => {
+      let bytes;
+      if (typeof r.arrayBuffer === "function") {
+        bytes = new Uint8Array(await r.arrayBuffer());
+      } else {
+        bytes = new TextEncoder().encode((await r.text()).toWellFormed());
+      }
+      return {
+        status: r.status,
+        headers: new BsHeaders(r.headers ?? null),
+        body: { tag: 2, _0: bytes },
+      };
+    });
+  };
+  return {
+    [abortSignal]: (next) => { const s = makeHttp(fetchImpl, ms, next); return { get: s.get, post: makeHttp(fetchImpl, ms).post, send: s.send }; },
+    get: svc.get,
+    post: svc.post,
+    send,
+  };
+};
 
-export const browserServices = (options) => Object.freeze({
-  ...sharedServices(options),
-  std$Dom: {
-    set_title: (title) => { document.title = title; },
-    focus: (id) => { document.getElementById(id)?.focus(); },
-    location: () => location.href,
-    navigate: (url) => { location.assign(checkUrl(url)); },
+const makeBrowserCrypto = () => {
+  const cryptoFail = (msg) => new Fail({ tag: 0, _0: String(msg) });
+  const random_bytes = (n) => {
+    const len = Number(n);
+    if (!Number.isInteger(len) || len < 0) trap("range");
+    const out = new Uint8Array(len);
+    for (let off = 0; off < len; off += 65536) {
+      globalThis.crypto.getRandomValues(out.subarray(off, Math.min(off + 65536, len)));
+    }
+    return out;
+  };
+  const b64NoPad = (bytes) => {
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin).replace(/=+$/, "");
+  };
+  const b64DecodeStrict = (s) => {
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(s)) return null;
+    const raw = s.replace(/=+$/, "");
+    const rem = raw.length % 4;
+    if (rem === 1) return null;
+    const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (rem === 2 && (alpha.indexOf(raw[raw.length - 1]) & 15) !== 0) return null;
+    if (rem === 3 && (alpha.indexOf(raw[raw.length - 1]) & 3) !== 0) return null;
+    try {
+      const bin = atob(raw + "=".repeat((4 - rem) % 4));
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    } catch {
+      return null;
+    }
+  };
+  const tsEq = (a, b) => {
+    let diff = a.length ^ b.length;
+    const bLen = b.length;
+    for (let i = 0; i < a.length; i++) diff |= a[i] ^ (bLen ? b[i % bLen] : 0);
+    return diff === 0;
+  };
+  const derivePbkdf2 = async (password, salt, iterations, dkLen) => {
+    const key = await globalThis.crypto.subtle.importKey(
+      "raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]
+    );
+    const bits = await globalThis.crypto.subtle.deriveBits(
+      { name: "PBKDF2", hash: "SHA-256", salt, iterations }, key, dkLen * 8
+    );
+    return new Uint8Array(bits);
+  };
+  return Object.freeze({
+    random_bytes,
+    uuid_v4: () => globalThis.crypto.randomUUID(),
+    sha256: async (b) => new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", b)),
+    sha512: async (b) => new Uint8Array(await globalThis.crypto.subtle.digest("SHA-512", b)),
+    hmac_sha256: async (key, data) => {
+      const k = await globalThis.crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      return new Uint8Array(await globalThis.crypto.subtle.sign("HMAC", k, data));
+    },
+    aes_gcm_encrypt: async (key, plaintext, aadOpt) => {
+      try {
+        const iv = random_bytes(12);
+        const k = await globalThis.crypto.subtle.importKey("raw", key, { name: "AES-GCM" }, false, ["encrypt"]);
+        const params = aadOpt && aadOpt.tag === 1 ? { name: "AES-GCM", iv, additionalData: aadOpt._0 } : { name: "AES-GCM", iv };
+        const ct = new Uint8Array(await globalThis.crypto.subtle.encrypt(params, k, plaintext));
+        const out = new Uint8Array(12 + ct.length);
+        out.set(iv, 0);
+        out.set(ct, 12);
+        return out;
+      } catch (e) {
+        if (e instanceof Fail) throw e;
+        throw cryptoFail(message(e));
+      }
+    },
+    aes_gcm_decrypt: async (key, ciphertext, aadOpt) => {
+      if (!ciphertext || ciphertext.length < 28) throw cryptoFail("ciphertext too short");
+      try {
+        const iv = ciphertext.subarray(0, 12);
+        const data = ciphertext.subarray(12);
+        const k = await globalThis.crypto.subtle.importKey("raw", key, { name: "AES-GCM" }, false, ["decrypt"]);
+        const params = aadOpt && aadOpt.tag === 1 ? { name: "AES-GCM", iv, additionalData: aadOpt._0 } : { name: "AES-GCM", iv };
+        return new Uint8Array(await globalThis.crypto.subtle.decrypt(params, k, data));
+      } catch (e) {
+        if (e instanceof Fail) throw e;
+        throw cryptoFail(e?.message ? `decryption failed: ${e.message}` : "decryption failed");
+      }
+    },
+    hash_password: async (password, options = {}) => {
+      try {
+        if (typeof password !== "string") throw cryptoFail("password must be a string");
+        const salt = random_bytes(16);
+        const dkLen = options?.dkLen ?? 32;
+        const iters = options?.iterations ?? 600_000;
+        const dk = await derivePbkdf2(password, salt, iters, dkLen);
+        return `$pbkdf2-sha256$i=${iters}$${b64NoPad(salt)}$${b64NoPad(dk)}`;
+      } catch (e) {
+        if (e instanceof Fail) throw e;
+        throw cryptoFail(message(e));
+      }
+    },
+    verify_password: async (password, phc) => {
+      if (typeof password !== "string") throw cryptoFail("password must be a string");
+      if (typeof phc !== "string" || !phc.startsWith("$")) return false;
+      const parts = phc.split("$");
+      if (parts.length !== 5 || parts[0] !== "") return false;
+      const [, algo, paramStr, saltB64, hashB64] = parts;
+      const salt = b64DecodeStrict(saltB64);
+      const expected = b64DecodeStrict(hashB64);
+      if (!salt || !expected || salt.length === 0 || salt.length > 64 || expected.length === 0 || expected.length > 64) return false;
+      const params = Object.create(null);
+      for (const kv of paramStr.split(",")) {
+        const eq = kv.indexOf("=");
+        if (eq <= 0) return false;
+        params[kv.slice(0, eq)] = kv.slice(eq + 1);
+      }
+      if (algo === "pbkdf2-sha256") {
+        const iters = Number(params.i);
+        if (!Number.isInteger(iters) || iters < 1 || iters > 2_000_000) return false;
+        try {
+          const derived = await derivePbkdf2(password, salt, iters, expected.length);
+          return tsEq(derived, expected);
+        } catch (e) {
+          if (e instanceof Fail) throw e;
+          throw cryptoFail(message(e));
+        }
+      }
+      if (algo === "scrypt") throw cryptoFail("scrypt is not available in browser runtime");
+      return false;
+    },
+  });
+};
+
+const baseClock = () => ({
+  now_ms: () => Date.now(),
+  monotonic_ms: () => performance.now(),
+  now_unix_ms: () => BigInt(Date.now()),
+  sleep_ms: (ms) => new Promise((d) => setTimeout(d, ms)),
+});
+const baseDom = () => ({
+  set_title: (t) => { if (globalThis.document) document.title = String(t); },
+  focus: (id) => { const d = globalThis.document; (d?.getElementById?.(String(id)) ?? d?.querySelector?.(String(id)))?.focus?.(); },
+  location: () => String(globalThis.location?.href ?? ""),
+  navigate: (u) => { const s = checkUrl(u); if (globalThis.location) location.assign(s); },
+});
+
+const logFn = (m, l) => (msg, fields = []) => {
+  const rec = Object.create(null);
+  rec.level = l;
+  rec.msg = String(msg);
+  if (fields && fields.length) {
+    for (let i = 0; i < fields.length; i++) {
+      const f = fields[i];
+      const k = Array.isArray(f) ? f[0] : f._0;
+      const v = Array.isArray(f) ? f[1] : f._1;
+      rec[String(k)] = String(v);
+    }
+  }
+  console[m](JSON.stringify(rec));
+};
+const defaultLog = /*#__PURE__*/ Object.freeze({
+  debug: /*#__PURE__*/ logFn("debug", "debug"),
+  info: /*#__PURE__*/ logFn("log", "info"),
+  warn: /*#__PURE__*/ logFn("warn", "warn"),
+  error: /*#__PURE__*/ logFn("error", "error"),
+});
+
+export const sharedServices = ({ httpTimeoutMs = 30000, fetch = (...a) => globalThis.fetch(...a), unsafeJs = false, log, crypto, waitUntil } = {}) => {
+  const ctx = {
+    std$Clock: baseClock(),
+    std$Random: { next_f64: () => Math.random() },
+    std$Http: makeHttp(fetch, httpTimeoutMs),
+    std$Log: log ?? defaultLog,
+  };
+  if (crypto !== undefined) ctx.std$Crypto = crypto;
+  if (waitUntil !== undefined) ctx[waitUntilSym] = ctx.waitUntil = waitUntil;
+  return unsafeJs === true ? withUnsafeJs(ctx) : Object.freeze(ctx);
+};
+
+export const browserServices = (options = {}) =>
+  Object.freeze({
+    ...sharedServices({ ...options, crypto: options.crypto ?? makeBrowserCrypto() }),
+    std$Dom: baseDom(),
+  });
+
+export const browserCoreServices = ({ httpTimeoutMs = 30000, fetch = (...a) => globalThis.fetch(...a) } = {}) => Object.freeze({
+  std$Clock: {
+    now_ms: Date.now,
+    monotonic_ms: () => performance.now(),
+    now_unix_ms: () => BigInt(Date.now()),
+    sleep_ms: (ms) => new Promise((d) => setTimeout(d, ms)),
   },
+  std$Random: { next_f64: Math.random },
+  std$Http: makeHttpBase(fetch, httpTimeoutMs).svc,
+  std$Dom: { set_title: (t) => { document.title = t; }, focus: (id) => document.getElementById(id)?.focus(), location: () => location.href, navigate: (u) => location.assign(checkUrl(u)) },
 });

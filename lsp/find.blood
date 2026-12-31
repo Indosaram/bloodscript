@@ -12,8 +12,595 @@ fn find_module(p: Program, path: str) -> Option<hir.Module> {
     .None
 }
 
-priv fn find_in_comment(m: hir.Module, at: u64) -> bool {
+fn find_in_comment(m: hir.Module, at: u64) -> bool {
     for c in m.file.comments { if c.span.start <= at && at <= c.span.end { return true } }
+    false
+}
+
+fn find_is_keyword(word: str) -> bool {
+    match word {
+        "async" | "await" | "break" | "catch" | "client" | "const" | "continue" | "derived" | "effect" | "else"
+        | "enum" | "export" | "extern" | "fail" | "fails" | "false" | "fn" | "for" | "if" | "impl" | "import"
+        | "in" | "is" | "layer" | "let" | "match" | "needs" | "property" | "provide" | "resource" | "return"
+        | "self" | "Self" | "signal" | "struct" | "test" | "trait" | "true" | "try" | "type" | "var" | "view"
+        | "while" | "i32" | "u32" | "i64" | "u64" | "f64" | "str" | "bool" => true,
+        _ => false,
+    }
+}
+
+fn find_is_valid_ident(name: str) -> bool {
+    if name.is_empty() || find_is_keyword(name) { return false }
+    let b0 = name.byte(0)
+    if !(text_is_ascii_letter(b0) || b0 == 95) { return false }
+    for b in std.bytes.of_str(name) {
+        if !text_is_word(b) { return false }
+    }
+    true
+}
+
+priv fn find_collect_markup_elem(el: syntax.Element, mut out: Vec<syntax.Span>) {
+    for a in el.attrs {
+        if a.value is .Expr { value } { find_collect_markup_expr(value, mut out) }
+    }
+    for ch in el.children {
+        match ch {
+            .Text { span, .. } => { if span.end > span.start { out.push(span) } }
+            .Expr { value } => find_collect_markup_expr(value, mut out),
+            .Element { element } => find_collect_markup_elem(element, mut out),
+        }
+    }
+}
+
+priv fn find_collect_markup_block(b: syntax.Block, mut out: Vec<syntax.Span>) {
+    for st in b.stmts {
+        match st.kind {
+            .Let { value, otherwise, .. } => {
+                find_collect_markup_expr(value, mut out)
+                if otherwise is .Some(ob) { find_collect_markup_block(ob, mut out) }
+            }
+            .Reactive { value, .. } => find_collect_markup_expr(value, mut out),
+            .Effect { body } => find_collect_markup_block(body, mut out),
+            .Assign { target, value, .. } => {
+                find_collect_markup_expr(target, mut out)
+                find_collect_markup_expr(value, mut out)
+            }
+            .Return { value } => { if value is .Some(e) { find_collect_markup_expr(e, mut out) } }
+            .Fail { value } => find_collect_markup_expr(value, mut out),
+            .For { iter, body, .. } => {
+                find_collect_markup_expr(iter, mut out)
+                find_collect_markup_block(body, mut out)
+            }
+            .While { cond, body } => {
+                find_collect_markup_expr(cond, mut out)
+                find_collect_markup_block(body, mut out)
+            }
+            .Expr { value } => find_collect_markup_expr(value, mut out),
+            _ => {}
+        }
+    }
+    if b.tail is .Some(t) { find_collect_markup_expr(t.view(), mut out) }
+}
+
+priv fn find_collect_markup_expr(e: syntax.Expr, mut out: Vec<syntax.Span>) {
+    match e.kind {
+        .Str { parts } => {
+            for p in parts { if p is .Interp { expr } { find_collect_markup_expr(expr, mut out) } }
+        }
+        .Tuple { items } | .List { items } => { for x in items { find_collect_markup_expr(x, mut out) } }
+        .Struct { fields, base, .. } => {
+            for f in fields { if f.value is .Some(v) { find_collect_markup_expr(v, mut out) } }
+            if base is .Some(b) { find_collect_markup_expr(b.view(), mut out) }
+        }
+        .Field { target, .. } => find_collect_markup_expr(target.view(), mut out),
+        .Index { target, index } => {
+            find_collect_markup_expr(target.view(), mut out)
+            find_collect_markup_expr(index.view(), mut out)
+        }
+        .Call { callee, args, .. } => {
+            find_collect_markup_expr(callee.view(), mut out)
+            for a in args { find_collect_markup_expr(a, mut out) }
+        }
+        .Propagate { inner } | .Unary { inner, .. } => find_collect_markup_expr(inner.view(), mut out),
+        .Binary { left, right, .. } => {
+            find_collect_markup_expr(left.view(), mut out)
+            find_collect_markup_expr(right.view(), mut out)
+        }
+        .If { cond, then, otherwise } => {
+            match cond.view() {
+                .Expr { value } | .Let { value, .. } => find_collect_markup_expr(value, mut out),
+            }
+            find_collect_markup_block(then, mut out)
+            if otherwise is .Some(o) { find_collect_markup_expr(o.view(), mut out) }
+        }
+        .Match { subject, arms } => {
+            find_collect_markup_expr(subject.view(), mut out)
+            for arm in arms {
+                if arm.guard is .Some(g) { find_collect_markup_expr(g, mut out) }
+                find_collect_markup_expr(arm.body, mut out)
+            }
+        }
+        .Closure { body, .. } => find_collect_markup_block(body, mut out),
+        .Provide { layers, body } => {
+            for l in layers { for a in l.args { find_collect_markup_expr(a, mut out) } }
+            find_collect_markup_block(body, mut out)
+        }
+        .Try { body, arms } => {
+            find_collect_markup_block(body, mut out)
+            for arm in arms {
+                if arm.guard is .Some(g) { find_collect_markup_expr(g, mut out) }
+                find_collect_markup_expr(arm.body, mut out)
+            }
+        }
+        .Block { block } => find_collect_markup_block(block, mut out),
+        .Markup { element } => find_collect_markup_elem(element.view(), mut out),
+        _ => {}
+    }
+}
+
+priv fn find_collect_markup_text(file: syntax.File) -> Vec<syntax.Span> {
+    let out: Vec<syntax.Span> = []
+    for item in file.items {
+        match item.kind {
+            .Fn { decl } => {
+                for p in decl.params { if p.default is .Some(d) { find_collect_markup_expr(d, mut out) } }
+                if decl.body is .Some(b) { find_collect_markup_block(b, mut out) }
+            }
+            .View { params, body, .. } => {
+                for p in params { if p.default is .Some(d) { find_collect_markup_expr(d, mut out) } }
+                find_collect_markup_block(body, mut out)
+            }
+            .Impl { methods, .. } | .Trait { methods, .. } | .Layer { methods, .. } => {
+                for m in methods {
+                    for p in m.params { if p.default is .Some(d) { find_collect_markup_expr(d, mut out) } }
+                    if m.body is .Some(b) { find_collect_markup_block(b, mut out) }
+                }
+            }
+            .Test { body, .. } => find_collect_markup_block(body, mut out),
+            .Const { value, .. } => find_collect_markup_expr(value, mut out),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn find_markup_text_at(spans: Vec<syntax.Span>, pos: u64) -> Option<u64> {
+    for s in spans {
+        if s.start <= pos && pos < s.end { return .Some(s.end) }
+    }
+    .None
+}
+
+priv fn find_scan_str_loop(
+    src: str,
+    start: u64,
+    mut tokens: Vec<syntax.Token>,
+    mut str_braces: Vec<u64>,
+    mut diags: Vec<syntax.Diag>,
+) -> u64 {
+    let pos = start
+    let n = src.len()
+    while pos < n {
+        let st = syntax.lex_str_part(src, pos, mut diags)
+        let next = if st.span.end > pos { st.span.end } else { pos + 1 }
+        match st.kind {
+            .StrEnd => {
+                tokens.push(st)
+                return next
+            }
+            .StrText { .. } => {
+                tokens.push(st)
+                pos = next
+            }
+            .InterpStart => {
+                str_braces.push(0)
+                return next
+            }
+            _ => return next,
+        }
+    }
+    pos
+}
+
+priv fn find_scan_tokens(m: hir.Module) -> Vec<syntax.Token> {
+    let markup_spans = if m.path.ends_with(".blsx") { find_collect_markup_text(m.file) } else { [] }
+    let tokens: Vec<syntax.Token> = []
+    let comments: Vec<syntax.Token> = []
+    let diags: Vec<syntax.Diag> = []
+    let str_braces: Vec<u64> = []
+    let pos: u64 = 0
+    let n = m.source.len()
+    while pos < n {
+        if find_markup_text_at(markup_spans, pos) is .Some(end) {
+            pos = if end > pos { end } else { pos + 1 }
+            continue
+        }
+        let c_before = comments.len()
+        let tok = syntax.lex_code(m.source, pos, mut comments, mut diags)
+        for ci in c_before..comments.len() {
+            let ctok = comments[ci].clone()
+            if find_markup_text_at(markup_spans, ctok.span.start).is_none() {
+                tokens.push(ctok)
+            }
+        }
+        if tok.kind == .Eof { break }
+        if find_markup_text_at(markup_spans, tok.span.start) is .Some(end) {
+            pos = if end > pos { end } else { pos + 1 }
+            continue
+        }
+        let next = if tok.span.end > pos { tok.span.end } else { pos + 1 }
+        if tok.kind == .StrStart {
+            tokens.push(tok)
+            pos = find_scan_str_loop(m.source, next, mut tokens, mut str_braces, mut diags)
+            continue
+        }
+        if !str_braces.is_empty() && tok.kind == .Punct {
+            if tok.text == "{" {
+                let top = str_braces.len() - 1
+                str_braces[top] = str_braces[top] + 1
+            } else if tok.text == "}" {
+                let top = str_braces.len() - 1
+                if str_braces[top] == 0 {
+                    let _ = str_braces.pop() ?? 0
+                    tokens.push(tok)
+                    pos = find_scan_str_loop(m.source, next, mut tokens, mut str_braces, mut diags)
+                    continue
+                } else {
+                    str_braces[top] = str_braces[top] - 1
+                }
+            }
+        }
+        tokens.push(tok)
+        pos = next
+    }
+    tokens
+}
+
+priv enum FindSite {
+    Normal,
+    NonSymbol,
+    RecordFieldLabel { path: Vec<syntax.Name>, field: syntax.Name, is_pattern: bool },
+    FieldDecl { owner: str, variant: str, field: syntax.Name },
+    VariantDecl { owner: str, variant: syntax.Name },
+    MethodDecl { item_idx: u64, method: syntax.Name },
+    ViewTag { tag: str },
+    ViewProp { tag: str, prop: syntax.Name },
+}
+
+priv fn find_span_has_word(outer: syntax.Span, word: syntax.Span) -> bool {
+    outer.start < outer.end && outer.start <= word.start && word.end <= outer.end
+}
+
+priv fn find_is_upper(s: str) -> bool {
+    !s.is_empty() && s.byte(0) >= 65 && s.byte(0) <= 90
+}
+
+priv fn find_is_builtin_component(tag: str) -> bool {
+    match tag {
+        "For" | "Show" | "Suspense" | "Portal" | "Island" | "Key" | "ErrorBoundary" | "Head" | "JsonLd" => true,
+        _ => false,
+    }
+}
+
+priv fn find_site_generics(generics: Vec<syntax.GenericParam>, word: syntax.Span) -> bool {
+    for g in generics {
+        match g {
+            .Type { name, .. } | .Effect { name } => { if find_span_has_word(name.span, word) { return true } }
+        }
+    }
+    false
+}
+
+priv fn find_site_attrs(attrs: Vec<syntax.Attribute>, word: syntax.Span) -> bool {
+    for a in attrs { if find_span_has_word(a.span, word) { return true } }
+    false
+}
+
+priv fn find_site_elem(el: syntax.Element, word: syntax.Span, word_text: str) -> Option<FindSite> {
+    if !find_span_has_word(el.span, word) { return .None }
+    for a in el.attrs {
+        if find_span_has_word(a.span, word) {
+            if a.value is .Expr { value } && find_span_has_word(value.span, word) {
+                return .Some(find_site_expr(value, word, word_text))
+            }
+            if !el.tag.text.is_empty() && find_is_upper(el.tag.text) && !find_is_builtin_component(el.tag.text) {
+                if a.space == .Plain && find_span_has_word(a.name.span, word) {
+                    return .Some(.ViewProp { tag: el.tag.text.clone(), prop: a.name.clone() })
+                }
+            }
+            return .Some(.NonSymbol)
+        }
+    }
+    for ch in el.children {
+        match ch {
+            .Text { span, .. } => { if find_span_has_word(span, word) { return .Some(.NonSymbol) } }
+            .Expr { value } => { if find_span_has_word(value.span, word) { return .Some(find_site_expr(value, word, word_text)) } }
+            .Element { element } => { if find_site_elem(element, word, word_text) is .Some(site) { return .Some(site) } }
+        }
+    }
+    if !el.tag.text.is_empty() && find_is_upper(el.tag.text) && !find_is_builtin_component(el.tag.text) {
+        if find_span_has_word(el.tag.span, word) || (!el.self_closing && word_text == el.tag.text) {
+            return .Some(.ViewTag { tag: el.tag.text.clone() })
+        }
+    }
+    .Some(.NonSymbol)
+}
+
+priv fn find_site_pattern(pat: syntax.Pattern, word: syntax.Span, word_text: str) -> FindSite {
+    match pat.kind {
+        .Tuple { items } | .Variant { args: items, .. } | .Or { options: items } => {
+            for p in items { if find_span_has_word(p.span, word) { return find_site_pattern(p, word, word_text) } }
+            .Normal
+        }
+        .Record { path, fields, .. } => {
+            for f in fields {
+                if f.pattern is .Some(sub) {
+                    if find_span_has_word(f.name.span, word) {
+                        return .RecordFieldLabel { path: path.clone(), field: f.name.clone(), is_pattern: true }
+                    }
+                    if find_span_has_word(sub.span, word) { return find_site_pattern(sub, word, word_text) }
+                }
+            }
+            .Normal
+        }
+        .Literal { value } => {
+            if find_span_has_word(value.view().span, word) { return find_site_expr(value.view(), word, word_text) }
+            .Normal
+        }
+        .Wild | .Bind { .. } | .Error => .Normal,
+    }
+}
+
+priv fn find_site_block(b: syntax.Block, word: syntax.Span, word_text: str) -> FindSite {
+    for st in b.stmts {
+        if !find_span_has_word(st.span, word) { continue }
+        match st.kind {
+            .Let { pattern, value, otherwise, .. } => {
+                if find_span_has_word(pattern.span, word) { return find_site_pattern(pattern, word, word_text) }
+                if find_span_has_word(value.span, word) { return find_site_expr(value, word, word_text) }
+                if otherwise is .Some(ob) && find_span_has_word(ob.span, word) { return find_site_block(ob, word, word_text) }
+            }
+            .Reactive { value, .. } => { if find_span_has_word(value.span, word) { return find_site_expr(value, word, word_text) } }
+            .Effect { body } => { if find_span_has_word(body.span, word) { return find_site_block(body, word, word_text) } }
+            .Assign { target, value, .. } => {
+                if find_span_has_word(target.span, word) { return find_site_expr(target, word, word_text) }
+                if find_span_has_word(value.span, word) { return find_site_expr(value, word, word_text) }
+            }
+            .Return { value } => { if value is .Some(e) && find_span_has_word(e.span, word) { return find_site_expr(e, word, word_text) } }
+            .Fail { value } => { if find_span_has_word(value.span, word) { return find_site_expr(value, word, word_text) } }
+            .For { pattern, iter, body } => {
+                if find_span_has_word(pattern.span, word) { return find_site_pattern(pattern, word, word_text) }
+                if find_span_has_word(iter.span, word) { return find_site_expr(iter, word, word_text) }
+                if find_span_has_word(body.span, word) { return find_site_block(body, word, word_text) }
+            }
+            .While { cond, body } => {
+                if find_span_has_word(cond.span, word) { return find_site_expr(cond, word, word_text) }
+                if find_span_has_word(body.span, word) { return find_site_block(body, word, word_text) }
+            }
+            .Expr { value } => { if find_span_has_word(value.span, word) { return find_site_expr(value, word, word_text) } }
+            .Break | .Continue | .Error => {}
+        }
+        return .Normal
+    }
+    if b.tail is .Some(t) && find_span_has_word(t.view().span, word) {
+        return find_site_expr(t.view(), word, word_text)
+    }
+    .Normal
+}
+
+priv fn find_site_expr(e: syntax.Expr, word: syntax.Span, word_text: str) -> FindSite {
+    match e.kind {
+        .Str { parts } => {
+            for p in parts {
+                if p is .Interp { expr } && find_span_has_word(expr.span, word) {
+                    return find_site_expr(expr, word, word_text)
+                }
+            }
+            .NonSymbol
+        }
+        .Tuple { items } | .List { items } => {
+            for x in items { if find_span_has_word(x.span, word) { return find_site_expr(x, word, word_text) } }
+            .Normal
+        }
+        .Struct { path, fields, base } => {
+            for f in fields {
+                if f.value is .Some(v) {
+                    if find_span_has_word(f.name.span, word) {
+                        return .RecordFieldLabel { path: path.clone(), field: f.name.clone(), is_pattern: false }
+                    }
+                    if find_span_has_word(v.span, word) { return find_site_expr(v, word, word_text) }
+                }
+            }
+            if base is .Some(b) && find_span_has_word(b.view().span, word) { return find_site_expr(b.view(), word, word_text) }
+            .Normal
+        }
+        .Field { target, .. } => {
+            if find_span_has_word(target.view().span, word) { return find_site_expr(target.view(), word, word_text) }
+            .Normal
+        }
+        .Index { target, index } => {
+            if find_span_has_word(target.view().span, word) { return find_site_expr(target.view(), word, word_text) }
+            if find_span_has_word(index.view().span, word) { return find_site_expr(index.view(), word, word_text) }
+            .Normal
+        }
+        .Call { callee, args, .. } => {
+            if find_span_has_word(callee.view().span, word) { return find_site_expr(callee.view(), word, word_text) }
+            for a in args { if find_span_has_word(a.span, word) { return find_site_expr(a, word, word_text) } }
+            .Normal
+        }
+        .Propagate { inner } | .Unary { inner, .. } => {
+            if find_span_has_word(inner.view().span, word) { return find_site_expr(inner.view(), word, word_text) }
+            .Normal
+        }
+        .Binary { left, right, .. } => {
+            if find_span_has_word(left.view().span, word) { return find_site_expr(left.view(), word, word_text) }
+            if find_span_has_word(right.view().span, word) { return find_site_expr(right.view(), word, word_text) }
+            .Normal
+        }
+        .If { cond, then, otherwise } => {
+            match cond.view() {
+                .Expr { value } => { if find_span_has_word(value.span, word) { return find_site_expr(value, word, word_text) } }
+                .Let { pattern, value } => {
+                    if find_span_has_word(pattern.span, word) { return find_site_pattern(pattern, word, word_text) }
+                    if find_span_has_word(value.span, word) { return find_site_expr(value, word, word_text) }
+                }
+            }
+            if find_span_has_word(then.span, word) { return find_site_block(then, word, word_text) }
+            if otherwise is .Some(o) && find_span_has_word(o.view().span, word) { return find_site_expr(o.view(), word, word_text) }
+            .Normal
+        }
+        .Match { subject, arms } => {
+            if find_span_has_word(subject.view().span, word) { return find_site_expr(subject.view(), word, word_text) }
+            for arm in arms {
+                if find_span_has_word(arm.pattern.span, word) { return find_site_pattern(arm.pattern, word, word_text) }
+                if arm.guard is .Some(g) && find_span_has_word(g.span, word) { return find_site_expr(g, word, word_text) }
+                if find_span_has_word(arm.body.span, word) { return find_site_expr(arm.body, word, word_text) }
+            }
+            .Normal
+        }
+        .Closure { body, .. } => {
+            if find_span_has_word(body.span, word) { return find_site_block(body, word, word_text) }
+            .Normal
+        }
+        .Provide { layers, body } => {
+            for l in layers {
+                for a in l.args { if find_span_has_word(a.span, word) { return find_site_expr(a, word, word_text) } }
+            }
+            if find_span_has_word(body.span, word) { return find_site_block(body, word, word_text) }
+            .Normal
+        }
+        .Try { body, arms } => {
+            if find_span_has_word(body.span, word) { return find_site_block(body, word, word_text) }
+            for arm in arms {
+                if find_span_has_word(arm.pattern.span, word) { return find_site_pattern(arm.pattern, word, word_text) }
+                if arm.guard is .Some(g) && find_span_has_word(g.span, word) { return find_site_expr(g, word, word_text) }
+                if find_span_has_word(arm.body.span, word) { return find_site_expr(arm.body, word, word_text) }
+            }
+            .Normal
+        }
+        .Block { block } => find_site_block(block, word, word_text),
+        .Markup { element } => find_site_elem(element.view(), word, word_text) ?? .Normal,
+        _ => .Normal,
+    }
+}
+
+priv fn find_site_fn_decl(decl: syntax.FnDecl, word: syntax.Span, word_text: str, is_top_level: bool, item_idx: u64) -> FindSite {
+    if find_site_attrs(decl.attrs, word) || find_site_generics(decl.generics, word) { return .NonSymbol }
+    if !is_top_level && find_span_has_word(decl.name.span, word) {
+        return .MethodDecl { item_idx, method: decl.name.clone() }
+    }
+    for pr in decl.params {
+        if find_span_has_word(pr.name.span, word) {
+            return if decl.body.is_some() { .Normal } else { .NonSymbol }
+        }
+        if pr.default is .Some(d) && find_span_has_word(d.span, word) { return find_site_expr(d, word, word_text) }
+    }
+    if decl.body is .Some(b) && find_span_has_word(b.span, word) { return find_site_block(b, word, word_text) }
+    .Normal
+}
+
+priv fn find_site_file(file: syntax.File, word: syntax.Span, word_text: str) -> FindSite {
+    for idx in 0..file.items.len() {
+        let item = file.items[idx]
+        if !find_span_has_word(item.span, word) { continue }
+        if find_site_attrs(item.attrs, word) { return .NonSymbol }
+        match item.kind {
+            .Fn { decl } => return find_site_fn_decl(decl, word, word_text, true, idx),
+            .Struct { name, generics, fields } => {
+                if find_site_generics(generics, word) { return .NonSymbol }
+                for f in fields {
+                    if find_site_attrs(f.attrs, word) { return .NonSymbol }
+                    if find_span_has_word(f.name.span, word) {
+                        return .FieldDecl { owner: name.text.clone(), variant: "", field: f.name.clone() }
+                    }
+                    if f.default is .Some(d) && find_span_has_word(d.span, word) { return find_site_expr(d, word, word_text) }
+                }
+            }
+            .Enum { name, generics, variants } => {
+                if find_site_generics(generics, word) { return .NonSymbol }
+                for v in variants {
+                    if find_site_attrs(v.attrs, word) { return .NonSymbol }
+                    if find_span_has_word(v.name.span, word) {
+                        return .VariantDecl { owner: name.text.clone(), variant: v.name.clone() }
+                    }
+                    if v.body is .Record { fields } {
+                        for f in fields {
+                            if find_site_attrs(f.attrs, word) { return .NonSymbol }
+                            if find_span_has_word(f.name.span, word) {
+                                return .FieldDecl { owner: name.text.clone(), variant: v.name.text.clone(), field: f.name.clone() }
+                            }
+                            if f.default is .Some(d) && find_span_has_word(d.span, word) { return find_site_expr(d, word, word_text) }
+                        }
+                    }
+                }
+            }
+            .Trait { generics, methods, .. } | .Impl { generics, methods, .. } => {
+                if find_site_generics(generics, word) { return .NonSymbol }
+                for md in methods {
+                    if find_span_has_word(md.span, word) { return find_site_fn_decl(md, word, word_text, false, idx) }
+                }
+            }
+            .Layer { params, methods, .. } => {
+                for pr in params {
+                    if find_span_has_word(pr.name.span, word) { return if methods.is_empty() { .NonSymbol } else { .Normal } }
+                    if pr.default is .Some(d) && find_span_has_word(d.span, word) { return find_site_expr(d, word, word_text) }
+                }
+                for md in methods {
+                    if find_span_has_word(md.span, word) { return find_site_fn_decl(md, word, word_text, false, idx) }
+                }
+            }
+            .View { generics, params, body, .. } => {
+                if find_site_generics(generics, word) { return .NonSymbol }
+                for pr in params {
+                    if pr.default is .Some(d) && find_span_has_word(d.span, word) { return find_site_expr(d, word, word_text) }
+                }
+                if find_span_has_word(body.span, word) { return find_site_block(body, word, word_text) }
+            }
+            .Test { params, body, .. } => {
+                for pr in params {
+                    if pr.default is .Some(d) && find_span_has_word(d.span, word) { return find_site_expr(d, word, word_text) }
+                }
+                if find_span_has_word(body.span, word) { return find_site_block(body, word, word_text) }
+            }
+            .Const { value, .. } => {
+                if find_span_has_word(value.span, word) { return find_site_expr(value, word, word_text) }
+            }
+            .Alias { generics, .. } => { if find_site_generics(generics, word) { return .NonSymbol } }
+            .Extern { members, .. } => {
+                for mem in members {
+                    match mem {
+                        .Fn { decl, .. } => {
+                            if find_span_has_word(decl.span, word) { return find_site_fn_decl(decl, word, word_text, true, idx) }
+                        }
+                        .Type { attrs, generics, .. } => {
+                            if find_site_attrs(attrs, word) || find_site_generics(generics, word) { return .NonSymbol }
+                        }
+                    }
+                }
+            }
+            .Error => {}
+        }
+        return .Normal
+    }
+    .Normal
+}
+
+fn find_in_string_or_markup(m: hir.Module, at: u64) -> bool {
+    let word = text_word(m.source, at)
+    let pos = if word.start < word.end { word.start } else { at }
+    let markup_spans = if m.path.ends_with(".blsx") { find_collect_markup_text(m.file) } else { [] }
+    if find_markup_text_at(markup_spans, pos).is_some() { return true }
+    if word.start < word.end {
+        let text = m.source[word.start..word.end].clone()
+        if find_site_file(m.file, word, text) is .NonSymbol { return true }
+    }
+    for tok in find_scan_tokens(m) {
+        if tok.span.start <= pos && pos < tok.span.end {
+            match tok.kind {
+                .StrStart | .StrText { .. } | .StrEnd | .Comment | .DocComment => return true,
+                _ => {}
+            }
+        }
+    }
     false
 }
 
@@ -27,31 +614,219 @@ priv fn find_bodies(p: Program, m: hir.Module, at: u64) -> Vec<types.TBody> {
     []
 }
 
-fn find_at(p: Program, m: hir.Module, at: u64) -> Option<Found> {
+priv fn find_struct_field(p: Program, id: hir.DefId, field: str) -> Option<Found> {
+    let .Some(.Struct { info }) = p.env.meanings.lookup(types.def_key(id)) else { return .None }
+    let ty_opt: Option<types.Ty> = .None
+    for f in info.fields { if f.name == field { ty_opt = .Some(f.ty.clone()); break } }
+    let .Some(ty) = ty_opt else { return .None }
+    let out = find_nowhere("$field: ${types.show_ty(ty)}")
+    if find_module(p, id.module) is .Some(m) {
+        for d in m.defs {
+            if d.id.name == id.name && d.item < m.file.items.len() {
+                if m.file.items[d.item].kind is .Struct { fields, .. } {
+                    for fd in fields {
+                        if fd.name.text == field {
+                            out.module = m.path.clone()
+                            out.span = fd.name.span
+                            return .Some(out)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    find_place(p, id, "", field, mut out)
+    .Some(out)
+}
+
+priv fn find_variant_field(p: Program, id: hir.DefId, variant: str, field: str) -> Option<Found> {
+    let .Some(.Enum { info }) = p.env.meanings.lookup(types.def_key(id)) else { return .None }
+    let ty_opt: Option<types.Ty> = .None
+    for v in info.variants {
+        if v.name == variant {
+            for f in v.fields { if f.name == field { ty_opt = .Some(f.ty.clone()); break } }
+            break
+        }
+    }
+    let .Some(ty) = ty_opt else { return .None }
+    let out = find_nowhere("$field: ${types.show_ty(ty)}")
+    if find_module(p, id.module) is .Some(m) {
+        for d in m.defs {
+            if d.id.name == id.name && d.item < m.file.items.len() {
+                if m.file.items[d.item].kind is .Enum { variants, .. } {
+                    for vd in variants {
+                        if vd.name.text == variant && vd.body is .Record { fields } {
+                            for fd in fields {
+                                if fd.name.text == field {
+                                    out.module = m.path.clone()
+                                    out.span = fd.name.span
+                                    return .Some(out)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn find_view_tag(p: Program, m: hir.Module, tag: str) -> Option<Found> {
+    let cx = types.Cx.new(m.path)
+    let .Some(.View { info }) = p.env.lookup(mut cx, tag) else { return .None }
+    let out = find_nowhere(types.describe(tag, .View { info: info.clone() }))
+    find_place(p, info.id, "", "", mut out)
+    .Some(out)
+}
+
+priv fn find_view_prop(p: Program, m: hir.Module, tag: str, prop: str) -> Option<Found> {
+    let cx = types.Cx.new(m.path)
+    let .Some(.View { info }) = p.env.lookup(mut cx, tag) else { return .None }
+    let ty_opt: Option<types.Ty> = .None
+    for pr in info.params { if pr.name == prop { ty_opt = .Some(pr.ty.clone()); break } }
+    let .Some(ty) = ty_opt else { return .None }
+    let out = find_nowhere("$prop: ${types.show_ty(ty)}")
+    if find_module(p, info.id.module) is .Some(vm) {
+        for d in vm.defs {
+            if d.id.name == info.id.name && d.item < vm.file.items.len() {
+                if vm.file.items[d.item].kind is .View { params, .. } {
+                    for pd in params {
+                        if pd.name.text == prop {
+                            out.module = vm.path.clone()
+                            out.span = pd.name.span
+                            return .Some(out)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn find_method_decl(p: Program, m: hir.Module, item_idx: u64, method: syntax.Name) -> Option<Found> {
+    for d in m.defs {
+        if d.item != item_idx || d.item >= m.file.items.len() { continue }
+        match m.file.items[d.item].kind {
+            .Trait { .. } => {
+                if find_trait_method(p, d.id, method.text) is .Some(f) {
+                    return .Some(Found { text: f.text, docs: f.docs, module: m.path.clone(), span: method.span })
+                }
+            }
+            .Impl { .. } => {
+                for im in p.env.impls {
+                    if im.id == d.id {
+                        if find_method(p, d.id, im.methods, method.text) is .Some(f) {
+                            return .Some(Found { text: f.text, docs: f.docs, module: m.path.clone(), span: method.span })
+                        }
+                    }
+                }
+            }
+            .Layer { .. } => {
+                if p.env.meanings.lookup(types.def_key(d.id)) is .Some(.Layer { info }) {
+                    if find_method(p, d.id, info.methods, method.text) is .Some(f) {
+                        return .Some(Found { text: f.text, docs: f.docs, module: m.path.clone(), span: method.span })
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn find_callee_member_matches(c: types.Callee, word: str) -> bool {
+    match c {
+        .Method { name, .. } | .Builtin { name, .. } | .Bound { name, .. } | .Dyn { name, .. } | .Service { name, .. } => name == word,
+        _ => false,
+    }
+}
+
+priv fn find_best_expr(p: Program, m: hir.Module, at: u64) -> (Option<types.TExpr>, Option<types.TBody>, Option<types.Local>) {
     let span = text_word(m.source, at)
-    if span.start == span.end || find_in_comment(m, at) { return .None }
-    let word = m.source[span.start..span.end].clone()
     let best: Option<types.TExpr> = .None
     let inside: Option<types.TBody> = .None
     for b in find_bodies(p, m, at) {
-        for l in b.locals { if l.span == span { return .Some(find_local(m, l)) } }
+        for l in b.locals { if l.span == span { return (.None, .None, .Some(l.clone())) } }
         if types.expr_at(b, at, false) is .Some(e) {
             let smaller = if best is .Some(o) { e.span.end - e.span.start < o.span.end - o.span.start } else { true }
             if smaller { best = .Some(e.clone()); inside = .Some(b.clone()) }
         }
     }
+    (best, inside, .None)
+}
+
+fn find_at(p: Program, m: hir.Module, at: u64) -> Option<Found> {
+    let span = text_word(m.source, at)
+    if span.start == span.end || find_in_comment(m, at) { return .None }
+    let word = m.source[span.start..span.end].clone()
+    match find_site_file(m.file, span, word) {
+        .NonSymbol => return .None,
+        .FieldDecl { owner, variant, field } => {
+            let owner_id = hir.DefId { module: m.path.clone(), name: owner }
+            return if variant.is_empty() { find_struct_field(p, owner_id, field.text) } else { find_variant_field(p, owner_id, variant, field.text) }
+        }
+        .VariantDecl { owner, variant } => {
+            let owner_id = hir.DefId { module: m.path.clone(), name: owner }
+            let out = find_variant(p, owner_id, variant.text)
+            out.module = m.path.clone()
+            out.span = variant.span
+            return .Some(out)
+        }
+        .MethodDecl { item_idx, method } => return find_method_decl(p, m, item_idx, method),
+        .ViewTag { tag } => return find_view_tag(p, m, tag),
+        .ViewProp { tag, prop } => return find_view_prop(p, m, tag, prop.text),
+        .RecordFieldLabel { path, field, is_pattern } => {
+            if !is_pattern {
+                let (best, _, _) = find_best_expr(p, m, at)
+                if best is .Some(e) {
+                    match e.kind {
+                        .Struct { id, .. } => return find_struct_field(p, id, field.text),
+                        .Variant { id, name, .. } => return find_variant_field(p, id, name, field.text),
+                        _ => {}
+                    }
+                }
+            }
+            let cx = types.Cx.new(m.path)
+            if path.len() == 1 {
+                if p.env.lookup(mut cx, path[0].text) is .Some(.Struct { info }) {
+                    return find_struct_field(p, info.id, field.text)
+                }
+            } else if path.len() == 2 {
+                if p.env.lookup(mut cx, path[0].text) is .Some(.Enum { info }) {
+                    return find_variant_field(p, info.id, path[1].text, field.text)
+                }
+            }
+            return .None
+        }
+        .Normal => {}
+    }
+    let (best, inside, local_decl) = find_best_expr(p, m, at)
+    if local_decl is .Some(l) { return .Some(find_local(m, l)) }
     if best is .Some(e) {
         match e.kind {
-            .Str { .. } | .Int { .. } | .Float { .. } => { return .None }
+            .Str { .. } | .Interp { .. } | .Int { .. } | .Float { .. } => { return .None }
             .Local { id } => { if inside is .Some(b) { if b.locals[id].name == word { return .Some(find_local(m, b.locals[id])) } } }
             .Field { target, name } => {
-                if name == word && e.ty != .Error {
+                if name == word {
+                    if e.ty == .Error { return .None }
                     let out = find_nowhere("$name: ${types.show_ty(e.ty)}")
-                    if target.view().ty is .Named { id, .. } { find_place(p, id, "", name, mut out) }
+                    if target.view().ty is .Named { id, .. } {
+                        if find_struct_field(p, id, name) is .Some(f) {
+                            out.module = f.module
+                            out.span = f.span
+                        } else {
+                            find_place(p, id, "", name, mut out)
+                        }
+                    }
                     return .Some(out)
                 }
             }
-            .Call { callee, .. } | .FnRef { callee } => { if find_callee(p, callee, word) is .Some(f) { return .Some(f) } }
+            .Call { callee, .. } | .FnRef { callee } => {
+                if find_callee(p, callee, word) is .Some(f) { return .Some(f) }
+                if find_callee_member_matches(callee, word) { return .None }
+            }
             .Variant { id, name, .. } => { if name == word { return .Some(find_variant(p, id, name)) } }
             _ => {}
         }
@@ -80,7 +855,7 @@ priv fn find_id(module: str, name: str, m: types.Meaning) -> hir.DefId {
         .Fn { info } | .ExternFn { info } => info.id.clone(),
         .Struct { info } => info.id.clone(), .Enum { info } => info.id.clone(), .Trait { info } => info.id.clone(),
         .Layer { info } => info.id.clone(), .View { info } => info.id.clone(),
-        .Const { id, .. } | .ExternType { id } => id.clone(),
+        .Const { id, .. } | .ExternType { id, .. } => id.clone(),
         .Alias { .. } => hir.DefId { module: module.clone(), name: name.clone() },
     }
 }
@@ -240,7 +1015,7 @@ fn suggest_names(p: Program, m: hir.Module, at: u64) -> Vec<Suggestion> {
             }
         } else if d.kind != .Impl && d.kind != .Test { names.push(d.id.name.clone()) }
     }
-    for i in m.file.imports { for n in i.names { names.push(n.text.clone()) } }
+    for i in m.file.imports { for n in i.names { let nm = n.alias ?? n.name; names.push(nm.text.clone()) } }
     for n in types.prelude_names() { names.push(n.clone()) }
     for n in names {
         let cx = types.Cx.new(m.path)
@@ -257,4 +1032,216 @@ fn suggest_names(p: Program, m: hir.Module, at: u64) -> Vec<Suggestion> {
         "fn", "for", "if", "impl", "import", "in", "is", "layer", "let", "match", "needs", "provide", "resource", "return", "signal", "struct", "test", "trait",
         "true", "try", "type", "var", "view", "while"] { suggest(mut out, n, KIND_KEYWORD, "") }
     out
+}
+
+/// Markup tag and directive completions inside `.blsx` files.
+fn suggest_markup(p: Program, m: hir.Module, at: u64) -> Option<Vec<Suggestion>> {
+    if !m.path.ends_with(".blsx") || at == 0 { return .None }
+    let start = if at > 16 { at - 16 } else { 0 }
+    let tail = m.source[start..at].clone()
+    if tail.ends_with("<") {
+        let out: Vec<Suggestion> = []
+        for b in ["For", "Show", "Suspense", "Portal", "Island", "Key", "ErrorBoundary", "Head", "JsonLd"] {
+            suggest(mut out, b, 7, "builtin component")
+        }
+        for d in m.defs { if d.kind == .View { suggest(mut out, d.id.name, 3, "view") } }
+        for t in ["div", "span", "main", "section", "header", "footer", "nav", "h1", "h2", "p", "a", "button", "form", "input", "label", "select", "textarea", "ul", "li", "table", "tr", "td", "img"] {
+            suggest(mut out, t, 10, "element")
+        }
+        return .Some(out)
+    }
+    if tail.ends_with("on:") {
+        let out: Vec<Suggestion> = []
+        for item in ["click", "input", "change", "submit", "keydown", "keyup", "focus", "blur", "pointerdown", "pointermove", "scroll"] { suggest(mut out, item, KIND_FIELD, "event") }
+        return .Some(out)
+    }
+    if tail.ends_with("bind:") {
+        let out: Vec<Suggestion> = []
+        for item in ["value", "checked", "group", "values", "files", "open"] { suggest(mut out, item, KIND_FIELD, "binding") }
+        return .Some(out)
+    }
+    if tail.ends_with("class:") {
+        let out: Vec<Suggestion> = []
+        for item in ["active", "selected", "disabled", "hidden", "open", "loading", "error"] { suggest(mut out, item, KIND_FIELD, "class toggle") }
+        return .Some(out)
+    }
+    if tail.ends_with("style:") {
+        let out: Vec<Suggestion> = []
+        for item in ["color", "background", "display", "opacity", "width", "height", "transform"] { suggest(mut out, item, KIND_FIELD, "inline style") }
+        return .Some(out)
+    }
+    if tail.ends_with("prop:") {
+        let out: Vec<Suggestion> = []
+        for item in ["value", "checked", "disabled", "indeterminate", "scrollTop"] { suggest(mut out, item, KIND_FIELD, "DOM property") }
+        return .Some(out)
+    }
+    .None
+}
+
+/// Every occurrence of `target` (`word`) across all modules in `p`.
+fn find_references_for(p: Program, word: str, target: Found) -> Vec<(str, syntax.Span)> {
+    let out: Vec<(str, syntax.Span)> = []
+    if word.is_empty() || find_is_keyword(word) { return out }
+    for mod in p.graph.modules {
+        let pos: u64 = 0
+        while text_find(mod.source, pos, "", word) is .Some(hit) {
+            pos = hit.end
+            if find_in_comment(mod, hit.start) || find_in_string_or_markup(mod, hit.start) { continue }
+            if mod.path == target.module && hit == target.span {
+                out.push((mod.path.clone(), hit))
+                continue
+            }
+            if find_at(p, mod, hit.start) is .Some(h) {
+                if h.module == target.module && h.span == target.span { out.push((mod.path.clone(), hit)) }
+            }
+        }
+    }
+    out
+}
+
+/// Every occurrence of the identifier at `at` across all modules in `p`.
+/// Returns empty when `at` is on a keyword, comment, string literal, markup text, or unresolved token.
+fn find_references(p: Program, m: hir.Module, at: u64) -> Vec<(str, syntax.Span)> {
+    let sp = text_word(m.source, at)
+    if sp.start == sp.end { return [] }
+    let word = m.source[sp.start..sp.end].clone()
+    if find_is_keyword(word) || find_in_comment(m, at) || find_in_string_or_markup(m, at) { return [] }
+    let .Some(target) = find_at(p, m, at) else { return [] }
+    find_references_for(p, word, target)
+}
+
+/// LSP `DocumentSymbol` JSON array for one module.
+fn find_document_symbols(m: hir.Module) -> str {
+    let items: Vec<str> = []
+    for d in m.defs {
+        if d.kind == .Impl || d.kind == .Test || d.item >= m.file.items.len() { continue }
+        let item = m.file.items[d.item]
+        let kind: u64 = match d.kind {
+            .Fn | .ExternFn | .View => 12,
+            .Struct => 23,
+            .Enum => 10,
+            .Trait => 11,
+            .Const => 14,
+            _ => 7,
+        }
+        let sel = text_find(m.source, d.start, "", d.id.name) ?? item.span
+        items.push("{\"name\":${js.json_quote(d.id.name)},\"kind\":$kind,\"range\":${text_range(m.source, item.span)},\"selectionRange\":${text_range(m.source, sel)}}")
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+/// LSP `SymbolInformation` JSON array matching `query` across all open/loaded programs.
+fn find_workspace_symbols(programs: Vec<Program>, root: str, query: str) -> str {
+    let q = query.lower()
+    let seen: Set<str> = Set.new()
+    let items: Vec<str> = []
+    for p in programs {
+        for m in p.graph.modules {
+            for d in m.defs {
+                if d.kind == .Impl || d.kind == .Test || d.item >= m.file.items.len() { continue }
+                let key = "${m.path}#${d.id.name}"
+                if !seen.insert(key) { continue }
+                if !q.is_empty() && !d.id.name.lower().contains(q) { continue }
+                let kind: u64 = match d.kind {
+                    .Fn | .ExternFn | .View => 12, .Struct => 23, .Enum => 10, .Trait => 11, .Const => 14, _ => 7,
+                }
+                let full_path = if text_is_abs_path(m.path) { m.path } else if root == "/" { "/${m.path}" } else { "$root/${m.path}" }
+                let uri = "file://${text_encode_path(full_path)}"
+                items.push("{\"name\":${js.json_quote(d.id.name)},\"kind\":$kind,\"location\":{\"uri\":${js.json_quote(uri)},\"range\":${text_range(m.source, m.file.items[d.item].span)}}}")
+            }
+        }
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+/// LSP `SignatureHelp` JSON (or `"null"`) for the enclosing call at `at`.
+fn find_signature_help(p: Program, m: hir.Module, at: u64) -> str {
+    let depth: u64 = 0
+    let commas: u64 = 0
+    let i = std.num.min(at, m.source.len())
+    let open_at: Option<u64> = .None
+    while i > 0 {
+        i -= 1
+        let b = m.source.byte(i)
+        if b == 41 { depth += 1 }
+        else if b == 40 {
+            if depth == 0 { open_at = .Some(i); break }
+            depth -= 1
+        } else if b == 44 && depth == 0 { commas += 1 }
+    }
+    let .Some(lp) = open_at else { return "null" }
+    if lp == 0 { return "null" }
+    let .Some(f) = find_at(p, m, lp - 1) else { return "null" }
+    let sig = f.text.split("\n")[0].clone()
+    "{\"signatures\":[{\"label\":${js.json_quote(sig)}}],\"activeSignature\":0,\"activeParameter\":$commas}"
+}
+
+/// LSP `SemanticTokens` (`data` delta array) for one module.
+/// Legend: 0=keyword, 1=type, 2=function, 3=variable, 4=string, 5=number, 6=comment.
+fn find_semantic_tokens(m: hir.Module) -> str {
+    let tokens = find_scan_tokens(m)
+    let data: Vec<str> = []
+    let prev_line: u64 = 0
+    let prev_col: u64 = 0
+    let line: u64 = 0
+    let line_start: u64 = 0
+    let cursor: u64 = 0
+    for tok in tokens {
+        let kind: Option<u64> = match tok.kind {
+            .Keyword => .Some(0),
+            .Upper => .Some(1),
+            .Ident => .Some(3),
+            .StrStart | .StrText { .. } | .StrEnd => .Some(4),
+            .Int { .. } | .Float { .. } => .Some(5),
+            .Comment | .DocComment => .Some(6),
+            _ => .None,
+        }
+        let .Some(t_kind) = kind else { continue }
+        let start = std.num.min(tok.span.start, m.source.len())
+        let end = std.num.min(tok.span.end, m.source.len())
+        if end <= start || start < cursor { continue }
+        while cursor < start {
+            if m.source.byte(cursor) == 10 { line += 1; line_start = cursor + 1 }
+            cursor += 1
+        }
+        let col: u64 = 0
+        for k in line_start..start { col += text_width(m.source.byte(k)) }
+        let len: u64 = 0
+        let multiline = for k in start..end {
+            let b = m.source.byte(k)
+            if b == 10 { break true }
+            len += text_width(b)
+        } else { false }
+        if multiline || len == 0 { continue }
+        if line < prev_line || (line == prev_line && col < prev_col) { continue }
+        let d_line = line - prev_line
+        let d_col = if d_line == 0 { col - prev_col } else { col }
+        data.push("$d_line,$d_col,$len,$t_kind,0")
+        prev_line = line
+        prev_col = col
+    }
+    "{\"data\":[${std.text.join(data, ",")}]}"
+}
+
+/// Quick-fix code actions (auto-import from another module in the project, add missing `needs`).
+fn find_code_actions(p: Program, m: hir.Module, uri: str, diags: Vec<hir.ModuleDiag>, start_off: u64, end_off: u64) -> str {
+    let actions: Vec<str> = []
+    for d in diags {
+        if d.module != m.path { continue }
+        if d.diag.span.end < start_off || d.diag.span.start > end_off { continue }
+        if d.diag.code == "E_UNKNOWN_NAME" {
+            let name = m.source[std.num.min(d.diag.span.start, m.source.len())..std.num.min(d.diag.span.end, m.source.len())].clone()
+            for other in p.graph.modules {
+                if other.path == m.path { continue }
+                for def in other.defs {
+                    if def.exported && def.id.name == name {
+                        let import_line = "import { $name } from \"/${other.path}\"\n"
+                        actions.push("{\"title\":${js.json_quote("Import `$name` from /${other.path}")},\"kind\":\"quickfix\",\"edit\":{\"changes\":{${js.json_quote(uri)}:[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"newText\":${js.json_quote(import_line)}}]}}}")
+                        break
+                    }
+                }
+            }
+        }
+    }
+    "[${std.text.join(actions, ",")}]"
 }

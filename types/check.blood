@@ -37,14 +37,42 @@ priv fn check_wasm_mode(mut cx: Cx, a: syntax.Attribute) {
     }
 }
 
-priv fn check_json_fields(mut cx: Cx, fields: Vec<syntax.FieldDef>, in_variant: bool) {
+priv fn check_json_fields(mut cx: Cx, fields: Vec<syntax.FieldDef>, in_variant: bool, tag_key: str) {
     let all: Vec<(syntax.Name, Vec<syntax.Attribute>)> = []
     for f in fields { all.push((f.name.clone(), f.attrs.clone())) }
-    json_check_names(mut cx, all, in_variant)
+    json_check_names(mut cx, all, in_variant, tag_key)
 }
 
 priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax.Item, mut bodies: Vec<TBody>) {
-    if !(item.kind is .Fn { .. }) { for a in item.attrs { cx.error("E_ATTRIBUTE", a.span, "attributes can only be written on functions of a module") } }
+    match item.kind {
+        .Fn { .. } => {}
+        .View { .. } => {
+            for a in item.attrs {
+                let ok_render = a.name.text == "render" && a.args.len() == 1 && a.args[0].name.is_none()
+                    && (if a.args[0].value.kind is .Str { parts } {
+                        parts.len() == 1 && parts[0] is .Text { value } && (value == "static" || value == "ssr" || value == "client")
+                    } else { false })
+                if !ok_render { cx.error("E_ATTRIBUTE", a.span, "write `@render(\"static\" | \"ssr\" | \"client\")` on views") }
+            }
+        }
+        .Enum { .. } => {
+            for a in item.attrs {
+                if json_tag_name([a.clone()]).is_none() {
+                    cx.error("E_ATTRIBUTE", a.span, "only `@tag(\"name\")` can be written on enums")
+                }
+            }
+        }
+        .Extern { .. } => {
+            for a in item.attrs {
+                if a.name.text != "trusted_extern" || !a.args.is_empty() {
+                    cx.error("E_ATTRIBUTE", a.span, "unknown attribute `${a.name.text}` on extern module")
+                }
+            }
+        }
+        _ => {
+            for a in item.attrs { cx.error("E_ATTRIBUTE", a.span, "attributes can only be written on functions of a module") }
+        }
+    }
     match item.kind {
         .Fn { decl } => {
             let .Some(.Fn { info }) = env.get(mut cx, d.id) else { return }
@@ -61,7 +89,8 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
             let tys: Vec<Ty> = []
             for p in params {
                 let t = env.lower(mut cx, p.ty)
-                if is_property && !check_can_generate(t) {
+                let seen: Vec<hir.DefId> = []
+                if is_property && !check_can_generate(env, mut cx, t, mut seen) {
                     cx.error("E_PROPERTY_TYPE", p.ty.span, "no random values can be made for `${show_ty(t)}`")
                 }
                 tys.push(move t)
@@ -116,19 +145,21 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
                 return
             }
         }
-        .Layer { service, methods, .. } => {
+        .Layer { params: lparams, service, methods, .. } => {
             let .Some(.Layer { info }) = env.get(mut cx, d.id) else { return }
+            check_param_names(mut cx, lparams)
+            check_defaults(env, mut cx, info.params)
             check_method_names(mut cx, methods)
             if env.get(mut cx, info.service) is .Some(.Trait { info: of }) && !service.is_empty() {
-                check_conforms(mut cx, of.methods, info.methods, methods, Map.new(), service[0].span)
+                check_conforms_layer(mut cx, of.methods, info.methods, methods, info.needs, service[0].span)
             }
-            check_methods(env, mut cx, info.methods, methods, mut bodies)
+            check_layer_methods(env, mut cx, info.params, lparams, info.needs, info.methods, methods, mut bodies)
         }
         .Struct { fields, .. } => {
             let .Some(.Struct { info }) = env.get(mut cx, d.id) else { return }
             cx.generics = info.generics.clone()
             check_field_list(env, mut cx, m, d.exported, fields, info.fields)
-            check_json_fields(mut cx, fields, false)
+            check_json_fields(mut cx, fields, false, "")
             for i in 0..std.num.min(fields.len(), info.fields.len()) {
                 let seen: Vec<hir.DefId> = []
                 if check_contains(env, mut cx, info.fields[i].ty, d.id, mut seen) {
@@ -143,11 +174,12 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
             let renamed: Vec<(syntax.Name, Vec<syntax.Attribute>)> = []
             for v in variants { names.push(v.name.clone()); renamed.push((v.name.clone(), v.attrs.clone())) }
             check_unique(mut cx, names)
-            json_check_names(mut cx, renamed, false)
+            json_check_names(mut cx, renamed, false, "")
+            let tag_key = json_tag_name(item.attrs) ?? "tag"
             for i in 0..std.num.min(variants.len(), info.variants.len()) {
                 if variants[i].body is .Record { fields } {
                     check_field_list(env, mut cx, m, d.exported, fields, info.variants[i].fields)
-                    check_json_fields(mut cx, fields, true)
+                    check_json_fields(mut cx, fields, true, tag_key)
                 } else if d.exported {
                     for f in info.variants[i].fields { check_private(mut cx, m, f.ty, variants[i].name.span) }
                 }
@@ -165,20 +197,29 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
             if d.exported { check_private(mut cx, m, ty, name.span) }
         }
         .Extern { source, members } => {
-            check_extern_source(mut cx, source, item.span)
-            let names: Vec<syntax.Name> = []
-            for x in members {
-                match x {
-                    .Fn { decl } => {
-                        names.push(decl.name.clone())
-                        check_param_names(mut cx, decl.params)
-                        let id = hir.DefId { module: d.id.module.clone(), name: decl.name.text.clone() }
-                        if env.get(mut cx, id) is .Some(.ExternFn { info }) { check_extern_fn(env, mut cx, info, decl.name.span) }
+            let is_first = d.kind == .Extern || (!members.is_empty() && match members[0] {
+                .Fn { decl, .. } => d.kind == .ExternFn && decl.name.text == d.id.name,
+                .Type { name, .. } => d.kind == .ExternType && name.text == d.id.name,
+            })
+            if is_first {
+                check_extern_source(mut cx, source, item.span)
+                let names: Vec<syntax.Name> = []
+                for x in members {
+                    match x {
+                        .Fn { decl, .. } => names.push(decl.name.clone()),
+                        .Type { name, .. } => names.push(name.clone()),
                     }
-                    .Type { name } => names.push(name.clone()),
+                }
+                check_unique(mut cx, names)
+            }
+            if d.kind == .ExternFn {
+                for x in members {
+                    if x is .Fn { decl, .. } && decl.name.text == d.id.name {
+                        check_param_names(mut cx, decl.params)
+                        if env.get(mut cx, d.id) is .Some(.ExternFn { info }) { check_extern_fn(env, mut cx, info, decl.name.span) }
+                    }
                 }
             }
-            check_unique(mut cx, names)
         }
         .Error => {}
     }
@@ -293,14 +334,108 @@ priv fn check_is_const(e: TExpr) -> bool {
     }
 }
 
-priv fn check_can_generate(ty: Ty) -> bool {
+priv fn check_layer_methods(
+    env: Env, mut cx: Cx, lpinfos: Vec<ParamInfo>, lpdecls: Vec<syntax.Param>, lneeds: Needs,
+    infos: Vec<FnInfo>, decls: Vec<syntax.FnDecl>, mut bodies: Vec<TBody>,
+) {
+    for i in 0..std.num.min(infos.len(), decls.len()) {
+        let info = infos[i]
+        let decl = decls[i]
+        let .Some(body) = decl.body else { continue }
+        let generics = cx.generics.clone()
+        let effects = cx.effects.clone()
+        let bounds = cx.bounds.clone()
+        for g in info.generics { cx.generics.push(g.clone()) }
+        for e in info.effects { cx.effects.push(e.clone()) }
+        for b in info.bounds { cx.bounds.push(b.clone()) }
+        check_defaults(env, mut cx, info.params)
+        check_param_names(mut cx, decl.params)
+        cx.push_scope()
+        let ids: Vec<u64> = []
+        for k in 0..std.num.min(lpdecls.len(), lpinfos.len()) {
+            let _ = cx.declare(lpdecls[k].name, lpinfos[k].ty, .Param)
+        }
+        for k in 0..std.num.min(decl.params.len(), info.sig.params.len()) {
+            ids.push(cx.declare(decl.params[k].name, info.sig.params[k], .Param))
+        }
+        let body_needs = needs_union(info.sig.needs, lneeds)
+        cx.frames.push(Frame { ret: info.sig.ret.clone(), fails: info.sig.fails.clone(), is_async: info.sig.is_async, needs: body_needs, loops: 0, tries: [] })
+        let block = check_block_as(env, mut cx, body, info.sig.ret)
+        let _ = cx.frames.pop() ?? Frame { ret: .Unit, fails: .None, is_async: false, needs: Needs.none(), loops: 0, tries: [] }
+        cx.pop_scope()
+        bodies.push(check_finish(env, mut cx, info.name, ids, info.sig, move block))
+        cx.generics = move generics
+        cx.effects = move effects
+        cx.bounds = move bounds
+    }
+}
+
+priv fn check_conforms_layer(mut cx: Cx, wanted: Vec<FnInfo>, found: Vec<FnInfo>, decls: Vec<syntax.FnDecl>, lneeds: Needs, at: syntax.Span) {
+    let empty: Map<str, Ty> = Map.new()
+    for w in wanted {
+        let present = false
+        for i in 0..std.num.min(found.len(), decls.len()) {
+            if found[i].name != w.name { continue }
+            present = true
+            let w_allow = w.clone()
+            w_allow.sig.needs = needs_union(w.sig.needs, lneeds)
+            if !check_same_sig(w_allow, found[i], empty) {
+                cx.error("E_IMPL_SIGNATURE", decls[i].name.span, "`${w.name}` must be `${show_ty(Ty.Fn { sig: Box.new(w.sig.clone()) })}`")
+            }
+        }
+        if !present { cx.error("E_IMPL_MISSING", at, "missing `${w.name}`") }
+    }
+    for d in decls {
+        let known = false
+        for w in wanted { if w.name == d.name.text { known = true } }
+        if !known { cx.error("E_IMPL_EXTRA", d.name.span, "`${d.name.text}` is not part of it") }
+    }
+}
+
+priv fn check_can_generate(env: Env, mut cx: Cx, ty: Ty, mut seen: Vec<hir.DefId>) -> bool {
     match ty {
         .Bool | .I32 | .U32 | .I64 | .U64 | .F64 | .Str | .Unit | .Error => true,
         .Tuple { items } => {
-            for i in items { if !check_can_generate(i) { return false } }
+            for i in items { if !check_can_generate(env, mut cx, i, mut seen) { return false } }
             true
         }
-        .Named { id, args } => id.module == "std" && (id.name == "List" || id.name == "Option") && args.len() == 1 && check_can_generate(args[0]),
+        .Named { id, args } => {
+            if id.module == "std" {
+                if (id.name == "List" || id.name == "Option" || id.name == "Set") && args.len() == 1 {
+                    return check_can_generate(env, mut cx, args[0], mut seen)
+                }
+                if (id.name == "Result" || id.name == "Map") && args.len() == 2 {
+                    return check_can_generate(env, mut cx, args[0], mut seen) && check_can_generate(env, mut cx, args[1], mut seen)
+                }
+                return false
+            }
+            if seen.contains(id) { return false }
+            seen.push(id.clone())
+            let ok = match env.get(mut cx, id) {
+                .Some(.Struct { info }) if !info.builtin => {
+                    let map = zip_types(info.generics, args)
+                    let good = true
+                    for f in info.fields {
+                        if !check_can_generate(env, mut cx, subst(f.ty, map, Map.new()), mut seen) { good = false; break }
+                    }
+                    good
+                }
+                .Some(.Enum { info }) => {
+                    let map = zip_types(info.generics, args)
+                    let good = !info.variants.is_empty()
+                    for v in info.variants {
+                        for f in v.fields {
+                            if !check_can_generate(env, mut cx, subst(f.ty, map, Map.new()), mut seen) { good = false; break }
+                        }
+                        if !good { break }
+                    }
+                    good
+                }
+                _ => false,
+            }
+            let _ = seen.pop() ?? id
+            ok
+        }
         _ => false,
     }
 }

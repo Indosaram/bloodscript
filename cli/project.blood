@@ -33,6 +33,35 @@ fn new_project(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     ""
 }
 
+fn new_project_template(dir: str, tmpl: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(tmpl is "fullstack" | "site" | "api") { return "unknown template `$tmpl`; expected fullstack, site, or api" }
+    if std.sys.Fs.exists(dir)? && !std.sys.Fs.list(dir)?.is_empty() { return "`$dir` is not empty" }
+    std.sys.Fs.make_dir_all(dir)?
+    write_shared("$dir/AGENTS.md", NEW_AGENTS)?
+    write_shared("$dir/.gitignore", ".bls/\nout/\n*.db\n")?
+    if tmpl == "site" {
+        std.sys.Fs.make_dir_all("$dir/pages")?
+        std.sys.Fs.make_dir_all("$dir/public")?
+        write_shared("$dir/bls.toml", "[project]\nname = \"$dir\"\n\n[build]\nadapter = \"static\"\n")?
+        write_shared("$dir/pages/index.blsx", "export view App() {\n    <main>\n        <h1>Welcome to $dir</h1>\n        <p>Built with BloodScript static site generation.</p>\n    </main>\n}\n")?
+    } else if tmpl == "api" {
+        std.sys.Fs.make_dir_all("$dir/routes/api")?
+        write_shared("$dir/bls.toml", "[project]\nname = \"$dir\"\n\n[build]\nadapter = \"node\"\n")?
+        write_shared("$dir/routes/api/health.bls", "import { Request, HttpResponse } from \"std/http\"\n\nexport fn get(req: Request) -> HttpResponse {\n    HttpResponse.text(200, \"ok\")\n}\n")?
+    } else {
+        std.sys.Fs.make_dir_all("$dir/routes/api")?
+        std.sys.Fs.make_dir_all("$dir/src")?
+        std.sys.Fs.make_dir_all("$dir/migrations")?
+        std.sys.Fs.make_dir_all("$dir/public")?
+        write_shared("$dir/bls.toml", "[project]\nname = \"$dir\"\n\n[build]\nadapter = \"node\"\n\n[paths]\n\"@\" = \"src\"\n\n[assets]\ncss = [\"src/style.css\"]\n\n[db]\nmigrations = \"migrations\"\n")?
+        write_shared("$dir/src/style.css", "body { font-family: system-ui, sans-serif; margin: 2rem; }\n")?
+        write_shared("$dir/migrations/001_init.sql", "CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL);\n")?
+        write_shared("$dir/routes/index.blsx", "export view App() {\n    signal count = 0\n    <main>\n        <h1>$dir</h1>\n        <button on:click={fn() { count = count + 1 }}>Clicked {count}</button>\n    </main>\n}\n")?
+        write_shared("$dir/routes/api/health.bls", "import { Request, HttpResponse } from \"std/http\"\n\nexport fn get(req: Request) -> HttpResponse {\n    HttpResponse.text(200, \"ok\")\n}\n")?
+    }
+    ""
+}
+
 /// Everything found so far, over all entries.
 struct Report { diags: Vec<hir.ModuleDiag>, sources: Map<str, str>, checked: Vec<str>, reused: u64, warning: str, site: str }
 
@@ -43,15 +72,20 @@ priv fn entry_target(o: Options, file: str) -> types.Target {
 }
 
 fn check_entry(o: Options, file: str, mut r: Report) -> hir.Graph needs { std.sys.Fs } fails { std.sys.IoError } {
-    let g = hir.load(".", file)
+    let (g, _) = check_entry_full(o, file, mut r)?
+    g
+}
+
+fn check_entry_full(o: Options, file: str, mut r: Report) -> (hir.Graph, driver.PrebuiltWasm) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let g = hir.load_with_paths(".", file, Map.new(), o.cfg.paths)
     let store = cache.Store.open(".bls/cache.db")?
     if store.warning is .Some(w) { r.warning = w.clone() }
-    let result = driver.check_types(g, mut store, "", SOURCE_HASH, entry_target(o, file), hir_path(g, file))
+    let result = driver.check_types_opts(g, mut store, "", SOURCE_HASH, entry_target(o, file), hir_path(g, file), o.cfg.raw_hash)
     for m in g.modules { r.sources.insert(m.path.clone(), m.source.clone()) }
     for d in result.diags { if !r.diags.contains(d) { r.diags.push(d.clone()) } }
     for id in result.checked { r.checked.push("${id.module}#${id.name}") }
     r.reused += result.reused
-    g
+    (g, result.wasm_built)
 }
 
 /// The entry as the graph names it, without a leading "./".
@@ -70,20 +104,35 @@ fn check_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { s
 fn build_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
     let graphs: Vec<hir.Graph> = []
+    let wasm_map: Map<str, driver.PrebuiltWasm> = Map.new()
     for f in o.files {
         if entry_target(o, f) == .Shared { return main_failed("bls build needs --target browser or --target server") }
-        let g = check_entry(o, f, mut r)?
+        let (g, wb) = check_entry_full(o, f, mut r)?
         build_find_start(g, mut r)
+        wasm_map.insert(f.clone(), wb)
         graphs.push(g)
     }
     let site = if r.diags.is_empty() { site_plan(graphs, mut r) } else { Option<Site>.None }
     if !r.diags.is_empty() { return print_report(o, r, [])? }
+    let written = build_emit_and_write(o, graphs, wasm_map, site, mut r)?
+    if !r.diags.is_empty() { return print_report(o, r, [])? }
+    if written.is_empty() && !r.warning.is_empty() { return main_failed(r.warning) }
+    print_report(o, r, written)?
+}
+
+fn build_emit_and_write(
+    o: Options,
+    graphs: Vec<hir.Graph>,
+    wasm_map: Map<str, driver.PrebuiltWasm>,
+    site: Option<Site>,
+    mut r: Report,
+) -> Vec<str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let (pid, nonce) = std.sys.Fs.temp_seed("build")
     let stage = ".bls/build-$pid-$nonce"
     let files: Vec<driver.OutFile> = []
     let problem = try {
-        let found = build_files(o, graphs, stage, mut files)?
-        if found.is_empty() { if site is .Some(s) { found = site_files(s, stage, mut files)? } }
+        let found = build_files(o, graphs, wasm_map, stage, mut files)?
+        if found.is_empty() { if site is .Some(s) { found = site_files(o, s, stage, mut files)? } }
         if found.is_empty() && site.is_some() { site_clean(o.out, files)? }
         found
     } catch {
@@ -92,15 +141,16 @@ fn build_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pr
     }
     if !problem.is_empty() {
         if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
-        return main_failed(problem)
+        r.warning = problem
+        return []
     }
     let written: Vec<str> = []
     for f in files {
-        // What public/ holds is copied as it is.
-        if !f.data.is_empty() && (!f.path.starts_with("site/") || f.path.starts_with("site/islands/")) {
+        // Only optimize WebAssembly modules, never arbitrary binary assets (images, fonts, etc.).
+        if !f.data.is_empty() && f.path.ends_with(".wasm") && (!f.path.starts_with("site/") || f.path.starts_with("site/islands/")) {
             let data = f.data.clone()
-            let problem = build_optimize(stage, mut data)?
-            if !problem.is_empty() { r.warning = "${f.path} is larger and slower than it could be: $problem" }
+            let opt_err = build_optimize(stage, mut data)?
+            if !opt_err.is_empty() { r.warning = "${f.path} is larger and slower than it could be: $opt_err" }
             build_write(o.out, driver.OutFile { path: f.path.clone(), text: "", data })?
             written.push("${o.out}/${f.path}")
             continue
@@ -114,19 +164,33 @@ fn build_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pr
         for f in files { if f.path.starts_with("site/") && f.path.ends_with(".html") && f.data.is_empty() { pages += 1 } }
         r.site = "wrote ${o.out}/site (pages: $pages, islands: ${s.islands.len()})"
     }
-    print_report(o, r, written)?
+    written
 }
 
-/// The version of wasm-opt that the output is tested with.
-const WASM_OPT: str = "134"
+/// Minimum wasm-opt version required for GC/bulk-memory optimizations.
+const WASM_OPT_MIN: u64 = 134
+
+priv fn build_parse_wasm_opt_ver(stdout: str) -> Option<u64> {
+    if !stdout.starts_with("wasm-opt version ") { return .None }
+    let rest = stdout[17..stdout.len()]
+    let digits = ""
+    for b in std.bytes.of_str(rest) {
+        if b >= 48 && b <= 57 { digits.push(std.text.from_utf8_lossy([b])) } else { break }
+    }
+    if digits.is_empty() { return .None }
+    let n: u64 = 0
+    for b in std.bytes.of_str(digits) { n = n * 10 + (b - 48).to_u64() }
+    .Some(n)
+}
 
 /// Make a WebAssembly module smaller. Returns why it could not, or "".
 priv fn build_optimize(stage: str, mut data: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let version = std.sys.command("wasm-opt")
     std.sys.arg(mut version, "--version")
-    let missing = "wasm-opt $WASM_OPT is not installed (npm install -g binaryen@$WASM_OPT.0.0)"
+    let missing = "wasm-opt >= $WASM_OPT_MIN is not installed (npm install -g binaryen@$WASM_OPT_MIN.0.0)"
     let found = try { std.sys.Process.run_status(version)?.stdout } catch { std.sys.IoError { .. } => return missing }
-    if !found.starts_with("wasm-opt version $WASM_OPT") { return missing }
+    let .Some(ver) = build_parse_wasm_opt_ver(found) else { return missing }
+    if ver < WASM_OPT_MIN { return missing }
     build_write(stage, driver.OutFile { path: "in.wasm", text: "", data: data.clone() })?
     let cmd = std.sys.command("wasm-opt")
     // Checked arithmetic is made of small functions, which engines call unless they are put in place here.
@@ -162,52 +226,543 @@ priv fn build_stem(path: str) -> str {
 
 priv fn build_is_page(path: str) -> bool { path.ends_with(".blsx") }
 
-/// A program starts at `main` and a page at the view `App`.
+/// A program starts at `main` (or `fetch`), and a page at `App`. Route modules follow route conventions.
 priv fn build_find_start(g: hir.Graph, mut r: Report) {
     if g.modules.is_empty() { return }
     let m = g.modules[g.modules.len() - 1].clone()
-    if types.is_static_page(m.path) { return }
+    if types.is_static_page(m.path) || m.path.starts_with("routes/") { return }
     let page = build_is_page(m.path)
     for d in m.defs {
-        if d.exported && ((page && d.kind == .View && d.id.name == "App") || (!page && d.kind == .Fn && d.id.name == "main")) { return }
+        if d.exported && ((page && d.kind == .View && d.id.name == "App") || (!page && d.kind == .Fn && (d.id.name == "main" || d.id.name == "fetch"))) { return }
     }
     let message = if page { "a page must have `export view App`" } else { "a program must have `export fn main`" }
     r.diags.push(hir.ModuleDiag { module: m.path.clone(), diag: syntax.Diag { code: "E_START", span: syntax.Span { start: 0, end: 0 }, message } })
 }
 
+/// Push or replace an output file by path so multi-entry builds never emit duplicate paths.
+fn build_push_file(mut files: Vec<driver.OutFile>, move f: driver.OutFile) {
+    for i in 0..files.len() {
+        if files[i].path == f.path {
+            files[i] = move f
+            return
+        }
+    }
+    files.push(move f)
+}
+
+/// Whether any module in `g` imports `UnsafeJs` (opt-in eval capability).
+fn graph_uses_unsafe_js(g: hir.Graph) -> bool {
+    for m in g.modules {
+        for imp in m.imports {
+            if imp.target.name == "UnsafeJs" { return true }
+        }
+        for imp in m.file.imports {
+            if imp.source.starts_with("std/") {
+                for entry in imp.names {
+                    if entry.name.text == "UnsafeJs" { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether any module in `g` uses extended services (`Log`, `Crypto`, or `Http.send`).
+fn graph_uses_full_services(g: hir.Graph) -> bool {
+    for m in g.modules {
+        for imp in m.imports {
+            if imp.target.name is "Log" | "Crypto" { return true }
+        }
+        for imp in m.file.imports {
+            if imp.source.starts_with("std/") {
+                for entry in imp.names {
+                    if entry.name.text is "Log" | "Crypto" { return true }
+                }
+            }
+        }
+        if m.source.contains(".send(") { return true }
+    }
+    false
+}
+
+/// Whether any module in `g` imports `std/sql` or the `Db` service.
+fn graph_uses_db(g: hir.Graph) -> bool {
+    for m in g.modules {
+        for imp in m.imports {
+            if imp.target.name == "Db" { return true }
+        }
+        for imp in m.file.imports {
+            if imp.source == "std/sql" { return true }
+            if imp.source.starts_with("std/") {
+                for entry in imp.names {
+                    if entry.name.text == "Db" { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn extern_is_js_source(path: str) -> bool {
+    path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs") || path.ends_with(".ts") || path.ends_with(".mts")
+}
+
 /// Make every file. Returns what went wrong, or "".
 priv fn build_files(
-    o: Options, graphs: Vec<hir.Graph>, stage: str, mut files: Vec<driver.OutFile>,
+    o: Options, graphs: Vec<hir.Graph>, wasm_map: Map<str, driver.PrebuiltWasm>, stage: str, mut files: Vec<driver.OutFile>,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let adapter = parse_adapter(o.cfg.adapter) ?? AdapterKind.Node
+    let static_wasm = adapter_uses_static_wasm(adapter)
+    let routes: Vec<RouteEntry> = match discover_routes(".")? {
+        .Ok(rs) => rs,
+        .Err(err) => return "routes: $err",
+    }
+    let has_routes = !routes.is_empty()
+    let server_graph = hir.Graph { modules: [], externs: [], diags: [] }
+    let server_have: Set<str> = Set.new()
+    let route_browser_graph = hir.Graph { modules: [], externs: [], diags: [] }
+    let route_browser_have: Set<str> = Set.new()
+    let server_entries: Vec<(str, bool, bool, bool, bool, bool)> = []
+    let page_entries: Vec<(u64, str)> = []
+    let sm = if o.sourcemap.is_empty() { "linked" } else { o.sourcemap.clone() }
+    let main_entry_module = ""
+    let has_setup = false
+    let has_shutdown = false
+    let has_fetch = false
     for i in 0..graphs.len() {
         let g = graphs[i]
         let entry = g.modules[g.modules.len() - 1].path.clone()
         if types.is_static_page(entry) { continue }
         if files.is_empty() {
-            for (path, text) in runtime_files() { files.push(driver.OutFile { path: "runtime/$path", text: text.clone() }) }
-            files.push(driver.OutFile { path: "package.json", text: "{ \"type\": \"module\" }\n" })
+            for (path, text) in runtime_prod_files() { build_push_file(mut files, driver.OutFile { path: "runtime/$path", text: text.clone() }) }
+            build_push_file(mut files, driver.OutFile { path: "package.json", text: "{ \"type\": \"module\" }\n" })
         }
         let target = entry_target(o, entry)
         let page = build_is_page(entry)
-        if target == .Browser {
-            let problem = build_app(g, entry, "$stage-$i", mut files)?
-            if std.sys.Fs.exists("$stage-$i")? { std.sys.Fs.remove_tree("$stage-$i")? }
-            if !problem.is_empty() { return problem }
+        let is_route = entry.starts_with("routes/")
+        let em = g.modules[g.modules.len() - 1]
+        let e_main = false
+        let e_fetch = false
+        let e_setup = false
+        let e_shutdown = false
+        for d in em.defs {
+            if !d.exported || d.kind != .Fn { continue }
+            if d.id.name == "main" { e_main = true }
+            if d.id.name == "fetch" { e_fetch = true }
+            if d.id.name == "setup" { e_setup = true }
+            if d.id.name == "shutdown" { e_shutdown = true }
         }
-        if target == .Server || page {
-            let made = driver.emit_all(g, "modules", "../runtime/index.js", js.Mode.Server)
-            for f in made.files { files.push(f.clone()) }
-            for x in extern_files(g)? { files.push(driver.OutFile { path: "modules/$x", text: std.sys.Fs.read_text(x)? }) }
-            let stem = build_stem(entry)
-            let module = js.output_path(entry)
-            if page {
-                files.push(driver.OutFile { path: "$stem.server.js", text: build_page_server(module, stem) })
+        if !is_route && !page && e_fetch {
+            main_entry_module = "modules/${js.output_path(entry)}"
+            has_fetch = true
+            has_setup = e_setup
+            has_shutdown = e_shutdown
+        }
+        if target == .Server || page || is_route {
+            for m in g.modules { if server_have.insert(m.path.clone()) { server_graph.modules.push(m.clone()) } }
+            for x in g.externs { if !server_graph.externs.contains(x) { server_graph.externs.push(x.clone()) } }
+            if !is_route { server_entries.push((entry.clone(), page, graph_uses_unsafe_js(g), e_main, e_fetch, e_setup)) }
+        }
+        if is_route && page {
+            for m in g.modules { if route_browser_have.insert(m.path.clone()) { route_browser_graph.modules.push(m.clone()) } }
+            for x in g.externs { if !route_browser_graph.externs.contains(x) { route_browser_graph.externs.push(x.clone()) } }
+        }
+        if target == .Browser && !is_route {
+            page_entries.push((i, entry.clone()))
+        }
+    }
+    let store = cache.Store.open(".bls/cache.db")?
+    if !server_entries.is_empty() || has_routes {
+        let prebuilt = if graphs.len() == 1 { wasm_map.lookup(o.files[0]) ?? driver.PrebuiltWasm.none() } else { driver.PrebuiltWasm.none() }
+        let made = driver.emit_all_cached(server_graph, "modules", "../runtime/index.js", js.Mode.Server, static_wasm, prebuilt, mut store, "", SOURCE_HASH, o.cfg.raw_hash)
+        for f in made.files { build_push_file(mut files, f.clone()) }
+        for x in extern_files(server_graph)? {
+            if extern_is_js_source(x) {
+                build_push_file(mut files, driver.OutFile { path: "modules/$x", text: std.sys.Fs.read_text(x)? })
             } else {
-                files.push(driver.OutFile { path: "$stem.js", text: build_program(module) })
+                build_push_file(mut files, driver.OutFile { path: "modules/$x", text: "", data: std.sys.Fs.read(x)? })
+            }
+        }
+        for (entry, page, uses_unsafe, e_main, _, _) in server_entries {
+            if !page && e_main {
+                let stem = build_stem(entry)
+                let module = js.output_path(entry)
+                build_push_file(mut files, driver.OutFile { path: "$stem.js", text: build_program(module, uses_unsafe) })
             }
         }
     }
+    for (i, entry) in page_entries {
+        let prebuilt = wasm_map.lookup(entry) ?? driver.PrebuiltWasm.none()
+        let problem = build_app(graphs[i], entry, "$stage-$i", sm, static_wasm, prebuilt, mut store, o.cfg.raw_hash, mut files)?
+        if std.sys.Fs.exists("$stage-$i")? { std.sys.Fs.remove_tree("$stage-$i")? }
+        if !problem.is_empty() { return problem }
+    }
+    for (entry, page, uses_unsafe, _, _, _) in server_entries {
+        if page {
+            let stem = build_stem(entry)
+            let module = js.output_path(entry)
+            build_push_file(mut files, driver.OutFile { path: "$stem.server.js", text: build_page_server(module, stem, uses_unsafe) })
+        }
+    }
+    let css_urls: Vec<str> = []
+    if !o.cfg.css.is_empty() || has_routes {
+        let manifest = AssetManifest { entries: Map.new() }
+        let css_summary = build_css_assets(o.cfg.css, stage, o.cfg.base_path, mut files, mut manifest)?
+        if !css_summary.is_empty() {
+            for line in css_summary.split("\n") {
+                if !line.is_empty() { css_urls.push(line.clone()) }
+            }
+        }
+        let _ = copy_public_assets(o.cfg.public_dir, "public", o.cfg.base_path, mut files, mut manifest)?
+        if !manifest.entries.is_empty() {
+            build_push_file(mut files, driver.OutFile { path: "public/asset-manifest.json", text: "${render_asset_manifest(manifest)}\n" })
+        }
+    }
+    if has_routes {
+        build_push_file(mut files, driver.OutFile { path: "routes.server.js", text: emit_server_route_manifest(routes, o.cfg.base_path, css_urls) })
+        let route_stage = "$stage-routes"
+        build_route_client_bundles(o, routes, route_browser_graph, route_stage, sm, static_wasm, mut store, mut files)?
+        if std.sys.Fs.exists(route_stage)? { std.sys.Fs.remove_tree(route_stage)? }
+    }
+    if has_routes || has_fetch {
+        let has_migrations = !o.cfg.migrations.is_empty() && std.sys.Fs.exists(o.cfg.migrations)?
+        let aspec = AdapterSpec {
+            entry_module: main_entry_module,
+            has_setup,
+            has_shutdown,
+            has_routes,
+            public_dir: o.cfg.public_dir.clone(),
+            project_name: o.cfg.name.clone(),
+            has_db: !o.cfg.db_url.is_empty() || has_migrations || graph_uses_db(server_graph),
+            db_url: o.cfg.db_url.clone(),
+        }
+        let adapted = match adapter {
+            .Node => adapter_emit_node(aspec),
+            .Bun => adapter_emit_bun(aspec),
+            .Cloudflare => adapter_emit_cloudflare(aspec),
+            .Vercel => adapter_emit_vercel(aspec),
+            .Deno => adapter_emit_deno(aspec),
+            .Static => [],
+        }
+        for af in adapted { build_push_file(mut files, af.clone()) }
+        if o.cfg.bundle_server && adapter != .Static {
+            let srv_stage = "$stage-server-bundle"
+            bundle_server_entry(o, adapter, srv_stage, mut files)?
+            if std.sys.Fs.exists(srv_stage)? { std.sys.Fs.remove_tree(srv_stage)? }
+        }
+    }
     ""
+}
+
+priv fn project_safe_cli_path(p: str) -> str {
+    if p.starts_with("./") || p.starts_with("../") || p.starts_with("/") { p.clone() } else { "./$p" }
+}
+
+priv fn project_collect_dir_files(dir: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let names: Vec<str> = []
+    let dirs: Set<str> = Set.new()
+    for e in entries {
+        names.push(e.name.clone())
+        if e.kind is .Dir { let _ = dirs.insert(e.name.clone()) }
+    }
+    names.sort()
+    for name in names {
+        let child_path = "$dir/$name"
+        let child_rel = if rel.is_empty() { name.clone() } else { "$rel/$name" }
+        if dirs.contains(name) {
+            project_collect_dir_files(child_path, child_rel, mut out)?
+        } else {
+            out.push(child_rel)
+        }
+    }
+}
+
+priv fn route_chunk_source(r: RouteEntry) -> str {
+    let lines: Vec<str> = []
+    lines.push("import * as viewMod from ${json_text("../modules/${js.output_path(r.view_file)}")};")
+    let layout_refs: Vec<str> = []
+    for i in 0..r.layouts.len() {
+        let ident = "layout_$i"
+        lines.push("import * as $ident from ${json_text("../modules/${js.output_path(r.layouts[i])}")};")
+        layout_refs.push("resolveView($ident)")
+    }
+    lines.push("const resolveView = (m) => m?.App ?? m?.Page ?? m?.Layout ?? m?.default ?? null;")
+    lines.push("export const Page = resolveView(viewMod);")
+    lines.push("export const layouts = [${std.text.join(layout_refs, ", ")}].filter((v) => typeof v === \"function\");")
+    lines.push("export const Composed = (ctx, props) => {")
+    lines.push("  if (typeof Page !== \"function\") return null;")
+    lines.push("  let node = Page(ctx, props);")
+    lines.push("  for (let i = layouts.length - 1; i >= 0; i--) {")
+    lines.push("    const Layout = layouts[i];")
+    lines.push("    const childNode = node;")
+    lines.push("    node = Layout(ctx, { ...props, children: childNode });")
+    lines.push("  }")
+    lines.push("  return node;")
+    lines.push("};")
+    lines.push("export default Composed;")
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Compile and bundle browser-mode route views (`public/routes.client.js` + lazy route chunks).
+/// Falls back gracefully if neither `bun` nor `esbuild` is available in the environment.
+priv fn build_route_client_bundles(
+    o: Options,
+    routes: Vec<RouteEntry>,
+    browser_graph: hir.Graph,
+    stage: str,
+    sourcemap: str,
+    static_wasm: bool,
+    mut store: cache.Store,
+    mut files: Vec<driver.OutFile>,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let page_routes: Vec<RouteEntry> = []
+    for r in routes {
+        if !r.is_api && !r.view_file.is_empty() { page_routes.push(r.clone()) }
+    }
+    if page_routes.is_empty() || browser_graph.modules.is_empty() { return }
+    let made = driver.emit_all_cached(browser_graph, "modules", "../runtime/index.js", js.Mode.Browser, static_wasm, driver.PrebuiltWasm.none(), mut store, "", SOURCE_HASH, o.cfg.raw_hash)
+    build_stage(browser_graph, made, stage)?
+    for idx in 0..page_routes.len() {
+        build_write(stage, driver.OutFile { path: "route_chunks/$idx.js", text: route_chunk_source(page_routes[idx]) })?
+    }
+    let client_manifest = emit_browser_route_manifest(routes, o.cfg.base_path)
+    build_write(stage, driver.OutFile { path: "routes.client.js", text: client_manifest.clone() })?
+
+    // Primary path: bundle & code-split with Bun (`build_bundle` handles chunks, Wasm, and sourcemaps).
+    let bun_err = build_bundle(stage, "routes.client.js", made, "public/", ["--splitting", "--chunk-naming=[name]-[hash].[ext]"], sourcemap, mut files)?
+    if bun_err.is_empty() { return }
+
+    // Secondary path: bundle & code-split with esbuild if available.
+    let esb_out = "$stage/esbuild-out"
+    let cmd = std.sys.command("esbuild")
+    for a in [project_safe_cli_path("$stage/routes.client.js"), "--bundle", "--splitting", "--format=esm", "--minify", "--outdir=${project_safe_cli_path(esb_out)}"] {
+        std.sys.arg(mut cmd, a)
+    }
+    let ran = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    if ran is .Some(r) {
+        if r.status is std.sys.Exit.Code { code: 0 } {
+            if std.sys.Fs.exists(esb_out)? {
+                for f in made.files {
+                    if !f.data.is_empty() {
+                        build_push_file(mut files, driver.OutFile { path: "public/${f.path.replace("modules/", "")}", text: "", data: f.data.clone() })
+                    }
+                }
+                let out_rels: Vec<str> = []
+                project_collect_dir_files(esb_out, "", mut out_rels)?
+                for rel in out_rels {
+                    let text = std.sys.Fs.read_text("$esb_out/$rel")?
+                    build_push_file(mut files, driver.OutFile { path: "public/$rel", text })
+                }
+                return
+            }
+        }
+    }
+
+    // Minimal-environment fallback: emit raw ESM client manifest, chunks, runtime, and browser modules into `public/`.
+    build_push_file(mut files, driver.OutFile { path: "public/routes.client.js", text: client_manifest })
+    for idx in 0..page_routes.len() {
+        build_push_file(mut files, driver.OutFile { path: "public/route_chunks/$idx.js", text: route_chunk_source(page_routes[idx]) })
+    }
+    for (path, text) in runtime_prod_files() {
+        build_push_file(mut files, driver.OutFile { path: "public/runtime/$path", text: text.clone() })
+    }
+    for f in made.files {
+        build_push_file(mut files, driver.OutFile { path: "public/${f.path}", text: f.text.clone(), data: f.data.clone() })
+    }
+}
+
+/// Bundle the server adapter entry when `[build] bundle_server = true`, honoring `server_external`.
+priv fn bundle_server_entry(
+    o: Options,
+    adapter: AdapterKind,
+    stage: str,
+    mut files: Vec<driver.OutFile>,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let entry_rel = match adapter {
+        .Cloudflare => "worker.js",
+        .Vercel => "api/index.js",
+        .Node | .Bun | .Deno => "server.js",
+        .Static => return,
+    }
+    let has_entry = false
+    for f in files {
+        if f.path == entry_rel { has_entry = true; break }
+    }
+    if !has_entry { return }
+    for f in files {
+        if f.path.starts_with("public/") { continue }
+        build_write(stage, f)?
+    }
+    let in_path = project_safe_cli_path("$stage/$entry_rel")
+    let out_file = "$stage/bundled.mjs"
+    let out_arg = project_safe_cli_path(out_file)
+    let bundled_ok = false
+    let externals: Vec<str> = []
+    for pkg in o.cfg.server_external {
+        if !pkg.is_empty() && !externals.contains(pkg) { externals.push(pkg.clone()) }
+    }
+    if adapter != .Cloudflare {
+        for pkg in ["pg", "better-sqlite3", "bun:sqlite", "node:sqlite"] {
+            if !externals.contains(pkg) { externals.push(pkg.clone()) }
+        }
+    }
+
+    // Try esbuild first (`--platform=node --format=esm --external:<pkg>`).
+    let esb = std.sys.command("esbuild")
+    let esb_platform = if adapter == .Cloudflare { "neutral" } else { "node" }
+    for a in [in_path.clone(), "--bundle", "--format=esm", "--platform=$esb_platform", "--outfile=$out_arg"] {
+        std.sys.arg(mut esb, a)
+    }
+    if adapter == .Cloudflare { std.sys.arg(mut esb, "--external:*.wasm") }
+    for pkg in externals {
+        std.sys.arg(mut esb, "--external:$pkg")
+    }
+    let esb_ran = try { Option.Some(std.sys.Process.run_status(esb)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    if esb_ran is .Some(r) {
+        if r.status is std.sys.Exit.Code { code: 0 } {
+            if std.sys.Fs.exists(out_file)? { bundled_ok = true }
+        }
+    }
+
+    // Fallback to Bun's built-in bundler (`--target=node|bun|browser --format=esm --external <pkg>`).
+    if !bundled_ok {
+        let bun = std.sys.command("bun")
+        let bun_target = match adapter {
+            .Bun => "bun",
+            .Cloudflare => "browser",
+            _ => "node",
+        }
+        for a in ["build", in_path, "--outfile=$out_arg", "--format=esm", "--target=$bun_target"] {
+            std.sys.arg(mut bun, a)
+        }
+        if adapter == .Cloudflare {
+            std.sys.arg(mut bun, "--external")
+            std.sys.arg(mut bun, "*.wasm")
+        }
+        for pkg in externals {
+            std.sys.arg(mut bun, "--external")
+            std.sys.arg(mut bun, pkg)
+        }
+        let bun_ran = try { Option.Some(std.sys.Process.run_status(bun)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+        if bun_ran is .Some(r) {
+            if r.status is std.sys.Exit.Code { code: 0 } {
+                if std.sys.Fs.exists(out_file)? { bundled_ok = true }
+            }
+        }
+    }
+
+    if !bundled_ok { return }
+    let bundled_code = std.sys.Fs.read_text(out_file)?
+    build_push_file(mut files, driver.OutFile { path: entry_rel.clone(), text: bundled_code, data: [] })
+    // Copy any server Wasm binaries beside the bundled entry so `new URL("./*.wasm", import.meta.url)` resolves.
+    let entry_prefix = if adapter == .Vercel { "api/" } else { "" }
+    let wasm_copies: Vec<driver.OutFile> = []
+    for f in files {
+        if !f.data.is_empty() && f.path.starts_with("modules/") && f.path.ends_with(".wasm") {
+            let wasm_name = f.path.replace("modules/", "")
+            wasm_copies.push(driver.OutFile { path: "$entry_prefix$wasm_name", text: "", data: f.data.clone() })
+        }
+    }
+    for wc in wasm_copies { build_push_file(mut files, wc.clone()) }
+}
+
+priv fn extern_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.list(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn extern_resolve_specifier(base_dir: str, spec: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(spec.starts_with("./") || spec.starts_with("../")) || spec.len() >= 300 || spec.contains("\n") { return .None }
+    let base = std.path.normalize(std.path.join(base_dir, spec))
+    if base.starts_with("..") { return .None }
+    if std.sys.Fs.exists(base)? && !extern_is_dir(base) { return .Some(base) }
+    for ext in [".js", ".mjs", ".ts", ".mts", "/index.js", "/index.mjs", "/index.ts"] {
+        let cand = "$base$ext"
+        if std.sys.Fs.exists(cand)? { return .Some(cand) }
+    }
+    .None
+}
+
+/// Lightweight JS/TS import/export-from/dynamic-import specifier scanner (ignores non-import strings and comments).
+priv fn extern_scan_imports(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        // Line comment
+        if b == 47 && i + 1 < n && bytes[i + 1] == 47 {
+            i += 2
+            while i < n && bytes[i] != 10 { i += 1 }
+            continue
+        }
+        // Block comment
+        if b == 47 && i + 1 < n && bytes[i + 1] == 42 {
+            i += 2
+            while i + 1 < n && !(bytes[i] == 42 && bytes[i + 1] == 47) { i += 1 }
+            if i + 1 < n { i += 2 }
+            continue
+        }
+        // String literals: capture relative file paths with extensions (e.g. "./style.css", "./icon.svg")
+        if b == 34 || b == 39 || b == 96 {
+            let q = b
+            let start = i + 1
+            i += 1
+            while i < n && bytes[i] != q {
+                if bytes[i] == 92 && i + 1 < n { i += 2 } else { i += 1 }
+            }
+            if (q == 34 || q == 39) && i < n && i > start {
+                let lit = text[start..i]
+                let rel = (lit.starts_with("./") || lit.starts_with("../")) && lit.len() < 300 && !lit.ends_with("/") && !lit.contains("\n")
+                if rel {
+                    let lb = std.bytes.of_str(lit)
+                    let slash: u64 = 0
+                    let dot: u64 = 0
+                    for k in 0..lb.len() {
+                        if lb[k] == 47 { slash = k }
+                        if lb[k] == 46 { dot = k }
+                    }
+                    if dot > slash + 1 { out.push(lit.clone()) }
+                }
+            }
+            if i < n { i += 1 }
+            continue
+        }
+        // Match keywords `from` or `import`
+        let prev_ok = i == 0 || !((bytes[i - 1] >= 65 && bytes[i - 1] <= 90) || (bytes[i - 1] >= 97 && bytes[i - 1] <= 122) || (bytes[i - 1] >= 48 && bytes[i - 1] <= 57) || bytes[i - 1] == 95 || bytes[i - 1] == 36)
+        if prev_ok && (b == 102 || b == 105) {
+            let is_from = b == 102 && i + 4 <= n && text[i..i + 4] == "from"
+            let is_import = b == 105 && i + 6 <= n && text[i..i + 6] == "import"
+            if is_from || is_import {
+                let k = if is_from { i + 4 } else { i + 6 }
+                let next_ok = k >= n || !((bytes[k] >= 65 && bytes[k] <= 90) || (bytes[k] >= 97 && bytes[k] <= 122) || (bytes[k] >= 48 && bytes[k] <= 57) || bytes[k] == 95 || bytes[k] == 36)
+                if next_ok {
+                    i = k
+                    while i < n && (bytes[i] == 32 || bytes[i] == 9 || bytes[i] == 10 || bytes[i] == 13) { i += 1 }
+                    if is_import && i < n && bytes[i] == 40 {
+                        i += 1
+                        while i < n && (bytes[i] == 32 || bytes[i] == 9 || bytes[i] == 10 || bytes[i] == 13) { i += 1 }
+                    }
+                    if i < n && (bytes[i] == 34 || bytes[i] == 39) {
+                        let q = bytes[i]
+                        let start = i + 1
+                        i += 1
+                        while i < n && bytes[i] != q && bytes[i] != 10 {
+                            if bytes[i] == 92 && i + 1 < n { i += 2 } else { i += 1 }
+                        }
+                        if i < n && bytes[i] == q {
+                            out.push(text[start..i].clone())
+                            i += 1
+                        }
+                    }
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
 }
 
 /// The project's JavaScript files that the program imports, and those that they name in turn. Sorted.
@@ -219,12 +774,12 @@ fn extern_files(g: hir.Graph) -> Vec<str> needs { std.sys.Fs } fails { std.sys.I
         let path = todo.pop() ?? ""
         if out.contains(path) || path.starts_with("..") || !std.sys.Fs.exists(path)? { continue }
         out.push(path.clone())
-        if !(path.ends_with("js") || path.ends_with("ts")) { continue }
+        if !extern_is_js_source(path) { continue }
         let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
-        for quote in ["\"", "'"] {
-            for s in text.split(quote) {
-                let names_file = (s.starts_with("./") || s.starts_with("../")) && s.len() < 300 && !s.ends_with("/") && !s.contains("\n")
-                if names_file { todo.push(std.path.normalize(std.path.join(std.path.parent(path) ?? "", s))) }
+        let dir = std.path.parent(path) ?? ""
+        for spec in extern_scan_imports(text) {
+            if extern_resolve_specifier(dir, spec)? is .Some(resolved) {
+                todo.push(resolved)
             }
         }
     }
@@ -232,12 +787,13 @@ fn extern_files(g: hir.Graph) -> Vec<str> needs { std.sys.Fs } fails { std.sys.I
     out
 }
 
-priv fn build_program(module: str) -> str {
+priv fn build_program(module: str, uses_unsafe: bool) -> str {
+    let opts = if uses_unsafe { "{ unsafeJs: true }" } else { "" }
     "process.setSourceMapsEnabled?.(true);
 const { main } = await import(\"./modules/$module\");
 const { serverServices, Fail } = await import(\"./runtime/server.js\");
 try {
-  await (main.takesServices ? main(serverServices()) : main());
+  await (main.takesServices ? main(serverServices($opts)) : main());
 } catch (e) {
   console.error(e instanceof Fail ? \"main failed:\" : \"main stopped:\", e instanceof Fail ? e.value : e?.site ? e.stack : e);
   process.exitCode = 1;
@@ -245,17 +801,21 @@ try {
 "
 }
 
-priv fn build_page_server(module: str, stem: str) -> str {
+priv fn build_page_server(module: str, stem: str, uses_unsafe: bool) -> str {
+    let svc_arg = if uses_unsafe { "{ unsafeJs: true, ...services }" } else { "services" }
     "// render(props, { services, id, nonce, script }) returns the page's HTML, which $stem.js takes over in the browser.
+// renderAsync(...) resolves async resources before returning HTML.
 // stream(...) returns a ReadableStream of it, with what <Suspense> waits for at the end.
 import { App } from \"./modules/$module\";
-import { renderToStream, renderToString } from \"./runtime/index.js\";
+import { renderToStream, renderToString, renderToStringAsync } from \"./runtime/index.js\";
 import { serverServices } from \"./runtime/server.js\";
 
 export const render = (props = {}, { services, ...options } = {}) =>
-  renderToString(App, serverServices(services), props, App.static ? options : { script: \"./$stem.js\", ...options });
+  renderToString(App, serverServices($svc_arg), props, App.static ? options : { script: \"./$stem.js\", ...options });
+export const renderAsync = (props = {}, { services, ...options } = {}) =>
+  renderToStringAsync(App, serverServices($svc_arg), props, App.static ? options : { script: \"./$stem.js\", ...options });
 export const stream = (props = {}, { services, ...options } = {}) =>
-  renderToStream(App, serverServices(services), props, App.static ? options : { script: \"./$stem.js\", ...options });
+  renderToStream(App, serverServices($svc_arg), props, App.static ? options : { script: \"./$stem.js\", ...options });
 "
 }
 
@@ -264,61 +824,93 @@ const BUN_MISSING: str = "Bun is needed to build for the browser: https://bun.sh
 /// Put a program's modules, the runtime, and the JavaScript they import into `stage`.
 fn build_stage(g: hir.Graph, made: driver.Emitted, stage: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     for f in made.files { build_write(stage, f)? }
-    for (path, text) in runtime_files() { build_write(stage, driver.OutFile { path: "runtime/$path", text: text.clone() })? }
+    for (path, text) in runtime_prod_files() { build_write(stage, driver.OutFile { path: "runtime/$path", text: text.clone() })? }
     build_write(stage, driver.OutFile { path: "package.json", text: "{ \"type\": \"module\" }\n" })?
-    for x in extern_files(g)? { build_write(stage, driver.OutFile { path: "modules/$x", text: std.sys.Fs.read_text(x)? })? }
+    for x in extern_files(g)? {
+        if extern_is_js_source(x) {
+            build_write(stage, driver.OutFile { path: "modules/$x", text: std.sys.Fs.read_text(x)? })?
+        } else {
+            build_write(stage, driver.OutFile { path: "modules/$x", text: "", data: std.sys.Fs.read(x)? })?
+        }
+    }
+}
+
+priv fn strip_source_map_comment(code: str) -> str {
+    let lines = code.split("\n")
+    let out: Vec<str> = []
+    for line in lines {
+        if line.starts_with("//# sourceMappingURL=") { continue }
+        out.push(line.clone())
+    }
+    std.text.join(out, "\n")
 }
 
 /// Bundle and minify `start` for the browser with Bun. The results go to `files` with `into` before their names, and their
 /// maps name the program's sources. Returns what went wrong, or "".
 fn build_bundle(
-    stage: str, start: str, made: driver.Emitted, into: str, options: Vec<str>, mut files: Vec<driver.OutFile>,
+    stage: str, start: str, made: driver.Emitted, into: str, options: Vec<str>, sourcemap: str, mut files: Vec<driver.OutFile>,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let sm = if sourcemap.is_empty() { "linked" } else { sourcemap.clone() }
+    let bun_sm = if sm == "none" { "none" } else if sm == "external" { "external" } else { "linked" }
     let cmd = std.sys.command("bun")
-    for a in ["build", "$stage/$start", "--outdir=$stage/bundle", "--minify", "--sourcemap=linked", "--target=browser"] { std.sys.arg(mut cmd, a) }
+    for a in ["build", "$stage/$start", "--outdir=$stage/bundle", "--minify", "--sourcemap=$bun_sm", "--target=browser", "--define", "globalThis.__BLS_BROWSER__=true"] { std.sys.arg(mut cmd, a) }
     for a in options { std.sys.arg(mut cmd, a) }
     let ran = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
     let .Some(r) = ran else { return "$BUN_MISSING" }
     if !(r.status is std.sys.Exit.Code { code: 0 }) { return "bun build failed\n${r.stderr}${r.stdout}" }
     // The bundle looks for WebAssembly beside itself.
-    for f in made.files { if !f.data.is_empty() { files.push(driver.OutFile { path: "$into${f.path.replace("modules/", "")}", text: "", data: f.data.clone() }) } }
+    for f in made.files { if !f.data.is_empty() { build_push_file(mut files, driver.OutFile { path: "$into${f.path.replace("modules/", "")}", text: "", data: f.data.clone() }) } }
     let maps: Map<str, js.ModuleMap> = Map.new()
     for (path, m) in made.maps.entries() { maps.insert("../modules/$path", m.clone()) }
     let names: Vec<str> = []
     for e in std.sys.Fs.list("$stage/bundle")? { if e.name.ends_with(".js") { names.push(e.name.clone()) } }
     names.sort()
     for name in names {
+        let code = std.sys.Fs.read_text("$stage/bundle/$name")?
+        if sm == "none" {
+            build_push_file(mut files, driver.OutFile { path: "$into$name", text: code })
+            continue
+        }
         let .Some(map) = js.compose_bundle(name, std.sys.Fs.read_text("$stage/bundle/$name.map")?, maps) else { return "Bun wrote a source map that cannot be read" }
-        files.push(driver.OutFile { path: "$into$name", text: std.sys.Fs.read_text("$stage/bundle/$name")? })
-        files.push(driver.OutFile { path: "$into$name.map", text: map })
+        if sm == "hidden" {
+            build_push_file(mut files, driver.OutFile { path: "$into$name", text: strip_source_map_comment(code) })
+            build_push_file(mut files, driver.OutFile { path: "sourcemaps/$into$name.map", text: map })
+        } else {
+            build_push_file(mut files, driver.OutFile { path: "$into$name", text: code })
+            build_push_file(mut files, driver.OutFile { path: "$into$name.map", text: map })
+        }
     }
     ""
 }
 
 /// The one file of a page or program that the browser runs as a whole, and the HTML that loads it.
 priv fn build_app(
-    g: hir.Graph, entry: str, stage: str, mut files: Vec<driver.OutFile>,
+    g: hir.Graph, entry: str, stage: str, sourcemap: str, static_wasm: bool, prebuilt: driver.PrebuiltWasm, mut store: cache.Store, cfg_hash: str, mut files: Vec<driver.OutFile>,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    let made = driver.emit_all(g, "modules", "../runtime/index.js", js.Mode.Browser)
+    let made = driver.emit_all_cached(g, "modules", "../runtime/index.js", js.Mode.Browser, static_wasm, prebuilt, mut store, "", SOURCE_HASH, cfg_hash)
     build_stage(g, made, stage)?
     let stem = build_stem(entry)
     let module = js.output_path(entry)
+    let full_svc = graph_uses_unsafe_js(g) || graph_uses_full_services(g)
+    let svc_fn = if full_svc { "browserServices" } else { "browserCoreServices" }
+    let opts = if graph_uses_unsafe_js(g) { "{ unsafeJs: true }" } else { "" }
     let start = if build_is_page(entry) {
         "import { App } from \"./modules/$module\";
-import { browserServices, hydrate, renderTo } from \"./runtime/index.js\";
-if (document.getElementById(\"app-state\")) hydrate(App, browserServices());
-else renderTo(document.getElementById(\"app\"), App, browserServices());
+import { $svc_fn, hydrate, renderTo } from \"./runtime/index.js\";
+const ctx = $svc_fn($opts);
+if (document.getElementById(\"app-state\")) hydrate(App, ctx);
+else renderTo(document.getElementById(\"app\"), App, ctx);
 "
     } else {
         "import { main } from \"./modules/$module\";
-import { browserServices } from \"./runtime/index.js\";
-main(browserServices());
+import { $svc_fn } from \"./runtime/index.js\";
+main($svc_fn($opts));
 "
     }
     build_write(stage, driver.OutFile { path: "$stem.js", text: start })?
-    let problem = build_bundle(stage, "$stem.js", made, "", [], mut files)?
+    let problem = build_bundle(stage, "$stem.js", made, "", [], sourcemap, mut files)?
     if !problem.is_empty() { return problem }
-    files.push(driver.OutFile {
+    build_push_file(mut files, driver.OutFile {
         path: "$stem.html"
         text: "<!doctype html>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width\">\n<title>$stem</title>\n<div id=\"app\"></div>\n<script type=\"module\" src=\"./$stem.js\"></script>\n"
     })

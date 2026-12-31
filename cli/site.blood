@@ -5,13 +5,29 @@ namespace cli
 /// What is known about the pages before any is made. `graph` has the modules of all of them.
 struct Site { graph: hir.Graph, server: driver.Emitted, pages: Vec<str>, islands: Vec<hir.DefId> }
 
+/// Walk `pages/` skipping only dot-directories (`.bls`, `.git`) so routes like `pages/out/` work.
+priv fn site_walk_pages(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let names: Vec<str> = []
+    let dirs: Set<str> = Set.new()
+    for e in entries {
+        names.push(e.name.clone())
+        if e.kind is .Dir { let _ = dirs.insert(e.name.clone()) }
+    }
+    names.sort()
+    for n in names {
+        if n.starts_with(".") { continue }
+        let path = "$dir/$n"
+        if dirs.contains(n) { site_walk_pages(path, mut out)? }
+        else if types.is_static_page(path) { out.push(path) }
+    }
+}
+
 /// Every page of the project, sorted.
 fn site_pages() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out: Vec<str> = []
     if !std.sys.Fs.exists("pages")? { return out }
-    let all: Vec<str> = []
-    test_files("pages", mut all)?
-    for f in all { if types.is_static_page(f) { out.push(f.clone()) } }
+    site_walk_pages("pages", mut out)?
     out
 }
 
@@ -83,22 +99,30 @@ priv fn site_item(env: types.Env, exported: Set<str>, key: str) -> Option<types.
 }
 
 /// Render every page and bundle the islands. Returns what went wrong, or "".
-fn site_files(s: Site, stage: str, mut files: Vec<driver.OutFile>) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+fn site_files(o: Options, s: Site, stage: str, mut files: Vec<driver.OutFile>) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     build_stage(s.graph, s.server, "$stage/server")?
     let pages: Vec<str> = []
     for p in s.pages { pages.push("  { file: ${json_text(p)}, load: () => import(${json_text("./modules/${js.output_path(p)}")}) },\n") }
+    let bp = assets_normalize_base(o.cfg.base_path)
+    let island_url = if bp.is_empty() { "/islands/start.js" } else { "$bp/islands/start.js" }
     build_write("$stage/server", driver.OutFile {
         path: "site.js"
         text: "import { writeSite } from \"./runtime/site.js\";
 const pages = [
 ${std.text.join(pages, "")}];
-process.exit(await writeSite(pages, ${json_text("$stage/site")}, \"/islands/start.js\") ? 0 : 1);
+process.exit(await writeSite(pages, ${json_text("$stage/site")}, ${json_text(island_url)}) ? 0 : 1);
 "
     })?
     let cmd = std.sys.command("bun")
     std.sys.arg(mut cmd, "$stage/server/site.js")
     cmd.timeout_ns = 600_000_000_000
     let ran = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    if ran.is_none() {
+        let node_cmd = std.sys.command("node")
+        std.sys.arg(mut node_cmd, "$stage/server/site.js")
+        node_cmd.timeout_ns = 600_000_000_000
+        ran = try { Option.Some(std.sys.Process.run_status(node_cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    }
     let .Some(r) = ran else { return "$BUN_MISSING" }
     if !(r.status is std.sys.Exit.Code { code: 0 }) { return "a page could not be made\n${r.stdout}${r.stderr}" }
     // What the pages print goes where it does not mix with the report.
@@ -134,7 +158,8 @@ takeIslands({
 ${std.text.join(loads, "")}}, browserServices());
 "
     })?
-    build_bundle("$stage/browser", "start.js", made, "site/islands/", ["--splitting", "--chunk-naming=[name]-[hash].[ext]"], mut files)?
+    let sm = if o.sourcemap.is_empty() { "hidden" } else { o.sourcemap.clone() }
+    build_bundle("$stage/browser", "start.js", made, "site/islands/", ["--splitting", "--chunk-naming=[name]-[hash].[ext]"], sm, mut files)?
 }
 
 /// The files below a directory, relative to it and sorted.

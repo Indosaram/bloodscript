@@ -14,7 +14,7 @@ priv fn parse_file(move from: Parser) -> ParseResult {
     let imports: Vec<Import> = []
     let items: Vec<Item> = []
 
-    while !p.at_eof() && p.at_word("import") {
+    while !p.at_eof() && (p.at_word("import") || (p.at_word("export") && p.peek().text == "{")) {
         let before = p.tok.span.start
         imports.push(parse_item_import(mut p))
         if p.tok.span.start == before && !p.at_eof() {
@@ -105,12 +105,15 @@ priv fn parse_item_string_lit(mut p: Parser) -> str {
 
 priv fn parse_item_import(mut p: Parser) -> Import {
     let start = p.tok.span.start
+    let is_export = p.at_word("export")
     p.bump()
     let _ = p.expect_punct("{")
-    let names: Vec<Name> = []
+    let names: Vec<ImportName> = []
     while !p.at_eof() && !p.at_punct("}") {
         if p.tok.kind is .Ident | .Upper {
-            names.push(p.expect_name())
+            let nm = p.expect_name()
+            let alias: Option<Name> = if p.eat_word("as") { .Some(p.expect_name()) } else { .None }
+            names.push(ImportName { name: move nm, alias: move alias })
             if !p.eat_punct(",") {
                 break
             }
@@ -126,7 +129,7 @@ priv fn parse_item_import(mut p: Parser) -> Import {
         p.error("E_EXPECTED", span, "expected `from`")
     }
     let source = parse_item_string_lit(mut p)
-    Import { names: move names, source: move source, span: p.span_from(start) }
+    Import { names: move names, source: move source, span: p.span_from(start), is_export }
 }
 
 priv fn parse_item_attrs(mut p: Parser) -> Vec<Attribute> {
@@ -413,11 +416,21 @@ priv fn parse_item_extern(mut p: Parser) -> ItemKind {
     while !p.at_eof() && !p.at_punct("}") {
         let before = p.tok.span.start
         let mattrs = parse_item_attrs(mut p)
-        if p.at_word("async") || p.at_word("fn") {
-            members.push(.Fn { decl: parse_item_fn(mut p, move mattrs, false) })
+        if p.at_word("new") && (p.peek().text == "fn" || p.peek().text == "async") {
+            p.bump()
+            members.push(.Fn { decl: parse_item_fn(mut p, move mattrs, false), kind: .New })
+        } else if p.at_word("method") && (p.peek().text == "fn" || p.peek().text == "async") {
+            p.bump()
+            members.push(.Fn { decl: parse_item_fn(mut p, move mattrs, false), kind: .Method })
+        } else if p.at_word("prop") && p.peek().text == "fn" {
+            p.bump()
+            members.push(.Fn { decl: parse_item_fn(mut p, move mattrs, false), kind: .Prop })
+        } else if p.at_word("async") || p.at_word("fn") {
+            members.push(.Fn { decl: parse_item_fn(mut p, move mattrs, false), kind: .Fn })
         } else if p.eat_word("type") {
             let tname = p.expect_name()
-            members.push(.Type { name: move tname })
+            let tgens = parse_generics(mut p)
+            members.push(.Type { attrs: move mattrs, name: move tname, generics: move tgens })
         } else {
             let span = p.tok.span
             p.error("E_EXPECTED", span, "expected `fn` or `type` in extern module")
@@ -433,11 +446,13 @@ priv fn parse_item_extern(mut p: Parser) -> ItemKind {
 priv fn parse_item_layer(mut p: Parser) -> ItemKind {
     p.bump()
     let name = p.expect_name()
+    let params: Vec<Param> = if p.at_punct("(") { parse_params(mut p) } else { [] }
     if !p.eat_word("for") {
         let span = p.tok.span
         p.error("E_EXPECTED", span, "expected `for` in layer")
     }
     let service = parse_path(mut p)
+    let needs: EffectSet = if p.eat_word("needs") { parse_effect_set(mut p) } else { .Empty }
     let _ = p.expect_punct("{")
     let methods: Vec<FnDecl> = []
     while !p.at_eof() && !p.at_punct("}") {
@@ -454,7 +469,7 @@ priv fn parse_item_layer(mut p: Parser) -> ItemKind {
         }
     }
     let _ = p.expect_punct("}")
-    ItemKind.Layer { name: move name, service: move service, methods: move methods }
+    ItemKind.Layer { name: move name, params: move params, service: move service, needs: move needs, methods: move methods }
 }
 
 priv fn parse_item_view(mut p: Parser) -> ItemKind {

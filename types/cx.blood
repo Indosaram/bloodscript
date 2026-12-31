@@ -8,24 +8,25 @@ namespace types
 @derive(Eq, Show) pub struct FnInfo {
     pub owner: Option<hir.DefId>, pub id: hir.DefId, pub name: str, pub generics: Vec<str>, pub effects: Vec<str>, pub bounds: Vec<Bound>,
     pub params: Vec<ParamInfo>, pub sig: FnTy, pub has_self: bool, pub trusted: bool,
+    pub extern_kind: syntax.ExternFnKind = .Fn, pub js_name: Option<str> = .None, pub is_default: bool = false,
 }
 /// `json` is the name given by `@json`.
 @derive(Eq, Show) pub struct FieldInfo { pub name: str, pub json: Option<str>, pub ty: Ty, pub default: Option<syntax.Expr> }
 @derive(Eq, Show) pub struct StructInfo { pub id: hir.DefId, pub generics: Vec<str>, pub fields: Vec<FieldInfo>, pub builtin: bool }
 @derive(Copy, Eq, Show) pub enum VariantShape { Unit, Tuple, Record }
 @derive(Eq, Show) pub struct VariantInfo { pub name: str, pub json: Option<str>, pub shape: VariantShape, pub fields: Vec<FieldInfo> }
-@derive(Eq, Show) pub struct EnumInfo { pub id: hir.DefId, pub generics: Vec<str>, pub variants: Vec<VariantInfo> }
+@derive(Eq, Show) pub struct EnumInfo { pub id: hir.DefId, pub generics: Vec<str>, pub variants: Vec<VariantInfo>, pub tag: Option<str> = .None }
 @derive(Eq, Show) pub struct TraitInfo { pub id: hir.DefId, pub generics: Vec<str>, pub methods: Vec<FnInfo>, pub is_service: bool }
 /// `trait_ty` is None for an inherent impl. Method generics do not repeat the impl's `generics`.
 @derive(Eq, Show) pub struct ImplInfo { pub id: hir.DefId, pub generics: Vec<str>, pub bounds: Vec<Bound>, pub trait_ty: Option<Ty>, pub self_ty: Ty, pub methods: Vec<FnInfo> }
-@derive(Eq, Show) pub struct LayerInfo { pub id: hir.DefId, pub service: hir.DefId, pub methods: Vec<FnInfo> }
+@derive(Eq, Show) pub struct LayerInfo { pub id: hir.DefId, pub params: Vec<ParamInfo>, pub service: hir.DefId, pub needs: Needs, pub methods: Vec<FnInfo> }
 @derive(Eq, Show) pub struct ViewInfo { pub id: hir.DefId, pub generics: Vec<str>, pub bounds: Vec<Bound>, pub params: Vec<ParamInfo>, pub render: Needs, pub client: Needs }
 
 /// What a name means at module level. `Module` never appears; a missing name is None from `Env.lookup`.
 @derive(Eq, Show) pub enum Meaning {
     Fn { info: FnInfo }, Struct { info: StructInfo }, Enum { info: EnumInfo }, Trait { info: TraitInfo },
     Alias { generics: Vec<str>, ty: Ty }, Const { id: hir.DefId, ty: Ty }, Layer { info: LayerInfo }, View { info: ViewInfo },
-    ExternFn { info: FnInfo }, ExternType { id: hir.DefId },
+    ExternFn { info: FnInfo }, ExternType { id: hir.DefId, generics: Vec<str>, js_class: Option<str> },
 }
 
 @derive(Copy, Eq, Show) pub enum LitKind { Any, Int, Float }

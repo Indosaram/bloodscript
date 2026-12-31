@@ -1,0 +1,187 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  # Supported release targets: darwin-arm64, darwin-x64, linux-x64, linux-arm64.
+  # Linux binaries link statically against a pinned Alpine 3.22 musl sysroot
+  # (matching scripts/pack-npm.sh) to avoid tying releases to runner glibc.
+  # win32-x64 is omitted until Blood's experimental Windows x86_64 target is
+  # verified in CI; pack-launcher prunes optionalDependencies to the exact set
+  # of platform tarballs built here so npm never advertises unpublished packages.
+  build-binaries:
+    name: Build (${{ matrix.slug }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: darwin-arm64
+            os: macos-15
+            asset: macos-arm64
+            sha: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+            target: aarch64-apple-darwin
+            pkg_os: darwin
+            pkg_cpu: arm64
+          - slug: darwin-x64
+            os: macos-15
+            asset: macos-arm64
+            sha: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+            target: x86_64-apple-darwin
+            pkg_os: darwin
+            pkg_cpu: x64
+          - slug: linux-x64
+            os: ubuntu-24.04
+            asset: linux-x86_64
+            sha: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+            target: x86_64-unknown-linux-musl
+            pkg_os: linux
+            pkg_cpu: x64
+            musl_arch: x86_64
+            musl_dev_sha: b646efcd0ae59577bdb427893429645cb71b745f411fd2f4190ffcd09b313e8d
+            gcc_sha: 4fd10bd05784f596e5ff0adc724a94b71380fac0ac276bd257dd861e8b5822e6
+          - slug: linux-arm64
+            os: ubuntu-24.04-arm
+            asset: linux-arm64
+            sha: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+            target: aarch64-unknown-linux-musl
+            pkg_os: linux
+            pkg_cpu: arm64
+            musl_arch: aarch64
+            musl_dev_sha: 05893b5ee0b24b77997a8e57e653d3215b3c466d2fda77dc4f7240dd0b102015
+            gcc_sha: 0224b985a055ef90324dee9a65c5683f28499f0798db23cae90b40ebba620772
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with: { node-version: 24.4.1 }
+      - name: Install Blood v0.0.28
+        env: { ASSET: "${{ matrix.asset }}", SHA: "${{ matrix.sha }}" }
+        run: |
+          set -euo pipefail
+          test -n "$SHA"
+          mkdir -p "$HOME/blood" && cd "$HOME/blood"
+          curl -fsSL --retry 3 -o z.tgz "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-$ASSET.tar.gz"
+          echo "$SHA  z.tgz" | shasum -a 256 -c -
+          tar xzf z.tgz && rm z.tgz && echo "$HOME/blood" >> "$GITHUB_PATH"
+      - name: Prepare pinned musl sysroot (Linux)
+        if: matrix.pkg_os == 'linux'
+        env:
+          MUSL_ARCH: "${{ matrix.musl_arch }}"
+          MUSL_DEV_SHA: "${{ matrix.musl_dev_sha }}"
+          GCC_SHA: "${{ matrix.gcc_sha }}"
+        run: |
+          set -euo pipefail
+          ALPINE="https://dl-cdn.alpinelinux.org/alpine/v3.22/main"
+          WORK="$RUNNER_TEMP/musl-sysroot"
+          mkdir -p "$WORK/$MUSL_ARCH" "$WORK/sysroot/usr/lib/$MUSL_ARCH-linux-musl"
+          fetch_apk() {
+            local file="$1" sha="$2"
+            curl -fsSL --retry 3 -o "$WORK/apk" "$ALPINE/$MUSL_ARCH/$file"
+            echo "$sha  $WORK/apk" | shasum -a 256 -c -
+            tar --warning=no-unknown-keyword -xzf "$WORK/apk" -C "$WORK/$MUSL_ARCH"
+            rm -f "$WORK/apk"
+          }
+          fetch_apk "musl-dev-1.2.5-r14.apk" "$MUSL_DEV_SHA"
+          fetch_apk "gcc-14.2.0-r6.apk" "$GCC_SHA"
+          find "$WORK/$MUSL_ARCH/usr/lib" \( -name '*.a' -o -name '*.o' \) -exec cp {} "$WORK/sysroot/usr/lib/$MUSL_ARCH-linux-musl/" \;
+          test -f "$WORK/sysroot/usr/lib/$MUSL_ARCH-linux-musl/libc.a"
+          echo "BLOOD_MUSL_SYSROOT=$WORK/sysroot" >> "$GITHUB_ENV"
+      - name: Build & pack @bloodscript/${{ matrix.slug }}
+        env:
+          SLUG: "${{ matrix.slug }}"
+          TARGET: "${{ matrix.target }}"
+          PKG_OS: "${{ matrix.pkg_os }}"
+          PKG_CPU: "${{ matrix.pkg_cpu }}"
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          HASH="$(scripts/source-hash.sh)"
+          printf 'namespace cli\n\npub const SOURCE_HASH: str = "%s"\n' "$HASH" > cli/build_info.blood
+          PKG_DIR="dist/packages/$SLUG"
+          mkdir -p "$PKG_DIR/bin" dist/tarballs
+          blood build cli.main --release --target "$TARGET" -o "$PKG_DIR/bin/bls"
+          chmod +x "$PKG_DIR/bin/bls"
+          cp LICENSE "$PKG_DIR/"
+          VERSION="$VERSION" PKG_DIR="$PKG_DIR" node -e '
+            const fs = require("node:fs");
+            const version = process.env.VERSION;
+            const pkgDir = process.env.PKG_DIR;
+            if (!version || !pkgDir) throw new Error("VERSION and PKG_DIR must be set");
+            const pkg = {
+              name: "@bloodscript/" + process.env.SLUG,
+              version,
+              description: "BloodScript native binary (" + process.env.SLUG + ")",
+              license: "MIT",
+              os: [process.env.PKG_OS],
+              cpu: [process.env.PKG_CPU],
+              files: ["bin/"]
+            };
+            fs.writeFileSync(pkgDir + "/package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
+          npm pack "$PKG_DIR" --pack-destination dist/tarballs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: "bloodscript-${{ matrix.slug }}"
+          path: dist/tarballs/*.tgz
+          if-no-files-found: error
+
+  pack-launcher:
+    name: Pack Thin Launcher (bloodscript)
+    needs: build-binaries
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with: { node-version: 24.4.1 }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with: { path: dist/artifacts, pattern: "bloodscript-*", merge-multiple: false }
+      - name: Pack thin launcher & SHA256SUMS
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist/launcher dist/release
+          cp npm/bls.js README.md LICENSE dist/launcher/
+          chmod +x dist/launcher/bls.js
+          VERSION="$VERSION" node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const v = process.env.VERSION;
+            if (!v) throw new Error("VERSION must be set");
+            const builtSlugs = fs.readdirSync("dist/artifacts", { withFileTypes: true })
+              .filter((d) => d.isDirectory() && d.name.startsWith("bloodscript-"))
+              .map((d) => {
+                const tgzs = fs.readdirSync(path.join("dist/artifacts", d.name)).filter((f) => f.endsWith(".tgz"));
+                if (tgzs.length === 0) throw new Error("Missing tarball for artifact " + d.name);
+                return d.name.slice("bloodscript-".length);
+              })
+              .sort();
+            if (builtSlugs.length === 0) throw new Error("No platform artifacts found in dist/artifacts");
+            const builtPkgs = new Set(builtSlugs.map((slug) => "@bloodscript/" + slug));
+            const pkg = JSON.parse(fs.readFileSync("npm/package.json", "utf8"));
+            pkg.version = v;
+            const alignedDeps = {};
+            for (const k of Object.keys(pkg.optionalDependencies || {})) {
+              if (builtPkgs.has(k)) alignedDeps[k] = v;
+            }
+            for (const k of builtPkgs) {
+              if (!(k in alignedDeps)) alignedDeps[k] = v;
+            }
+            pkg.optionalDependencies = alignedDeps;
+            fs.writeFileSync("dist/launcher/package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
+          npm pack ./dist/launcher --pack-destination dist/release
+          find dist/artifacts -name "*.tgz" -exec cp {} dist/release/ \;
+          (cd dist/release && sha256sum *.tgz > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: "bloodscript-release-${{ github.ref_name }}"
+          path: dist/release/*
+          if-no-files-found: error

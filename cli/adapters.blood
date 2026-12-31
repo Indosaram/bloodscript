@@ -1,0 +1,598 @@
+/// Deployment adapters: Node, Bun, Cloudflare Workers, Static, Vercel, Deno.
+namespace cli
+
+@derive(Copy, Eq, Show) pub enum AdapterKind {
+    Node,
+    Bun,
+    Cloudflare,
+    Static,
+    Vercel,
+    Deno,
+}
+
+pub fn parse_adapter(name: str) -> Option<AdapterKind> {
+    match name {
+        "node" => .Some(.Node),
+        "bun" => .Some(.Bun),
+        "cloudflare" => .Some(.Cloudflare),
+        "static" => .Some(.Static),
+        "vercel" => .Some(.Vercel),
+        "deno" => .Some(.Deno),
+        _ => .None,
+    }
+}
+
+pub fn adapter_uses_static_wasm(kind: AdapterKind) -> bool {
+    kind == .Cloudflare
+}
+
+priv fn adapter_entry_spec(entry_module: str, prefix: str) -> str {
+    if entry_module.is_empty() { return "${prefix}modules/main.js" }
+    if entry_module.starts_with("./") || entry_module.starts_with("../") || entry_module.starts_with("/") {
+        return entry_module.clone()
+    }
+    "$prefix$entry_module"
+}
+
+priv fn node_dockerfile() -> str {
+    let lines: Vec<str> = [
+        "FROM node:22-alpine AS runtime",
+        "WORKDIR /app",
+        "ENV NODE_ENV=production",
+        "ENV PORT=3000",
+        "COPY --chown=node:node . /app",
+        "USER node",
+        "EXPOSE 3000",
+        "CMD [\"node\", \"server.js\"]",
+    ]
+    "${std.text.join(lines, "\n")}\n"
+}
+
+pub struct AdapterSpec {
+    pub entry_module: str,
+    pub has_setup: bool,
+    pub has_shutdown: bool,
+    pub has_routes: bool,
+    pub public_dir: str,
+    pub project_name: str,
+    pub has_db: bool,
+    pub db_url: str,
+}
+
+priv fn push_open_db_helper(mut lines: Vec<str>, runtime_prefix: str) {
+    lines.push("async function openConfiguredDb(rawUrl) {")
+    lines.push("  if (!rawUrl) return undefined;")
+    lines.push("  if (rawUrl.startsWith(\"postgres://\") || rawUrl.startsWith(\"postgresql://\")) {")
+    lines.push("    const { connectPostgres } = await import(\"${runtime_prefix}runtime/db_postgres.js\");")
+    lines.push("    return connectPostgres(rawUrl);")
+    lines.push("  }")
+    lines.push("  const { openSqlite } = await import(\"${runtime_prefix}runtime/db_sqlite.js\");")
+    lines.push("  return openSqlite(rawUrl.replace(/^file:/, \"\").replace(/^sqlite:/, \"\"));")
+    lines.push("}")
+}
+
+priv fn push_request_context_helper(mut lines: Vec<str>) {
+    lines.push("function withRequestContext(base, ctx) {")
+    lines.push("  const waitUntil = ctx?.waitUntil ?? ctx?.[waitUntilSym];")
+    lines.push("  const signal = ctx?.signal ?? ctx?.[abortSignal];")
+    lines.push("  if ((!waitUntil || base?.waitUntil === waitUntil) && (!signal || (base?.signal === signal && base?.[abortSignal] === signal))) return base;")
+    lines.push("  const next = { ...base };")
+    lines.push("  if (waitUntil) {")
+    lines.push("    next.waitUntil = waitUntil;")
+    lines.push("    next[waitUntilSym] = waitUntil;")
+    lines.push("  }")
+    lines.push("  if (signal) {")
+    lines.push("    next.signal = signal;")
+    lines.push("    next[abortSignal] = signal;")
+    lines.push("  }")
+    lines.push("  return Object.freeze(next);")
+    lines.push("}")
+}
+
+pub fn adapter_emit_node(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
+    let has_entry = !spec_in.entry_module.is_empty() || !spec_in.has_routes
+    let spec = json_text(adapter_entry_spec(spec_in.entry_module, "./"))
+    let has_setup = has_entry && spec_in.has_setup
+    let has_shutdown = has_entry && spec_in.has_shutdown
+    let has_routes = spec_in.has_routes
+    let has_db_js = if spec_in.has_db { "true" } else { "false" }
+    let lines: Vec<str> = [
+        "import { fileURLToPath } from \"node:url\";",
+        "import { dirname, join, resolve } from \"node:path\";",
+        "import { createFetchHandler, serveNode, serveStatic } from \"./runtime/server_http.js\";",
+        "import { serverServices } from \"./runtime/server.js\";",
+        "import { abortSignal, waitUntilSym } from \"./runtime/services.js\";",
+    ]
+    if has_entry { lines.push("import * as userApp from $spec;") }
+    if has_routes { lines.push("import { dispatchRoute } from \"./routes.server.js\";") }
+    lines.push("")
+    lines.push("const rootDir = dirname(fileURLToPath(import.meta.url));")
+    lines.push("const publicDir = join(rootDir, \"public\");")
+    push_open_db_helper(mut lines, "./")
+    push_request_context_helper(mut lines)
+    lines.push("const dbUrl = process.env.DATABASE_URL || process.env.SQLITE_PATH || ${json_text(spec_in.db_url)} || ($has_db_js ? resolve(\"app.db\") : \"\");")
+    lines.push("const db = await openConfiguredDb(dbUrl);")
+    lines.push("let dbClosed = false;")
+    lines.push("async function closeDb() {")
+    lines.push("  if (dbClosed) return;")
+    lines.push("  dbClosed = true;")
+    lines.push("  await db?.close?.();")
+    lines.push("}")
+    lines.push("const services = serverServices({ db });")
+    if has_setup { lines.push("let setupRan = false;") }
+    lines.push("")
+    lines.push("async function fetchHandler(req, ctx) {")
+    lines.push("  const staticRes = await serveStatic(req, { rootDir: publicDir });")
+    lines.push("  if (staticRes && staticRes.status !== 404 && staticRes.status !== 405) return staticRes;")
+    lines.push("  const reqSvcs = withRequestContext(services, ctx);")
+    if has_routes {
+        lines.push("  const routeRes = await dispatchRoute(req, { ...ctx, services: reqSvcs });")
+        lines.push("  if (routeRes) return routeRes;")
+    }
+    if has_entry {
+        lines.push("  if (typeof userApp.fetch === \"function\") {")
+        lines.push("    return userApp.fetch.takesServices ? await userApp.fetch(reqSvcs, req, ctx?.state) : await userApp.fetch(req, ctx?.state);")
+        lines.push("  }")
+    }
+    lines.push("  return { status: 404, headers: new Headers({ \"content-type\": \"text/plain\" }), body: { tag: 1, _0: \"Not Found\" } };")
+    lines.push("}")
+    lines.push("")
+    let setup_opt = if has_setup {
+        "  setup: async (arg) => { const env = arg && typeof arg === \"object\" && \"env\" in arg ? arg.env : arg; const state = await (userApp.setup.takesServices ? userApp.setup(services, env) : userApp.setup(env)); setupRan = true; return state; },"
+    } else { "" }
+    let shutdown_opt = if has_setup {
+        "  shutdown: async (state) => { try { if (setupRan && typeof userApp.shutdown === \"function\") return await (userApp.shutdown.takesServices ? userApp.shutdown(services, state) : userApp.shutdown(state)); } finally { await closeDb(); } },"
+    } else if has_shutdown {
+        "  shutdown: async (state) => { try { if (typeof userApp.shutdown === \"function\") return await (userApp.shutdown.takesServices ? userApp.shutdown(services, state) : userApp.shutdown(state)); } finally { await closeDb(); } },"
+    } else {
+        "  shutdown: async () => { await closeDb(); },"
+    }
+    lines.push("export { fetchHandler, fetchHandler as fetch };")
+    lines.push("export { db, closeDb };")
+    lines.push("export const webFetch = createFetchHandler({")
+    lines.push("  fetch: fetchHandler,")
+    if !setup_opt.is_empty() { lines.push(setup_opt.clone()) }
+    lines.push(shutdown_opt.clone())
+    lines.push("  alwaysShutdown: true,")
+    lines.push("  services,")
+    lines.push("});")
+    lines.push("export default webFetch;")
+    lines.push("")
+    lines.push("if (process.env.BLS_DEV_NO_LISTEN !== \"1\") {")
+    lines.push("  await serveNode({")
+    lines.push("    fetch: fetchHandler,")
+    if !setup_opt.is_empty() { lines.push("  $setup_opt") }
+    lines.push("  $shutdown_opt")
+    lines.push("    alwaysShutdown: true,")
+    lines.push("    port: Number(process.env.PORT || 3000),")
+    lines.push("    hostname: process.env.HOST || \"0.0.0.0\",")
+    lines.push("    services,")
+    lines.push("  });")
+    lines.push("}")
+    [
+        driver.OutFile { path: "server.js", text: "${std.text.join(lines, "\n")}\n", data: [] },
+        driver.OutFile { path: "Dockerfile", text: node_dockerfile(), data: [] },
+    ]
+}
+
+pub fn adapter_emit_bun(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
+    let has_entry = !spec_in.entry_module.is_empty() || !spec_in.has_routes
+    let spec = json_text(adapter_entry_spec(spec_in.entry_module, "./"))
+    let has_setup = has_entry && spec_in.has_setup
+    let has_shutdown = has_entry && spec_in.has_shutdown
+    let has_routes = spec_in.has_routes
+    let has_db_js = if spec_in.has_db { "true" } else { "false" }
+    let lines: Vec<str> = [
+        "import { fileURLToPath } from \"node:url\";",
+        "import { dirname, join, resolve } from \"node:path\";",
+        "import { createFetchHandler, serveBun, serveStatic } from \"./runtime/server_http.js\";",
+        "import { serverServices } from \"./runtime/server.js\";",
+        "import { abortSignal, waitUntilSym } from \"./runtime/services.js\";",
+    ]
+    if has_entry { lines.push("import * as userApp from $spec;") }
+    if has_routes { lines.push("import { dispatchRoute } from \"./routes.server.js\";") }
+    lines.push("")
+    lines.push("const rootDir = dirname(fileURLToPath(import.meta.url));")
+    lines.push("const publicDir = join(rootDir, \"public\");")
+    push_open_db_helper(mut lines, "./")
+    push_request_context_helper(mut lines)
+    lines.push("const dbUrl = (typeof Bun !== \"undefined\" ? (Bun.env.DATABASE_URL || Bun.env.SQLITE_PATH) : (process.env.DATABASE_URL || process.env.SQLITE_PATH)) || ${json_text(spec_in.db_url)} || ($has_db_js ? resolve(\"app.db\") : \"\");")
+    lines.push("const db = await openConfiguredDb(dbUrl);")
+    lines.push("let dbClosed = false;")
+    lines.push("async function closeDb() {")
+    lines.push("  if (dbClosed) return;")
+    lines.push("  dbClosed = true;")
+    lines.push("  await db?.close?.();")
+    lines.push("}")
+    lines.push("const services = serverServices({ db });")
+    if has_setup { lines.push("let setupRan = false;") }
+    lines.push("")
+    lines.push("async function fetchHandler(req, ctx) {")
+    lines.push("  const staticRes = await serveStatic(req, { rootDir: publicDir });")
+    lines.push("  if (staticRes && staticRes.status !== 404 && staticRes.status !== 405) return staticRes;")
+    lines.push("  const reqSvcs = withRequestContext(services, ctx);")
+    if has_routes {
+        lines.push("  const routeRes = await dispatchRoute(req, { ...ctx, services: reqSvcs });")
+        lines.push("  if (routeRes) return routeRes;")
+    }
+    if has_entry {
+        lines.push("  if (typeof userApp.fetch === \"function\") {")
+        lines.push("    return userApp.fetch.takesServices ? await userApp.fetch(reqSvcs, req, ctx?.state) : await userApp.fetch(req, ctx?.state);")
+        lines.push("  }")
+    }
+    lines.push("  return { status: 404, headers: new Headers({ \"content-type\": \"text/plain\" }), body: { tag: 1, _0: \"Not Found\" } };")
+    lines.push("}")
+    lines.push("")
+    let setup_opt = if has_setup {
+        "  setup: async (arg) => { const env = arg && typeof arg === \"object\" && \"env\" in arg ? arg.env : arg; const state = await (userApp.setup.takesServices ? userApp.setup(services, env) : userApp.setup(env)); setupRan = true; return state; },"
+    } else { "" }
+    let shutdown_opt = if has_setup {
+        "  shutdown: async (state) => { try { if (setupRan && typeof userApp.shutdown === \"function\") return await (userApp.shutdown.takesServices ? userApp.shutdown(services, state) : userApp.shutdown(state)); } finally { await closeDb(); } },"
+    } else if has_shutdown {
+        "  shutdown: async (state) => { try { if (typeof userApp.shutdown === \"function\") return await (userApp.shutdown.takesServices ? userApp.shutdown(services, state) : userApp.shutdown(state)); } finally { await closeDb(); } },"
+    } else {
+        "  shutdown: async () => { await closeDb(); },"
+    }
+    lines.push("export { fetchHandler, fetchHandler as fetch };")
+    lines.push("export { db, closeDb };")
+    lines.push("export const webFetch = createFetchHandler({")
+    lines.push("  fetch: fetchHandler,")
+    if !setup_opt.is_empty() { lines.push(setup_opt.clone()) }
+    lines.push(shutdown_opt.clone())
+    lines.push("  alwaysShutdown: true,")
+    lines.push("  services,")
+    lines.push("});")
+    lines.push("export default webFetch;")
+    lines.push("")
+    lines.push("if ((globalThis.Bun?.env?.BLS_DEV_NO_LISTEN ?? process.env.BLS_DEV_NO_LISTEN) !== \"1\") {")
+    lines.push("  await serveBun({")
+    lines.push("    fetch: fetchHandler,")
+    if !setup_opt.is_empty() { lines.push("  $setup_opt") }
+    lines.push("  $shutdown_opt")
+    lines.push("    alwaysShutdown: true,")
+    lines.push("    port: Number(Bun.env.PORT || 3000),")
+    lines.push("    hostname: Bun.env.HOST || \"0.0.0.0\",")
+    lines.push("    services,")
+    lines.push("  });")
+    lines.push("}")
+    [driver.OutFile { path: "server.js", text: "${std.text.join(lines, "\n")}\n", data: [] }]
+}
+
+pub fn adapter_emit_cloudflare(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
+    let has_entry = !spec_in.entry_module.is_empty() || !spec_in.has_routes
+    let spec = json_text(adapter_entry_spec(spec_in.entry_module, "./"))
+    let has_setup = has_entry && spec_in.has_setup
+    let has_shutdown = has_entry && spec_in.has_shutdown
+    let has_routes = spec_in.has_routes
+    let worker_name = if spec_in.project_name.is_empty() { "bloodscript-app" } else { spec_in.project_name.clone() }
+    let lines: Vec<str> = [
+        "import { serverServices } from \"./runtime/server_core.js\";",
+        "import { createFetchHandler } from \"./runtime/server_http.js\";",
+        "import { d1Adapter } from \"./runtime/db_d1.js\";",
+        "import { abortSignal, waitUntilSym } from \"./runtime/services.js\";",
+    ]
+    if has_entry { lines.push("import * as userApp from $spec;") }
+    if has_routes { lines.push("import { dispatchRoute } from \"./routes.server.js\";") }
+    lines.push("")
+    push_request_context_helper(mut lines)
+    lines.push("const handler = createFetchHandler({")
+    if has_setup {
+        lines.push("  setup: (arg) => {")
+        lines.push("    const env = arg && typeof arg === \"object\" && \"env\" in arg ? arg.env : arg;")
+        lines.push("    const svcs = serverServices({ env, db: env?.DB ? d1Adapter(env.DB) : undefined });")
+        lines.push("    return userApp.setup.takesServices ? userApp.setup(svcs, env) : userApp.setup(env);")
+        lines.push("  },")
+    }
+    if has_shutdown {
+        lines.push("  shutdown: (state) => {")
+        lines.push("    const svcs = serverServices({});")
+        lines.push("    return userApp.shutdown.takesServices ? userApp.shutdown(svcs, state) : userApp.shutdown(state);")
+        lines.push("  },")
+    }
+    lines.push("  async fetch(req, ctx) {")
+    lines.push("    const svcs = withRequestContext(serverServices({ env: ctx.env, db: ctx.env?.DB ? d1Adapter(ctx.env.DB) : undefined, waitUntil: ctx.waitUntil }), ctx);")
+    if has_routes {
+        lines.push("    const routeRes = await dispatchRoute(req, { ...ctx, services: svcs });")
+        lines.push("    if (routeRes) return routeRes;")
+    }
+    if has_entry {
+        lines.push("    if (typeof userApp.fetch === \"function\") {")
+        lines.push("      return userApp.fetch.takesServices ? await userApp.fetch(svcs, req, ctx.state) : await userApp.fetch(req, ctx.state);")
+        lines.push("    }")
+    }
+    lines.push("    return { status: 404, headers: new Headers({ \"content-type\": \"text/plain\" }), body: { tag: 1, _0: \"Not Found\" } };")
+    lines.push("  },")
+    lines.push("});")
+    lines.push("")
+    lines.push("export default {")
+    lines.push("  fetch(request, env, ctx) { return handler(request, env, ctx); },")
+    lines.push("};")
+    let toml_lines: Vec<str> = [
+        "name = ${json_text(worker_name)}",
+        "main = \"worker.js\"",
+        "compatibility_date = \"2025-01-01\"",
+    ]
+    [
+        driver.OutFile { path: "worker.js", text: "${std.text.join(lines, "\n")}\n", data: [] },
+        driver.OutFile { path: "wrangler.toml", text: "${std.text.join(toml_lines, "\n")}\n", data: [] },
+    ]
+}
+
+pub fn adapter_emit_vercel(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
+    let has_entry = !spec_in.entry_module.is_empty() || !spec_in.has_routes
+    let spec = json_text(adapter_entry_spec(spec_in.entry_module, "../"))
+    let has_setup = has_entry && spec_in.has_setup
+    let has_shutdown = has_entry && spec_in.has_shutdown
+    let has_routes = spec_in.has_routes
+    let lines: Vec<str> = [
+        "import { fileURLToPath } from \"node:url\";",
+        "import { dirname, join } from \"node:path\";",
+        "import { serverServices } from \"../runtime/server.js\";",
+        "import { createFetchHandler, serveStatic } from \"../runtime/server_http.js\";",
+        "import { abortSignal, waitUntilSym } from \"../runtime/services.js\";",
+    ]
+    if has_entry { lines.push("import * as userApp from $spec;") }
+    if has_routes { lines.push("import { dispatchRoute } from \"../routes.server.js\";") }
+    lines.push("")
+    lines.push("const rootDir = dirname(fileURLToPath(import.meta.url));")
+    lines.push("const publicDir = join(rootDir, \"..\", \"public\");")
+    lines.push("const configuredDbUrl = ${json_text(spec_in.db_url)};")
+    push_open_db_helper(mut lines, "../")
+    push_request_context_helper(mut lines)
+    lines.push("let dbPromise = null;")
+    lines.push("let dbClosed = false;")
+    if has_setup { lines.push("let setupRan = false;") }
+    lines.push("function getDb(env) {")
+    lines.push("  const dbUrl = env?.DATABASE_URL || env?.SQLITE_PATH || configuredDbUrl || \"\";")
+    lines.push("  if (!dbUrl) return Promise.resolve(undefined);")
+    lines.push("  if (!dbPromise) {")
+    lines.push("    dbClosed = false;")
+    lines.push("    dbPromise = openConfiguredDb(dbUrl).catch((err) => { dbPromise = null; throw err; });")
+    lines.push("  }")
+    lines.push("  return dbPromise;")
+    lines.push("}")
+    lines.push("async function closeDb() {")
+    lines.push("  if (dbClosed || !dbPromise) return;")
+    lines.push("  dbClosed = true;")
+    lines.push("  const pending = dbPromise;")
+    lines.push("  dbPromise = null;")
+    lines.push("  const db = await pending.catch(() => undefined);")
+    lines.push("  await db?.close?.();")
+    lines.push("}")
+    lines.push("")
+    lines.push("async function fetchHandler(req, ctx) {")
+    lines.push("  const staticRes = await serveStatic(req, { rootDir: publicDir });")
+    lines.push("  if (staticRes && staticRes.status !== 404 && staticRes.status !== 405) return staticRes;")
+    lines.push("  const env = ctx?.env ?? process.env;")
+    lines.push("  const db = await getDb(env);")
+    lines.push("  const services = serverServices({ env, db });")
+    lines.push("  const reqSvcs = withRequestContext(services, ctx);")
+    if has_routes {
+        lines.push("  const routeRes = await dispatchRoute(req, { ...ctx, services: reqSvcs });")
+        lines.push("  if (routeRes) return routeRes;")
+    }
+    if has_entry {
+        lines.push("  if (typeof userApp.fetch === \"function\") {")
+        lines.push("    return userApp.fetch.takesServices ? await userApp.fetch(reqSvcs, req, ctx?.state) : await userApp.fetch(req, ctx?.state);")
+        lines.push("  }")
+    }
+    lines.push("  return { status: 404, headers: new Headers({ \"content-type\": \"text/plain\" }), body: { tag: 1, _0: \"Not Found\" } };")
+    lines.push("}")
+    lines.push("")
+    lines.push("const handler = createFetchHandler({")
+    lines.push("  alwaysShutdown: true,")
+    if has_setup {
+        lines.push("  setup: async (arg) => {")
+        lines.push("    const env = (arg && typeof arg === \"object\" && \"env\" in arg ? arg.env : arg) ?? process.env;")
+        lines.push("    const db = await getDb(env);")
+        lines.push("    const services = serverServices({ env, db });")
+        lines.push("    const state = await (userApp.setup.takesServices ? userApp.setup(services, env) : userApp.setup(env));")
+        lines.push("    setupRan = true;")
+        lines.push("    return state;")
+        lines.push("  },")
+    }
+    if has_setup {
+        lines.push("  shutdown: async (state) => {")
+        lines.push("    try {")
+        lines.push("      if (setupRan && typeof userApp.shutdown === \"function\") {")
+        lines.push("        const db = dbPromise ? await dbPromise.catch(() => undefined) : undefined;")
+        lines.push("        const services = serverServices({ env: process.env, db });")
+        lines.push("        return await (userApp.shutdown.takesServices ? userApp.shutdown(services, state) : userApp.shutdown(state));")
+        lines.push("      }")
+        lines.push("    } finally {")
+        lines.push("      await closeDb();")
+        lines.push("    }")
+        lines.push("  },")
+    } else if has_shutdown {
+        lines.push("  shutdown: async (state) => {")
+        lines.push("    try {")
+        lines.push("      if (typeof userApp.shutdown === \"function\") {")
+        lines.push("        const db = dbPromise ? await dbPromise.catch(() => undefined) : undefined;")
+        lines.push("        const services = serverServices({ env: process.env, db });")
+        lines.push("        return await (userApp.shutdown.takesServices ? userApp.shutdown(services, state) : userApp.shutdown(state));")
+        lines.push("      }")
+        lines.push("    } finally {")
+        lines.push("      await closeDb();")
+        lines.push("    }")
+        lines.push("  },")
+    } else {
+        lines.push("  shutdown: async () => { await closeDb(); },")
+    }
+    lines.push("  fetch: fetchHandler,")
+    lines.push("});")
+    lines.push("export { fetchHandler, fetchHandler as fetch, handler };")
+    lines.push("export { closeDb };")
+    lines.push("export default { fetch(request) { return handler(request, process.env); } };")
+    [
+        driver.OutFile { path: "api/index.js", text: "${std.text.join(lines, "\n")}\n", data: [] },
+        driver.OutFile { path: "vercel.json", text: "{\n  \"rewrites\": [{ \"source\": \"/(.*)\", \"destination\": \"/api/index\" }]\n}\n", data: [] },
+    ]
+}
+
+pub fn adapter_emit_deno(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
+    let has_entry = !spec_in.entry_module.is_empty() || !spec_in.has_routes
+    let spec = json_text(adapter_entry_spec(spec_in.entry_module, "./"))
+    let has_setup = has_entry && spec_in.has_setup
+    let has_shutdown = has_entry && spec_in.has_shutdown
+    let has_routes = spec_in.has_routes
+    let lines: Vec<str> = [
+        "import { fileURLToPath } from \"node:url\";",
+        "import { dirname, join } from \"node:path\";",
+        "import { serverServices } from \"./runtime/server.js\";",
+        "import { createFetchHandler, serveStatic } from \"./runtime/server_http.js\";",
+        "import { abortSignal, waitUntilSym } from \"./runtime/services.js\";",
+    ]
+    if has_entry { lines.push("import * as userApp from $spec;") }
+    if has_routes { lines.push("import { dispatchRoute } from \"./routes.server.js\";") }
+    lines.push("")
+    lines.push("const rootDir = dirname(fileURLToPath(import.meta.url));")
+    lines.push("const publicDir = join(rootDir, \"public\");")
+    lines.push("const envObj = typeof Deno !== \"undefined\" ? Deno.env.toObject() : (process.env ?? {});")
+    lines.push("const configuredDbUrl = ${json_text(spec_in.db_url)};")
+    push_open_db_helper(mut lines, "./")
+    push_request_context_helper(mut lines)
+    lines.push("let dbPromise = null;")
+    lines.push("let dbClosed = false;")
+    if has_setup { lines.push("let setupRan = false;") }
+    lines.push("function getDb(env) {")
+    lines.push("  const dbUrl = env?.DATABASE_URL || env?.SQLITE_PATH || configuredDbUrl || \"\";")
+    lines.push("  if (!dbUrl) return Promise.resolve(undefined);")
+    lines.push("  if (!dbPromise) {")
+    lines.push("    dbClosed = false;")
+    lines.push("    dbPromise = openConfiguredDb(dbUrl).catch((err) => { dbPromise = null; throw err; });")
+    lines.push("  }")
+    lines.push("  return dbPromise;")
+    lines.push("}")
+    lines.push("async function closeDb() {")
+    lines.push("  if (dbClosed || !dbPromise) return;")
+    lines.push("  dbClosed = true;")
+    lines.push("  const pending = dbPromise;")
+    lines.push("  dbPromise = null;")
+    lines.push("  const db = await pending.catch(() => undefined);")
+    lines.push("  await db?.close?.();")
+    lines.push("}")
+    lines.push("")
+    lines.push("async function fetchHandler(req, ctx) {")
+    lines.push("  const staticRes = await serveStatic(req, { rootDir: publicDir });")
+    lines.push("  if (staticRes && staticRes.status !== 404 && staticRes.status !== 405) return staticRes;")
+    lines.push("  const env = ctx?.env ?? envObj;")
+    lines.push("  const db = await getDb(env);")
+    lines.push("  const services = serverServices({ env, db });")
+    lines.push("  const reqSvcs = withRequestContext(services, ctx);")
+    if has_routes {
+        lines.push("  const routeRes = await dispatchRoute(req, { ...ctx, services: reqSvcs });")
+        lines.push("  if (routeRes) return routeRes;")
+    }
+    if has_entry {
+        lines.push("  if (typeof userApp.fetch === \"function\") {")
+        lines.push("    return userApp.fetch.takesServices ? await userApp.fetch(reqSvcs, req, ctx?.state) : await userApp.fetch(req, ctx?.state);")
+        lines.push("  }")
+    }
+    lines.push("  return { status: 404, headers: new Headers({ \"content-type\": \"text/plain\" }), body: { tag: 1, _0: \"Not Found\" } };")
+    lines.push("}")
+    lines.push("")
+    lines.push("const handler = createFetchHandler({")
+    lines.push("  alwaysShutdown: true,")
+    if has_setup {
+        lines.push("  setup: async (arg) => {")
+        lines.push("    const env = (arg && typeof arg === \"object\" && \"env\" in arg ? arg.env : arg) ?? envObj;")
+        lines.push("    const db = await getDb(env);")
+        lines.push("    const services = serverServices({ env, db });")
+        lines.push("    const state = await (userApp.setup.takesServices ? userApp.setup(services, env) : userApp.setup(env));")
+        lines.push("    setupRan = true;")
+        lines.push("    return state;")
+        lines.push("  },")
+    }
+    if has_setup {
+        lines.push("  shutdown: async (state) => {")
+        lines.push("    try {")
+        lines.push("      if (setupRan && typeof userApp.shutdown === \"function\") {")
+        lines.push("        const db = dbPromise ? await dbPromise.catch(() => undefined) : undefined;")
+        lines.push("        const services = serverServices({ env: envObj, db });")
+        lines.push("        return await (userApp.shutdown.takesServices ? userApp.shutdown(services, state) : userApp.shutdown(state));")
+        lines.push("      }")
+        lines.push("    } finally {")
+        lines.push("      await closeDb();")
+        lines.push("    }")
+        lines.push("  },")
+    } else if has_shutdown {
+        lines.push("  shutdown: async (state) => {")
+        lines.push("    try {")
+        lines.push("      if (typeof userApp.shutdown === \"function\") {")
+        lines.push("        const db = dbPromise ? await dbPromise.catch(() => undefined) : undefined;")
+        lines.push("        const services = serverServices({ env: envObj, db });")
+        lines.push("        return await (userApp.shutdown.takesServices ? userApp.shutdown(services, state) : userApp.shutdown(state));")
+        lines.push("      }")
+        lines.push("    } finally {")
+        lines.push("      await closeDb();")
+        lines.push("    }")
+        lines.push("  },")
+    } else {
+        lines.push("  shutdown: async () => { await closeDb(); },")
+    }
+    lines.push("  fetch: fetchHandler,")
+    lines.push("});")
+    lines.push("export { fetchHandler, fetchHandler as fetch, handler };")
+    lines.push("export { closeDb };")
+    lines.push("export default handler;")
+    lines.push("")
+    lines.push("if ((globalThis.Deno?.env?.get?.(\"BLS_DEV_NO_LISTEN\") ?? process.env?.BLS_DEV_NO_LISTEN) !== \"1\") {")
+    lines.push("  const port = Number(Deno.env.get(\"PORT\") || 3000);")
+    lines.push("  for (const sig of [\"SIGINT\", \"SIGTERM\"]) {")
+    lines.push("    try { Deno.addSignalListener(sig, () => { void handler.shutdown().finally(() => Deno.exit(0)); }); } catch {}")
+    lines.push("  }")
+    lines.push("  Deno.serve({ port }, (request) => handler(request, Deno.env.toObject()));")
+    lines.push("}")
+    [driver.OutFile { path: "server.js", text: "${std.text.join(lines, "\n")}\n", data: [] }]
+}
+
+test "t10_adapters_parse_and_emit" {
+    assert parse_adapter("node") == .Some(.Node)
+    assert parse_adapter("cloudflare") == .Some(.Cloudflare)
+    assert parse_adapter("unknown").is_none()
+    assert adapter_uses_static_wasm(.Cloudflare) && !adapter_uses_static_wasm(.Node)
+    let cf = adapter_emit_cloudflare(AdapterSpec { entry_module: "modules/main.js", has_setup: true, has_shutdown: false, has_routes: true, public_dir: "public", project_name: "edge-demo", has_db: true, db_url: "" })
+    assert cf.len() == 2 && cf[0].path == "worker.js" && !cf[0].text.contains("node:") && cf[0].text.contains("d1Adapter")
+    assert cf[0].text.contains("\"env\" in arg") && cf[0].text.contains("withRequestContext(")
+    assert cf[1].path == "wrangler.toml" && cf[1].text.contains("compatibility_date")
+    let nd = adapter_emit_node(AdapterSpec { entry_module: "modules/main.js", has_setup: true, has_shutdown: true, has_routes: false, public_dir: "static", project_name: "", has_db: true, db_url: "sqlite:./data.db" })
+    assert nd.len() == 2 && nd[0].path == "server.js" && nd[0].text.contains("serveNode")
+    assert nd[0].text.contains("BLS_DEV_NO_LISTEN") && nd[0].text.contains("export { fetchHandler, fetchHandler as fetch }")
+    assert nd[0].text.contains("join(rootDir, \"public\")")
+    assert nd[0].text.contains("openConfiguredDb") && nd[0].text.contains("serverServices({ db })")
+    assert nd[0].text.contains("sqlite:./data.db") && nd[0].text.contains("await closeDb();")
+    assert nd[0].text.contains("alwaysShutdown: true") && nd[0].text.contains("let setupRan = false;")
+    assert nd[0].text.contains("if (setupRan && typeof userApp.shutdown === \"function\")")
+    assert nd[0].text.contains("withRequestContext(services, ctx)") && nd[0].text.contains("userApp.fetch(reqSvcs, req, ctx?.state)")
+    assert nd[0].text.contains("export { db, closeDb };")
+    assert nd[1].path == "Dockerfile" && nd[1].text.contains("CMD [\"node\", \"server.js\"]")
+    let bn = adapter_emit_bun(AdapterSpec { entry_module: "modules/main.js", has_setup: false, has_shutdown: false, has_routes: true, public_dir: "public", project_name: "", has_db: true, db_url: "" })
+    assert bn.len() == 1 && bn[0].path == "server.js" && bn[0].text.contains("serveBun")
+    assert bn[0].text.contains("Bun.env.DATABASE_URL || Bun.env.SQLITE_PATH") && bn[0].text.contains("serverServices({ db })")
+    assert bn[0].text.contains("true ? resolve(\"app.db\") : \"\"") && bn[0].text.contains("shutdown: async () => { await closeDb(); }")
+    assert bn[0].text.contains("alwaysShutdown: true") && bn[0].text.contains("withRequestContext(services, ctx)")
+    let vc = adapter_emit_vercel(AdapterSpec { entry_module: "modules/main.js", has_setup: true, has_shutdown: true, has_routes: true, public_dir: "public", project_name: "", has_db: false, db_url: "postgres://localhost/app" })
+    assert vc.len() == 2 && vc[0].text.contains("serveStatic") && vc[0].text.contains("setup:") && vc[0].text.contains("shutdown:")
+    assert vc[0].text.contains("let dbPromise = null;") && vc[0].text.contains("serverServices({ env, db })")
+    assert vc[0].text.contains("../runtime/db_postgres.js") && vc[0].text.contains("postgres://localhost/app")
+    assert vc[0].text.contains("alwaysShutdown: true") && vc[0].text.contains("let setupRan = false;") && vc[0].text.contains("withRequestContext(services, ctx)")
+    let dn = adapter_emit_deno(AdapterSpec { entry_module: "modules/main.js", has_setup: true, has_shutdown: true, has_routes: true, public_dir: "public", project_name: "", has_db: false, db_url: "" })
+    assert dn.len() == 1 && dn[0].text.contains("serveStatic") && dn[0].text.contains("setup:") && dn[0].text.contains("shutdown:")
+    assert dn[0].text.contains("let dbPromise = null;") && dn[0].text.contains("serverServices({ env, db })")
+    assert dn[0].text.contains("./runtime/db_sqlite.js")
+    assert dn[0].text.contains("alwaysShutdown: true") && dn[0].text.contains("let setupRan = false;") && dn[0].text.contains("withRequestContext(services, ctx)")
+}
+
+test "t10_adapters_db_auto_wiring" {
+    let nd_no_db = adapter_emit_node(AdapterSpec { entry_module: "modules/main.js", has_setup: false, has_shutdown: false, has_routes: true, public_dir: "public", project_name: "", has_db: false, db_url: "" })
+    assert nd_no_db[0].text.contains("false ? resolve(\"app.db\") : \"\"")
+    assert nd_no_db[0].text.contains("shutdown: async () => { await closeDb(); }")
+    let nd_db = adapter_emit_node(AdapterSpec { entry_module: "modules/main.js", has_setup: false, has_shutdown: false, has_routes: true, public_dir: "public", project_name: "", has_db: true, db_url: "" })
+    assert nd_db[0].text.contains("true ? resolve(\"app.db\") : \"\"")
+    assert nd_db[0].text.contains("const db = await openConfiguredDb(dbUrl);")
+    assert nd_db[0].text.contains("const services = serverServices({ db });")
+    let bn_db = adapter_emit_bun(AdapterSpec { entry_module: "modules/main.js", has_setup: false, has_shutdown: true, has_routes: false, public_dir: "public", project_name: "", has_db: true, db_url: "sqlite:./custom.db" })
+    assert bn_db[0].text.contains("sqlite:./custom.db")
+    assert bn_db[0].text.contains("finally { await closeDb(); }")
+    assert bn_db[0].text.contains("export { db, closeDb };")
+}

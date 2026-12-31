@@ -3,7 +3,7 @@ namespace lsp
 
 fn text_width(b: u8) -> u64 { if b >= 128 && b < 192 { 0 } else if b >= 240 { 2 } else { 1 } }
 
-/// The byte at a line and column; past the end of a line means its end.
+/// The byte at a line and column; past the end of a line means its end (never splitting `\r\n`).
 fn text_offset(source: str, line: u64, column: u64) -> u64 {
     let at: u64 = 0
     let n: u64 = 0
@@ -14,6 +14,7 @@ fn text_offset(source: str, line: u64, column: u64) -> u64 {
     if n < line { return source.len() }
     let units: u64 = 0
     while at < source.len() && source.byte(at) != 10 {
+        if source.byte(at) == 13 && at + 1 < source.len() && source.byte(at + 1) == 10 { break }
         let w = text_width(source.byte(at))
         if units + w > column { break }
         units += w
@@ -24,6 +25,9 @@ fn text_offset(source: str, line: u64, column: u64) -> u64 {
 
 fn text_place(source: str, offset: u64) -> str {
     let end = std.num.min(offset, source.len())
+    if end > 0 && end < source.len() && source.byte(end) == 10 && source.byte(end - 1) == 13 {
+        end -= 1
+    }
     let line: u64 = 0
     let start: u64 = 0
     for i in 0..end { if source.byte(i) == 10 { line += 1; start = i + 1 } }
@@ -61,15 +65,54 @@ fn text_find(source: str, from: u64, before: str, word: str) -> Option<syntax.Sp
     .None
 }
 
-/// "a%20b" as "a b".
+/// Apply an incremental UTF-16 ranged edit to `source`.
+fn text_apply_change(source: str, start_line: u64, start_col: u64, end_line: u64, end_col: u64, insert: str) -> str {
+    let a = text_offset(source, start_line, start_col)
+    let b = text_offset(source, end_line, end_col)
+    let lo = std.num.min(a, b)
+    let hi = std.num.max(a, b)
+    "${source[0..lo]}$insert${source[hi..source.len()]}"
+}
+
+fn text_is_ascii_letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+fn text_is_win_drive(path: str) -> bool {
+    path.len() >= 2 && text_is_ascii_letter(path.byte(0)) && path.byte(1) == 58
+        && (path.len() == 2 || path.byte(2) == 47 || path.byte(2) == 92)
+}
+
+fn text_is_abs_path(path: str) -> bool { path.starts_with("/") || text_is_win_drive(path) }
+
+/// "a%20b" as "a b". Normalizes Windows drive-letter URIs (`/c:/...`, `/C:/...`, `c:/...` -> `C:/...`).
 fn text_decode_uri(uri: str) -> str {
     let out = ""
     std.enc.push_percent_decode_lossy(mut out, uri)
+    if out.len() >= 3 && out.byte(0) == 47 && text_is_win_drive(out[1..out.len()]) {
+        return "${out[1..2].upper()}${out[2..out.len()]}"
+    }
+    if text_is_win_drive(out) {
+        return "${out[0..1].upper()}${out[1..out.len()]}"
+    }
     out
 }
+
 fn text_encode_path(path: str) -> str {
     let out = std.bytes.Bytes.new()
-    for b in std.bytes.of_str(path) {
+    let bytes = std.bytes.of_str(path)
+    let start: u64 = 0
+    if text_is_win_drive(path) {
+        out.push_byte(47)
+        out.push_byte(bytes[0])
+        out.push_byte(58)
+        start = 2
+    } else if bytes.len() >= 3 && bytes[0] == 47 && text_is_ascii_letter(bytes[1]) && bytes[2] == 58 {
+        out.push_byte(47)
+        out.push_byte(bytes[1])
+        out.push_byte(58)
+        start = 3
+    }
+    for i in start..bytes.len() {
+        let b = if bytes[i] == 92 { 47u8 } else { bytes[i] }
         if text_is_word(b) || b == 45 || b == 46 || b == 47 || b == 126 { out.push_byte(b) } else {
             out.push_str("%")
             out.push_str(std.enc.hex_str([b]).upper())
@@ -86,4 +129,17 @@ test "t17_places_count_utf16_units" {
     assert text_offset(s, 7, 0) == s.len()
     assert text_place(s, 9) == "{\"line\":1,\"character\":3}"
 }
-test "t17_uris_round_trip" { assert text_decode_uri(text_encode_path("/a b/한.bls")) == "/a b/한.bls" }
+test "t17_uris_round_trip" {
+    assert text_decode_uri(text_encode_path("/a b/한.bls")) == "/a b/한.bls"
+    assert text_encode_path("C:/foo bar/a.bls") == "/C:/foo%20bar/a.bls"
+    assert text_decode_uri(text_encode_path("C:/foo bar/a.bls")) == "C:/foo bar/a.bls"
+    assert text_decode_uri("/c%3A/foo%20bar/a.bls") == "C:/foo bar/a.bls"
+    assert text_decode_uri("/c:/proj/a.bls") == "C:/proj/a.bls"
+    assert text_decode_uri("c:/proj/a.bls") == "C:/proj/a.bls"
+}
+test "t17_crlf_edit_clamping" {
+    assert text_offset("abc\r\ndef", 0, 99) == 3
+    assert text_apply_change("abc\r\ndef", 0, 99, 0, 99, "X") == "abcX\r\ndef"
+    assert text_apply_change("abc\r\ndef", 0, 1, 0, 99, "Z") == "aZ\r\ndef"
+    assert text_offset("abc\r\ndef", 1, 0) == 5
+}

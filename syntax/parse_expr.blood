@@ -734,15 +734,21 @@ priv fn parse_expr_closure(mut p: Parser, is_async: bool) -> Expr {
     }
 }
 
+priv fn parse_expr_layer_arg(mut p: Parser) -> LayerArg {
+    let path = parse_path(mut p)
+    let args: Vec<Expr> = if p.at_punct("(") && !p.tok.newline_before { parse_expr_arg_list(mut p) } else { [] }
+    LayerArg { path: move path, args: move args }
+}
+
 priv fn parse_expr_provide(mut p: Parser) -> Expr {
     let start = p.tok.span.start
     let _ = p.eat_word("provide")
-    let layers: Vec<Vec<Name>> = [parse_path(mut p)]
+    let layers: Vec<LayerArg> = [parse_expr_layer_arg(mut p)]
     let guard: u64 = 0
     while guard < 100000 {
         guard += 1
         if !p.eat_punct(",") { break }
-        layers.push(parse_path(mut p))
+        layers.push(parse_expr_layer_arg(mut p))
     }
     let body = parse_block(mut p)
     Expr { kind: .Provide { layers, body }, span: p.span_from(start) }
@@ -787,5 +793,5 @@ priv fn parse_expr_is_markup_start(p: Parser) -> bool {
     let next_idx = p.tok.span.end
     if next_idx >= p.src.len() { return false }
     let b = p.src.byte(next_idx)
-    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 62
 }

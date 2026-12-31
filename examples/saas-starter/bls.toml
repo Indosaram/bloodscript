@@ -1,0 +1,19 @@
+[project]
+name = "saas-starter"
+version = "0.2.0"
+
+[build]
+out = "out"
+adapter = "node"
+sourcemap = "hidden"
+bundle_server = true
+
+[paths]
+"@" = "src"
+
+[assets]
+css = ["src/style.css"]
+public_dir = "public"
+
+[db]
+migrations = "migrations"

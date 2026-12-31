@@ -31,6 +31,17 @@ fn call_code(env: types.Env, mut g: Gen, callee: types.Callee, args: Vec<Val>, s
     let list: Vec<str> = []
     let target = match callee {
         .Fn { id, type_args } => {
+            if id.module == "std" {
+                match id.name {
+                    "on_cleanup" => return "${g.aux_react()}.on_cleanup(${g.ctx}, ${args[0].code})",
+                    "batch" => return "${g.aux_react()}.batchRun(${g.ctx}, ${args[0].code})",
+                    "untrack" => return "${g.aux_react()}.untrackRun(${g.ctx}, ${args[0].code})",
+                    "use_id" => return "$$.useId()",
+                    "timing_safe_eq" => return "${g.aux_std()}.timing_safe_eq(${args[0].code}, ${args[1].code})",
+                    "spawn" => return "$$.spawn(${args[0].code}, ${g.ctx})",
+                    _ => {}
+                }
+            }
             let .Some(m) = env.meanings.get_view(types.def_key(id)) else { return "undefined" }
             let .Fn { info } = m.to_owned() else { return "undefined" }
             if call_takes_ctx(info) { list.push(g.ctx.clone()) }
@@ -45,7 +56,28 @@ fn call_code(env: types.Env, mut g: Gen, callee: types.Callee, args: Vec<Val>, s
             g.item(owner.module, "${gen_impl_name(imp)}$$$name")
         }
         .Builtin { ty, name, type_args } => {
-            if ty == "Json" { return "$$.Json_$name(${args[0].code}, ${json_type(env, mut g, type_args[0])})" }
+            if ty == "Json" {
+                if name is "encode" | "decode" | "decode_bytes" {
+                    let d = dict_expr(env, mut g, type_args[0], types.std_id("Json"))
+                    return "$$.Json_$name($d, ${args[0].code})"
+                }
+                return "$$.Json_$name(${args[0].code}, ${json_type(env, mut g, type_args[0])})"
+            }
+            if ty == "Clock" {
+                if name == "monotonic_ms" { return "${g.ctx}.std$$Clock.monotonic_ms()" }
+                if name == "now_unix_ms" { return "${g.ctx}.std$$Clock.now_unix_ms()" }
+            }
+            if ty == "Http" && name == "send" {
+                return "${g.ctx}.std$$Http.send(${args[0].code})"
+            }
+            if ty == "Dom" {
+                if name == "store" { return "${g.aux_react()}.Dom_store(${args[0].code}, ${g.ctx}, ${args[1].code})" }
+                if name == "on_window" { return "${g.aux_dom()}.Dom_on_window(${args[0].code}, ${g.ctx}, ${args[1].code})" }
+                if name == "on_document" { return "${g.aux_dom()}.Dom_on_document(${args[0].code}, ${g.ctx}, ${args[1].code})" }
+            }
+            if ty == "TrustedHtml" && name == "unsafe_from_str" {
+                return "${g.aux_dom()}.TrustedHtml_unsafe_from_str(${args[0].code})"
+            }
             // Inline 64-bit wrapping ops so V8 TurboFan can unbox BigInt64.
             if (ty == "i64" || ty == "u64") && args.len() == 2 {
                 let sign = match name {
@@ -63,7 +95,7 @@ fn call_code(env: types.Env, mut g: Gen, callee: types.Callee, args: Vec<Val>, s
             let (imp, m) = found
             if call_takes_ctx(m) { list.push(g.ctx.clone()) }
             call_impl_dicts(env, mut g, imp, m, type_args, mut list)
-            "$$.${ty}_$name"
+            call_builtin_prefix(mut g, ty, name)
         }
         .Bound { owner, name, self_ty, type_args } => {
             let .Some(m) = call_trait_method(env, owner, name) else { return "undefined" }
@@ -91,9 +123,14 @@ fn call_code(env: types.Env, mut g: Gen, callee: types.Callee, args: Vec<Val>, s
             for i in 1..args.len() { list.push(args[i].code.clone()) }
             return "$me.dict.${gen_prop(name)}(${std.text.join(list, ", ")})"
         }
-        .Service { service, name, .. } => {
-            if call_trait_method(env, service, name) is .Some(m) && call_takes_ctx(m) { list.push(g.ctx.clone()) }
-            "${g.ctx}.${gen_service(service)}.${gen_prop(name)}"
+        .Service { service, name, type_args } => {
+            if call_trait_method(env, service, name) is .Some(m) {
+                if call_takes_ctx(m) { list.push(g.ctx.clone()) }
+                for d in dict_args(env, mut g, m.bounds, types.zip_types(m.generics, type_args)) { list.push(d.clone()) }
+            }
+            let svc_key = types.def_key(service)
+            let owner_ctx = if !g.outer_ctx.is_empty() && g.outer_services.contains(svc_key) { g.outer_ctx.clone() } else { g.ctx.clone() }
+            "$owner_ctx.${gen_service(service)}.${gen_prop(name)}"
         }
         .Extern { id, .. } => {
             // Every imported function takes the services, for its callbacks.
@@ -104,6 +141,26 @@ fn call_code(env: types.Env, mut g: Gen, callee: types.Callee, args: Vec<Val>, s
     }
     for a in args { list.push(a.code.clone()) }
     "$target(${std.text.join(list, ", ")})"
+}
+
+priv fn call_builtin_prefix(mut g: Gen, ty: str, name: str) -> str {
+    match ty {
+        "Signal" | "Derived" => "${g.aux_react()}.${ty}_$name",
+        "DomNode" | "File" | "TrustedHtml" => "${g.aux_dom()}.${ty}_$name",
+        "Event" => {
+            if name is "value" | "checked" | "key" | "prevent_default" | "stop_propagation" {
+                "$$.Event_$name"
+            } else {
+                "${g.aux_dom()}.Event_$name"
+            }
+        }
+        "Path" | "Url" | "Query" | "DateTime" | "Regex" | "Task" => "${g.aux_std()}.${ty}_$name",
+        "Headers" | "Method" | "Request" | "Cookie" | "SetCookie" | "Csrf" | "Cors" | "Csp" => "${g.aux_http()}.${ty}_$name",
+        "HttpResponse" => "${g.aux_http()}.Response_$name",
+        "DbRow" => "${g.aux_sql()}.DbRow_$name",
+        "Sse" | "WebSocket" => "${g.aux_rt()}.${ty}_$name",
+        _ => "$$.${ty}_$name",
+    }
 }
 
 priv fn call_impl_dicts(env: types.Env, mut g: Gen, imp: types.ImplInfo, m: types.FnInfo, type_args: Vec<types.Ty>, mut list: Vec<str>) {

@@ -1,7 +1,7 @@
 /// Which tests can give another result than last time.
 namespace driver
 
-/// `stable` is false for a test that uses services, whose result can change while the program stays the same.
+/// `stable` is false for a test that uses services or extern JavaScript, whose result can change while the program stays the same.
 pub struct TestCase { pub id: hir.DefId, pub stable: bool, pub hash: str }
 
 /// Every test in the project. `hash` covers all that the test can reach. `outside` stands for the compiler, the engine,
@@ -48,16 +48,17 @@ pub fn find_tests(g: hir.Graph, env: types.Env, outside: str) -> Vec<TestCase> {
             let reached: Vec<str> = []
             for key in seen.items_view() { reached.push(key.clone()) }
             reached.sort()
+            let stable = true
             let parts: Vec<str> = [outside.clone()]
             for key in reached {
                 if defs.lookup(key) is .Some((i, k)) {
                     let x = g.modules[i].defs[k]
+                    if x.kind == .Extern { stable = false }
                     parts.push(key.clone())
                     parts.push(x.sig_hash.clone())
                     parts.push(x.body_hash.clone())
                 }
             }
-            let stable = true
             for b in typed.bodies { if b.sig.needs != types.Needs.none() { stable = false } }
             out.push(TestCase { id: d.id.clone(), stable, hash: hir.hash_parts(parts) })
         }

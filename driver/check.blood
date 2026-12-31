@@ -1,15 +1,26 @@
 /// Type checks a project, reusing stored results.
 namespace driver
 
+/// Opaque wrapper around an optional linear Wasm build from `check_types` so callers can reuse it without importing `wasm`.
+pub struct PrebuiltWasm { priv inner: Option<wasm.Built> }
+
+pub fn PrebuiltWasm.none() -> PrebuiltWasm { PrebuiltWasm { inner: .None } }
+
 /// Every mistake found in the project. `reused` counts definitions answered from the cache.
-pub struct CheckResult { pub diags: Vec<hir.ModuleDiag>, pub checked: Vec<hir.DefId>, pub reused: u64, pub env: types.Env }
+pub struct CheckResult { pub diags: Vec<hir.ModuleDiag>, pub checked: Vec<hir.DefId>, pub reused: u64, pub env: types.Env, pub wasm_built: PrebuiltWasm = PrebuiltWasm { inner: .None } }
 
 pub fn check_types(
     g: hir.Graph, mut store: cache.Store, project: str, compiler: str, target: types.Target, entry: str,
 ) -> CheckResult needs { std.sys.Fs } {
+    check_types_opts(g, mut store, project, compiler, target, entry, "")
+}
+
+pub fn check_types_opts(
+    g: hir.Graph, mut store: cache.Store, project: str, compiler: str, target: types.Target, entry: str, options: str,
+) -> CheckResult needs { std.sys.Fs } {
     let env = types.Env.build(g)
     let facts = Facts.new(g)
-    let done = check_all(g, facts, mut store, project, compiler, "any", |m, d, rec| {
+    let done = check_all_opts(g, facts, mut store, project, compiler, "any", options, |m, d, rec| {
         let t = types.check_def(env, m, d)
         for q in t.asked { rec.note(q.kind, q.key, facts.answer(q.kind, q.key)) }
         let diags = t.diags.clone()
@@ -22,7 +33,7 @@ pub fn check_types(
     let diags = g.diags.clone()
     for d in env.diags { diags.push(d.clone()) }
     for d in types.check_target(g, env, target, entry) { diags.push(d.clone()) }
-    let out = CheckResult { diags, checked: [], reused: 0, env }
+    let out = CheckResult { diags, checked: [], reused: 0, env, wasm_built: PrebuiltWasm.none() }
     for c in done {
         for d in check_decode(c.value, starts.get(types.def_key(c.id)) ?? 0) {
             out.diags.push(hir.ModuleDiag { module: c.id.module.clone(), diag: d.clone() })
@@ -32,7 +43,12 @@ pub fn check_types(
     // How views fit into each other is only known for the whole program too.
     if out.diags.is_empty() { for d in js.check_nesting(g) { out.diags.push(d.clone()) } }
     // What a `@wasm` function reaches is only known for the whole program.
-    if out.diags.is_empty() { if wasm.build_module(g, false) is .Some(built) { for d in built.diags { out.diags.push(d.clone()) } } }
+    if out.diags.is_empty() {
+        if wasm.build_module(g, false) is .Some(built) {
+            for d in built.diags { out.diags.push(d.clone()) }
+            out.wasm_built = PrebuiltWasm { inner: .Some(built) }
+        }
+    }
     out
 }
 
@@ -41,7 +57,9 @@ priv fn check_encode(diags: Vec<syntax.Diag>, start: u64) -> str {
     let lines: Vec<str> = []
     for d in diags {
         let message = d.message.replace("%", "%25").replace("\n", "%0A")
-        lines.push("${d.code} ${d.span.start - start} ${d.span.end - start} $message")
+        let rel_start: u64 = if d.span.start >= start { d.span.start - start } else { 0 }
+        let rel_end: u64 = if d.span.end >= start { d.span.end - start } else { rel_start }
+        lines.push("${d.code} $rel_start $rel_end $message")
     }
     std.text.join(lines, "\n")
 }

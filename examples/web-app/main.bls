@@ -1,26 +1,29 @@
 // The server: `bls build`, then `node out/main.js` or `bun out/main.js`. Only this file knows the database.
-import { Db, DbError, Response } from "std/server"
+import { Db, DbError, DbRow, DbValue, ExecResult, Response } from "std/server"
 import { Race, Run, races_json, read_run, runs_json } from "./model.bls"
 
 extern module "./memory_db.js" {
-    async fn select(sql: str, args: List<str>) -> List<Map<str, str>> fails str
-    async fn change(sql: str, args: List<str>) -> i32 fails str
+    async fn select(sql: str, args: List<DbValue>) -> List<DbRow> fails str
+    async fn change(sql: str, args: List<DbValue>) -> ExecResult fails str
 }
 extern module "./host.js" {
     async fn serve(answer: async Fn(str, str, str) -> Response needs { Db }) needs { Db }
 }
 
 provide MemoryDb for Db {
-    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError {
+    async fn query(sql: str, args: List<DbValue>) -> List<DbRow> fails DbError {
         try { await select(sql, args)? } catch { why => { fail DbError.Failed(why) } }
     }
-    async fn execute(sql: str, args: List<str>) -> i32 fails DbError {
+    async fn execute(sql: str, args: List<DbValue>) -> ExecResult fails DbError {
         try { await change(sql, args)? } catch { why => { fail DbError.Failed(why) } }
+    }
+    async fn transaction<T, effect e>(body: async Fn() -> T needs e fails DbError) -> T needs e fails DbError {
+        await body()?
     }
 }
 
-fn number(row: Map<str, str>, name: str) -> f64 { (row.get(name) ?? "").parse_f64() ?? 0.0 }
-fn text(row: Map<str, str>, name: str) -> str { row.get(name) ?? "" }
+fn number(row: DbRow, name: str) -> f64 { match row.f64(name) { Ok(v) => v, Err(_) => 0.0 } }
+fn text(row: DbRow, name: str) -> str { match row.str(name) { Ok(v) => v, Err(_) => "" } }
 
 async fn all_runs() -> List<Run> needs { Db } fails DbError {
     let rows = await Db.query("select id, day, km, minutes, note from runs order by day desc, id desc", [])?
@@ -45,13 +48,13 @@ async fn answer(method: str, path: str, body: str) -> Response needs { Db } {
             "POST /api/runs" => match read_run(body) {
                 Err(why) => reply(400, why)
                 Ok(run) => {
-                    let _ = await Db.execute("insert into runs (day, km, minutes, note) values (?, ?, ?, ?)", [run.day, "${run.km}", "${run.minutes}", run.note])?
+                    let _ = await Db.execute("insert into runs (day, km, minutes, note) values (?, ?, ?, ?)", [DbValue.Text(run.day), DbValue.Float(run.km), DbValue.Float(run.minutes), DbValue.Text(run.note)])?
                     reply(201, "")
                 }
             }
             "POST /api/runs/delete" => {
-                let gone = await Db.execute("delete from runs where id = ?", [body])?
-                if gone == 1 { reply(200, "") } else { reply(404, "This run is already gone.") }
+                let gone = await Db.execute("delete from runs where id = ?", [DbValue.Text(body)])?
+                if gone.rows_affected == 1 { reply(200, "") } else { reply(404, "This run is already gone.") }
             }
             _ => reply(404, "There is nothing here.")
         }
@@ -60,18 +63,21 @@ async fn answer(method: str, path: str, body: str) -> Response needs { Db } {
             print("database: ${why}")
             reply(500, "The log could not be read or changed.")
         }
+        _ => reply(500, "The log could not be read or changed.")
     }
 }
 
 export async fn main() { provide MemoryDb { await serve(answer) } }
 
 provide Broken for Db {
-    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError { fail DbError.Failed("secret") }
-    async fn execute(sql: str, args: List<str>) -> i32 fails DbError { fail DbError.Failed("secret") }
+    async fn query(sql: str, args: List<DbValue>) -> List<DbRow> fails DbError { fail DbError.Failed("secret") }
+    async fn execute(sql: str, args: List<DbValue>) -> ExecResult fails DbError { fail DbError.Failed("secret") }
+    async fn transaction<T, effect e>(body: async Fn() -> T needs e fails DbError) -> T needs e fails DbError { fail DbError.Failed("secret") }
 }
 provide Empty for Db {
-    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError { [] }
-    async fn execute(sql: str, args: List<str>) -> i32 fails DbError { 0 }
+    async fn query(sql: str, args: List<DbValue>) -> List<DbRow> fails DbError { [] }
+    async fn execute(sql: str, args: List<DbValue>) -> ExecResult fails DbError { ExecResult { rows_affected: 0, last_insert_id: None } }
+    async fn transaction<T, effect e>(body: async Fn() -> T needs e fails DbError) -> T needs e fails DbError { await body()? }
 }
 
 test "a broken database is a 500 that does not say why" {

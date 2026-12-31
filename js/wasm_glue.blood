@@ -7,7 +7,13 @@ pub struct WasmCode { pub built: wasm.Built, pub gc: Option<wasm.Built>, pub lin
 
 /// The WebAssembly of a program, as files beside its other output, and None when it has none.
 pub fn wasm_code(g: hir.Graph, stem: str) -> Option<WasmCode> {
-    let .Some(built) = wasm.build_module(g, false) else { return .None }
+    wasm_code_from(g, stem, .None)
+}
+
+/// Like `wasm_code`, reusing an already-built linear Wasm module from `check_types` when available.
+pub fn wasm_code_from(g: hir.Graph, stem: str, prebuilt: Option<wasm.Built>) -> Option<WasmCode> {
+    let built_opt = if prebuilt is .Some(b) { Option.Some(b.clone()) } else { wasm.build_module(g, false) }
+    let .Some(built) = built_opt else { return .None }
     let linear: Set<str> = Set.new()
     for m in g.modules { for d in m.defs { if wasm.is_linear(m, d) { let _ = linear.insert(types.def_key(d.id)) } } }
     .Some(WasmCode { built, gc: wasm.build_module(g, true), linear, path: "$stem.wasm.js" })
@@ -22,14 +28,67 @@ pub fn wasm_files(code: WasmCode, stem: str) -> Vec<(str, Vec<u8>)> {
 /// The file that loads the modules, which are beside it. `runtime` is the runtime's `index.js`. An engine without GC gets
 /// the module that does not need it.
 pub fn wasm_loader(code: WasmCode, runtime: str, stem: str) -> str {
+    wasm_loader_opts(code, runtime, stem, false)
+}
+
+/// Like `wasm_loader`; when `static_wasm` is true (Cloudflare Workers), emits static ES `.wasm` imports instead of `new URL(...)`.
+pub fn wasm_loader_opts(code: WasmCode, runtime: str, stem: str, static_wasm: bool) -> str {
+    wasm_loader_used(code, runtime, stem, static_wasm, [], [])
+}
+
+/// Like `wasm_loader_opts`, importing only the codecs in `used_lin`/`used_gc` (when non-empty) so browser bundlers tree-shake unused Wasm codecs.
+pub fn wasm_loader_used(code: WasmCode, runtime: str, stem: str, static_wasm: bool, used_lin: Vec<str>, used_gc: Vec<str>) -> str {
     let from = json_quote(runtime.replace("index.js", "wasm.js"))
-    let linear = "{ ...linearKit, io: await linearKit.load(new URL(${json_quote("./$stem.wasm")}, import.meta.url), ${glue_texts(code.built.sites)}) }"
-    let .Some(b) = code.gc else { return "import * as linearKit from $from;\nexport const linear = $linear;\n" }
+    let lin_src = if static_wasm { "linearMod" } else { "new URL(${json_quote("./$stem.wasm")}, import.meta.url)" }
+    let lin_imp = if static_wasm { "import linearMod from ${json_quote("./$stem.wasm")};\n" } else { "" }
+    if used_lin.is_empty() && used_gc.is_empty() {
+        let linear = "{ ...linearKit, io: await linearKit.load($lin_src, ${glue_texts(code.built.sites)}) }"
+        let .Some(b) = code.gc else { return "${lin_imp}import * as linearKit from $from;\nexport const linear = $linear;\n" }
+        let from_gc = json_quote(runtime.replace("index.js", "wasm_gc.js"))
+        let gc_src = if static_wasm { "gcMod" } else { "new URL(${json_quote("./$stem.gc.wasm")}, import.meta.url)" }
+        let gc_imp = if static_wasm { "import gcMod from ${json_quote("./$stem.gc.wasm")};\n" } else { "" }
+        let gc = "{ ...gcKit, io: await gcKit.load($gc_src, ${glue_texts(b.sites)}, ${glue_texts(b.texts)}) }"
+        let head = "${lin_imp}${gc_imp}import * as linearKit from $from;\nimport * as gcKit from $from_gc;\nconst makeLinear = async () => ($linear);\n"
+        let last = if code.linear.is_empty() && code.built.lifts.is_empty() { "" } else { "export const linear = auto.supported ? await makeLinear() : auto;\n" }
+        return "${head}export const auto = gcKit.supported() ? $gc : await makeLinear();\n$last"
+    }
+    let l_imps: Vec<str> = ["load as l_load", "wrap"]
+    let l_props: Vec<str> = ["wrap"]
+    for c in used_lin {
+        if c is "bool" | "i32" | "u32" | "i64" | "u64" | "f64" | "unit" {
+            l_imps.push(c.clone())
+            l_props.push(c.clone())
+        } else {
+            l_imps.push("$c as l_$c")
+            l_props.push("$c: l_$c")
+        }
+    }
+    let linear = "{ ${std.text.join(l_props, ", ")}, io: await l_load($lin_src, ${glue_sites(code.built.sites)}) }"
+    let l_line = "import { ${std.text.join(l_imps, ", ")} } from $from;\n"
+    let .Some(b) = code.gc else { return "$lin_imp${l_line}export const linear = $linear;\n" }
     let from_gc = json_quote(runtime.replace("index.js", "wasm_gc.js"))
-    let gc = "{ ...gcKit, io: await gcKit.load(new URL(${json_quote("./$stem.gc.wasm")}, import.meta.url), ${glue_texts(b.sites)}, ${glue_texts(b.texts)}) }"
-    let head = "import * as linearKit from $from;\nimport * as gcKit from $from_gc;\nconst makeLinear = async () => ($linear);\n"
-    let last = if code.linear.is_empty() && code.built.lifts.is_empty() { "" } else { "export const linear = auto.supported ? await makeLinear() : auto;\n" }
-    "${head}export const auto = gcKit.supported() ? $gc : await makeLinear();\n$last"
+    let gc_src = if static_wasm { "gcMod" } else { "new URL(${json_quote("./$stem.gc.wasm")}, import.meta.url)" }
+    let gc_imp = if static_wasm { "import gcMod from ${json_quote("./$stem.gc.wasm")};\n" } else { "" }
+    let g_imps: Vec<str> = ["supported as g_supported", "load as g_load"]
+    let g_props: Vec<str> = ["wrap"]
+    for c in used_gc {
+        if c == "tried" { continue }
+        if c is "bool" | "i32" | "u32" | "i64" | "u64" | "f64" | "unit" && used_lin.contains(c) {
+            g_props.push(c.clone())
+        } else {
+            g_imps.push("$c as g_$c")
+            g_props.push("$c: g_$c")
+        }
+    }
+    let gc = "{ ${std.text.join(g_props, ", ")}, io: await g_load($gc_src, ${glue_sites(b.sites)}, ${glue_texts(b.texts)}) }"
+    let g_line = "import { ${std.text.join(g_imps, ", ")} } from $from_gc;\n"
+    let head = "$lin_imp$gc_imp$l_line${g_line}const makeLinear = async () => ($linear);\nconst useGc = g_supported();\n"
+    let last = if code.linear.is_empty() && code.built.lifts.is_empty() { "" } else { "export const linear = useGc ? await makeLinear() : auto;\n" }
+    "${head}export const auto = useGc ? $gc : await makeLinear();\n$last"
+}
+priv fn glue_sites(sites: Vec<str>) -> str {
+    if sites.is_empty() { return "[]" }
+    "${json_quote(std.text.join(sites, "\n"))}.split(\"\\n\")"
 }
 priv fn glue_texts(texts: Vec<str>) -> str {
     let out: Vec<str> = []

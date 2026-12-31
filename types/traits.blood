@@ -117,6 +117,22 @@ priv fn traits_try_match_impl(
     .Some(ImplMatch { types: resolved_types, type_args, infer: matched_infer })
 }
 
+priv fn traits_from_row_scalar(ty: Ty) -> bool {
+    match ty {
+        .Error | .Never | .Bool | .I32 | .I64 | .F64 | .Str => true,
+        .Named { id, args } => {
+            if id.module == "std" && id.name == "Bytes" { return true }
+            if id.module == "std" && id.name == "Option" && args.len() == 1 {
+                let inner = args[0]
+                return inner is .Bool | .I32 | .I64 | .F64 | .Str
+                    || (inner is .Named { id: iid, .. } && iid.module == "std" && iid.name == "Bytes")
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 priv fn traits_auto_implements(
     env: Env,
     mut cx: Cx,
@@ -128,8 +144,68 @@ priv fn traits_auto_implements(
     if depth >= 64 { return false }
     if trait_id.module != "std" { return false }
     let tname = trait_id.name.clone()
-    if tname != "Eq" && tname != "Show" && tname != "Key" && tname != "Ord" {
+    if tname != "Eq" && tname != "Show" && tname != "Key" && tname != "Ord" && tname != "Json" && tname != "FromRow" {
         return false
+    }
+    if tname == "FromRow" {
+        return match ty {
+            .Error | .Never => true,
+            .Named { id, args } => {
+                if id.module == "std" { return false }
+                if env.get(mut cx, id) is .Some(.Struct { info }) {
+                    if info.builtin { return false }
+                    let smap = zip_types(info.generics, args)
+                    let empty_eff: Map<str, Needs> = Map.new()
+                    for f in info.fields {
+                        if !traits_from_row_scalar(subst(f.ty, smap, empty_eff)) { return false }
+                    }
+                    return true
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+    if tname == "Json" {
+        return match ty {
+            .Error | .Never | .Bool | .I32 | .U32 | .I64 | .U64 | .F64 | .Str | .Unit => true,
+            .Tuple { items } => {
+                for it in items {
+                    if !traits_implements_rec(env, mut cx, it, trait_id, depth + 1, mut visited) { return false }
+                }
+                true
+            }
+            .Named { id, args } => {
+                if id.module == "std" {
+                    if id.name == "JsonValue" || id.name == "Bytes" { return true }
+                    if id.name == "Option" || id.name == "List" {
+                        return args.len() == 1 && traits_implements_rec(env, mut cx, args[0], trait_id, depth + 1, mut visited)
+                    }
+                    if id.name == "Set" {
+                        let key_visited: Vec<hir.DefId> = []
+                        return args.len() == 1
+                            && traits_implements_rec(env, mut cx, args[0], trait_id, depth + 1, mut visited)
+                            && traits_implements_rec(env, mut cx, args[0], std_id("Key"), depth + 1, mut key_visited)
+                    }
+                    if id.name == "Map" {
+                        return args.len() == 2 && args[0] == .Str && traits_implements_rec(env, mut cx, args[1], trait_id, depth + 1, mut visited)
+                    }
+                    if id.name == "Result" {
+                        return args.len() == 2
+                            && traits_implements_rec(env, mut cx, args[0], trait_id, depth + 1, mut visited)
+                            && traits_implements_rec(env, mut cx, args[1], trait_id, depth + 1, mut visited)
+                    }
+                    if id.name == "Signal" || id.name == "Derived" || id.name == "Resource"
+                        || id.name == "ViewNode" || id.name == "Promise" || id.name == "Event"
+                        || id.name == "DomNode" || id.name == "Headers" || id.name == "DbRow"
+                        || id.name == "ByteStream" || id.name == "File" || id.name == "FormData" {
+                        return false
+                    }
+                }
+                traits_auto_struct_or_enum(env, mut cx, id, args, trait_id, true, depth, mut visited)
+            }
+            _ => false,
+        }
     }
     if tname == "Ord" {
         return match ty {
@@ -184,12 +260,11 @@ priv fn traits_auto_implements(
         },
         .Named { id, args } => {
             if id.module == "std" {
-                if id.name == "Signal" || id.name == "Derived" || id.name == "Resource"
-                    || id.name == "ViewNode" || id.name == "Promise" || id.name == "Event" {
-                    return false
+                if id.name == "Bytes" || id.name == "F64Array" {
+                    return true
                 }
                 if id.name == "List" || id.name == "Map" || id.name == "Set"
-                    || id.name == "Option" || id.name == "Result" {
+                    || id.name == "Range" || id.name == "Option" || id.name == "Result" {
                     for a in args {
                         if !traits_implements_rec(env, mut cx, a, trait_id, depth + 1, mut visited) {
                             return false
@@ -198,7 +273,7 @@ priv fn traits_auto_implements(
                     return true
                 }
             }
-            traits_auto_struct_or_enum(env, mut cx, id, args, trait_id, false, depth, mut visited)
+            traits_auto_struct_or_enum(env, mut cx, id, args, trait_id, true, depth, mut visited)
         },
     }
 }
@@ -332,6 +407,8 @@ priv fn traits_auto_method_trait(name: str) -> Option<hir.DefId> {
         "show" => .Some(std_id("Show")),
         "key" => .Some(std_id("Key")),
         "cmp" => .Some(std_id("Ord")),
+        "json_write" | "json_read" => .Some(std_id("Json")),
+        "from_row" => .Some(std_id("FromRow")),
         _ => .None,
     }
 }
@@ -530,4 +607,25 @@ pub fn coerce(env: Env, mut cx: Cx, move e: TExpr, want: Ty) -> TExpr {
     let sp = e.span
     cx.error("E_TYPE", sp, "expected ${show_ty(expected)}, found ${show_ty(actual)}")
     TExpr { kind: e.kind, ty: .Error, span: sp }
+}
+
+priv fn traits_test_codes(src: str) -> str {
+    let r = syntax.parse(src, true)
+    let defs_diags: Vec<hir.ModuleDiag> = []
+    let defs = hir.module_defs("a.blsx", src, r.file, mut defs_diags)
+    let m = hir.Module { path: "a.blsx", source: src.clone(), file: r.file, imports: [], defs }
+    let env = Env.build(hir.Graph { modules: [m.clone()], externs: [], diags: [] })
+    let codes: Vec<str> = []
+    for d in r.diags { codes.push(d.code.clone()) }
+    for d in env.diags { codes.push(d.diag.code.clone()) }
+    for d in m.defs { for x in check_def(env, m, d).diags { codes.push(x.code.clone()) } }
+    std.text.join(codes, ",")
+}
+
+test "t4_set_json_requires_key" {
+    assert traits_test_codes("struct Bag<T> { items: Set<T> }\nfn enc<T: Json>(b: Bag<T>) -> str { Json.encode(b) }\n").contains("E_BOUND")
+    assert traits_test_codes("struct Bag<T> { items: Set<T> }\nfn enc<T: Json + Key>(b: Bag<T>) -> str { Json.encode(b) }\n") == ""
+    assert traits_test_codes("fn bad(s: Set<f64>) -> str { Json.encode(s) }\n").contains("E_BOUND")
+    assert traits_test_codes("fn ok(s: Set<str>) -> str { Json.encode(s) }\n") == ""
+    assert traits_test_codes("struct Rec { s: Set<Rec> }\nfn bad(r: Rec) -> str { Json.encode(r) }\n").contains("E_BOUND")
 }

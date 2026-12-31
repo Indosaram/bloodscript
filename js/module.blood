@@ -34,6 +34,20 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
         }
     }
     for item in m.file.items { if item.kind is .Extern { source, members } { extern_module(env, mut g, source, members) } }
+    // Re-exports: `export { A, B as C } from "./other.bls"`
+    for imp in m.file.imports {
+        if !imp.is_export { continue }
+        for entry in imp.names {
+            let local_nm = entry.alias ?? entry.name
+            for ri in m.imports {
+                if ri.name.text == local_nm.text {
+                    let target = g.item(ri.target.module, ri.target.name)
+                    g.line("export const ${gen_ident(local_nm.text)} = $target;")
+                    break
+                }
+            }
+        }
+    }
     let consts = g.close()
     g.open()
     for d in defs {
@@ -59,6 +73,14 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
     let main = if mode == .Test { runtime.replace("index.js", "testing_index.js") } else { runtime.clone() }
     let head = "import * as $$ from ${gen_quote(module_relative(m.path, main))};\n"
     if g.uses_window { head.push("import * as $$win from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "window.js")))};\n") }
+    if g.uses_std { head.push("import * as $$std from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "stdlib.js")))};\n") }
+    if g.uses_react { head.push("import * as $$react from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "reactivity.js")))};\n") }
+    if g.uses_dom { head.push("import * as $$dom from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "dom_ext.js")))};\n") }
+    if g.uses_head { head.push("import * as $$head from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "head.js")))};\n") }
+    if g.uses_err { head.push("import * as $$err from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "error_boundary.js")))};\n") }
+    if g.uses_http { head.push("import * as $$http from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "http.js")))};\n") }
+    if g.uses_sql { head.push("import * as $$sql from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "db_sqlite.js")))};\n") }
+    if g.uses_rt { head.push("import * as $$rt from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "realtime.js")))};\n") }
     if code is .Some(c) { if g.uses_wasm { head.push("import * as $$w from ${gen_quote(module_relative(m.path, c.path))};\n") } }
     for i in 0..g.imports.len() {
         head.push("import * as $$m$i from ${gen_quote(module_relative(m.path, output_path(g.imports[i])))};\n")
@@ -111,9 +133,22 @@ priv fn module_types(env: types.Env, mut g: Gen, d: types.TypedDef) {
         }
         .Trait { info } => { if !info.is_service { module_dyn(mut g, info) } }
         .Layer { info } => {
-            let parts: Vec<str> = []
-            for f in info.methods { parts.push("${gen_prop(f.name)}: ${info.id.name}$$${f.name}") }
-            g.line("export const ${gen_ident(info.id.name)} = /*#__PURE__*/ Object.freeze({ ${std.text.join(parts, ", ")} });")
+            let is_factory = !info.params.is_empty() || info.needs != types.Needs.none()
+            if !is_factory {
+                let parts: Vec<str> = []
+                for f in info.methods { parts.push("${gen_prop(f.name)}: ${info.id.name}$$${f.name}") }
+                g.line("export const ${gen_ident(info.id.name)} = /*#__PURE__*/ Object.freeze({ ${std.text.join(parts, ", ")} });")
+            } else {
+                let fparams: Vec<str> = ["__bls_outer"]
+                for i in 0..info.params.len() { fparams.push("$$lp$i") }
+                let parts: Vec<str> = []
+                for f in info.methods {
+                    let forward = fparams.clone()
+                    forward.push("...$$a")
+                    parts.push("${gen_prop(f.name)}: (...$$a) => ${info.id.name}$$${f.name}(${std.text.join(forward, ", ")})")
+                }
+                g.line("export const ${gen_ident(info.id.name)} = (${std.text.join(fparams, ", ")}) => Object.freeze({ ${std.text.join(parts, ", ")} });")
+            }
         }
         _ => {}
     }
@@ -201,9 +236,16 @@ priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.Typed
         .Layer => {
             let .Some(m) = env.meanings.get_view(types.def_key(d.id)) else { return }
             if m.to_owned() is .Layer { info } {
+                let is_factory = !info.params.is_empty() || info.needs != types.Needs.none()
                 for b in d.bodies {
-                    let takes = if call_trait_method(env, info.service, b.name) is .Some(f) { call_takes_ctx(f) } else { false }
-                    module_fn(env, mut g, "${d.id.name}$$${b.name}", takes, [], [], b)
+                    let svc_m = call_trait_method(env, info.service, b.name)
+                    let takes = if svc_m is .Some(f) { call_takes_ctx(f) } else { false }
+                    let own_bounds: Vec<types.Bound> = if svc_m is .Some(f) { f.bounds.clone() } else { [] }
+                    if is_factory {
+                        module_layer_fn(env, mut g, "${d.id.name}$$${b.name}", info, takes, own_bounds, b)
+                    } else {
+                        module_fn(env, mut g, "${d.id.name}$$${b.name}", takes, [], own_bounds, b)
+                    }
                 }
             }
         }
@@ -216,7 +258,7 @@ priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.Typed
                 let kinds: Vec<str> = []
                 for i in 0..b.params.len() {
                     names.push(json_quote(b.locals[b.params[i]].name))
-                    kinds.push(module_kind_of(b.sig.params[i]))
+                    kinds.push(module_kind_of(env, mut g, b.sig.params[i]))
                 }
                 let values = if names.is_empty() { "" } else { ", names: [${std.text.join(names, ", ")}], types: [${std.text.join(kinds, ", ")}]" }
                 list.push("{ name: ${json_quote(d.id.name)}, run: $name$values }")
@@ -232,17 +274,100 @@ priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.Typed
 }
 
 /// A type that random values can be made of, for runtime/testing.js.
-priv fn module_kind_of(ty: types.Ty) -> str {
+priv fn module_kind_of(env: types.Env, mut g: Gen, ty: types.Ty) -> str {
     match ty {
         .Tuple { items } => {
             let out: Vec<str> = []
-            for i in items { out.push(module_kind_of(i)) }
+            for i in items { out.push(module_kind_of(env, mut g, i)) }
             "[\"Tuple\", [${std.text.join(out, ", ")}]]"
         }
-        .Named { id, args } => "[${json_quote(id.name)}, ${module_kind_of(args[0])}]",
+        .Named { id, args } => {
+            if id.module == "std" {
+                if id.name == "Result" && args.len() == 2 {
+                    return "[\"Result\", ${module_kind_of(env, mut g, args[0])}, ${module_kind_of(env, mut g, args[1])}]"
+                }
+                if id.name == "Map" && args.len() == 2 {
+                    let kd = dict_expr(env, mut g, args[0], types.std_id("Key"))
+                    return "[\"Map\", ${module_kind_of(env, mut g, args[0])}, ${module_kind_of(env, mut g, args[1])}, $kd]"
+                }
+                if id.name == "Set" && args.len() == 1 {
+                    let kd = dict_expr(env, mut g, args[0], types.std_id("Key"))
+                    return "[\"Set\", ${module_kind_of(env, mut g, args[0])}, $kd]"
+                }
+                if args.len() == 1 {
+                    return "[${json_quote(id.name)}, ${module_kind_of(env, mut g, args[0])}]"
+                }
+            }
+            if env.meanings.get_view(types.def_key(id)) is .Some(m) {
+                match m.to_owned() {
+                    .Struct { info } => {
+                        let map = types.zip_types(info.generics, args)
+                        let fs: Vec<str> = []
+                        for f in info.fields {
+                            let ft = types.subst(f.ty, map, Map.new())
+                            fs.push("[${json_quote(gen_prop(f.name))}, ${module_kind_of(env, mut g, ft)}]")
+                        }
+                        return "[\"Struct\", ${json_quote(id.name)}, [${std.text.join(fs, ", ")}]]"
+                    }
+                    .Enum { info } => {
+                        let map = types.zip_types(info.generics, args)
+                        let vs: Vec<str> = []
+                        for vi in 0..info.variants.len() {
+                            let v = info.variants[vi]
+                            let fs: Vec<str> = []
+                            for f in v.fields {
+                                let ft = types.subst(f.ty, map, Map.new())
+                                fs.push("[${json_quote(gen_prop(f.name))}, ${module_kind_of(env, mut g, ft)}]")
+                            }
+                            vs.push("[${json_quote(v.name)}, $vi, [${std.text.join(fs, ", ")}]]")
+                        }
+                        return "[\"Enum\", ${json_quote(id.name)}, [${std.text.join(vs, ", ")}]]"
+                    }
+                    _ => {}
+                }
+            }
+            json_quote(types.show_ty(ty))
+        }
         .Unit => "\"unit\"",
         _ => json_quote(types.show_ty(ty)),
     }
+}
+
+priv fn module_layer_fn(
+    env: types.Env, mut g: Gen, name: str, info: types.LayerInfo, takes_ctx: bool, own: Vec<types.Bound>, b: types.TBody,
+) {
+    g.locals = b.locals.clone()
+    g.temps = 0
+    g.dicts = []
+    let merge_outer = takes_ctx && !info.needs.services.is_empty()
+    g.ctx = if merge_outer { "__bls_lctx" } else if takes_ctx { "__bls_ctx" } else { "__bls_outer" }
+    g.outer_ctx = ""
+    g.outer_services = []
+    let params: Vec<str> = ["__bls_outer"]
+    for i in 0..info.params.len() {
+        if i < b.locals.len() { params.push(g.local(i)) } else { params.push("$$lp$i") }
+    }
+    if takes_ctx { params.push("__bls_ctx") }
+    for d in dict_params(mut g, own) { params.push(d.clone()) }
+    for p in b.params { params.push(g.local(p)) }
+    let word = if b.sig.is_async { "export async function" } else { "export function" }
+    g.line("${gen_mark(b.body.span)}$word $name(${std.text.join(params, ", ")}) {")
+    if merge_outer {
+        let overrides: Vec<str> = []
+        for s in info.needs.services {
+            let parts = s.split("#")
+            if parts.len() == 2 {
+                let prop = gen_service(hir.DefId { module: parts[0].clone(), name: parts[1].clone() })
+                overrides.push("$prop: __bls_outer.$prop")
+            }
+        }
+        g.line("const __bls_lctx = Object.freeze({ ...__bls_ctx, ${std.text.join(overrides, ", ")} });")
+    }
+    block(env, mut g, b.body, if b.sig.ret == .Unit { Dest.Discard } else { Dest.Return })
+    g.line("}")
+    g.outer_ctx = ""
+    g.outer_services = []
+    g.dicts = []
 }
 
 priv fn module_fn(
@@ -262,6 +387,8 @@ priv fn module_fn(
     block(env, mut g, b.body, if b.sig.ret == .Unit { Dest.Discard } else { Dest.Return })
     g.line("}")
     // These are called from outside the program, where their types are not known.
-    if name is "main" | "paths" && takes_ctx { g.line("$name.takesServices = true;") }
+    if takes_ctx && (name is "main" | "paths" || (g.server && name is "fetch" | "setup" | "shutdown" | "loader" | "action" | "get" | "post" | "put" | "patch" | "delete" | "delete$$" | "head" | "options" | "handle")) {
+        g.line("$name.takesServices = true;")
+    }
     g.dicts = []
 }

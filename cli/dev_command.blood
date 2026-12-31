@@ -1,0 +1,358 @@
+/// `bls dev`, `bls _watch-daemon`, `bls preview`, `bls trace`, and `bls fmt`.
+namespace cli
+
+priv fn find_runtime_entry(name: str) -> Option<str> {
+    for (p, text) in runtime_files() {
+        if p == name { return .Some(text.clone()) }
+    }
+    .None
+}
+
+priv fn find_js_engine() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, "--version")
+    let ok = try {
+        let r = std.sys.Process.run_status(cmd)?
+        r.status is std.sys.Exit.Code { code: 0 }
+    } catch { std.sys.IoError { .. } => false }
+    if ok { "node" } else { "bun" }
+}
+
+priv fn dev_valid_port(p: str) -> bool {
+    if p.is_empty() || p.len() > 5 { return false }
+    for b in std.bytes.of_str(p) { if b < 48 || b > 57 { return false } }
+    let parsed = try { Option.Some(std.num.parse_u64(p)?) } catch {
+        std.Malformed { .. } => Option<u64>.None,
+        std.Overflow { .. } => Option<u64>.None,
+    }
+    if parsed is .Some(n) { n <= 65535 } else { false }
+}
+
+pub fn dev_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let (cfg, cerr) = load_config(".")?
+    if !cerr.is_empty() { return main_failed("bls.toml: $cerr") }
+    let port = "3000"
+    let out_dir = cfg.out.clone()
+    let bls_bin = "bls"
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--port" && i + 1 < args.len() { port = args[i + 1].clone(); i += 2 }
+        else if a.starts_with("--port=") { port = a[7..a.len()].clone(); i += 1 }
+        else if a == "--out" && i + 1 < args.len() { out_dir = args[i + 1].clone(); i += 2 }
+        else if a.starts_with("--out=") { out_dir = a[6..a.len()].clone(); i += 1 }
+        else if a == "--bls" && i + 1 < args.len() { bls_bin = args[i + 1].clone(); i += 2 }
+        else if a.starts_with("--bls=") { bls_bin = a[6..a.len()].clone(); i += 1 }
+        else { return main_failed("unknown option `$a` for bls dev") }
+    }
+    if !dev_valid_port(port) { return main_failed("invalid --port value `$port`") }
+    if bls_bin == "bls" {
+        if std.sys.Fs.exists("out/bls")? { bls_bin = "out/bls" }
+        else if std.sys.Fs.exists("out/test-bls")? { bls_bin = "out/test-bls" }
+    }
+    let dev_dir = ".bls/dev"
+    std.sys.Fs.make_dir_all(dev_dir)?
+    build_write(dev_dir, driver.OutFile { path: "package.json", text: "{ \"type\": \"module\" }\n" })?
+    let .Some(srv_js) = find_runtime_entry("dev_server.js") else { return main_failed("embedded dev_server.js is missing") }
+    let .Some(cli_js) = find_runtime_entry("dev_client.js") else { return main_failed("embedded dev_client.js is missing") }
+    build_write(dev_dir, driver.OutFile { path: "dev_server.js", text: srv_js })?
+    build_write(dev_dir, driver.OutFile { path: "dev_client.js", text: cli_js })?
+    let rt = find_js_engine()
+    let cmd = std.sys.command(rt)
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    for a in ["$dev_dir/dev_server.js", "--port", port, "--bls", bls_bin, "--root", ".", "--out", out_dir] {
+        std.sys.arg(mut cmd, a)
+    }
+    let r = std.sys.Process.run_status(cmd)?
+    if r.status is std.sys.Exit.Code { code: 0 } { 0 } else { 1 }
+}
+
+/// Persistent warm-cache rebuild daemon driven by `runtime/dev_server.js` over stdin/stdout JSON lines.
+pub fn watch_daemon_command() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while true {
+        while daemon_take_line(mut buf) is .Some(line) {
+            let trimmed = line.trim().clone()
+            if trimmed.is_empty() { continue }
+            let id_str = daemon_extract_id(trimmed)
+            let (cfg, cerr) = load_config(".")?
+            if !cerr.is_empty() {
+                std.sys.Stdio.write_out("{\"id\":$id_str,\"ok\":false,\"diagnostics\":[{\"file\":\"bls.toml\",\"line\":1,\"col\":1,\"code\":\"E_CONFIG\",\"message\":${json_text(cerr)}}],\"written\":[],\"durationMs\":0}\n")?
+                continue
+            }
+            let o = default_options()
+            o.json = true
+            o.out = cfg.out.clone()
+            o.sourcemap = "linked"
+            o.cfg = cfg.clone()
+            let route_err = populate_default_files(mut o)?
+            if !route_err.is_empty() {
+                std.sys.Stdio.write_out("{\"id\":$id_str,\"ok\":false,\"diagnostics\":[{\"file\":\"routes\",\"line\":1,\"col\":1,\"code\":\"E_ROUTE\",\"message\":${json_text(route_err)}}],\"written\":[],\"durationMs\":0}\n")?
+                continue
+            }
+            let (ok, report_json_str) = daemon_build_once(o)?
+            std.sys.Stdio.write_out("{\"id\":$id_str,\"ok\":${if ok { "true" } else { "false" }},${report_json_str}}\n")?
+        }
+        if std.sys.Stdio.read_in(mut buf)? == 0 { return 0 }
+    }
+    0
+}
+
+priv fn daemon_take_line(mut buf: std.bytes.Bytes) -> Option<str> {
+    let view = buf.view_of()
+    for i in 0..view.len() {
+        if view[i] == 10 {
+            let line = std.text.from_utf8_lossy(view[0..i])
+            buf.consume(i + 1)
+            return .Some(line)
+        }
+    }
+    .None
+}
+
+priv fn daemon_extract_id(line: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(line))
+    let parsed = try { Option.Some(c.field("id")?.as_u64()?) } catch { std.json.Bad { .. } => Option<u64>.None }
+    if parsed is .Some(n) { "$n" } else { "0" }
+}
+
+priv fn daemon_format_diags(r: Report) -> Vec<str> {
+    let diags: Vec<str> = []
+    for d in r.diags {
+        let src = r.sources.get(d.module) ?? ""
+        let at = place_of(src, d.diag.span.start)
+        diags.push("{\"file\":${json_text(d.module)},\"line\":${at.line},\"col\":${at.column},\"code\":${json_text(d.diag.code)},\"message\":${json_text(d.diag.message)}}")
+    }
+    diags
+}
+
+priv fn daemon_build_result(r: Report, written: Vec<str>) -> (bool, str) {
+    let diags = daemon_format_diags(r)
+    if written.is_empty() && !r.warning.is_empty() {
+        diags.push("{\"file\":\"\",\"line\":1,\"col\":1,\"code\":\"E_BUILD\",\"message\":${json_text(r.warning)}}")
+    }
+    let ok = diags.is_empty()
+    (ok, "\"diagnostics\":[${std.text.join(diags, ",")}],\"written\":${json_list(written)},\"durationMs\":0")
+}
+
+priv fn daemon_build_once(o: Options) -> (bool, str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
+    let graphs: Vec<hir.Graph> = []
+    let wasm_map: Map<str, driver.PrebuiltWasm> = Map.new()
+    for f in o.files {
+        let (g, wb) = check_entry_full(o, f, mut r)?
+        build_find_start(g, mut r)
+        wasm_map.insert(f.clone(), wb)
+        graphs.push(g)
+    }
+    let site = if r.diags.is_empty() { site_plan(graphs, mut r) } else { Option<Site>.None }
+    if !r.diags.is_empty() {
+        let diags = daemon_format_diags(r)
+        return (false, "\"diagnostics\":[${std.text.join(diags, ",")}],\"written\":[],\"durationMs\":0")
+    }
+    let written = build_emit_and_write(o, graphs, wasm_map, site, mut r)?
+    daemon_build_result(r, written)
+}
+
+priv fn preview_runtime_cmd(adapter: str, entry: str, default_rt: str) -> (str, Vec<str>) {
+    if adapter == "bun" { return ("bun", ["run", entry.clone()]) }
+    if adapter == "deno" { return ("deno", ["run", "-A", entry.clone()]) }
+    (default_rt.clone(), [entry.clone()])
+}
+
+pub fn preview_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let (cfg, cerr) = load_config(".")?
+    if !cerr.is_empty() { return main_failed("bls.toml: $cerr") }
+    let port = "4173"
+    let out_dir = cfg.out.clone()
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--port" && i + 1 < args.len() { port = args[i + 1].clone(); i += 2 }
+        else if a.starts_with("--port=") { port = a[7..a.len()].clone(); i += 1 }
+        else if a == "--out" && i + 1 < args.len() { out_dir = args[i + 1].clone(); i += 2 }
+        else if a.starts_with("--out=") { out_dir = a[6..a.len()].clone(); i += 1 }
+        else { return main_failed("unknown option `$a` for bls preview") }
+    }
+    if !dev_valid_port(port) { return main_failed("invalid --port value `$port`") }
+    let dev_dir = ".bls/dev"
+    std.sys.Fs.make_dir_all(dev_dir)?
+    if std.sys.Fs.exists("$out_dir/server.js")? {
+        std.sys.Stdio.write_out("bls preview: running $out_dir/server.js on port $port\n")?
+        let launcher = "import path from \"node:path\";
+import { pathToFileURL } from \"node:url\";
+if (typeof globalThis.Deno !== \"undefined\" && globalThis.Deno.env) {
+  globalThis.Deno.env.set(\"PORT\", ${json_text(port)});
+}
+if (typeof globalThis.process !== \"undefined\" && globalThis.process.env) {
+  globalThis.process.env.PORT = ${json_text(port)};
+}
+if (typeof globalThis.Bun !== \"undefined\" && globalThis.Bun.env) {
+  globalThis.Bun.env.PORT = ${json_text(port)};
+}
+await import(pathToFileURL(path.resolve(${json_text("$out_dir/server.js")})).href);
+"
+        build_write(dev_dir, driver.OutFile { path: "preview_server.mjs", text: launcher })?
+        let default_rt = if cfg.adapter == "bun" || cfg.adapter == "deno" { "" } else { find_js_engine() }
+        let (rt, rt_args) = preview_runtime_cmd(cfg.adapter, "$dev_dir/preview_server.mjs", default_rt)
+        let cmd = std.sys.command(rt)
+        cmd.stdout = std.sys.Stream.Inherit
+        cmd.stderr = std.sys.Stream.Inherit
+        for a in rt_args { std.sys.arg(mut cmd, a) }
+        let r = std.sys.Process.run_status(cmd)?
+        return if r.status is std.sys.Exit.Code { code: 0 } { 0 } else { 1 }
+    }
+    let rt = find_js_engine()
+    let dir = if std.sys.Fs.exists("$out_dir/site")? { "$out_dir/site" } else if std.sys.Fs.exists(out_dir)? { out_dir.clone() } else {
+        return main_failed("nothing built in `$out_dir`; run `bls build` first")
+    }
+    let script = "import http from \"node:http\";
+import fs from \"node:fs\";
+import path from \"node:path\";
+const dir = fs.realpathSync(path.resolve(${json_text(dir)}));
+const dirPrefix = dir.endsWith(path.sep) ? dir : dir + path.sep;
+const port = Number(${json_text(port)});
+const mime = { \".html\": \"text/html; charset=utf-8\", \".js\": \"application/javascript; charset=utf-8\", \".mjs\": \"application/javascript; charset=utf-8\", \".css\": \"text/css; charset=utf-8\", \".json\": \"application/json; charset=utf-8\", \".svg\": \"image/svg+xml\", \".png\": \"image/png\", \".jpg\": \"image/jpeg\", \".jpeg\": \"image/jpeg\", \".gif\": \"image/gif\", \".webp\": \"image/webp\", \".ico\": \"image/x-icon\", \".wasm\": \"application/wasm\", \".txt\": \"text/plain; charset=utf-8\" };
+http.createServer((req, res) => {
+  if (req.method !== \"GET\" && req.method !== \"HEAD\") { res.statusCode = 405; res.end(\"Method Not Allowed\"); return; }
+  let u;
+  try { u = decodeURIComponent((req.url || \"/\").split(\"?\")[0]); } catch { res.statusCode = 400; res.end(\"Bad Request\"); return; }
+  if (u.includes(\"\\0\") || u.includes(\"\\\\\")) { res.statusCode = 400; res.end(\"Bad Request\"); return; }
+  const rel = u.replace(/^\\/+/, \"\");
+  let candidate = path.resolve(dir, rel || \"index.html\");
+  if (candidate !== dir && !candidate.startsWith(dirPrefix)) { res.statusCode = 403; res.end(\"Forbidden\"); return; }
+  try {
+    let real = fs.realpathSync(candidate);
+    if (real !== dir && !real.startsWith(dirPrefix)) { res.statusCode = 403; res.end(\"Forbidden\"); return; }
+    if (fs.statSync(real).isDirectory()) {
+      candidate = path.join(real, \"index.html\");
+      real = fs.realpathSync(candidate);
+      if (real !== dir && !real.startsWith(dirPrefix)) { res.statusCode = 403; res.end(\"Forbidden\"); return; }
+    }
+    if (fs.statSync(real).isFile()) {
+      res.setHeader(\"content-type\", mime[path.extname(real).toLowerCase()] || \"application/octet-stream\");
+      if (req.method === \"HEAD\") { res.end(); return; }
+      res.end(fs.readFileSync(real));
+      return;
+    }
+  } catch {}
+  res.statusCode = 404; res.end(\"Not Found\");
+}).listen(port, \"127.0.0.1\", () => console.log(\"bls preview: http://127.0.0.1:\" + port));
+"
+    build_write(dev_dir, driver.OutFile { path: "preview.mjs", text: script })?
+    let cmd = std.sys.command(rt)
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    std.sys.arg(mut cmd, "$dev_dir/preview.mjs")
+    let r = std.sys.Process.run_status(cmd)?
+    if r.status is std.sys.Exit.Code { code: 0 } { 0 } else { 1 }
+}
+
+pub fn trace_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let maps_dir = "out/sourcemaps"
+    let trace_arg = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--maps" && i + 1 < args.len() { maps_dir = args[i + 1].clone(); i += 2 }
+        else if trace_arg.is_empty() { trace_arg = a; i += 1 }
+        else { return main_failed("unknown argument `$a` for bls trace") }
+    }
+    if trace_arg.is_empty() { return main_failed("usage: bls trace <stack-trace-or-file> [--maps DIR]") }
+    let trace_text = if std.sys.Fs.exists(trace_arg)? { std.sys.Fs.read_text(trace_arg)? } else { trace_arg }
+    if !std.sys.Fs.exists(maps_dir)? && std.sys.Fs.exists("out")? { maps_dir = "out" }
+    let dev_dir = ".bls/dev"
+    std.sys.Fs.make_dir_all(dev_dir)?
+    build_write(dev_dir, driver.OutFile { path: "trace.txt", text: trace_text })?
+    let decoder = "import fs from \"node:fs\";
+import path from \"node:path\";
+const mapsDir = ${json_text(maps_dir)};
+const trace = fs.readFileSync(${json_text("$dev_dir/trace.txt")}, \"utf8\");
+const B64 = \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\";
+const vlq = (s, p) => { let r = 0, sh = 0, c = true; while (c && p.i < s.length) { const d = B64.indexOf(s[p.i++]); c = (d & 32) !== 0; r |= (d & 31) << sh; sh += 5; } return (r & 1) ? -(r >> 1) : (r >> 1); };
+const decode = (m) => { const out = []; let s = 0, sl = 0, sc = 0; const lines = (m.mappings || \"\").split(\";\"); for (let gl = 0; gl < lines.length; gl++) { let gc = 0; for (const seg of lines[gl].split(\",\").filter(Boolean)) { const p = { i: 0 }; gc += vlq(seg, p); if (p.i < seg.length) { s += vlq(seg, p); sl += vlq(seg, p); sc += vlq(seg, p); out.push([gl + 1, gc + 1, m.sources[s] || \"\", sl + 1, sc + 1]); } } } return out; };
+const maps = new Map();
+const walk = (d) => { if (!fs.existsSync(d)) return; for (const e of fs.readdirSync(d, { withFileTypes: true })) { const fp = path.join(d, e.name); if (e.isDirectory()) walk(fp); else if (e.name.endsWith(\".map\")) maps.set(e.name.slice(0, -4), decode(JSON.parse(fs.readFileSync(fp, \"utf8\")))); } };
+walk(mapsDir);
+for (const line of trace.split(/\\r?\\n/)) {
+  const m = line.match(/([^\\s():\\/\\\\]+\\.js):(\\d+):(\\d+)/);
+  if (!m) { console.log(line); continue; }
+  const entries = maps.get(m[1]);
+  if (!entries) { console.log(line); continue; }
+  const gl = Number(m[2]), gc = Number(m[3]);
+  let best = null;
+  for (const e of entries) if (e[0] === gl && e[1] <= gc) best = e;
+  console.log(best ? line + \" -> \" + best[2] + \":\" + best[3] + \":\" + best[4] : line);
+}
+"
+    build_write(dev_dir, driver.OutFile { path: "trace_decode.mjs", text: decoder })?
+    let cmd = std.sys.command(find_js_engine())
+    std.sys.arg(mut cmd, "$dev_dir/trace_decode.mjs")
+    let r = std.sys.Process.run_status(cmd)?
+    if !r.stdout.is_empty() { std.sys.Stdio.write_out(r.stdout)? }
+    if !r.stderr.is_empty() { std.sys.Stdio.write_err_bytes(std.bytes.of_str(r.stderr))? }
+    if r.status is std.sys.Exit.Code { code: 0 } { 0 } else { 1 }
+}
+
+pub fn fmt_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let check_only = false
+    let targets: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--check" { check_only = true }
+        else if a.starts_with("-") { return main_failed("unknown option `$a` for bls fmt") }
+        else { targets.push(a) }
+    }
+    if targets.is_empty() { test_files("", mut targets)? }
+    let unformatted: Vec<str> = []
+    for path in targets {
+        if !(path.ends_with(".bls") || path.ends_with(".blsx")) { continue }
+        let src = std.sys.Fs.read_text(path)?
+        let parsed = syntax.parse(src, path.ends_with(".blsx"))
+        if !parsed.diags.is_empty() {
+            std.sys.Stdio.eprintln("bls fmt: skipping `$path` (${parsed.diags.len()} syntax errors)")
+            return 1
+        }
+        let formatted = syntax.print_file(parsed.file)
+        if formatted != src {
+            if check_only {
+                unformatted.push(path.clone())
+            } else {
+                write_shared(path, std.bytes.of_str(formatted))?
+            }
+        }
+    }
+    if check_only && !unformatted.is_empty() {
+        for p in unformatted { std.sys.Stdio.eprintln("would format $p") }
+        return 1
+    }
+    0
+}
+
+test "t10_dev_daemon_build_result_and_preview_runtime" {
+    let r_warn = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "bundle failed", site: "" }
+    let (ok_w, json_w) = daemon_build_result(r_warn, [])
+    assert !ok_w && json_w.contains("\"code\":\"E_BUILD\"") && json_w.contains("bundle failed")
+    let (ok_w2, json_w2) = daemon_build_result(r_warn, ["out/server.js"])
+    assert ok_w2 && json_w2.contains("\"diagnostics\":[]") && json_w2.contains("out/server.js")
+    let r_diag = Report {
+        diags: [hir.ModuleDiag { module: "app.bls", diag: syntax.Diag { code: "E_EMIT", span: syntax.Span { start: 0, end: 1 }, message: "emit failed" } }],
+        sources: Map.new(),
+        checked: [],
+        reused: 0,
+        warning: "",
+        site: "",
+    }
+    let (ok_d, json_d) = daemon_build_result(r_diag, [])
+    assert !ok_d && json_d.contains("\"code\":\"E_EMIT\"") && json_d.contains("emit failed")
+
+    let (bun_bin, bun_args) = preview_runtime_cmd("bun", "entry.mjs", "node")
+    assert bun_bin == "bun" && bun_args == ["run", "entry.mjs"]
+    let (deno_bin, deno_args) = preview_runtime_cmd("deno", "entry.mjs", "node")
+    assert deno_bin == "deno" && deno_args == ["run", "-A", "entry.mjs"]
+    let (node_bin, node_args) = preview_runtime_cmd("node", "entry.mjs", "node")
+    assert node_bin == "node" && node_args == ["entry.mjs"]
+}

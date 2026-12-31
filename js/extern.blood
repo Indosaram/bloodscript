@@ -13,7 +13,7 @@ fn extern_module(env: types.Env, mut g: Gen, source: str, members: Vec<syntax.Ex
         alias
     }
     for m in members {
-        let .Fn { decl } = m else { continue }
+        let .Fn { decl, kind } = m else { continue }
         let id = hir.DefId { module: g.module.clone(), name: decl.name.text.clone() }
         let .Some(meaning) = env.meanings.get_view(types.def_key(id)) else { continue }
         let .ExternFn { info } = meaning.to_owned() else { continue }
@@ -21,9 +21,32 @@ fn extern_module(env: types.Env, mut g: Gen, source: str, members: Vec<syntax.Ex
         for t in info.sig.params { params.push(extern_type(env, mut g, t, info.trusted)) }
         let ret = extern_type(env, mut g, info.sig.ret, info.trusted)
         let fails = if info.sig.fails is .Some(f) { ", ${extern_type(env, mut g, f, false)}" } else { "" }
-        let make = if info.sig.is_async { "importAsync" } else { "importSync" }
-        let name = gen_quote(info.name)
-        g.line("export const ${gen_ident(info.name)} = /*#__PURE__*/ $$.$make(${gen_quote(source)}, () => $target, $name, [${std.text.join(params, ", ")}], $ret$fails);")
+        let js_export_name = gen_quote(info.js_name ?? info.name)
+        let ident = gen_ident(info.name)
+        let src_q = gen_quote(source)
+        let plist = std.text.join(params, ", ")
+        match kind {
+            .New => {
+                g.line("export const $ident = /*#__PURE__*/ $$.importNewSync($src_q, () => $target, $js_export_name, [$plist], $ret$fails);")
+            }
+            .Method => {
+                let make = if info.sig.is_async { "importMethodAsync" } else { "importMethodSync" }
+                g.line("export const $ident = /*#__PURE__*/ $$.$make($src_q, $js_export_name, [$plist], $ret$fails);")
+            }
+            .Prop => {
+                let prop_target = if info.sig.params.len() == 1 { "null" } else { "() => $target" }
+                g.line("export const $ident = /*#__PURE__*/ $$.importProp($src_q, $prop_target, $js_export_name, $ret$fails);")
+            }
+            .Fn => {
+                if info.is_default {
+                    let make = if info.sig.is_async { "importDefaultAsync" } else { "importDefaultSync" }
+                    g.line("export const $ident = /*#__PURE__*/ $$.$make($src_q, () => $target, [$plist], $ret$fails);")
+                } else {
+                    let make = if info.sig.is_async { "importAsync" } else { "importSync" }
+                    g.line("export const $ident = /*#__PURE__*/ $$.$make($src_q, () => $target, $js_export_name, [$plist], $ret$fails);")
+                }
+            }
+        }
     }
 }
 
@@ -59,6 +82,9 @@ priv fn extern_named(env: types.Env, mut g: Gen, key: str, id: hir.DefId, args: 
         let list = extern_types(env, mut g, args, false)
         match id.name {
             "Bytes" | "F64Array" => return "$$.js${id.name}",
+            "Event" => return "$$.jsEvent",
+            "DomNode" => return "$$.jsDomNode",
+            "Promise" => return dict_shared(mut g, key, "$$.jsPromise($list)"),
             "Option" | "List" => return dict_shared(mut g, key, "$$.js${id.name}($list)"),
             "Map" | "Set" => {
                 let d = dict_expr(env, mut g, args[0], types.std_id("Key"))
@@ -70,6 +96,9 @@ priv fn extern_named(env: types.Env, mut g: Gen, key: str, id: hir.DefId, args: 
     let .Some(meaning) = env.meanings.get_view(types.def_key(id)) else { return "$$.jsObject" }
     match meaning.to_owned() {
         .Struct { info } => {
+            if id.module == "std" && info.fields.is_empty() {
+                return if id.name == "DomNode" { "$$.jsDomNode" } else { "$$.jsObject" }
+            }
             // Named before its fields are visited, so that a type may contain itself.
             let name = dict_reserve(mut g, key)
             let map = types.zip_types(info.generics, args)
@@ -84,6 +113,9 @@ priv fn extern_named(env: types.Env, mut g: Gen, key: str, id: hir.DefId, args: 
             g.maker_code.push("const $name = /*#__PURE__*/ $$.jsEnum(${gen_quote(id.name)}, [${std.text.join(all, ", ")}]);\n")
             name
         }
+        .ExternType { js_class, .. } => {
+            if js_class is .Some(cls) { dict_shared(mut g, key, "$$.jsInstance(${gen_quote(cls)})") } else { "$$.jsObject" }
+        }
         _ => "$$.jsObject",
     }
 }
@@ -94,7 +126,8 @@ priv fn extern_fields(env: types.Env, mut g: Gen, fields: Vec<types.FieldInfo>, 
     for f in fields {
         let c = extern_type(env, mut g, types.subst(f.ty, map, Map.new()), false)
         let ours = gen_quote(gen_prop(f.name))
-        out.push("[${if plain { gen_quote(f.name) } else { ours.clone() }}, $ours, () => $c]")
+        let theirs = if f.json is .Some(rn) { gen_quote(rn) } else if plain { gen_quote(f.name) } else { ours.clone() }
+        out.push("[$theirs, $ours, () => $c]")
     }
     "[${std.text.join(out, ", ")}]"
 }

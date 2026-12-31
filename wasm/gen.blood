@@ -154,6 +154,7 @@ fn Gen.new(gc: bool) -> Gen {
         ("trap", [i, t, i], false, i), ("print", [t], false, i), ("rem", [d, d], true, d), ("f64_text", [d], true, t), ("quote", [t], true, t),
         ("lower", [t], true, t), ("upper", [t], true, t), ("parse_f64", [t], true, d),
         ("encode_url", [t], true, t),
+        ("f64_pow", [d, d], true, d), ("f64_exp", [d], true, d), ("f64_ln", [d], true, d), ("f64_round", [d], true, d),
     ]
     if gc {
         let more: Vec<(str, Vec<Val>, bool, Val)> = [

@@ -1,0 +1,20 @@
+export struct Feature {
+    id: str
+    title: str
+    summary: str
+}
+
+export struct SiteMeta {
+    name: str
+    category: str
+}
+
+export view App() {
+    let meta = SiteMeta { name: "PulseGrid", category: "DeveloperApplication" }
+    let features = [Feature { id: "wasm", title: "WebAssembly Analytics", summary: "Run numeric scoring in linear Wasm and WasmGC." }, Feature { id: "effects", title: "Typed Capabilities", summary: "Db, Crypto, Fs, and Dom effects verified at compile time." }, Feature { id: "ssr", title: "Hybrid SSR + Islands", summary: "Fast server rendering with fine-grained client hydration." }]
+    <><Head><title>PulseGrid — BloodScript SaaS Starter</title><meta name="description" content="Full-stack BloodScript 0.2.0 SaaS starter."/></Head><JsonLd data={meta}/><main class="shell"><header class="hero"><h1>PulseGrid</h1><p>Full-stack BloodScript 0.2.0 with typed SQL, WebAssembly analytics, and fine-grained reactivity.</p><nav class="actions"><a class="btn" href="/login">Sign in</a><a class="btn secondary" href="/dashboard">Open dashboard</a></nav></header><section class="grid"><For each={features} key={fn(f) {
+        f.id
+    }} fallback={<p>No features</p>}>{fn(f, idx) {
+        <article class="card" data-step-1={idx}><h2>{f.title}</h2><p>{f.summary}</p></article>
+    }}</For></section></main></>
+}

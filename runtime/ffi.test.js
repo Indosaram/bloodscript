@@ -1,7 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Fail, None, Trap, keyPrim } from "./core.js";
+import { BsMap } from "./collections.js";
 import * as $ from "./ffi.js";
+import * as wasm from "./wasm.js";
+import * as wasmGc from "./wasm_gc.js";
 
 const make = (value, ret, fails) => $.importSync("m", () => ({ f() { return typeof value === "function" ? value() : value; } }), "f", [], ret, fails);
 const point = $.jsStruct("Point", [["x", "x", () => $.jsI32], ["y", "y", () => $.jsF64]]);
@@ -138,4 +141,101 @@ test("enum lookup checks variant kind, rejects bad and prototype names, and read
   const missing = { get tag() { reads++; return "Missing"; } };
   assert.throws(() => shape.in(missing, "m f()"), $.BoundaryError);
   assert.equal(reads, 1);
+});
+
+test("jsRecord.out defines __proto__ as an own property without prototype pollution", () => {
+  const m = new BsMap();
+  m.entries.set("__proto__", ["__proto__", 42]);
+  m.entries.set("safe", ["safe", 7]);
+  const out = $.jsRecord($.jsI32).out(m, {});
+  assert.equal(Object.getPrototypeOf(out), Object.prototype);
+  assert.equal(Object.hasOwn(out, "__proto__"), true);
+  assert.equal(out["__proto__"], 42);
+  assert.equal(out.safe, 7);
+});
+
+test("jsFn.out and jsAsyncFn.out handle null and undefined ctx without crashing WeakMap", async () => {
+  const fnConv = $.jsFn([$.jsI32], $.jsI32);
+  const asyncConv = $.jsAsyncFn([$.jsI32], $.jsI32);
+  const cb = (_ctx, x) => x + 1;
+  const asyncCb = async (_ctx, x) => x + 2;
+
+  const wNull1 = fnConv.out(cb, null);
+  const wNull2 = fnConv.out(cb, null);
+  const wUndef = fnConv.out(cb, undefined);
+  assert.equal(wNull1, wNull2);
+  assert.notEqual(wNull1, wUndef);
+  assert.equal(wNull1(5), 6);
+  assert.equal(wUndef(5), 6);
+
+  const awNull = asyncConv.out(asyncCb, null);
+  assert.equal(await awNull(5), 7);
+});
+
+test("wasm and wasm_gc list.fill OOM trap does not corrupt original JS array on io.leave()", () => {
+  // Linear wasm.js: simulate OOM trap halfway through writing List<str>
+  const mem = new WebAssembly.Memory({ initial: 1 });
+  let allocs = 0;
+  let heapPtr = 64;
+  const linIo = new wasm.Io([]);
+  linIo.start({
+    memory: mem,
+    heap: { value: 64 },
+    failing: { value: 0 },
+    reset(v) { heapPtr = v; },
+    alloc(sz) {
+      allocs++;
+      if (allocs === 3) throw new Trap("memory", "oom");
+      const at = heapPtr;
+      heapPtr = (heapPtr + sz + 7) & ~7;
+      return at;
+    },
+    fn() { return 0; },
+  });
+  const linList = wasm.list(() => wasm.str, true);
+  const wrappedLin = wasm.wrap(linIo, "fn", [linList], wasm.unit);
+  const origLin = ["alpha", "beta", "gamma"];
+  assert.throws(() => wrappedLin(origLin), (e) => e instanceof Trap && e.code === "memory");
+  assert.deepEqual(origLin, ["alpha", "beta", "gamma"]);
+
+  // Direct io.enter()/put()/leave() also keeps array intact when fill traps
+  allocs = 0;
+  linIo.enter();
+  assert.throws(() => linList.put(linIo, origLin), (e) => e instanceof Trap && e.code === "memory");
+  linIo.leave();
+  assert.deepEqual(origLin, ["alpha", "beta", "gamma"]);
+
+  // WasmGC wasm_gc.js: simulate OOM trap halfway through writing List<Ref>
+  const gcIo = new wasmGc.Io([]);
+  let gcPuts = 0;
+  const gcArr = [];
+  gcIo.start({
+    failing: { value: 0 },
+    "list ref": (n) => { gcArr.length = n; gcArr.fill(null); return gcArr; },
+    "put ref": (a, i, v) => { a[i] = v; },
+    "len ref": (a) => a.length,
+    "at ref": (a, i) => a[i],
+    fn() { return 0; },
+  });
+  const throwingElem = {
+    wasm: "ref",
+    put(_io, x) {
+      gcPuts++;
+      if (gcPuts === 2) throw new Trap("memory", "gc-oom");
+      return { boxed: x };
+    },
+    take(_io, ref) { return ref ? ref.boxed : "CORRUPTED"; },
+  };
+  const gcList = wasmGc.list(() => throwingElem, true);
+  const wrappedGc = wasmGc.wrap(gcIo, "fn", [gcList], wasmGc.unit);
+  const origGc = ["first", "second", "third"];
+  assert.throws(() => wrappedGc(origGc), (e) => e instanceof Trap && e.code === "memory");
+  assert.deepEqual(origGc, ["first", "second", "third"]);
+
+  // Direct io.enter()/put()/leave() on WasmGC also leaves origGc untouched
+  gcPuts = 0;
+  gcIo.enter();
+  assert.throws(() => gcList.put(gcIo, origGc), (e) => e instanceof Trap && e.code === "memory");
+  gcIo.leave();
+  assert.deepEqual(origGc, ["first", "second", "third"]);
 });

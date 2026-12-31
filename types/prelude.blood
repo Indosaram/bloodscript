@@ -3,19 +3,46 @@ namespace types
 
 /// Names importable from a "std/..." module. All of them are defined in module "std".
 pub fn prelude_exports(source: str) -> Option<Vec<str>> {
-    let shared: Vec<str> = ["Clock", "Http", "HttpError", "Random", "Response"]
+    let shared: Vec<str> = ["Clock", "Http", "HttpError", "Random", "Response", "Log", "Task"]
     match source {
-        "std/web" => { shared.push("Dom"); shared.push("Event"); shared.push("UnsafeJs"); .Some(shared) }
-        "std/server" => { shared.push("Db"); shared.push("DbError"); shared.push("Fs"); shared.push("FsError"); shared.push("UnsafeJs"); .Some(shared) }
         "std/shared" => .Some(shared),
+        "std/web" => {
+            for n in ["Dom", "Event", "DomNode", "Rect", "File", "FormData", "TrustedHtml", "ResourceError", "TrapInfo", "on_cleanup", "batch", "untrack", "use_id", "WebSocket", "Router", "UnsafeJs"] {
+                shared.push(n.clone())
+            }
+            .Some(shared)
+        }
+        "std/server" => {
+            for n in ["Db", "DbError", "DbRow", "DbValue", "ExecResult", "FromRow", "Fs", "FsError", "FsStat", "Path", "Env", "EnvError", "Sse", "Ssr", "WebSocket", "UnsafeJs"] {
+                shared.push(n.clone())
+            }
+            .Some(shared)
+        }
+        "std/json" => .Some(["Json", "JsonError", "JsonValue", "JsonWriter", "JsonRaw"]),
+        "std/url" => .Some(["Url", "Query"]),
+        "std/crypto" => .Some(["Crypto", "CryptoError", "timing_safe_eq"]),
+        "std/time" => .Some(["Clock", "DateTime"]),
+        "std/regex" => .Some(["Regex", "RegexMatch"]),
+        "std/http" => .Some(["Method", "Body", "BodyError", "ByteStream", "Headers", "Request", "HttpRequest", "HttpResponse", "Response", "Http", "HttpError", "Cookie", "SetCookie", "SameSite", "MultipartPart", "Csrf", "Cors", "Csp"]),
+        "std/sql" => .Some(["Db", "DbRow", "DbValue", "ExecResult", "DbError", "FromRow"]),
         _ => .None,
+    }
+}
+
+/// Whether `std/...` module `source` is allowed on `target`.
+pub fn prelude_allowed_on(source: str, target: Target) -> bool {
+    match source {
+        "std/server" | "std/sql" => target == .Server,
+        "std/web" => target != .Shared,
+        _ => true,
     }
 }
 
 /// Names that need no import. Primitive type names are handled by the type resolver.
 pub fn prelude_names() -> Vec<str> {
     ["Option", "Result", "List", "Map", "Set", "Bytes", "F64Array", "Promise", "Signal", "Derived", "Resource", "ViewNode",
-     "Json", "Page", "Range", "Eq", "Ord", "Show", "Key", "print", "panic", "assert", "assert_eq", "spawn"]
+     "Json", "JsonError", "FromRow", "Page", "Range", "Eq", "Ord", "Show", "Key", "ResourceError", "TrapInfo",
+     "print", "panic", "assert", "assert_eq", "spawn"]
 }
 
 /// Structs marked @builtin have no literal and no fields. `Never` is the type of an expression that does not finish.
@@ -35,19 +62,61 @@ export enum Result<T, E> { Ok(T), Err(E) }
 @builtin export struct ViewNode {}
 @builtin export struct Range<T> {}
 @builtin export struct Event {}
-@builtin export struct Json {}
 @builtin export struct Page {}
+@builtin export struct JsonWriter {}
+@builtin export struct JsonRaw {}
+@builtin export struct Headers {}
+@builtin export struct ByteStream {}
+@builtin export struct DbRow {}
+@builtin export struct DomNode {}
+@builtin export struct File {}
+@builtin export struct FormData {}
+@builtin export struct TrustedHtml {}
+@builtin export struct DateTime {}
+@builtin export struct Regex {}
+@builtin export struct Query {}
+@builtin export struct Path {}
+@builtin export struct Task {}
+@builtin export struct Cookie {}
+@builtin export struct Csrf {}
+@builtin export struct Cors {}
+@builtin export struct Csp {}
+@builtin export struct Sse {}
+@builtin export struct Ssr {}
+@builtin export struct WebSocket {}
+@builtin export struct Router {}
+
+export struct JsonError { path: str, message: str }
+export enum JsonValue { Null, Bool(bool), Num(f64), Str(str), Arr(List<JsonValue>), Obj(Map<str, JsonValue>) }
+export struct ResourceError { message: str }
+export struct TrapInfo { code: str, message: str }
+export struct Rect { x: f64, y: f64, width: f64, height: f64, top: f64, right: f64, bottom: f64, left: f64 }
+export struct Url { protocol: str, host: str, hostname: str, port: str, pathname: str, search: str, hash: str, query: Map<str, str> }
+export struct RegexMatch { text: str, start: i32, end: i32 }
+export struct FsStat { is_file: bool, is_dir: bool, size: i64, mtime_ms: f64 }
 
 export trait Eq { fn eq(self: Self, other: Self) -> bool }
 export trait Ord { fn cmp(self: Self, other: Self) -> i32 }
 export trait Show { fn show(self: Self) -> str }
 export trait Key { fn key(self: Self) -> str }
+export trait Json {
+    fn json_write(self: Self, out: JsonWriter)
+    fn json_read(raw: JsonRaw, path: str) -> Result<Self, JsonError>
+}
+export trait FromRow {
+    fn from_row(row: DbRow) -> Result<Self, DbError>
+}
 
 export fn print(text: str)
 export fn panic(message: str) -> Never
 export fn assert(condition: bool)
 export fn assert_eq<T: Eq + Show>(actual: T, expected: T)
 export fn spawn<T>(task: Promise<T>)
+export fn on_cleanup(f: Fn() -> ())
+export fn batch<T, effect e>(f: Fn() -> T needs e) -> T needs e
+export fn untrack<T, effect e>(f: Fn() -> T needs e) -> T needs e
+export fn use_id() -> str
+export fn timing_safe_eq(a: Bytes, b: Bytes) -> bool
 
 impl i32 {
     fn to_u32(self: i32) -> u32
@@ -94,27 +163,46 @@ impl f64 {
     fn sqrt(self: f64) -> f64
     fn floor(self: f64) -> f64
     fn ceil(self: f64) -> f64
+    fn trunc(self: f64) -> f64
+    fn round(self: f64) -> f64
+    fn min(self: f64, other: f64) -> f64
+    fn max(self: f64, other: f64) -> f64
+    fn pow(self: f64, exp: f64) -> f64
+    fn exp(self: f64) -> f64
+    fn ln(self: f64) -> f64
     fn is_nan(self: f64) -> bool
+    fn is_finite(self: f64) -> bool
 }
 impl str {
     fn len(self: str) -> i32
+    fn is_empty(self: str) -> bool
     fn slice(self: str, start: i32, end: i32) -> str
     fn code_unit(self: str, at: i32) -> i32
     fn contains(self: str, part: str) -> bool
     fn starts_with(self: str, part: str) -> bool
     fn ends_with(self: str, part: str) -> bool
     fn index_of(self: str, part: str) -> Option<i32>
+    fn last_index_of(self: str, part: str) -> Option<i32>
     fn split(self: str, separator: str) -> List<str>
+    fn split_once(self: str, separator: str) -> Option<(str, str)>
     fn trim(self: str) -> str
+    fn trim_start(self: str) -> str
+    fn trim_end(self: str) -> str
     fn join(self: str, parts: List<str>) -> str
     fn to_lower(self: str) -> str
     fn to_upper(self: str) -> str
     fn replace(self: str, from: str, to: str) -> str
     fn parse_i32(self: str) -> Option<i32>
+    fn parse_u32(self: str) -> Option<u32>
+    fn parse_i64(self: str) -> Option<i64>
+    fn parse_u64(self: str) -> Option<u64>
     fn parse_f64(self: str) -> Option<f64>
     fn encode_url(self: str) -> str
 }
 impl Json {
+    fn encode<T: Json>(value: T) -> str
+    fn decode<T: Json>(text: str) -> Result<T, JsonError>
+    fn decode_bytes<T: Json>(bytes: Bytes) -> Result<T, JsonError>
     fn parse<T>(text: str) -> T fails str
     fn text<T>(value: T) -> str
 }
@@ -135,11 +223,16 @@ impl<T> Option<T> {
     fn is_some(self: Option<T>) -> bool
     fn is_none(self: Option<T>) -> bool
     fn map<U, effect e>(self: Option<T>, f: Fn(T) -> U needs e) -> Option<U> needs e
+    fn and_then<U, effect e>(self: Option<T>, f: Fn(T) -> Option<U> needs e) -> Option<U> needs e
+    fn ok_or<E>(self: Option<T>, err: E) -> Result<T, E>
 }
 impl<T, E> Result<T, E> {
     fn is_ok(self: Result<T, E>) -> bool
     fn is_err(self: Result<T, E>) -> bool
+    fn ok(self: Result<T, E>) -> Option<T>
+    fn err(self: Result<T, E>) -> Option<E>
     fn map<U, effect e>(self: Result<T, E>, f: Fn(T) -> U needs e) -> Result<U, E> needs e
+    fn and_then<U, effect e>(self: Result<T, E>, f: Fn(T) -> Result<U, E> needs e) -> Result<U, E> needs e
     fn map_err<U, effect e>(self: Result<T, E>, f: Fn(E) -> U needs e) -> Result<T, U> needs e
 }
 impl<T> List<T> {
@@ -157,12 +250,17 @@ impl<T> List<T> {
     fn concat(self: List<T>, other: List<T>) -> List<T>
     fn reverse(self: List<T>) -> List<T>
     fn map<U, effect e>(self: List<T>, f: Fn(T) -> U needs e) -> List<U> needs e
+    fn flat_map<U, effect e>(self: List<T>, f: Fn(T) -> List<U> needs e) -> List<U> needs e
     fn filter<effect e>(self: List<T>, f: Fn(T) -> bool needs e) -> List<T> needs e
     fn find<effect e>(self: List<T>, f: Fn(T) -> bool needs e) -> Option<T> needs e
     fn any<effect e>(self: List<T>, f: Fn(T) -> bool needs e) -> bool needs e
     fn all<effect e>(self: List<T>, f: Fn(T) -> bool needs e) -> bool needs e
     fn fold<U, effect e>(self: List<T>, start: U, f: Fn(U, T) -> U needs e) -> U needs e
     fn sort_by<effect e>(self: List<T>, compare: Fn(T, T) -> i32 needs e) -> List<T> needs e
+}
+impl<T: Eq> List<T> {
+    fn contains(self: List<T>, value: T) -> bool
+    fn index_of(self: List<T>, value: T) -> Option<i32>
 }
 impl<K: Key, V> Map<K, V> {
     fn new() -> Map<K, V>
@@ -188,8 +286,18 @@ impl<T: Key> Set<T> {
 impl Bytes {
     fn new(len: i32) -> Bytes
     fn from_text(text: str) -> Bytes
+    fn from_list(values: List<i32>) -> Bytes
     fn len(self: Bytes) -> i32
     fn to_text(self: Bytes) -> Option<str>
+    fn slice(self: Bytes, start: i32, end: i32) -> Bytes
+    fn copy(self: Bytes) -> Bytes
+    fn concat(parts: List<Bytes>) -> Bytes
+    fn to_base64(self: Bytes) -> str
+    fn to_base64url(self: Bytes) -> str
+    fn from_base64(text: str) -> Result<Bytes, str>
+    fn from_base64url(text: str) -> Result<Bytes, str>
+    fn to_hex(self: Bytes) -> str
+    fn from_hex(text: str) -> Result<Bytes, str>
 }
 impl F64Array {
     fn new(len: i32) -> F64Array
@@ -197,32 +305,226 @@ impl F64Array {
     fn len(self: F64Array) -> i32
     fn to_list(self: F64Array) -> List<f64>
 }
+impl<T> Signal<T> {
+    fn new(value: T) -> Signal<T>
+    fn get(self: Signal<T>) -> T
+    fn peek(self: Signal<T>) -> T
+    fn set(self: Signal<T>, value: T)
+    fn update<effect e>(self: Signal<T>, f: Fn(T) -> T needs e) needs e
+}
+impl<T: Eq> Signal<T> {
+    fn new_eq(value: T) -> Signal<T>
+}
+impl<T> Derived<T> {
+    fn new<effect e>(f: Fn() -> T needs e) -> Derived<T> needs e
+    fn get(self: Derived<T>) -> T
+    fn peek(self: Derived<T>) -> T
+}
+impl<T: Eq> Derived<T> {
+    fn new_eq<effect e>(f: Fn() -> T needs e) -> Derived<T> needs e
+}
 impl<T> Resource<T> {
     fn get(self: Resource<T>) -> Option<T>
     fn is_loading(self: Resource<T>) -> bool
     fn refetch(self: Resource<T>)
+    fn error(self: Resource<T>) -> Option<ResourceError>
+    fn mutate(self: Resource<T>, value: T)
+    fn clear(self: Resource<T>)
 }
 impl Event {
     fn value(self: Event) -> str
     fn checked(self: Event) -> bool
     fn key(self: Event) -> str
+    fn code(self: Event) -> str
+    fn ctrl_key(self: Event) -> bool
+    fn meta_key(self: Event) -> bool
+    fn shift_key(self: Event) -> bool
+    fn alt_key(self: Event) -> bool
+    fn repeat(self: Event) -> bool
+    fn is_composing(self: Event) -> bool
+    fn client_x(self: Event) -> f64
+    fn client_y(self: Event) -> f64
+    fn page_x(self: Event) -> f64
+    fn page_y(self: Event) -> f64
+    fn offset_x(self: Event) -> f64
+    fn offset_y(self: Event) -> f64
+    fn button(self: Event) -> i32
+    fn delta_x(self: Event) -> f64
+    fn delta_y(self: Event) -> f64
+    fn current_value(self: Event) -> str
+    fn files(self: Event) -> List<File>
+    fn form_data(self: Event) -> FormData
     fn prevent_default(self: Event)
     fn stop_propagation(self: Event)
 }
+impl DomNode {
+    fn focus(self: DomNode)
+    fn blur(self: DomNode)
+    fn scroll_into_view(self: DomNode)
+    fn bounding_rect(self: DomNode) -> Rect
+    fn show_modal(self: DomNode)
+    fn close(self: DomNode)
+}
+impl File {
+    async fn bytes(self: File) -> Bytes
+    async fn text(self: File) -> str
+}
+impl TrustedHtml {
+    fn unsafe_from_str(html: str) -> TrustedHtml needs { UnsafeJs }
+    fn sanitize(html: str) -> TrustedHtml
+}
+impl Path {
+    fn normalize(p: str) -> str
+    fn join(parts: List<str>) -> str
+    fn basename(p: str) -> str
+    fn dirname(p: str) -> str
+    fn ext(p: str) -> str
+    fn resolve_within(root: str, rel: str) -> Option<str>
+}
+impl Url {
+    fn parse(s: str) -> Result<Url, str>
+    fn format(self: Url) -> str
+    fn encode_component(s: str) -> str
+    fn decode_component(s: str) -> Result<str, str>
+}
+impl Query {
+    fn parse(s: str) -> Map<str, str>
+    fn format(m: Map<str, str>) -> str
+}
+impl DateTime {
+    fn from_unix_ms(ms: i64) -> DateTime
+    fn parse_iso(s: str) -> Result<DateTime, str>
+    fn to_iso(self: DateTime) -> str
+    fn parse_http(s: str) -> Result<DateTime, str>
+    fn to_http(self: DateTime) -> str
+    fn format_tz(self: DateTime, tz: str, locale: Option<str> = None) -> str
+}
+impl Regex {
+    fn compile(pattern: str, flags: str = "") -> Result<Regex, str>
+    fn is_match(self: Regex, text: str) -> bool
+    fn find(self: Regex, text: str) -> Option<RegexMatch>
+    fn find_all(self: Regex, text: str) -> List<RegexMatch>
+    fn captures(self: Regex, text: str) -> Option<List<Option<str>>>
+    fn replace(self: Regex, text: str, replacement: str) -> str
+}
+impl Task {
+    async fn all_2<A, B, E, effect e>(a: async Fn() -> A needs e fails E, b: async Fn() -> B needs e fails E) -> (A, B) needs e fails E
+    async fn all_3<A, B, C, E, effect e>(a: async Fn() -> A needs e fails E, b: async Fn() -> B needs e fails E, c: async Fn() -> C needs e fails E) -> (A, B, C) needs e fails E
+    async fn all_4<A, B, C, D, E, effect e>(a: async Fn() -> A needs e fails E, b: async Fn() -> B needs e fails E, c: async Fn() -> C needs e fails E, d: async Fn() -> D needs e fails E) -> (A, B, C, D) needs e fails E
+    async fn all<T, E, effect e>(tasks: List<async Fn() -> T needs e fails E>) -> List<T> needs e fails E
+    async fn map<T, U, E, effect e>(items: List<T>, f: async Fn(T) -> U needs e fails E) -> List<U> needs e fails E
+}
 
+export enum Method { Get, Post, Put, Patch, Delete, Head, Options, Custom(str) }
+export enum Body { Empty, Text(str), Bytes(Bytes), Stream(ByteStream) }
+export enum BodyError { TooLarge(i64), InvalidUtf8, InvalidJson(JsonError), InvalidForm(str), AlreadyConsumed, Io(str) }
+export enum SameSite { Strict, Lax, None }
+export struct SetCookie { name: str, value: str, http_only: bool = true, secure: bool = true, same_site: SameSite = SameSite.Lax, path: str = "/", max_age: Option<i32> = None }
+export struct MultipartPart { name: str, filename: Option<str>, content_type: Option<str>, data: Bytes }
+export struct Request { method: Method, url: Url, headers: Headers, body: Body, client_ip: Option<str> }
+export struct HttpRequest { method: Method, url: str, headers: Headers, body: Body, timeout_ms: Option<i32> = None }
+export struct HttpResponse { status: i32, headers: Headers, body: Body }
 export struct Response { status: i32, body: str }
 export enum HttpError { Network(str), Timeout }
-export enum DbError { Failed(str) }
-export enum FsError { NotFound, Failed(str) }
+export enum EnvError { Missing(str) }
+export enum CryptoError { Failed(str) }
+export enum DbValue { Null, Bool(bool), Int(i64), Float(f64), Text(str), Bytes(Bytes) }
+export struct ExecResult { rows_affected: i64, last_insert_id: Option<i64> }
+export enum DbError { Constraint(str), Serialization, Timeout, Connection(str), Query(str), Decode(str), Failed(str) }
+export enum FsError { NotFound, PermissionDenied, AlreadyExists, IsDirectory, InvalidUtf8, Failed(str) }
+
+impl Headers {
+    fn new() -> Headers
+    fn from_list(pairs: List<(str, str)>) -> Headers
+    fn get(self: Headers, name: str) -> Option<str>
+    fn get_all(self: Headers, name: str) -> List<str>
+    fn get_set_cookie(self: Headers) -> List<str>
+    fn set(self: Headers, name: str, value: str)
+    fn append(self: Headers, name: str, value: str)
+    fn delete(self: Headers, name: str)
+    fn has(self: Headers, name: str) -> bool
+    fn entries(self: Headers) -> List<(str, str)>
+    fn accepts(self: Headers, types: List<str>) -> Option<str>
+}
+impl Method {
+    fn to_str(self: Method) -> str
+    fn from_str(s: str) -> Method
+}
+impl Request {
+    async fn bytes(self: Request, max_bytes: i32 = 10485760) -> Bytes fails BodyError
+    async fn text(self: Request, max_bytes: i32 = 1048576) -> str fails BodyError
+    async fn json<T: Json>(self: Request, max_bytes: i32 = 1048576) -> T fails BodyError
+    async fn form(self: Request, max_bytes: i32 = 1048576) -> Map<str, str> fails BodyError
+    async fn multipart(self: Request, max_bytes: i32 = 10485760) -> List<MultipartPart> fails BodyError
+    fn with_body(self: Request, body: Body) -> Request
+}
+impl HttpResponse {
+    fn text(status: i32, body: str) -> HttpResponse
+    fn html(status: i32, body: str) -> HttpResponse
+    fn json<T: Json>(status: i32, value: T) -> HttpResponse
+    fn bytes(status: i32, content_type: str, bytes: Bytes) -> HttpResponse
+    fn stream(status: i32, content_type: str, stream: ByteStream) -> HttpResponse
+    fn redirect(status: i32, location: str) -> HttpResponse
+    fn empty(status: i32) -> HttpResponse
+    fn with_header(self: HttpResponse, name: str, value: str) -> HttpResponse
+    fn append_header(self: HttpResponse, name: str, value: str) -> HttpResponse
+    fn with_cookie(self: HttpResponse, cookie: SetCookie) -> HttpResponse
+}
+impl Cookie {
+    fn parse_header(header: str) -> Map<str, str>
+}
+impl SetCookie {
+    fn format(self: SetCookie) -> str
+}
+impl Csrf {
+    fn check(req: Request, expected_origin: str) -> bool
+}
+impl Csp {
+    fn build(directives: List<(str, str)>, nonce: Option<str> = None) -> str
+}
+impl DbRow {
+    fn i64(self: DbRow, col: str) -> Result<i64, DbError>
+    fn opt_i64(self: DbRow, col: str) -> Result<Option<i64>, DbError>
+    fn i32(self: DbRow, col: str) -> Result<i32, DbError>
+    fn opt_i32(self: DbRow, col: str) -> Result<Option<i32>, DbError>
+    fn f64(self: DbRow, col: str) -> Result<f64, DbError>
+    fn opt_f64(self: DbRow, col: str) -> Result<Option<f64>, DbError>
+    fn bool(self: DbRow, col: str) -> Result<bool, DbError>
+    fn opt_bool(self: DbRow, col: str) -> Result<Option<bool>, DbError>
+    fn str(self: DbRow, col: str) -> Result<str, DbError>
+    fn opt_str(self: DbRow, col: str) -> Result<Option<str>, DbError>
+    fn bytes(self: DbRow, col: str) -> Result<Bytes, DbError>
+    fn opt_bytes(self: DbRow, col: str) -> Result<Option<Bytes>, DbError>
+    fn decode<T: FromRow>(self: DbRow) -> Result<T, DbError>
+}
+impl Sse {
+    fn stream<effect e>(handler: async Fn(Fn(str) -> ()) -> () needs e) -> HttpResponse needs e
+}
+impl WebSocket {
+    fn connect(url: str, protocols: List<str> = []) -> WebSocket
+}
 
 export trait Clock {
     fn now_ms() -> f64
     async fn sleep_ms(ms: i32)
 }
+impl Clock {
+    fn monotonic_ms() -> f64 needs { Clock }
+    fn now_unix_ms() -> i64 needs { Clock }
+}
 export trait Random { fn next_f64() -> f64 }
+export trait Log {
+    fn debug(msg: str, fields: List<(str, str)> = [])
+    fn info(msg: str, fields: List<(str, str)> = [])
+    fn warn(msg: str, fields: List<(str, str)> = [])
+    fn error(msg: str, fields: List<(str, str)> = [])
+}
 export trait Http {
     async fn get(url: str) -> Response fails HttpError
     async fn post(url: str, body: str) -> Response fails HttpError
+}
+impl Http {
+    async fn send(req: HttpRequest) -> HttpResponse needs { Http } fails HttpError
 }
 export trait Dom {
     fn set_title(title: str)
@@ -230,13 +532,46 @@ export trait Dom {
     fn location() -> str
     fn navigate(url: str)
 }
+impl Dom {
+    fn store<T>(key: str, init: Fn() -> T) -> Signal<T> needs { Dom }
+    fn on_window(event: str, handler: Fn(Event) -> ()) needs { Dom }
+    fn on_document(event: str, handler: Fn(Event) -> ()) needs { Dom }
+}
 export trait Db {
-    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError
-    async fn execute(sql: str, args: List<str>) -> i32 fails DbError
+    async fn query(sql: str, args: List<DbValue>) -> List<DbRow> fails DbError
+    async fn execute(sql: str, args: List<DbValue>) -> ExecResult fails DbError
+    async fn transaction<T, effect e>(body: async Fn() -> T needs e fails DbError) -> T needs e fails DbError
 }
 export trait Fs {
     async fn read_text(path: str) -> str fails FsError
     async fn write_text(path: str, text: str) fails FsError
+    async fn read_bytes(path: str) -> Bytes fails FsError
+    async fn write_bytes(path: str, data: Bytes) fails FsError
+    async fn list_dir(path: str) -> List<str> fails FsError
+    async fn stat(path: str) -> FsStat fails FsError
+    async fn exists(path: str) -> bool fails FsError
+    async fn mkdir_all(path: str) fails FsError
+    async fn remove(path: str) fails FsError
+    async fn rename(from: str, to: str) fails FsError
+    fn temp_dir() -> str
+}
+export trait Env {
+    fn get(key: str) -> Option<str>
+    fn require(key: str) -> str fails EnvError
+    fn all() -> Map<str, str>
+    fn args() -> List<str>
+    fn cwd() -> str
+}
+export trait Crypto {
+    fn random_bytes(len: i32) -> Bytes
+    fn uuid_v4() -> str
+    async fn sha256(data: Bytes) -> Bytes
+    async fn sha512(data: Bytes) -> Bytes
+    async fn hmac_sha256(key: Bytes, data: Bytes) -> Bytes
+    async fn aes_gcm_encrypt(key: Bytes, plaintext: Bytes, aad: Option<Bytes> = None) -> Bytes fails CryptoError
+    async fn aes_gcm_decrypt(key: Bytes, ciphertext: Bytes, aad: Option<Bytes> = None) -> Bytes fails CryptoError
+    async fn hash_password(password: str) -> str fails CryptoError
+    async fn verify_password(password: str, hash: str) -> bool fails CryptoError
 }
 export trait UnsafeJs { fn eval(code: str) -> str }
 """

@@ -23,6 +23,14 @@ db.exec(`
     ('City Marathon', '2027-10-03', 42.195);
 `);
 
-export const select = async (sql, args) =>
-  db.prepare(sql).all(...args).map((row) => new Map(Object.entries(row).map(([k, v]) => [k, String(v)])));
-export const change = async (sql, args) => Number(db.prepare(sql).run(...args).changes);
+const unwrap = (v) => {
+  if (v === "Null" || v === null || v === undefined) return null;
+  if (typeof v === "object" && "_0" in v) return typeof v._0 === "boolean" ? (v._0 ? 1 : 0) : v._0;
+  return v;
+};
+
+export const select = async (sql, args) => db.prepare(sql).all(...args.map(unwrap));
+export const change = async (sql, args) => {
+  const res = db.prepare(sql).run(...args.map(unwrap));
+  return { rows_affected: BigInt(res.changes), last_insert_id: undefined };
+};

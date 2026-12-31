@@ -74,3 +74,53 @@ An imported function is a constant made by `$.importSync` or `$.importAsync` fro
 
 ## Source maps
 The emitter marks a position with U+0001, the decimal byte offset in the `.bls` source, and U+0002, directly before the token it belongs to. These two characters never appear otherwise: string literals escape them.
+
+
+## 0.2.0 JS ABI Additions
+
+### Opt-In Auxiliary Runtime Imports
+
+Compiled JS modules emit auxiliary runtime namespace imports only when referenced:
+
+| Namespace | Runtime Module | Purpose |
+| --- | --- | --- |
+| `$std` | `stdlib.js` | `Url`, `Query`, `DateTime`, `Regex`, `Crypto`, `Path`, `Task`, `Log` |
+| `$react` | `reactivity.js` | `Signal.new_eq`, `Derived.new_eq`, `on_cleanup`, `batch`, `untrack` |
+| `$dom` | `dom_ext.js` | `DomNode`, `style:*`, `prop:*`, `{...attrs}`, `on:*|mods`, `bind:group/values/files/open` |
+| `$head` | `head.js` | `<Head>` and `<JsonLd>` hoisting & reconciliation |
+| `$err` | `error_boundary.js` | `<ErrorBoundary>` ownership (`errOwners` `WeakMap`) |
+| `$http` | `http.js` | `Headers`, `Request`, `Response`, `Cookie`, `Csrf`, `Cors`, `Csp`, `Http.send` |
+| `$sql` | `db_sqlite.js` | `DbRow`, `DbValue`, `FromRow`, `dbTransactionResult` |
+| `$rt` | `realtime.js` | `Sse`, `WebSocket` |
+
+### Dual-`ctx` Layer Factory ABI & Generic `.Service` `dict_args`
+
+A parameterized or `needs`-bearing `provide Name(p: T) for Service needs { ... }` lowers to a factory accepting outer `ctx` first:
+
+```js
+export const Name = (__bls_outer, ...args) => Object.freeze({
+  methodName(__bls_ctx, ...params) {
+    // Layer's own `needs` resolve via __bls_outer; caller callbacks run under __bls_ctx
+  },
+});
+```
+
+Generic service methods receive trailing trait dictionaries (`dict_args`) alongside `__bls_ctx`.
+
+### Zero-AST `Json` & `FromRow` Dictionaries
+
+- `Json` dictionaries lower to `{ write(out, val), read(raw, path) }` writing directly to a string builder and reading directly from parsed values without allocating an intermediate `JsonValue` AST.
+- `FromRow` dictionaries lower via `$sql.fromRowStruct(name, fields)` decoding SQL rows directly into typed structs.
+
+### Extended FFI Helpers
+
+`extern module` bindings lower to `importDefaultSync/Async`, `importNewSync`, `importMethodSync/Async`, `importProp`, `jsInstance` (`@js_class`), `jsEvent`, `jsDomNode`, and `jsPromise`.
+
+### Static ES `.wasm` Import Loader (`wasm_import = "static"`)
+
+When targeting Cloudflare Workers (`adapter = "cloudflare"`), `js.wasm_loader_opts(..., true)` emits static ES `.wasm` imports (`import linearMod from "./stem.wasm"`) for both linear and WasmGC outputs, avoiding runtime `fetch`/`node:fs` loading.
+
+### Zero-Hot-Path-Cost `<ErrorBoundary>` & `hydrateIn`
+
+- `<ErrorBoundary>` registers handlers via `errOwners` (`WeakMap`) and invokes `ui.js`'s `onErrorHook` only when an exception unwinds, adding zero overhead to non-throwing renders.
+- `hydrateIn` lives in `runtime/hydrate.js` (keeping `runtime/ui.js` under the 3,000 B gzip budget) and preserves `<!--island-slot:ID-->` static children untouched inside dynamic `<Island>` boundaries.

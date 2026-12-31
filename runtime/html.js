@@ -1,6 +1,6 @@
 // Views as HTML on the server, whole or in parts, and the data the browser needs to take over the page.
 import { BsMap, BsSet } from "./collections.js";
-import { None, onTaskError, trap } from "./core.js";
+import { Fail, None, onTaskError, trap } from "./core.js";
 import { aborted, abortSignal } from "./services.js";
 
 const codes = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "\r": "&#13;" };
@@ -31,7 +31,15 @@ export function eachOut(out, items, key, body, marks, seen = new Set()) {
 
 // Bytes and Float64Array are sent as base64 of their little-endian bytes when shorter than plain JSON.
 // Every Node, Bun, and browser platform supported here is little-endian.
-const toB64 = (v) => Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("base64");
+const toB64 = (v) => {
+  const bytes = v instanceof Uint8Array ? v : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  if (typeof bytes.toBase64 === "function") return bytes.toBase64();
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+};
 function fromB64(s) {
   if (Uint8Array.fromBase64) return Uint8Array.fromBase64(s);
   // Older browsers. A plain loop: Uint8Array.from with a function is slower than reading the plain array.
@@ -62,6 +70,7 @@ function encode(v) {
     case "object": break;
     default: return v;
   }
+  if (v === null) return null;
   if (Array.isArray(v)) {
     const out = new Array(v.length);
     for (let i = 0; i < v.length; i++) out[i] = encode(v[i]);
@@ -112,8 +121,15 @@ export const stateIn = (text) => decode(JSON.parse(text));
 // Resources and boundaries are numbered in the order they are made inside their part ("0" is the page outside every
 // boundary). What a boundary makes before it reads something missing is always the same, so it can be made again from
 // the start when that arrives, and the numbers in `log` find what was already begun.
-let part = null;
+let part = null, lastFailedErr = null;
 const STOP = {}, FAILED = {};
+const toResourceErr = (e) => ({
+  message: String(e instanceof Fail ? (e.value?.message ?? e.value?._0 ?? e.value) : (e?.message ?? e ?? "Resource failed")),
+});
+const failDone = (b, e) => {
+  const err = toResourceErr(e);
+  return { kind: "x", html: b.error ? alone(() => b.error(err, () => {})) : "", err: err.message };
+};
 // Caps concurrent resource loads per render so large pages do not fan out unboundedly.
 const MAX_LOADS = 16;
 const newPart = (id, stream, boundary, catches) => ({ id, stream, boundary, catches, log: [], next: 0, waiting: [], missing: [], pending: [] });
@@ -128,7 +144,15 @@ function logged(make) {
 }
 
 export const resourceOut = (load) => logged((id) => {
-  const { stream } = part, r = { value: None, state: 0, arrived: null, isLoading: () => (read(r), !r.state), get: () => (read(r), r.value) };
+  const { stream } = part, r = {
+    value: None,
+    state: 0,
+    err: null,
+    arrived: null,
+    isLoading: () => (read(r), !r.state),
+    get: () => (read(r), r.value),
+    error: () => (read(r), r.state === 2 ? { tag: 1, _0: toResourceErr(r.err) } : None),
+  };
   if (stream) r.arrived = stream.load(async () => {
     try {
       const value = await load();
@@ -140,6 +164,7 @@ export const resourceOut = (load) => logged((id) => {
       if (stream.isClosed()) return;
       r.value = None;
       r.state = 2;
+      r.err = e;
       if (e?.[aborted]) return;
       stream.chunk("r" + id, {});
       stream.failed(e, id);
@@ -149,7 +174,7 @@ export const resourceOut = (load) => logged((id) => {
 });
 function read(r) {
   if (part.boundary && !r.state) { part.missing.push(r); throw STOP; }
-  if (part.catches && r.state === 2) throw FAILED;
+  if (part.catches && r.state === 2) { lastFailedErr = r.err; throw FAILED; }
 }
 function runPart(p, f, select) {
   const sub = Object.assign([], { select: select.slice() });
@@ -200,7 +225,7 @@ export function suspenseOut(out, content, fallback, error) {
   b.error = error;
   const done = attempt(b);
   if (done) {
-    const html = "<!--" + done.kind + b.id + "-->" + done.html;
+    const html = "<!--" + done.kind + b.id + (done.err ? ":" + JSON.stringify(done.err).replace(/[-<>]/g, (c) => "\\u00" + c.charCodeAt(0).toString(16)) : "") + "-->" + done.html;
     if (stream?.whole) { b.done = true; b.html = html; }
     out.push(html);
     part.waiting.push(...b.waiting);
@@ -226,7 +251,7 @@ function attempt(b) {
   } catch (e) {
     b.waiting = [];
     if (e === STOP) return null;
-    if (e === FAILED) return { kind: "x", html: alone(b.error) };
+    if (e === FAILED) return failDone(b, lastFailedErr);
     throw e;
   }
 }
@@ -248,6 +273,85 @@ function shell(view, ctx, props, { id = "app", nonce, script }, stream) {
 }
 export const renderToString = (view, ctx, props = {}, options = {}) => shell(view, ctx, props, options).html;
 
+// Buffered async SSR: resolves all resources (honoring <Suspense error={...}> without aborting the page)
+// and embeds resolved `data` into #<id>-state so hydrate() takes over with zero double-fetch.
+export async function renderToStringAsync(view, ctx, props = {}, options = {}) {
+  const { id = "app", nonce, script, onError, signal: outerSignal, timeoutMs } = options;
+  const reportErr = (e) => { if (!e?.[aborted]) (onError ?? onTaskError)(e); };
+  const ac = new AbortController();
+  let timer;
+  const onOuterAbort = () => ac.abort(outerSignal.reason);
+  if (outerSignal) {
+    if (outerSignal.aborted) ac.abort(outerSignal.reason);
+    else outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+  }
+  if (timeoutMs != null) {
+    timer = setTimeout(() => ac.abort(new Error(`render timeout after ${timeoutMs}ms`)), timeoutMs);
+  }
+  const http = ctx.std$Http?.[abortSignal];
+  const reqCtx = http ? Object.freeze({ ...ctx, std$Http: http(ac.signal) }) : ctx;
+  const data = Object.create(null);
+  const tasks = [];
+  let closed = false;
+  const loader = makeLoader(() => {}, () => {}, () => closed, reportErr);
+  const stream = {
+    whole: true,
+    load(f) { const work = loader.load(f); tasks.push(work); return work; },
+    chunk(key, value) { if (!closed) data[key] = value; },
+    failed(e) { reportErr(e); },
+    isClosed: () => closed,
+  };
+  let rejectAbort;
+  const abortPromise = new Promise((_, rej) => { rejectAbort = rej; });
+  abortPromise.catch(() => {});
+  const fireAbort = () => rejectAbort(ac.signal.reason ?? new Error("render aborted"));
+  if (ac.signal.aborted) fireAbort();
+  else ac.signal.addEventListener("abort", fireAbort, { once: true });
+
+  const now = reqCtx.std$Clock.now_ms(), page = newPart("0", stream, true), still = atTime(reqCtx, now);
+  let body;
+  try {
+    while (body === undefined) {
+      if (ac.signal.aborted) throw ac.signal.reason ?? new Error("render aborted");
+      const out = newOut();
+      page.next = 0;
+      page.missing = [];
+      page.pending = [];
+      try {
+        inPart(page, () => view(still, props)(out));
+        if (!page.missing.length && !page.pending.length) {
+          body = out.join("");
+          break;
+        }
+      } catch (e) {
+        if (e !== STOP) throw e;
+      }
+      const waits = [];
+      for (const r of page.missing) if (!r.state) waits.push(r.arrived);
+      for (const p of page.pending) if (p.wait && !p.wait.state) waits.push(p.wait.arrived);
+      if (waits.length) {
+        await Promise.race([Promise.race(waits), abortPromise]);
+      } else {
+        await Promise.race([Promise.all(tasks), abortPromise]);
+      }
+    }
+    await Promise.race([Promise.all(tasks), abortPromise]);
+  } finally {
+    closed = true;
+    if (timer !== undefined) clearTimeout(timer);
+    if (outerSignal) outerSignal.removeEventListener("abort", onOuterAbort);
+    ac.signal.removeEventListener("abort", fireAbort);
+    loader.cancel();
+    ac.abort();
+  }
+  const mark = nonce === undefined ? "" : attrOut("nonce", nonce);
+  const htmlBody = "<div" + attrOut("id", id) + ">" + body + "</div>";
+  if (view.static && script === undefined) return htmlBody;
+  return htmlBody + '<script type="application/json"' + attrOut("id", id + "-state") + mark + ">" +
+    stateOut({ now, props, stream: false, data }) + "</script>" +
+    (script === undefined ? "" : '<script type="module"' + mark + attrOut("src", script) + "></script>");
+}
+
 // Puts a boundary's content in place of its fallback, or hands it to the app if that has already taken over the page.
 // Indexes pending marker comments once per app root (and any nested ones in revealed templates) to avoid rescanning.
 const reveal = "$bls=(a,k,r)=>{const e=document.getElementById(a);if(e.$arrive)return e.$b=0,e.$arrive(k);if(k[0]!='b')return;" +
@@ -256,12 +360,12 @@ const reveal = "$bls=(a,k,r)=>{const e=document.getElementById(a);if(e.$arrive)r
   "let n,d=0;while((n=m.nextSibling)&&(d||n.data!=']'||n.nodeType!=8)){if(n.nodeType==8)d+=n.data=='['?1:n.data==']'?-1:0;n.remove()}" +
   "r&&x(t.content,b);m.data=(t.dataset.bad==null?'!':'x')+i;m.after(t.content)}";
 
-const encoder = new TextEncoder();
+const encoder = /*#__PURE__*/ new TextEncoder();
 const BATCH = 16384;
 
 // Runs resource loads under the per-render concurrency limit, starting queued loads in page order.
 const report = (e) => { if (!e?.[aborted]) onTaskError(e); };
-function makeLoader(onStart, onEnd, isClosed) {
+function makeLoader(onStart, onEnd, isClosed, onErr = report) {
   const queue = [];
   let active = 0, head = 0;
   const pump = () => {
@@ -279,7 +383,7 @@ function makeLoader(onStart, onEnd, isClosed) {
     const run = () => {
       if (isClosed()) { finish(); return; }
       active++;
-      Promise.resolve().then(() => (isClosed() ? undefined : f())).catch(report).then(() => {
+      Promise.resolve().then(() => (isClosed() ? undefined : f())).catch(onErr).then(() => {
         active--;
         pump();
         finish();
@@ -299,7 +403,21 @@ function makeLoader(onStart, onEnd, isClosed) {
 
 // The page at once with fallbacks, then each boundary when its data is there. A ReadableStream of UTF-8.
 export function renderToStream(view, ctx, props = {}, options = {}) {
+  const { onError, signal: outerSignal, timeoutMs } = options;
+  const reportErr = (e) => { if (!e?.[aborted]) (onError ?? onTaskError)(e); };
   const ac = new AbortController();
+  let timer;
+  let onOuterAbort;
+  const cleanupTimers = () => {
+    if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+    if (outerSignal && onOuterAbort) outerSignal.removeEventListener("abort", onOuterAbort);
+  };
+  if (outerSignal?.aborted) {
+    const reason = outerSignal.reason ?? new Error("render aborted");
+    return new ReadableStream({
+      start(c) { c.error(reason); },
+    });
+  }
   const http = ctx.std$Http?.[abortSignal];
   const reqCtx = http ? Object.freeze({ ...ctx, std$Http: http(ac.signal) }) : ctx;
   // `ahead` is the length of the boundary HTML in `pending`; `rooms` are the boundaries that wait for it to shrink.
@@ -311,6 +429,7 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
   const tryClose = () => {
     if (!closed && !open && head === pending.length) {
       closed = true;
+      cleanupTimers();
       control.close();
     }
   };
@@ -318,7 +437,7 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
   // Encode and enqueue queued resources and boundaries only while the reader wants more.
   const drain = () => {
     scheduled = false;
-    if (draining || closed) return;
+    if (draining || closed || !control) return;
     draining = true;
     try {
       while (!closed && control.desiredSize > 0 && head < pending.length) {
@@ -334,7 +453,7 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
             const [key, data] = item;
             try {
               out += '<script type="application/json"' + attrOut("id", made.id + "-" + key) + made.mark + ">" + stateOut(data) + "</script>" + ran(key);
-            } catch (e) { onTaskError(e); }
+            } catch (e) { reportErr(e); }
           }
         }
         if (out) write(out);
@@ -346,19 +465,19 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
     }
   };
   const schedule = () => {
-    if (!scheduled && !closed && control.desiredSize > 0) {
+    if (!scheduled && !closed && control && control.desiredSize > 0) {
       scheduled = true;
       queueMicrotask(drain);
     }
   };
-  const loader = makeLoader(() => { open++; }, () => { open--; tryClose(); }, () => closed);
+  const loader = makeLoader(() => { open++; }, () => { open--; tryClose(); }, () => closed, reportErr);
   const stream = {
     isClosed: () => closed,
     // The stream stays open until every task has ended and all queued items have been sent.
     task(f) {
       open++;
       // Later than the shell, which is still being made.
-      const work = Promise.resolve().then(() => (closed ? undefined : f())).catch(report);
+      const work = Promise.resolve().then(() => (closed ? undefined : f())).catch(reportErr);
       work.then(() => { open--; tryClose(); });
       return work;
     },
@@ -368,7 +487,7 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
       pending.push([key, data]);
       schedule();
     },
-    failed: onTaskError,
+    failed: reportErr,
   };
   const follow = (boundaries) => {
     for (let i = 0; i < boundaries.length; i++) {
@@ -423,8 +542,10 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
                   collect(p.pending);
                 }
               } catch (e) {
-                if (e === FAILED) { done = { kind: "x", html: alone(b.error) }; break; }
-                throw e;
+                if (e === FAILED) { done = failDone(b, lastFailedErr); break; }
+                reportErr(e);
+                done = failDone(b, e);
+                break;
               }
             }
           }
@@ -435,7 +556,12 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
             // The parts have started every load they can. The HTML waits when a stopped reader has enough already.
             while (ahead >= BATCH && !closed) await new Promise((res) => rooms.push(res));
             if (closed) return;
-            done = attempt(b);
+            try {
+              done = attempt(b);
+            } catch (e) {
+              reportErr(e);
+              done = failDone(b, e);
+            }
             if (!done) {
               collect(b.pending);
               watchDirect(b.missing[0]);
@@ -443,7 +569,7 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
           }
         }
         if (closed) return;
-        const html = "<template" + attrOut("id", made.id + "-b" + b.id) + (done.kind === "x" ? " data-bad" : "") + ">" + done.html + "</template>" + ran("b" + b.id, b.waiting.length);
+        const html = "<template" + attrOut("id", made.id + "-b" + b.id) + (done.kind === "x" ? (done.err ? attrOut("data-err", done.err) : "") + " data-bad" : "") + ">" + done.html + "</template>" + ran("b" + b.id, b.waiting.length);
         const next = b.waiting;
         release(b);
         ahead += html.length;
@@ -453,33 +579,68 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
       });
     }
   };
+  const abortStream = (reason) => {
+    if (closed) return;
+    closed = true;
+    cleanupTimers();
+    ac.abort(reason);
+    loader.cancel();
+    for (const w of wakes) w();
+    wakes.clear();
+    enter();
+    pending.length = 0;
+    head = 0;
+    if (made?.page) made.page.waiting = made.page.log = null;
+  };
+  onOuterAbort = () => {
+    const reason = outerSignal.reason ?? new Error("render aborted");
+    abortStream(reason);
+    try { control?.error(reason); } catch {}
+  };
+  if (outerSignal) {
+    outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+  }
+  if (timeoutMs != null) {
+    timer = setTimeout(() => {
+      reportErr(new Error(`stream timeout after ${timeoutMs}ms`));
+      abortStream();
+      try { control?.close(); } catch {}
+    }, timeoutMs);
+  }
+  // Render synchronous shell() BEFORE returning ReadableStream so sync traps propagate before HTTP 200.
+  try {
+    made = shell(view, reqCtx, props, options, stream);
+  } catch (e) {
+    abortStream();
+    throw e;
+  }
   return new ReadableStream({
     start(c) {
       control = c;
-      made = shell(view, reqCtx, props, options, stream);
+      if (closed) {
+        try { c.error(ac.signal.reason ?? new Error("render aborted")); } catch {}
+        return;
+      }
       write(made.html);
       follow(made.page.waiting);
+      if (head < pending.length) schedule();
       tryClose();
     },
     pull() { drain(); },
-    cancel() {
-      closed = true;
-      ac.abort();
-      loader.cancel();
-      for (const w of wakes) w();
-      wakes.clear();
-      enter();
-      pending.length = 0;
-      head = 0;
-      if (made?.page) made.page.waiting = made.page.log = null;
-    },
+    cancel() { abortStream(); },
   });
 }
 
 // On a static page an island is marked, so that the browser finds it. On any other page it is an ordinary view.
 export function islandOut(out, name, on, view, ctx, props) {
   const { stream } = part;
-  if (!stream?.islands) return partOut(out, (o) => view(ctx, props)(o));
+  if (!stream?.islands) {
+    if (on === "client_only") {
+      out.push('<template data-on="client_only"></template>');
+      return;
+    }
+    return partOut(out, (o) => view(ctx, props)(o));
+  }
   const b = logged((id) => {
     const data = {};
     // Keep chunks on the island itself so packing does not scan every resource on the page.
@@ -488,13 +649,36 @@ export function islandOut(out, name, on, view, ctx, props) {
   if (b.done) { out.push(b.html); return; }
   if (b.wait && !b.wait.state && !b.pending.length) { part.pending.push(b); return; }
   // Props can be getters, and what they read can be missing.
-  let read;
-  const sub = runPart(b, (o) => view(ctx, (read = { ...props }))(o), out.select);
+  let read, hasSlot = false;
+  const sub = runPart(b, (o) => {
+    read = { ...props };
+    if (on === "client_only") {
+      if (typeof read.children === "function") {
+        hasSlot = true;
+        const origChildren = read.children;
+        delete read.children;
+        o.push("<!--island-slot:" + b.id + "-->");
+        origChildren(o);
+        o.push("<!--/island-slot-->");
+      }
+      return;
+    }
+    if (typeof read.children === "function") {
+      hasSlot = true;
+      const origChildren = read.children;
+      const renderProps = { ...read, children: (co) => { co.push("<!--island-slot:" + b.id + "-->"); origChildren(co); co.push("<!--/island-slot-->"); } };
+      delete read.children;
+      view(ctx, renderProps)(o);
+    } else {
+      view(ctx, read)(o);
+    }
+  }, out.select);
   if (!sub) { hold(b); return; }
   b.done = true;
-  b.html = "<!--island:" + b.id + "-->" + sub.join("") + "<!--]-->";
+  const prefix = on === "client_only" ? '<template data-on="client_only"></template>' : "";
+  b.html = "<!--island:" + b.id + "-->" + prefix + sub.join("") + "<!--]-->";
   out.push(b.html);
-  stream.islands.set(b.id, { name, on, props: read, data: b.data });
+  stream.islands.set(b.id, { name, on, props: read, data: b.data, ...(hasSlot ? { hasSlot: true } : {}) });
 }
 
 // A whole document, made once everything it loads has arrived. A load that fails fails the page: a mistake must not be

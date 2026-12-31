@@ -6,26 +6,26 @@ fn json_type(env: types.Env, mut g: Gen, ty: types.Ty) -> str {
     let key = "json $ty"
     if g.autos.get_view(key) is .Some(name) { return name.to_owned() }
     match ty {
-        .Bool => "$$.jsBool", .I32 => "$$.jsI32", .U32 => "$$.jsU32", .F64 => "$$.jsonF64", .Str => "$$.jsStr",
+        .Bool => "$$.jsBool", .I32 => "$$.jsI32", .U32 => "$$.jsU32", .F64 => "$$.legacyJsonF64", .Str => "$$.jsStr",
         .Tuple { items } => {
             let all: Vec<str> = []
             for t in items { all.push(json_type(env, mut g, t)) }
             dict_shared(mut g, key, "$$.jsTuple([${std.text.join(all, ", ")}])")
         }
         .Named { id, args } => {
-            if id == types.std_id("Option") { return dict_shared(mut g, key, "$$.jsonOption(${json_type(env, mut g, args[0])})") }
+            if id == types.std_id("Option") { return dict_shared(mut g, key, "$$.legacyJsonOption(${json_type(env, mut g, args[0])})") }
             if id == types.std_id("List") { return dict_shared(mut g, key, "$$.jsList(${json_type(env, mut g, args[0])})") }
-            if id == types.std_id("Map") { return dict_shared(mut g, key, "$$.jsonMap(${json_type(env, mut g, args[1])})") }
+            if id == types.std_id("Map") { return dict_shared(mut g, key, "$$.legacyJsonMap(${json_type(env, mut g, args[1])})") }
             let .Some(meaning) = env.meanings.get_view(types.def_key(id)) else { return "undefined" }
             // Named before its fields are visited, so that a type may contain itself.
             let name = dict_reserve(mut g, key)
             let make = match meaning.to_owned() {
-                .Struct { info } => "jsonStruct(${gen_quote(id.name)}, ${json_fields(env, mut g, info.fields, types.zip_types(info.generics, args), true)})",
+                .Struct { info } => "legacyJsonStruct(${gen_quote(id.name)}, ${json_fields(env, mut g, info.fields, types.zip_types(info.generics, args), true)})",
                 .Enum { info } => {
                     let map = types.zip_types(info.generics, args)
                     let all: Vec<str> = []
                     for v in info.variants { all.push("[${gen_quote(v.json ?? v.name)}, ${json_fields(env, mut g, v.fields, map, false)}]") }
-                    "jsonEnum(${gen_quote(id.name)}, [${std.text.join(all, ", ")}])"
+                    "legacyJsonEnum(${gen_quote(id.name)}, [${std.text.join(all, ", ")}])"
                 }
                 _ => return "undefined",
             }
@@ -40,9 +40,10 @@ fn json_type(env: types.Env, mut g: Gen, ty: types.Ty) -> str {
 priv fn json_fields(env: types.Env, mut g: Gen, fields: Vec<types.FieldInfo>, map: Map<str, types.Ty>, plain: bool) -> str {
     let out: Vec<str> = []
     for f in fields {
-        let c = json_type(env, mut g, types.subst(f.ty, map, Map.new()))
+        let ft = types.subst(f.ty, map, Map.new())
+        let c = json_type(env, mut g, ft)
         let ours = gen_quote(gen_prop(f.name))
-        let other = if f.default is .Some(d) { ", () => ${json_default(d)}" } else { "" }
+        let other = if f.default is .Some(d) { ", () => ${json_default(env, d, ft)}" } else { "" }
         let theirs = if f.json is .Some(n) { gen_quote(n) } else if plain { gen_quote(f.name) } else { ours.clone() }
         out.push("[$theirs, $ours, () => $c$other]")
     }
@@ -50,20 +51,47 @@ priv fn json_fields(env: types.Env, mut g: Gen, fields: Vec<types.FieldInfo>, ma
 }
 
 /// The code of a default, which is one of the forms that `types.is_default` lists.
-priv fn json_default(e: syntax.Expr) -> str {
+fn json_default(env: types.Env, e: syntax.Expr, ty: types.Ty) -> str {
     match e.kind {
         .Bool { value } => "$value",
-        .Int { text, .. } => types.int_digits(text),
+        .Int { text, .. } => if ty is .I64 | .U64 { "${types.int_digits(text)}n" } else { types.int_digits(text) },
         .Float { text, .. } => types.float_digits(text),
         .Str { parts } => {
             let all = ""
             for p in parts { if p is .Text { value } { all.push(value) } }
             gen_quote(all)
         }
+        .Unit => "undefined",
         .List { .. } => "[]",
-        .Path { .. } => "$$.None",
+        .Path { segments } => {
+            if !segments.is_empty() {
+                let last = segments[segments.len() - 1].text
+                if ty is .Named { id, .. } {
+                    if id == types.std_id("Option") && last == "None" { return "$$.None" }
+                    if env.meanings.get_view(types.def_key(id)) is .Some(m) {
+                        if m.to_owned() is .Enum { info } {
+                            for vi in 0..info.variants.len() {
+                                if info.variants[vi].name == last { return "({ tag: $vi })" }
+                            }
+                        }
+                    }
+                }
+            }
+            "$$.None"
+        }
         // An integer has no -0.
-        .Unary { inner, .. } => if inner.view().kind is .Int { .. } { "0 - ${json_default(inner.view())}" } else { "-${json_default(inner.view())}" },
+        .Unary { inner, .. } => {
+            let iv = inner.view().to_owned()
+            if iv.kind is .Int { text, .. } {
+                if ty is .I64 | .U64 {
+                    "-${types.int_digits(text)}n"
+                } else {
+                    "0 - ${types.int_digits(text)}"
+                }
+            } else {
+                "-${json_default(env, iv, ty)}"
+            }
+        }
         _ => "undefined",
     }
 }

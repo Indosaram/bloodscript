@@ -273,16 +273,30 @@ pub fn Infer.unify(mut i: Infer, a: Ty, b: Ty) -> bool {
     true
 }
 
-/// Like `unify`, but a function may need fewer services than `want` allows.
+/// Like `unify`, but a function may need fewer services than `want` allows, and a non-failing function fits a failing one.
 pub fn Infer.unify_into(mut i: Infer, found: Ty, want: Ty) -> bool {
     // Taken first: an unknown that becomes the other type must not count as the same function.
     let a = i.head(found)
     let b = i.head(want)
-    if !i.unify_types(found, want) { return false }
     if a is .Fn { sig: x } && b is .Fn { sig: y } {
-        i.uses.push(EffectUse { actual: x.view().needs.clone(), allowed: y.view().needs.clone(), span: i.at })
+        let sx = x.view()
+        let sy = y.view()
+        if sx.is_async != sy.is_async || sx.params.len() != sy.params.len() { return false }
+        for idx in 0..sx.params.len() {
+            if !i.unify(sx.params[idx], sy.params[idx]) { return false }
+        }
+        if !i.unify(sx.ret, sy.ret) { return false }
+        let fails_ok = match (sx.fails, sy.fails) {
+            (.Some(fa), .Some(fb)) => i.unify(fa, fb),
+            (.None, .Some(_)) => true,
+            (.None, .None) => true,
+            (.Some(_), .None) => false,
+        }
+        if !fails_ok { return false }
+        i.uses.push(EffectUse { actual: sx.needs.clone(), allowed: sy.needs.clone(), span: i.at })
+        return true
     }
-    true
+    i.unify_types(found, want)
 }
 
 /// Everything about `unify` except the needs of the two types themselves.

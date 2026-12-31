@@ -112,16 +112,22 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                             return TExpr.error(span)
                         }
                         .Trait { info } => {
+                            if info.is_service {
+                                if call_find_method_info(info.methods, rhs) is .Some(minfo) {
+                                    let svc_key = "${info.id.module}#${info.id.name}"
+                                    let c = Callee.Service { service: info.id.clone(), name: rhs, type_args: [] }
+                                    return call_invoke_fn(env, mut cx, c, minfo, Map.new(), type_args, .None, args, span, .Some(svc_key))
+                                }
+                            }
+                            let self_ty = call_fresh_named(mut cx, info.id, info.generics)
+                            if find_static(env, mut cx, self_ty, rhs) is .Some(m) {
+                                return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .None, args, span, .None)
+                            }
                             if !info.is_service {
                                 cx.error("E_TYPE", lhs_span, "trait `${info.id.name}` is not a service")
-                                return TExpr.error(span)
+                            } else {
+                                cx.error("E_UNKNOWN_NAME", rhs_span, "no method `$rhs` on service `${info.id.name}`")
                             }
-                            if call_find_method_info(info.methods, rhs) is .Some(minfo) {
-                                let svc_key = "${info.id.module}#${info.id.name}"
-                                let c = Callee.Service { service: info.id.clone(), name: rhs, type_args: [] }
-                                return call_invoke_fn(env, mut cx, c, minfo, Map.new(), type_args, .None, args, span, .Some(svc_key))
-                            }
-                            cx.error("E_UNKNOWN_NAME", rhs_span, "no method `$rhs` on service `${info.id.name}`")
                             return TExpr.error(span)
                         }
                         .Struct { info } => {
@@ -132,8 +138,8 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                             cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`")
                             return TExpr.error(span)
                         }
-                        .ExternType { id } => {
-                            let self_ty = Ty.Named { id, args: [] }
+                        .ExternType { id, generics, .. } => {
+                            let self_ty = call_fresh_named(mut cx, id, generics)
                             if find_static(env, mut cx, self_ty, rhs) is .Some(m) {
                                 return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .None, args, span, .None)
                             }
@@ -285,7 +291,7 @@ pub fn is_default(e: syntax.Expr) -> bool {
             true
         }
         .List { items } => items.is_empty(),
-        .Path { segments } => segments.len() == 1 && segments[0].text == "None",
+        .Path { segments } => (segments.len() == 1 && segments[0].text == "None") || segments.len() == 2,
         .Unary { op, inner } => op == .Neg && (inner.view().kind is .Int { .. } | .Float { .. }),
         _ => false,
     }
@@ -622,6 +628,13 @@ priv fn call_invoke_fn(
         emap.insert(e.clone(), cx.fresh_needs())
     }
     let sig = subst_sig(info.sig, tmap, emap)
+    let poly_err: Option<u64> = if type_args.is_empty() {
+        if call_poly_fail_param(info) is .Some(ename) {
+            if tmap.lookup(ename) is .Some(ev) && ev is .Var { id } {
+                Option.Some(id)
+            } else { Option<u64>.None }
+        } else { Option<u64>.None }
+    } else { Option<u64>.None }
     let param_offset: u64 = if recv.is_some() && info.has_self { 1 } else { 0 }
     let targs: Vec<TExpr> = []
     if recv is .Some(r) {
@@ -637,7 +650,12 @@ priv fn call_invoke_fn(
         let pty = if pi < sig.params.len() { sig.params[pi].clone() } else { Ty.Error }
         if i < args.len() {
             let a = check_expr(env, mut cx, args[i].clone(), .Some(pty.clone()))
-            let ca = coerce(env, mut cx, move a, pty)
+            let want_arg = if poly_err is .Some(ek) {
+                call_relax_list_fn_fails(cx.infer, a.ty, pty, ek)
+            } else {
+                pty.clone()
+            }
+            let ca = coerce(env, mut cx, move a, want_arg)
             targs.push(move ca)
         } else {
             if pi < info.params.len() {
@@ -654,6 +672,13 @@ priv fn call_invoke_fn(
             }
         }
         i += 1
+    }
+    if poly_err is .Some(ek) {
+        let ev = Ty.Var { id: ek }
+        if cx.infer.head(ev) is .Var { id } && id == ek {
+            let _ = cx.infer.unify(ev, .Never)
+            sig.fails = .None
+        }
     }
     for b in info.bounds {
         let param_ty = tmap.get(b.param) ?? Ty.Param { name: b.param.clone() }
@@ -677,6 +702,41 @@ priv fn call_invoke_fn(
     let final_callee = call_attach_type_args(callee, resolved_targs)
     let res_ty = if sig.is_async { std_ty("Promise", [sig.ret.clone()]) } else { sig.ret.clone() }
     TExpr { kind: .Call { callee: final_callee, args: targs, sig: Box.new(move sig) }, ty: res_ty, span }
+}
+
+priv fn call_param_has_fail_var(ty: Ty, name: str) -> bool {
+    match ty {
+        .Fn { sig } => if sig.view().fails is .Some(.Param { name: n }) { n == name } else { false },
+        .Named { id, args } if id == std_id("List") && args.len() == 1 => call_param_has_fail_var(args[0], name),
+        _ => false,
+    }
+}
+
+priv fn call_poly_fail_param(info: FnInfo) -> Option<str> {
+    let .Some(.Param { name }) = info.sig.fails else { return .None }
+    if !info.generics.contains(name) { return .None }
+    for p in info.sig.params {
+        if call_param_has_fail_var(p, name) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+priv fn call_relax_list_fn_fails(infer: Infer, actual: Ty, want: Ty, ek: u64) -> Ty {
+    let ah = infer.head(actual)
+    let wh = infer.head(want)
+    if ah is .Named { id: aid, args: aargs } && wh is .Named { id: wid, args: wargs }
+        && aid == std_id("List") && wid == std_id("List") && aargs.len() == 1 && wargs.len() == 1 {
+        let a_el = infer.head(aargs[0])
+        let w_el = infer.head(wargs[0])
+        if a_el is .Fn { sig: asig } && w_el is .Fn { sig: wsig } && asig.view().fails.is_none() {
+            if wsig.view().fails is .Some(wf) && infer.head(wf) is .Var { id } && id == ek {
+                let ws = wsig.view()
+                let relaxed = Ty.Fn { sig: Box.new(FnTy { is_async: ws.is_async, params: ws.params.clone(), ret: ws.ret.clone(), needs: ws.needs.clone(), fails: .None }) }
+                return std_ty("List", [relaxed])
+            }
+        }
+    }
+    want.clone()
 }
 
 priv fn call_join(first: Vec<Ty>, extra: Vec<Ty>) -> Vec<Ty> {

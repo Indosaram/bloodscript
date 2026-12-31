@@ -57,10 +57,10 @@ pub fn target_of(path: str) -> Target { if path.ends_with(".blsx") && !is_static
 
 /// The services a target provides by itself.
 pub fn Target.services(t: Target) -> Vec<str> {
-    let names: Vec<str> = ["Clock", "Http", "Random"]
+    let names: Vec<str> = ["Clock", "Http", "Random", "Log", "Crypto"]
     match t {
         .Browser => { names.push("Dom"); names.push("UnsafeJs") }
-        .Server => { names.push("Db"); names.push("Fs"); names.push("UnsafeJs") }
+        .Server => { names.push("Db"); names.push("Fs"); names.push("Env"); names.push("UnsafeJs") }
         .Shared => {}
     }
     let out: Vec<str> = []
@@ -68,23 +68,37 @@ pub fn Target.services(t: Target) -> Vec<str> {
     out
 }
 
-/// What the entry module may ask of its target. `main`, `paths` of a static page, and exported views may need only services the target provides,
-/// so nothing they reach can use another. A server renders views and never runs their client part. Browser and shared
-/// builds cannot contain a module that imports "std/server", nor shared ones "std/web".
+/// What the entry module may ask of its target. `main`, `setup`, `fetch`, `shutdown`, `loader`, `action`, `paths` of a static page,
+/// and exported views may need only services the target provides, so nothing they reach can use another. A server renders views
+/// and never runs their client part. Browser and shared builds cannot contain a module that imports "std/server", "std/sql",
+/// or `extern module "node:..."`, nor shared ones "std/web".
 pub fn check_target(g: hir.Graph, env: Env, target: Target, entry: str) -> Vec<hir.ModuleDiag> {
     let out: Vec<hir.ModuleDiag> = []
     let offered = Needs { services: target.services(), params: [], vars: [] }
     for m in g.modules {
         for i in m.file.imports {
-            let wrong = (i.source == "std/server" && target != .Server) || (i.source == "std/web" && target == .Shared)
-            if wrong { out.push(needs_target_diag(m.path, i.span, "`${i.source}` cannot be part of a ${needs_target_name(target)} build")) }
+            if i.source.starts_with("std/") && !prelude_allowed_on(i.source, target) {
+                out.push(needs_target_diag(m.path, i.span, "`${i.source}` cannot be part of a ${needs_target_name(target)} build"))
+            }
+        }
+        if target != .Server {
+            for item in m.file.items {
+                if item.kind is .Extern { source, .. } && source.starts_with("node:") {
+                    out.push(needs_target_diag(m.path, item.span, "`extern module \"$source\"` cannot be part of a ${needs_target_name(target)} build"))
+                }
+            }
         }
         if m.path != entry { continue }
         for d in m.defs {
             let used = Needs.none()
             if env.meanings.get_view(def_key(d.id)) is .Some(meaning) {
                 match meaning.to_owned() {
-                    .Fn { info } => { if d.id.name == "main" || (d.id.name == "paths" && is_static_page(entry)) { used = info.sig.needs } }
+                    .Fn { info } => {
+                        let is_entry = d.id.name is "main" | "setup" | "fetch" | "shutdown" | "loader" | "action"
+                            || (d.exported && d.id.name is "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "handle")
+                            || (d.id.name == "paths" && is_static_page(entry))
+                        if is_entry { used = info.sig.needs }
+                    }
                     .View { info } => { if d.exported { used = if target == .Server { info.render } else { needs_union(info.render, info.client) } } }
                     _ => {}
                 }

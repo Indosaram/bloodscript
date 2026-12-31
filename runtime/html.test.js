@@ -4,9 +4,14 @@ import * as $ from "./html.js";
 import { setTaskErrorHandler, Trap } from "./core.js";
 import { stateOut, stateIn, renderToStream, resourceOut, suspenseOut, textOut, partOut, eachOut, islandOut, renderToStatic, renderToString } from "./html.js";
 import { BsMap, BsSet } from "./collections.js";
-import { withPart, partFn, resource } from "./async.js";
+import { withPart, partFn, resource, suspense } from "./async.js";
 import * as html from "./html.js";
-import { hydrate } from "./hydrate.js";
+import { clientOnly, hydrate, hydrateIn, renderTo, takeIslands } from "./hydrate.js";
+import * as runtimeIndex from "./index.js";
+import { errorBoundary, errorBoundaryOut } from "./error_boundary.js";
+import { createHeadCollector, headOut, renderHead } from "./head.js";
+import { document as fakeDoc, install as installDom } from "./dom.js";
+import { adopt, close, dispose, end, mount, nextNode, open, render, scope, show, signal, template, text, textIn, withCursor } from "./ui.js";
 
 const ctx = { std$Clock: { now_ms: () => 0 } };
 const gate = () => {
@@ -1944,4 +1949,877 @@ test("cancelling a static renderToStream closes cleanly", async () => {
   const first = await reader.read();
   assert.equal(first.done, false);
   await reader.cancel();
+});
+
+test("SSR <Suspense error={fn(err, retry)}> receives ResourceError in renderToStream and renderToStringAsync", async () => {
+  const errs = [];
+  setTaskErrorHandler((e) => errs.push(e.message));
+  try {
+    const view = () => (out) => {
+      suspenseOut(
+        out,
+        (o) => { const r = resourceOut(async () => { throw new Error("db_down"); }); o.push("<p>" + r.get()._0 + "</p>"); },
+        () => (o) => o.push("<i>wait</i>"),
+        (err, retry) => (o) => {
+          assert.equal(typeof retry, "function");
+          o.push("<b>err:" + textOut(err.message) + "</b>");
+        },
+      );
+    };
+    const streamed = await drain(renderToStream(view, ctx));
+    assert.ok(streamed.includes("<b>err:db_down</b>"));
+    const buffered = await html.renderToStringAsync(view, ctx);
+    assert.ok(buffered.includes("<b>err:db_down</b>"));
+  } finally {
+    setTaskErrorHandler((e) => { console.error(e); });
+  }
+});
+
+test("AbortSignal terminates renderToStringAsync and renderToStream immediately without hanging", async () => {
+  const neverView = () => (out) => {
+    suspenseOut(
+      out,
+      (o) => { const r = resourceOut(() => new Promise(() => {})); o.push("<p>" + r.get()._0 + "</p>"); },
+      () => (o) => o.push("<i>loading</i>"),
+    );
+  };
+
+  // Pre-aborted renderToStringAsync
+  const preAc = new AbortController();
+  preAc.abort(new Error("already-aborted"));
+  await assert.rejects(
+    () => html.renderToStringAsync(neverView, ctx, {}, { signal: preAc.signal }),
+    /already-aborted/,
+  );
+
+  // Mid-flight aborted renderToStringAsync
+  const midAc = new AbortController();
+  const pAsync = html.renderToStringAsync(neverView, ctx, {}, { signal: midAc.signal });
+  setTimeout(() => midAc.abort(new Error("mid-aborted")), 10);
+  await assert.rejects(() => pAsync, /mid-aborted/);
+
+  // Pre-aborted renderToStream
+  const preStreamAc = new AbortController();
+  preStreamAc.abort(new Error("stream-pre-aborted"));
+  const preStream = renderToStream(neverView, ctx, {}, { signal: preStreamAc.signal });
+  await assert.rejects(() => drain(preStream), /stream-pre-aborted/);
+
+  // Mid-flight aborted renderToStream
+  const midStreamAc = new AbortController();
+  const midStream = renderToStream(neverView, ctx, {}, { signal: midStreamAc.signal });
+  const reader = midStream.getReader();
+  const shellChunk = await reader.read();
+  assert.equal(shellChunk.done, false);
+  setTimeout(() => midStreamAc.abort(new Error("stream-mid-aborted")), 10);
+  await assert.rejects(() => reader.read(), /stream-mid-aborted/);
+});
+
+test("Suspense retry() recovers for BOTH inside-created and outside-created resources, and resource cleans up page.waits", async () => {
+  installDom();
+  const prevErr = console.error;
+  setTaskErrorHandler(() => {});
+  try {
+    // 1. Inside-created resource fails on attempt 1, succeeds on retry()
+    let insideAttempts = 0, retryInside = null, capturedErr = null;
+    const host1 = fakeDoc.createElement("div");
+    fakeDoc.body.append(host1);
+    const root1 = scope(() => {
+      suspense(
+        host1,
+        null,
+        (parent, before) => {
+          const r = resource(async () => {
+            insideAttempts++;
+            if (insideAttempts === 1) throw new Error("fail-1");
+            return "inside-ok";
+          });
+          const p = fakeDoc.createElement("p");
+          render(() => {
+            const v = r.get();
+            p.textContent = v.tag ? v._0 : "...";
+          });
+          parent.insertBefore(p, before);
+          return p;
+        },
+        () => (p, b) => { const s = fakeDoc.createElement("span"); s.textContent = "loading"; p.insertBefore(s, b); return s; },
+        (err, retry) => {
+          capturedErr = err;
+          retryInside = retry;
+          return (p, b) => { const bEl = fakeDoc.createElement("b"); bEl.textContent = "err:" + err.message; p.insertBefore(bEl, b); return bEl; };
+        },
+      );
+    }, true);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(capturedErr?.message, "fail-1");
+    assert.equal(host1.textContent, "err:fail-1");
+    retryInside();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(insideAttempts, 2);
+    assert.equal(host1.textContent, "inside-ok");
+    dispose(root1);
+
+    // 2. Outside-created resource recovers via retry(), and a later refetch() does NOT dispose mounted DOM
+    let outAttempts = 0, retryOutside = null, contentDisposed = 0;
+    const host2 = fakeDoc.createElement("div");
+    fakeDoc.body.append(host2);
+    let outsideRes;
+    const root2 = scope(() => {
+      outsideRes = resource(async () => {
+        outAttempts++;
+        if (outAttempts === 1) throw new Error("out-fail");
+        return "out-v" + outAttempts;
+      });
+      suspense(
+        host2,
+        null,
+        (parent, before) => {
+          adopt(() => { contentDisposed++; });
+          const p = fakeDoc.createElement("p");
+          render(() => {
+            const v = outsideRes.get();
+            p.textContent = v.tag ? v._0 : "...";
+          });
+          parent.insertBefore(p, before);
+          return p;
+        },
+        () => (p, b) => { const s = fakeDoc.createElement("span"); s.textContent = "wait"; p.insertBefore(s, b); return s; },
+        (err, retry) => {
+          retryOutside = retry;
+          return (p, b) => { const bEl = fakeDoc.createElement("b"); bEl.textContent = "err:" + err.message; p.insertBefore(bEl, b); return bEl; };
+        },
+      );
+    }, true);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(host2.textContent, "err:out-fail");
+    assert.equal(contentDisposed, 1); // disposed on entering error state
+    retryOutside();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(host2.textContent, "out-v2");
+    assert.equal(contentDisposed, 1);
+    // Subsequent refetch() must keep mounted content alive and update it in place!
+    outsideRes.refetch();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(contentDisposed, 1);
+    assert.equal(host2.textContent, "out-v3");
+    dispose(root2);
+    assert.equal(contentDisposed, 2);
+
+    // 3. Disposing a pending streamed resource removes its entry from page.waits
+    const waits = new Map();
+    const fakePage = { read: () => undefined, waits, sameTime: (f) => f() };
+    let disposedRes;
+    const sRes = scope(() => {
+      withPart(fakePage, "0", () => {
+        disposedRes = resource(() => new Promise(() => {}), () => {});
+      });
+    }, true);
+    assert.equal(waits.size, 1);
+    dispose(sRes);
+    assert.equal(waits.size, 0);
+    // Refetch on disposed resource is a safe no-op
+    disposedRes.refetch();
+  } finally {
+    console.error = prevErr;
+    setTaskErrorHandler((e) => { console.error(e); });
+  }
+});
+
+test("Island slotted children emit <!--/island-slot--> and hydrate with siblings via setCursor, and on=client_only skips SSR", async () => {
+  // 1. Slotted children HTML + client hydration via takeIslands
+  const Card = (_ctx, { title, children }) => (out) => {
+    out.push("<section><h2>" + textOut(title) + "</h2>");
+    children(out);
+    out.push("<footer>end</footer></section>");
+  };
+  const PageWithSlot = (c) => (out) => {
+    islandOut(out, "Card", "load", Card, c, {
+      title: "Box",
+      children: (co) => co.push("<p>slotted</p>"),
+    });
+  };
+  const slotHtml = await renderToStatic(PageWithSlot, ctx, {}, { title: "slot", script: "/app.js" });
+  assert.ok(slotHtml.includes("<!--island-slot:0.0--><p>slotted</p><!--/island-slot-->"));
+  assert.ok(!slotHtml.includes("<!--island-slot:0.0--><p>slotted</p><!--]-->"));
+
+  // Hydrate into headless DOM with fake TreeWalker + getElementById
+  installDom();
+  fakeDoc.body.textContent = "";
+  const container = fakeDoc.createElement("div");
+  fakeDoc.body.append(container);
+  const startC = fakeDoc.createComment("island:0.0");
+  const sec = fakeDoc.createElement("section");
+  const h2 = fakeDoc.createElement("h2");
+  h2.textContent = "Box";
+  const slotStartC = fakeDoc.createComment("island-slot:0.0");
+  const slotP = fakeDoc.createElement("p");
+  slotP.textContent = "slotted";
+  const slotEndC = fakeDoc.createComment("/island-slot");
+  const footer = fakeDoc.createElement("footer");
+  footer.textContent = "end";
+  sec.append(h2, slotStartC, slotP, slotEndC, footer);
+  const endC = fakeDoc.createComment("]");
+  container.append(startC, sec, endC);
+
+  const scriptEl = fakeDoc.createElement("script");
+  scriptEl.setAttribute("id", "bls-islands");
+  const stateMatch = slotHtml.match(/<script type="application\/json" id="bls-islands">([\s\S]*?)<\/script>/);
+  scriptEl.textContent = stateMatch[1];
+  fakeDoc.body.append(scriptEl);
+
+  const prevCreateTW = fakeDoc.createTreeWalker;
+  fakeDoc.createTreeWalker = (root, what) => {
+    const list = [];
+    const visit = (n) => {
+      for (const ch of n.childNodes) {
+        if (what === 128 && ch.nodeType === 8) list.push(ch);
+        visit(ch);
+      }
+    };
+    visit(root);
+    let idx = -1;
+    const walker = {
+      get currentNode() { return idx >= 0 ? list[idx] : root; },
+      set currentNode(n) { idx = list.indexOf(n); },
+      nextNode() {
+        idx++;
+        return idx < list.length ? list[idx] : null;
+      },
+    };
+    return walker;
+  };
+  let hydratedErr = 0;
+  const origConsoleErr = console.error;
+  console.error = (...args) => { hydratedErr++; origConsoleErr(...args); };
+  try {
+    const secTpl = template("<section><h2></h2><footer>end</footer></section>", true);
+    const awaitImportUi = await import("./ui.js");
+    // Verify slot adoption advances cursor properly inside section
+    let afterSlotNode = null;
+    const SlotCheckCard = (_c, { children }) => (parent, before) => {
+      const s = open(secTpl);
+      const childH2 = s.firstChild;
+      awaitImportUi.withCursor(childH2.nextSibling, () => {
+        children(s, null);
+        afterSlotNode = awaitImportUi.nextNode();
+      });
+      return close(s, s, parent, before);
+    };
+    const stop = takeIslands({ Card: async () => SlotCheckCard }, ctx);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(hydratedErr, 0);
+    assert.equal(afterSlotNode, footer);
+    assert.equal(slotP.parentNode, sec); // preserved in place!
+    stop();
+
+    // 2. <Island on="client_only"> skips SSR body and mounts fresh on client
+    let serverCalls = 0;
+    const ClientOnlyWidget = (_c, { msg }) => {
+      serverCalls++;
+      return (out) => out.push("<div>" + msg + "</div>");
+    };
+    const ClientOnlyPage = (c) => (out) => {
+      islandOut(out, "ClientOnly", "client_only", ClientOnlyWidget, c, { msg: "browser-only" });
+    };
+    const coHtml = await renderToStatic(ClientOnlyPage, ctx, {}, { title: "co", script: "/app.js" });
+    assert.equal(serverCalls, 0);
+    assert.ok(coHtml.includes('data-on="client_only"'));
+    assert.ok(!coHtml.includes("<div>browser-only</div>"));
+
+    // Non-static SSR also skips client_only body
+    const coStr = renderToString(ClientOnlyPage, ctx);
+    assert.equal(serverCalls, 0);
+    assert.ok(coStr.includes('data-on="client_only"'));
+
+    // Client takeIslands mounts client_only fresh with cursor === undefined
+    fakeDoc.body.textContent = "";
+    const coHost = fakeDoc.createElement("div");
+    const coStart = fakeDoc.createComment("island:0.0");
+    const coTpl = fakeDoc.createElement("template");
+    coTpl.setAttribute("data-on", "client_only");
+    const coEnd = fakeDoc.createComment("]");
+    coHost.append(coStart, coTpl, coEnd);
+    const coScript = fakeDoc.createElement("script");
+    coScript.setAttribute("id", "bls-islands");
+    const coMatch = coHtml.match(/<script type="application\/json" id="bls-islands">([\s\S]*?)<\/script>/);
+    coScript.textContent = coMatch[1];
+    fakeDoc.body.append(coHost, coScript);
+
+    let sawCursor = "not-called";
+    const stopCo = takeIslands({
+      ClientOnly: async () => (_c, { msg }) => (parent, before) => {
+        sawCursor = awaitImportUi.nextNode();
+        const div = fakeDoc.createElement("div");
+        div.textContent = "mounted:" + msg;
+        parent.insertBefore(div, before);
+        return div;
+      },
+    }, ctx);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(hydratedErr, 0);
+    assert.equal(sawCursor, undefined);
+    assert.equal(coHost.textContent, "mounted:browser-only");
+    stopCo();
+  } finally {
+    console.error = origConsoleErr;
+    fakeDoc.createTreeWalker = prevCreateTW;
+  }
+});
+
+test("clientOnly is exported from hydrate.js and index.js, hydrates <template data-on='client_only'> without mismatch, and works in CSR", () => {
+  assert.equal(runtimeIndex.clientOnly, clientOnly);
+  installDom();
+
+  const pageTpl = template("<div><p>before</p><!--[--><!--]--><!--[--><!--]--><p> </p></div>", true);
+  const siblingTpl = template("<em>after-view</em>", true);
+  const widgetTpl = template("<span>client-widget</span>", true);
+
+  let widgetCursor = "unset";
+  let siblingNode = null;
+  let afterTextNode = null;
+
+  const Page = () => (parent, before) => {
+    const root = open(pageTpl);
+    const s1 = root.firstChild.nextSibling;
+    const e1 = end(s1);
+    const s2 = e1.nextSibling;
+    const e2 = end(s2);
+    const pAfter = e2.nextSibling;
+    afterTextNode = textIn(pAfter);
+
+    clientOnly(null, s1, (p, b) => {
+      widgetCursor = nextNode();
+      const w = open(widgetTpl);
+      return close(w, w, p, b);
+    });
+    mount(null, s2, (p, b) => {
+      const em = open(siblingTpl);
+      siblingNode = em;
+      return close(em, em, p, b);
+    });
+    text(afterTextNode, "after-text");
+    return close(root, root, parent, before);
+  };
+
+  // 1. SSR hydration with sibling view and element after <Island on="client_only">
+  const host = fakeDoc.createElement("div");
+  fakeDoc.body.append(host);
+  host.innerHTML = '<div><p>before</p><!--[--><template data-on="client_only"></template><!--]--><!--[--><em>after-view</em><!--]--><p>after-text</p></div>';
+  const origEm = host.querySelector("em");
+  const origP = host.querySelectorAll("p")[1];
+
+  const stopHydrate = hydrateIn(host, Page, ctx);
+  assert.equal(widgetCursor, undefined);
+  assert.equal(host.querySelector("template"), null);
+  assert.equal(host.querySelector("span")?.textContent, "client-widget");
+  assert.equal(siblingNode, origEm, "next sibling view must hydrate existing DOM node");
+  assert.equal(afterTextNode.parentNode, origP, "trailing element must hydrate without mismatch");
+  assert.equal(host.textContent, "beforeclient-widgetafter-viewafter-text");
+  stopHydrate();
+
+  // 2. Single-child element hydration: <div><template data-on="client_only"></template></div>
+  const singleTpl = template("<div></div>", true);
+  const SinglePage = () => (parent, before) => {
+    const div = open(singleTpl);
+    clientOnly(div, null, (p, b) => {
+      const w = open(widgetTpl);
+      return close(w, w, p, b);
+    });
+    return close(div, div, parent, before);
+  };
+  const hostSingle = fakeDoc.createElement("div");
+  fakeDoc.body.append(hostSingle);
+  hostSingle.innerHTML = '<div><template data-on="client_only"></template></div>';
+  const stopSingle = hydrateIn(hostSingle, SinglePage, ctx);
+  assert.equal(hostSingle.querySelector("template"), null);
+  assert.equal(hostSingle.textContent, "client-widget");
+  stopSingle();
+
+  // 3. Normal CSR (not hydrating)
+  const csrHost = fakeDoc.createElement("div");
+  fakeDoc.body.append(csrHost);
+  widgetCursor = "unset";
+  const stopCsr = renderTo(csrHost, Page, ctx);
+  assert.equal(widgetCursor, undefined);
+  assert.equal(csrHost.textContent, "beforeclient-widgetafter-viewafter-text");
+  stopCsr();
+});
+
+test("Suspense retry() waits for dependent waterfall inner resource after outer resource failure, and recovers on inner failure", async () => {
+  installDom();
+  setTaskErrorHandler(() => {});
+  try {
+    // Case 1: Outer resource fails on attempt 1; on retry(), outer resolves and triggers a dependent inner resource.
+    // Suspense MUST stay on fallback until the inner waterfall resource resolves (never latch state = 1 early!).
+    let outerAttempts = 0;
+    let outerGate = deferred();
+    let innerGate = deferred();
+    let innerStarted = 0;
+    let retryFn = null;
+
+    const host = fakeDoc.createElement("div");
+    fakeDoc.body.append(host);
+    const root = scope(() => {
+      const rOuter = resource(() => {
+        outerAttempts++;
+        if (outerAttempts === 1) return Promise.reject(new Error("outer-boom"));
+        return outerGate.promise;
+      });
+      suspense(
+        host,
+        null,
+        (parent, before) => {
+          const start = fakeDoc.createComment("[");
+          const endC = fakeDoc.createComment("]");
+          parent.insertBefore(start, before);
+          parent.insertBefore(endC, before);
+          show(
+            parent,
+            start,
+            () => rOuter.get().tag === 1,
+            (p, b) => {
+              const outerVal = rOuter.get()._0;
+              const rInner = resource(() => {
+                innerStarted++;
+                return innerGate.promise;
+              });
+              const el = fakeDoc.createElement("p");
+              render(() => {
+                const iv = rInner.get();
+                el.textContent = outerVal + ":" + (iv.tag ? iv._0 : "EMPTY");
+              });
+              p.insertBefore(el, b);
+              return el;
+            },
+          );
+          return start;
+        },
+        () => (p, b) => { const s = fakeDoc.createElement("span"); s.textContent = "WAIT"; p.insertBefore(s, b); return s; },
+        (err, retry) => {
+          retryFn = retry;
+          return (p, b) => { const el = fakeDoc.createElement("b"); el.textContent = "ERR:" + err.message; p.insertBefore(el, b); return el; };
+        },
+      );
+    }, true);
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(host.textContent, "ERR:outer-boom");
+    assert.equal(innerStarted, 0);
+
+    // Trigger retry() — outer is now pending
+    retryFn();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(outerAttempts, 2);
+    assert.equal(host.textContent, "WAIT");
+
+    // Resolve outer — inner waterfall resource starts, Suspense MUST remain on WAIT!
+    outerGate.resolve("OUTER");
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(innerStarted, 1);
+    assert.equal(host.textContent, "WAIT", "Suspense must wait for dependent waterfall resource instead of latching state=1 early");
+
+    // Resolve inner — Suspense now reveals full content
+    innerGate.resolve("INNER");
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(host.textContent, "OUTER:INNER");
+    dispose(root);
+
+    // Case 2: Outer succeeds, dependent inner fails on attempt 1, succeeds on retry()
+    let innerAttempts = 0;
+    let retryInner = null;
+    const host2 = fakeDoc.createElement("div");
+    fakeDoc.body.append(host2);
+    const root2 = scope(() => {
+      const rOuter2 = resource(async () => "BASE");
+      suspense(
+        host2,
+        null,
+        (parent, before) => {
+          const start = fakeDoc.createComment("[");
+          const endC = fakeDoc.createComment("]");
+          parent.insertBefore(start, before);
+          parent.insertBefore(endC, before);
+          show(
+            parent,
+            start,
+            () => rOuter2.get().tag === 1,
+            (p, b) => {
+              const rInner2 = resource(async () => {
+                innerAttempts++;
+                if (innerAttempts === 1) throw new Error("inner-fail");
+                return "CHILD-OK";
+              });
+              const el = fakeDoc.createElement("p");
+              render(() => {
+                const iv = rInner2.get();
+                el.textContent = rOuter2.get()._0 + ":" + (iv.tag ? iv._0 : "...");
+              });
+              p.insertBefore(el, b);
+              return el;
+            },
+          );
+          return start;
+        },
+        () => (p, b) => { const s = fakeDoc.createElement("span"); s.textContent = "LOADING"; p.insertBefore(s, b); return s; },
+        (err, retry) => {
+          retryInner = retry;
+          return (p, b) => { const el = fakeDoc.createElement("b"); el.textContent = "ERR:" + err.message; p.insertBefore(el, b); return el; };
+        },
+      );
+    }, true);
+
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(host2.textContent, "ERR:inner-fail");
+    retryInner();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(innerAttempts, 2);
+    assert.equal(host2.textContent, "BASE:CHILD-OK");
+    dispose(root2);
+  } finally {
+    setTaskErrorHandler((e) => { console.error(e); });
+  }
+});
+
+test("SSR-failed Suspense hydration preserves real error message (including comment-unsafe chars) and wires working retry()", async () => {
+  installDom();
+  setTaskErrorHandler(() => {});
+  try {
+    const specialMsg = 'db_down --> </script> "quoted" & 100%';
+    // 1. Buffered renderToStringAsync encodes error safely in <!--x0.0:...--> and hydrates with real err + working retry()
+    const serverView = () => (out) => {
+      out.push("<div>");
+      suspenseOut(
+        out,
+        (o) => { const r = resourceOut(async () => { throw new Error(specialMsg); }); o.push("<p>" + r.get()._0 + "</p>"); },
+        () => (o) => o.push("<i>wait</i>"),
+        (err) => (o) => o.push("<b>" + textOut(err.message) + "</b>"),
+      );
+      out.push("</div>");
+    };
+    const ssrHtml = await html.renderToStringAsync(serverView, ctx);
+    // Ensure comment-unsafe characters were encoded so comment cannot break out
+    const commentMatch = ssrHtml.match(/<!--(x0\.0:[^>]*)-->/);
+    assert.ok(commentMatch, "expected encoded error comment");
+    assert.equal(commentMatch[1].includes("--"), false);
+    assert.equal(commentMatch[1].includes("<"), false);
+
+    // Mount SSR output into fakeDoc and hydrate via hydrate()
+    fakeDoc.body.textContent = "";
+    const appDiv = fakeDoc.createElement("div");
+    appDiv.setAttribute("id", "app");
+    const innerMatch = ssrHtml.match(/<div id="app">([\s\S]*?)<\/div><script/);
+    appDiv.innerHTML = innerMatch[1];
+    const stateScript = fakeDoc.createElement("script");
+    stateScript.setAttribute("id", "app-state");
+    const stateMatch = ssrHtml.match(/<script type="application\/json" id="app-state">([\s\S]*?)<\/script>/);
+    stateScript.textContent = stateMatch[1];
+    fakeDoc.body.append(appDiv, stateScript);
+
+    const wrapTpl = template("<div></div>", true);
+    const errTpl = template("<b> </b>", true);
+    const okTpl = template("<p> </p>", true);
+    const waitTpl = template("<i>wait</i>", true);
+    let hydratedErr = null, hydratedRetry = null, clientFetches = 0;
+
+    const ClientView = () => (parent, before) => {
+      const div = open(wrapTpl);
+      suspense(
+        div,
+        null,
+        (p, b) => {
+          const r = resource(async () => { clientFetches++; return "RECOVERED"; });
+          const el = open(okTpl);
+          const tn = textIn(el);
+          render(() => { const v = r.get(); text(tn, v.tag ? v._0 : ""); });
+          return close(el, el, p, b);
+        },
+        () => (p, b) => { const el = open(waitTpl); return close(el, el, p, b); },
+        (err, retry) => {
+          hydratedErr = err;
+          hydratedRetry = retry;
+          return (p, b) => {
+            const el = open(errTpl);
+            text(textIn(el), err.message);
+            return close(el, el, p, b);
+          };
+        },
+      );
+      return close(div, div, parent, before);
+    };
+
+    const origBold = appDiv.querySelector("b");
+    const stop = hydrate(ClientView, ctx);
+    assert.equal(hydratedErr?.message, specialMsg);
+    assert.equal(appDiv.querySelector("b"), origBold, "error view must hydrate existing SSR node");
+    assert.equal(clientFetches, 0);
+
+    // Retry must clear error view, run content fresh, and recover!
+    hydratedRetry();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(clientFetches, 1);
+    assert.equal(appDiv.textContent, "RECOVERED");
+    stop();
+
+    // 2. Streaming SSR: chunk arrives AFTER hydrate() with data-err="..." data-bad, preserves error & retries outside resource
+    const streamGate = deferred();
+    const streamServerView = () => (out) => {
+      const r = resourceOut(() => streamGate.promise);
+      out.push("<div>");
+      suspenseOut(
+        out,
+        (o) => { o.push("<p>" + r.get()._0 + "</p>"); },
+        () => (o) => o.push("<i>wait</i>"),
+        (err) => (o) => o.push("<b>" + textOut(err.message) + "</b>"),
+      );
+      out.push("</div>");
+    };
+    const streamPending = drain(renderToStream(streamServerView, ctx));
+    await tick();
+    streamGate.reject(new Error("stream_boom"));
+    const streamedHtml = await streamPending;
+    assert.match(streamedHtml, /data-err="stream_boom" data-bad>/);
+
+    // Simulate hydration receiving shell first while document is still loading, then resource + bad template chunks arriving
+    const prevReadyState = fakeDoc.readyState;
+    fakeDoc.readyState = "loading";
+    try {
+      fakeDoc.body.textContent = "";
+      const app2 = fakeDoc.createElement("div");
+      app2.setAttribute("id", "app");
+      app2.innerHTML = "<div><!--?0.1--><i>wait</i></div>";
+      const state2 = fakeDoc.createElement("script");
+      state2.setAttribute("id", "app-state");
+      state2.textContent = stateOut({ now: 0, props: {}, stream: true });
+      fakeDoc.body.append(app2, state2);
+
+      let streamErr = null, streamRetry = null, outRefetches = 0;
+      const StreamClientView = () => {
+        const r = resource(async () => { outRefetches++; return "STREAM-RECOVERED"; }, () => {});
+        return (parent, before) => {
+          const div = open(wrapTpl);
+          suspense(
+            div,
+            null,
+            (p, b) => {
+              const el = open(okTpl);
+              const tn = textIn(el);
+              render(() => { const v = r.get(); text(tn, v.tag ? v._0 : ""); });
+              return close(el, el, p, b);
+            },
+            () => (p, b) => { const el = open(waitTpl); return close(el, el, p, b); },
+            (err, retry) => {
+              streamErr = err;
+              streamRetry = retry;
+              return (p, b) => {
+                const el = open(errTpl);
+                text(textIn(el), err.message);
+                return close(el, el, p, b);
+              };
+            },
+          );
+          return close(div, div, parent, before);
+        };
+      };
+
+      const stop2 = hydrate(StreamClientView, ctx);
+      // Deliver resource failure chunk and failed boundary template chunk (each followed by its inline $bls script)
+      const resScript = fakeDoc.createElement("script");
+      resScript.setAttribute("id", "app-r0.0");
+      resScript.textContent = stateOut({});
+      const resRun = fakeDoc.createElement("script");
+      const tplChunk = fakeDoc.createElement("template");
+      tplChunk.setAttribute("id", "app-b0.1");
+      tplChunk.setAttribute("data-err", "stream_boom");
+      tplChunk.setAttribute("data-bad", "");
+      tplChunk.innerHTML = "<b>stream_boom</b>";
+      const tplRun = fakeDoc.createElement("script");
+      fakeDoc.body.append(resScript, resRun, tplChunk, tplRun);
+      app2.$arrive("r0.0");
+      app2.$arrive("b0.1");
+
+      assert.equal(streamErr?.message, "stream_boom");
+      assert.equal(app2.textContent, "stream_boom");
+
+      // Retry must refetch the outside-created failed resource and recover!
+      streamRetry();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(outRefetches, 1);
+      assert.equal(app2.textContent, "STREAM-RECOVERED");
+      stop2();
+
+      // 3. Streaming SSR where reveal ran BEFORE hydrate() (comment is <!--x0.1--> and template with data-err stays in DOM)
+      fakeDoc.body.textContent = "";
+      const app3 = fakeDoc.createElement("div");
+      app3.setAttribute("id", "app");
+      app3.innerHTML = "<div><!--x0.1--><b>pre_reveal_err</b></div>";
+      const state3 = fakeDoc.createElement("script");
+      state3.setAttribute("id", "app-state");
+      state3.textContent = stateOut({ now: 0, props: {}, stream: true });
+      const res3 = fakeDoc.createElement("script");
+      res3.setAttribute("id", "app-r0.0");
+      res3.textContent = stateOut({});
+      const tpl3 = fakeDoc.createElement("template");
+      tpl3.setAttribute("id", "app-b0.1");
+      tpl3.setAttribute("data-err", "pre_reveal_err");
+      tpl3.setAttribute("data-bad", "");
+      const run3 = fakeDoc.createElement("script");
+      fakeDoc.body.append(app3, state3, res3, tpl3, run3);
+
+      streamErr = null;
+      streamRetry = null;
+      outRefetches = 0;
+      const stop3 = hydrate(StreamClientView, ctx);
+      assert.equal(streamErr?.message, "pre_reveal_err");
+      streamRetry();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(outRefetches, 1);
+      assert.equal(app3.textContent, "STREAM-RECOVERED");
+      stop3();
+    } finally {
+      fakeDoc.readyState = prevReadyState;
+    }
+  } finally {
+    setTaskErrorHandler((e) => { console.error(e); });
+  }
+});
+
+test("nested ErrorBoundary catches inner fallback throws (sync & reactive) and errorBoundaryOut stages out.head", () => {
+  installDom();
+
+  // 1. Sync throw inside inner fallback during initial mount is caught by outer ErrorBoundary
+  const host1 = fakeDoc.createElement("div");
+  fakeDoc.body.append(host1);
+  let outerCaught1 = null;
+  const root1 = scope(() => {
+    errorBoundary(
+      host1,
+      null,
+      (p, b) => {
+        const innerHost = fakeDoc.createElement("section");
+        p.insertBefore(innerHost, b);
+        errorBoundary(
+          innerHost,
+          null,
+          () => { throw new Trap("inner_err", "first"); },
+          () => { throw new Trap("inner_fb_sync", "fallback blew up"); },
+        );
+        return innerHost;
+      },
+      (info) => {
+        outerCaught1 = info;
+        return (p, b) => {
+          const div = fakeDoc.createElement("div");
+          div.textContent = "outer:" + info.code;
+          p.insertBefore(div, b);
+          return div;
+        };
+      },
+    );
+  });
+  assert.equal(outerCaught1?.code, "inner_fb_sync");
+  assert.equal(host1.textContent, "outer:inner_fb_sync");
+  dispose(root1);
+
+  // 2. Post-mount reactive throw inside inner fallback is caught by outer ErrorBoundary without escaping flush()
+  const host2 = fakeDoc.createElement("div");
+  fakeDoc.body.append(host2);
+  const triggerInner = signal(false);
+  const triggerFbBoom = signal(false);
+  let outerCaught2 = null;
+  const root2 = scope(() => {
+    errorBoundary(
+      host2,
+      null,
+      (p, b) => {
+        const innerHost = fakeDoc.createElement("section");
+        p.insertBefore(innerHost, b);
+        errorBoundary(
+          innerHost,
+          null,
+          (ip, ib) => {
+            const span = fakeDoc.createElement("span");
+            render(() => {
+              if (triggerInner.get()) throw new Trap("inner_post", "post");
+              span.textContent = "inner-ok";
+            });
+            ip.insertBefore(span, ib);
+            return span;
+          },
+          () => (fp, fb) => {
+            const em = fakeDoc.createElement("em");
+            render(() => {
+              if (triggerFbBoom.get()) throw new Trap("inner_fb_reactive", "reactive fb");
+              em.textContent = "inner-fb-ok";
+            });
+            fp.insertBefore(em, fb);
+            return em;
+          },
+        );
+        return innerHost;
+      },
+      (info) => {
+        outerCaught2 = info;
+        return (p, b) => {
+          const div = fakeDoc.createElement("div");
+          div.textContent = "outer:" + info.code;
+          p.insertBefore(div, b);
+          return div;
+        };
+      },
+    );
+  });
+  assert.equal(host2.textContent, "inner-ok");
+  triggerInner.set(true);
+  assert.equal(host2.textContent, "inner-fb-ok");
+  assert.equal(outerCaught2, null);
+  triggerFbBoom.set(true);
+  assert.equal(outerCaught2?.code, "inner_fb_reactive");
+  assert.equal(host2.textContent, "outer:inner_fb_reactive");
+  dispose(root2);
+
+  // 3. errorBoundaryOut stages out.head (HeadCollector and plain array) and discards on throw, commits on success
+  const collectorFail = createHeadCollector();
+  const outFail = [];
+  outFail.head = collectorFail;
+  headOut(outFail, { tag: "title", text: "Base Title" });
+  errorBoundaryOut(
+    outFail,
+    (buf) => {
+      headOut(buf, { tag: "title", text: "Leaked Title" });
+      headOut(buf, { tag: "meta", name: "leaked", content: "bad" });
+      buf.push("<p>partial</p>");
+      throw new Trap("ssr_boom", "oops");
+    },
+    (info) => (o) => {
+      headOut(o, { tag: "meta", name: "error", content: info.code });
+      o.push("<p>fallback</p>");
+    },
+  );
+  assert.equal(outFail.join(""), "<p>fallback</p>");
+  const failHeadHtml = renderHead(collectorFail);
+  assert.ok(failHeadHtml.includes("<title>Base Title</title>"));
+  assert.ok(!failHeadHtml.includes("Leaked Title"));
+  assert.ok(!failHeadHtml.includes("leaked"));
+  assert.ok(failHeadHtml.includes('content="ssr_boom"'));
+
+  const collectorOk = createHeadCollector();
+  const outOk = [];
+  outOk.head = collectorOk;
+  errorBoundaryOut(
+    outOk,
+    (buf) => {
+      headOut(buf, { tag: "title", text: "Committed Title" });
+      buf.push("<p>ok</p>");
+    },
+    () => (o) => o.push("<p>fb</p>"),
+  );
+  assert.equal(outOk.join(""), "<p>ok</p>");
+  assert.ok(renderHead(collectorOk).includes("<title>Committed Title</title>"));
+
+  // Plain array out.head also stages and rolls back on throw
+  const arrOut = [];
+  arrOut.head = ["base"];
+  errorBoundaryOut(arrOut, (buf) => { buf.head.push("discard"); throw new Trap("x"); }, () => (o) => o.push("fb"));
+  assert.deepEqual(arrOut.head, ["base"]);
+  errorBoundaryOut(arrOut, (buf) => { buf.head.push("keep"); buf.push("ok"); }, () => () => {});
+  assert.deepEqual(arrOut.head, ["base", "keep"]);
 });

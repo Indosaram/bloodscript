@@ -5,14 +5,14 @@ fn html_text(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;")
 fn html_attr(text: str) -> str { text.replace("&", "&amp;").replace("\"", "&quot;").replace("\r", "&#13;") }
 
 fn html_is_void(tag: str) -> bool {
-    tag is "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr"
+    tag is "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr"
 }
 /// Elements whose content is text for the parser, so it cannot contain comments.
 fn html_is_text_only(tag: str) -> bool { tag is "textarea" | "title" }
 fn html_is_raw(tag: str) -> bool { tag is "script" | "style" }
 /// The parser drops a newline directly after these.
 fn html_drops_newline(tag: str) -> bool { tag is "pre" | "textarea" | "listing" }
-fn html_is_url(name: str) -> bool { name is "href" | "src" | "action" | "formaction" | "data" }
+fn html_is_url(name: str) -> bool { name is "href" | "xlink:href" | "src" | "action" | "formaction" | "data" }
 /// Attributes that spell out both answers.
 fn html_is_true_false(name: str) -> bool { name.starts_with("aria-") || name is "contenteditable" | "draggable" | "spellcheck" }
 /// State that lives in a property; the attribute is only its first value.
@@ -36,7 +36,7 @@ priv fn html_is_svg_part(tag: str) -> bool {
     if tag.starts_with("fe") { return true }
     tag is "g" | "path" | "circle" | "rect" | "line" | "polyline" | "polygon" | "ellipse" | "text" | "tspan" | "defs" | "use" | "clipPath"
         | "mask" | "pattern" | "marker" | "linearGradient" | "radialGradient" | "stop" | "symbol" | "filter" | "image" | "foreignObject"
-        | "textPath" | "switch" | "desc" | "metadata" | "animate" | "animateMotion" | "animateTransform" | "mpath" | "set"
+        | "textPath" | "switch" | "view" | "desc" | "metadata" | "animate" | "animateMotion" | "animateTransform" | "mpath" | "set"
 }
 
 /// The URL would run code. Control characters and spaces are ignored, as browsers do.

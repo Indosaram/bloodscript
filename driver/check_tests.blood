@@ -107,7 +107,7 @@ test "t5_service_changes_reach_callers_through_a_warm_cache" {
 
 test "t5_server_modules_stay_out_of_the_browser" {
     provide { std.sys.MemFs } {
-        let db = "import { Db, DbError } from \"std/server\"\nexport async fn count() -> i32 needs { Db } fails DbError { await Db.execute(\"x\", [])? }\n"
+        let db = "import { Db, DbError } from \"std/server\"\nexport async fn count() -> i32 needs { Db } fails DbError { (await Db.execute(\"x\", [])?).rows_affected.to_i32() }\n"
         assert check_round(db, "import { count } from \"./a\"\nfn f() { }\n")?.contains("a.bls:E_TARGET@0")
     }
 }

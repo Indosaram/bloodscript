@@ -1,4 +1,4 @@
-no mistakes in 99 definitions (35 unchanged)
+no mistakes in 110 definitions (40 unchanged)
 ok   model.bls: days
 ok   model.bls: a day is read as it was written
 ok   model.bls: what a run may be
@@ -72,7 +72,7 @@ deleted: 11 runs, focus runs
 offline: The server did not answer. Try again. km 5
 server ended, errors: 0
 main.bls:2:1: E_TARGET `std/server` cannot be part of a browser build
-  import { Db, DbError, Response } from "std/server"
-  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  import { Db, DbError, DbRow, DbValue, ExecResult, Response } from "std/server"
+  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 1 mistake
 nothing was written

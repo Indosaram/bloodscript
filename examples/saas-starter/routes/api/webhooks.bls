@@ -1,0 +1,41 @@
+import { Crypto, timing_safe_eq } from "std/crypto"
+import { Env } from "std/server"
+import { HttpResponse, Request } from "std/http"
+import { Json } from "std/json"
+import { WebhookPayload } from "@/types.bls"
+
+export async fn post(req: Request) -> HttpResponse needs { Crypto, Env } {
+    let secret = match Env.get("WEBHOOK_SECRET") {
+        Some(v) => v
+        None => {
+            return HttpResponse.text(500, "webhook secret not configured")
+        }
+    }
+    if secret.is_empty() {
+        return HttpResponse.text(500, "webhook secret not configured")
+    }
+    let sig_hex = req.headers.get("x-signature-256") ?? ""
+    if sig_hex.is_empty() {
+        return HttpResponse.text(401, "missing signature")
+    }
+    let raw = try {
+        await req.bytes(1048576)?
+    } catch {
+        _ => {
+            return HttpResponse.text(400, "invalid body")
+        }
+    }
+    let expected = await Crypto.hmac_sha256(Bytes.from_text(secret), raw)
+    match Bytes.from_hex(sig_hex) {
+        Err(_) => HttpResponse.text(401, "invalid signature")
+        Ok(given) => {
+            if !timing_safe_eq(expected, given) {
+                return HttpResponse.text(401, "signature mismatch")
+            }
+            match Json.decode_bytes<WebhookPayload>(raw) {
+                Err(e) => HttpResponse.text(400, "bad payload: ${e.message}")
+                Ok(payload) => HttpResponse.json(200, payload)
+            }
+        }
+    }
+}

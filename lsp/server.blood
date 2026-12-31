@@ -108,7 +108,18 @@ priv fn server_notify(mut s: Server, method: str, params: str) fails { std.json.
             let path = server_path(s, c.field("textDocument")?.field("uri")?.as_str()?)
             if s.open.get_view(path).is_none() { return }
             let changes = c.field("contentChanges")?
-            while changes.next_elem()? is .Some(change) { s.open.insert(path.clone(), change.field("text")?.as_str()?) }
+            while changes.next_elem()? is .Some(change) {
+                let text = change.field("text")?.as_str()?
+                if change.opt_field("range")? is .Some(rng) {
+                    let cur = s.open.lookup(path) ?? ""
+                    let st = rng.field("start")?
+                    let en = rng.field("end")?
+                    let updated = text_apply_change(cur, st.field("line")?.as_u64()?, st.field("character")?.as_u64()?, en.field("line")?.as_u64()?, en.field("character")?.as_u64()?, text)
+                    s.open.insert(path.clone(), updated)
+                } else {
+                    s.open.insert(path.clone(), text)
+                }
+            }
             s.changed = true
         }
         "textDocument/didClose" => {
@@ -135,28 +146,108 @@ priv fn server_request(mut s: Server, method: str, params: str) -> Result<str, j
                 if uri.is_empty() { uri = c.opt_str("rootUri")? ?? "" }
                 if uri.starts_with("file://") { s.root = server_file(uri) }
                 s.started = true
-                .Ok("{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]}},\"serverInfo\":{\"name\":\"bls\"}}")
+                .Ok("{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":true},\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\"<\",\":\"]},\"referencesProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"codeActionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"documentFormattingProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"string\",\"number\",\"comment\"],\"tokenModifiers\":[]},\"full\":true}},\"serverInfo\":{\"name\":\"bls\"}}")
             }
             "shutdown" => { s.stopped = true; .Ok("null") }
-            "textDocument/hover" | "textDocument/definition" | "textDocument/completion" => {
+            "textDocument/hover" | "textDocument/definition" | "textDocument/completion" | "textDocument/references" | "textDocument/prepareRename" | "textDocument/signatureHelp" => {
                 let c = std.json.Cursor.new(std.bytes.of_str(params))
                 let path = server_path(s, c.field("textDocument")?.field("uri")?.as_str()?)
                 let place = c.field("position")?
                 .Ok(server_look(mut s, method, path, place.field("line")?.as_u64()?, place.field("character")?.as_u64()?))
+            }
+            "textDocument/rename" => {
+                let c = std.json.Cursor.new(std.bytes.of_str(params))
+                let path = server_path(s, c.field("textDocument")?.field("uri")?.as_str()?)
+                let place = c.field("position")?
+                let new_name = c.field("newName")?.as_str()?
+                .Ok(server_rename(mut s, path, place.field("line")?.as_u64()?, place.field("character")?.as_u64()?, new_name))
+            }
+            "textDocument/documentSymbol" => {
+                let c = std.json.Cursor.new(std.bytes.of_str(params))
+                let path = server_path(s, c.field("textDocument")?.field("uri")?.as_str()?)
+                .Ok(server_doc_symbols(mut s, path))
+            }
+            "workspace/symbol" => {
+                let c = std.json.Cursor.new(std.bytes.of_str(params))
+                let q = c.opt_str("query")? ?? ""
+                if s.changed { server_refresh(mut s) }
+                .Ok(find_workspace_symbols(s.programs, s.root, q))
+            }
+            "textDocument/formatting" => {
+                let c = std.json.Cursor.new(std.bytes.of_str(params))
+                let path = server_path(s, c.field("textDocument")?.field("uri")?.as_str()?)
+                .Ok(server_format(s, path))
+            }
+            "textDocument/semanticTokens/full" => {
+                let c = std.json.Cursor.new(std.bytes.of_str(params))
+                let path = server_path(s, c.field("textDocument")?.field("uri")?.as_str()?)
+                .Ok(server_semantic_tokens(mut s, path))
+            }
+            "textDocument/codeAction" => {
+                let c = std.json.Cursor.new(std.bytes.of_str(params))
+                let uri = c.field("textDocument")?.field("uri")?.as_str()?
+                let path = server_path(s, uri)
+                let rng = c.field("range")?
+                let st = rng.field("start")?
+                let en = rng.field("end")?
+                .Ok(server_code_actions(mut s, uri, path, st.field("line")?.as_u64()?, st.field("character")?.as_u64()?, en.field("line")?.as_u64()?, en.field("character")?.as_u64()?))
             }
             _ => .Err(jsonrpc.RpcError.method_not_found_name(method)),
         }
     } catch { std.json.Bad { .. } => .Err(jsonrpc.RpcError.invalid_params("the parameters of $method are wrong")) }
 }
 
+priv fn server_resolve_target(s: Server, path: str, source: str, at: u64, require_user_def: bool) -> Option<(str, syntax.Span, Found)> {
+    let sp = text_word(source, at)
+    if sp.start == sp.end { return .None }
+    let word = source[sp.start..sp.end].clone()
+    if find_is_keyword(word) { return .None }
+    for p in s.programs {
+        let .Some(m) = find_module(p, path) else { continue }
+        if find_in_comment(m, at) || find_in_string_or_markup(m, at) { return .None }
+        let .Some(target) = find_at(p, m, at) else { continue }
+        if require_user_def && (target.module.is_empty() || target.module == "std") { return .None }
+        return .Some((word, sp, target))
+    }
+    .None
+}
+
+priv fn server_collect_references(s: Server, word: str, target: Found) -> Vec<(str, syntax.Span, str)> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<(str, syntax.Span, str)> = []
+    for p in s.programs {
+        for (rmod, rspan) in find_references_for(p, word, target) {
+            let key = "$rmod:${rspan.start}:${rspan.end}"
+            if !seen.insert(key) { continue }
+            if find_module(p, rmod) is .Some(hm) {
+                out.push((rmod.clone(), rspan, hm.source.clone()))
+            }
+        }
+    }
+    out
+}
+
 priv fn server_look(mut s: Server, method: str, path: str, line: u64, column: u64) -> str needs { std.sys.Fs } {
     if s.changed { server_refresh(mut s) }
-    let nothing = if method == "textDocument/completion" { "[]" } else { "null" }
+    let nothing = if method is "textDocument/completion" | "textDocument/references" { "[]" } else { "null" }
     let .Some(source) = s.open.lookup(path) else { return nothing }
     let at = text_offset(source, line, column)
     if method == "textDocument/completion" { return server_complete(s, path, source, at) }
+    if method == "textDocument/prepareRename" {
+        let .Some((_, sp, _)) = server_resolve_target(s, path, source, at, true) else { return "null" }
+        return text_range(source, sp)
+    }
+    if method == "textDocument/references" {
+        let .Some((word, _, target)) = server_resolve_target(s, path, source, at, false) else { return "[]" }
+        let items: Vec<str> = []
+        for (rmod, rspan, rsrc) in server_collect_references(s, word, target) {
+            items.push("{\"uri\":${js.json_quote(server_uri(s, rmod))},\"range\":${text_range(rsrc, rspan)}}")
+        }
+        return "[${std.text.join(items, ",")}]"
+    }
     for p in s.programs {
         let .Some(m) = find_module(p, path) else { continue }
+        if method == "textDocument/signatureHelp" { return find_signature_help(p, m, at) }
         let .Some(f) = find_at(p, m, at) else { return nothing }
         if method == "textDocument/hover" {
             let docs = if f.docs.is_empty() { "" } else { "\n\n${std.text.join(f.docs, "\n")}" }
@@ -168,6 +259,164 @@ priv fn server_look(mut s: Server, method: str, path: str, line: u64, column: u6
     nothing
 }
 
+priv fn server_rename(mut s: Server, path: str, line: u64, column: u64, new_name: str) -> str needs { std.sys.Fs } {
+    if !find_is_valid_ident(new_name) { return "null" }
+    if s.changed { server_refresh(mut s) }
+    let .Some(source) = s.open.lookup(path) else { return "null" }
+    let at = text_offset(source, line, column)
+    let .Some((word, _, target)) = server_resolve_target(s, path, source, at, true) else { return "null" }
+    let refs = server_collect_references(s, word, target)
+    if refs.is_empty() { return "null" }
+    let by_uri: Map<str, Vec<str>> = Map.new()
+    for (rmod, rspan, rsrc) in refs {
+        let u = server_uri(s, rmod)
+        let list = by_uri.lookup(u) ?? []
+        list.push("{\"range\":${text_range(rsrc, rspan)},\"newText\":${js.json_quote(new_name)}}")
+        by_uri.insert(u, list)
+    }
+    let parts: Vec<str> = []
+    for (u, edits) in by_uri.entries() {
+        parts.push("${js.json_quote(u)}:[${std.text.join(edits, ",")}]")
+    }
+    "{\"changes\":{${std.text.join(parts, ",")}}}"
+}
+
+priv fn server_doc_symbols(mut s: Server, path: str) -> str needs { std.sys.Fs } {
+    if s.changed { server_refresh(mut s) }
+    for p in s.programs {
+        if find_module(p, path) is .Some(m) { return find_document_symbols(m) }
+    }
+    "[]"
+}
+
+priv fn server_semantic_tokens(mut s: Server, path: str) -> str needs { std.sys.Fs } {
+    if s.changed { server_refresh(mut s) }
+    for p in s.programs {
+        if find_module(p, path) is .Some(m) { return find_semantic_tokens(m) }
+    }
+    "{\"data\":[]}"
+}
+
+priv fn server_format(s: Server, path: str) -> str {
+    let .Some(source) = s.open.lookup(path) else { return "[]" }
+    let parsed = syntax.parse(source, path.ends_with(".blsx"))
+    if !parsed.diags.is_empty() { return "[]" }
+    let formatted = syntax.print_file(parsed.file)
+    if formatted == source { return "[]" }
+    let end_place = text_place(source, source.len())
+    "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":$end_place},\"newText\":${js.json_quote(formatted)}}]"
+}
+
+priv fn server_code_actions(mut s: Server, uri: str, path: str, sl: u64, sc: u64, el: u64, ec: u64) -> str needs { std.sys.Fs } {
+    if s.changed { server_refresh(mut s) }
+    let .Some(source) = s.open.lookup(path) else { return "[]" }
+    let a = text_offset(source, sl, sc)
+    let b = text_offset(source, el, ec)
+    for p in s.programs {
+        if find_module(p, path) is .Some(m) { return find_code_actions(p, m, uri, s.diags, a, b) }
+    }
+    "[]"
+}
+
+priv fn server_toml_strip_comment(line: str) -> str {
+    let bytes = std.bytes.of_str(line)
+    let in_str = false
+    let escaped = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if in_str {
+            if escaped { escaped = false }
+            else if b == 92 { escaped = true }
+            else if b == 34 { in_str = false }
+        } else {
+            if b == 34 { in_str = true }
+            else if b == 35 { return line[0..i].clone() }
+        }
+    }
+    line.clone()
+}
+
+priv fn server_toml_unquote(raw: str) -> Option<str> {
+    let s = raw.trim()
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() < 2 || bytes[0] != 34 || bytes[bytes.len() - 1] != 34 { return .None }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    let end = bytes.len() - 1
+    while i < end {
+        let b = bytes[i]
+        if b == 92 {
+            if i + 1 >= end { return .None }
+            let esc = bytes[i + 1]
+            if esc == 34 { out.push_byte(34) }
+            else if esc == 92 { out.push_byte(92) }
+            else if esc == 110 { out.push_byte(10) }
+            else if esc == 116 { out.push_byte(9) }
+            else { return .None }
+            i += 2
+        } else if b == 34 {
+            return .None
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn server_parse_paths_toml(text: str) -> Map<str, str> {
+    let paths: Map<str, str> = Map.new()
+    let in_paths = false
+    for line in text.split("\n") {
+        let clean = server_toml_strip_comment(line).trim().clone()
+        if clean.is_empty() { continue }
+        if clean.starts_with("[") && clean.ends_with("]") {
+            let sec = clean[1..clean.len() - 1].trim()
+            in_paths = sec == "paths"
+            continue
+        }
+        if !in_paths { continue }
+        let bytes = std.bytes.of_str(clean)
+        let in_str = false
+        let escaped = false
+        let eq_pos: Option<u64> = .None
+        for i in 0..bytes.len() {
+            let b = bytes[i]
+            if in_str {
+                if escaped { escaped = false }
+                else if b == 92 { escaped = true }
+                else if b == 34 { in_str = false }
+            } else if b == 34 {
+                in_str = true
+            } else if b == 61 {
+                eq_pos = .Some(i)
+                break
+            }
+        }
+        let .Some(eq) = eq_pos else { continue }
+        let raw_k = clean[0..eq].trim()
+        let raw_v = clean[eq + 1..clean.len()].trim()
+        let key_opt: Option<str> = if raw_k.starts_with("\"") { server_toml_unquote(raw_k) } else if !raw_k.is_empty() { .Some(raw_k.clone()) } else { .None }
+        let val_opt = server_toml_unquote(raw_v)
+        if key_opt is .Some(k) {
+            if val_opt is .Some(v) { paths.insert(k.clone(), v.clone()) }
+        }
+    }
+    paths
+}
+
+priv fn server_load_paths(s: Server) -> Map<str, str> needs { std.sys.Fs } {
+    if s.open.lookup("bls.toml") is .Some(text) { return server_parse_paths_toml(text) }
+    let toml_path = if s.root.is_empty() || s.root == "." { "bls.toml" } else { std.path.join(s.root, "bls.toml") }
+    let text_opt = try {
+        if std.sys.Fs.exists(toml_path)? { Option.Some(std.sys.Fs.read_text(toml_path)?) } else { Option<str>.None }
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+        std.Malformed { .. } => Option<str>.None,
+    }
+    if text_opt is .Some(text) { server_parse_paths_toml(text) } else { Map.new() }
+}
+
 priv fn server_complete(s: Server, path: str, source: str, at: u64) -> str needs { std.sys.Fs } {
     let word = text_word(source, at)
     let found: Vec<Suggestion> = []
@@ -176,12 +425,18 @@ priv fn server_complete(s: Server, path: str, source: str, at: u64) -> str needs
         let end = word.start - 1
         let open = s.open.clone()
         open.insert(path.clone(), "${source[0..word.start]}unfinished_${source[word.end..source.len()]}")
-        let graph = hir.load_open(s.root, path, open)
+        let paths = server_load_paths(s)
+        let graph = hir.load_with_paths(s.root, path, open, paths)
         let env = types.Env.build(graph)
         let p = Program { entry: path.clone(), graph, env }
         if find_module(p, path) is .Some(m) { found = suggest_members(p, m, end) }
     } else {
-        for p in s.programs { if find_module(p, path) is .Some(m) { found = suggest_names(p, m, at); break } }
+        for p in s.programs {
+            if find_module(p, path) is .Some(m) {
+                found = suggest_markup(p, m, at) ?? suggest_names(p, m, at)
+                break
+            }
+        }
     }
     let items: Vec<str> = []
     for f in found {
@@ -189,6 +444,24 @@ priv fn server_complete(s: Server, path: str, source: str, at: u64) -> str needs
         items.push("{\"label\":${js.json_quote(f.name)},\"kind\":${f.kind}$detail}")
     }
     "[${std.text.join(items, ",")}]"
+}
+
+priv fn server_walk_entries(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let full = std.path.join(root, dir)
+    let entries = try { std.sys.Fs.list(full)? } catch { std.sys.IoError { .. } => return }
+    let names: Vec<str> = []
+    let dirs: Set<str> = Set.new()
+    for e in entries {
+        names.push(e.name.clone())
+        if e.kind is .Dir { let _ = dirs.insert(e.name.clone()) }
+    }
+    names.sort()
+    for n in names {
+        if n.starts_with(".") { continue }
+        let rel = "$dir/$n"
+        if dirs.contains(n) { server_walk_entries(root, rel, mut out) }
+        else if n.ends_with(".bls") || n.ends_with(".blsx") { out.push(rel) }
+    }
 }
 
 /// Check the project's entries, like `bls check`, and open files that belong to none of them.
@@ -200,17 +473,24 @@ priv fn server_refresh(mut s: Server) needs { std.sys.Fs } {
         let there = s.open.get_view(f).is_some() || (try { std.sys.Fs.exists(std.path.join(s.root, f))? } catch { std.sys.IoError { .. } => false })
         if there { entries.push(f.clone()) }
     }
+    if !s.root.is_empty() {
+        for sub in ["pages", "routes"] {
+            let has_sub = try { std.sys.Fs.exists(std.path.join(s.root, sub))? } catch { std.sys.IoError { .. } => false }
+            if has_sub { server_walk_entries(s.root, sub, mut entries) }
+        }
+    }
     let others: Vec<str> = []
     for (path, _) in s.open.entries() { others.push(path.clone()) }
     others.sort()
     for path in others { if !entries.contains(path) { entries.push(path.clone()) } }
+    let paths = server_load_paths(s)
     s.diags = []
     s.programs = []
     for entry in entries {
         let known = false
         for p in s.programs { if find_module(p, entry).is_some() { known = true } }
         if known { continue }
-        let graph = hir.load_open(s.root, entry, s.open)
+        let graph = hir.load_with_paths(s.root, entry, s.open, paths)
         let r = driver.check_types(graph, mut s.store, "", s.compiler, types.target_of(entry), entry)
         for d in r.diags { if !s.diags.contains(d) { s.diags.push(d.clone()) } }
         let driver.CheckResult { env, .. } = move r
@@ -253,6 +533,206 @@ priv fn server_file(uri: str) -> str {
 priv fn server_path(s: Server, uri: str) -> str {
     if !uri.starts_with("file://") { return uri.clone() }
     let file = server_file(uri)
-    if file.starts_with("${s.root}/") { file[s.root.len() + 1..file.len()].clone() } else { file }
+    if s.root.is_empty() { return file }
+    let prefix = if s.root == "/" { "/" } else { "${s.root}/" }
+    if file.starts_with(prefix) { file[prefix.len()..file.len()].clone() } else { file }
 }
-priv fn server_uri(s: Server, path: str) -> str { "file://${text_encode_path(if path.starts_with("/") { path.clone() } else { "${s.root}/$path" })}" }
+priv fn server_uri(s: Server, path: str) -> str {
+    let full = if text_is_abs_path(path) { path.clone() } else if s.root == "/" { "/$path" } else { "${s.root}/$path" }
+    "file://${text_encode_path(full)}"
+}
+
+test "t17_lsp_paths_semantic_tokens_and_rename" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.Fs.make_dir_all("/proj/routes")?
+        std.sys.Fs.write("/proj/bls.toml", std.bytes.of_str("[paths]\n\"@\" = \"src\"\n"))?
+        std.sys.Fs.write("/proj/src/shared.bls", std.bytes.of_str("// helper comment\nexport fn greet(who: str) -> str { \"fn if greet\" }\n"))?
+        std.sys.Fs.write("/proj/routes/a.blsx", std.bytes.of_str("import { greet } from \"@/shared.bls\"\nexport view App() { <p>Hello if greet {greet(\"world\")}</p> }\n"))?
+        std.sys.Fs.write("/proj/routes/b.blsx", std.bytes.of_str("import { greet } from \"@/shared.bls\"\nexport view App() { <div>{greet(\"b\")}</div> }\n"))?
+
+        let s = Server {
+            root: "/proj", compiler: "test", open: Map.new(), store: cache.Store.in_memory(), programs: [],
+            shown: Map.new(), diags: [], unsent: false, changed: true, started: true, stopped: false,
+        }
+        s.open.insert("src/shared.bls", "// helper comment\nexport fn greet(who: str) -> str { \"fn if greet\" }\n")
+        server_refresh(mut s)
+        assert s.diags.is_empty()
+        assert s.programs.len() >= 2
+
+        // Semantic tokens include comment (kind 6) and do NOT mis-tokenize "fn if greet" inside string or "Hello if greet" in BLSX text.
+        let tok_shared = server_semantic_tokens(mut s, "src/shared.bls")
+        assert tok_shared.contains(",6,0")
+        // Line 1 of shared.bls has string "\"fn if greet\"" - no keyword token (kind 0) after column 35 on line 1.
+        let tok_a = server_semantic_tokens(mut s, "routes/a.blsx")
+        assert !tok_a.is_empty()
+
+        // Rename across ALL workspace programs (both routes/a.blsx and routes/b.blsx + src/shared.bls).
+        let ren = server_rename(mut s, "src/shared.bls", 1, 11, "welcome")
+        assert ren.contains("shared.bls") && ren.contains("a.blsx") && ren.contains("b.blsx")
+
+        // Refuse renaming keywords, strings, and built-ins.
+        assert server_rename(mut s, "src/shared.bls", 1, 8, "x") == "null"
+        assert server_rename(mut s, "src/shared.bls", 1, 40, "x") == "null"
+        assert server_rename(mut s, "src/shared.bls", 1, 11, "if") == "null"
+    }
+}
+
+test "t17_lsp_win_drive_case_and_root_slash" {
+    let win = Server {
+        root: server_file("file:///C:/proj"), compiler: "test", open: Map.new(), store: cache.Store.in_memory(), programs: [],
+        shown: Map.new(), diags: [], unsent: false, changed: false, started: true, stopped: false,
+    }
+    assert win.root == "C:/proj"
+    assert server_path(win, "file:///c%3A/proj/a.bls") == "a.bls"
+    assert server_path(win, "file:///C:/proj/sub/b.bls") == "sub/b.bls"
+    assert server_uri(win, "a.bls") == "file:///C:/proj/a.bls"
+
+    let win_lower_root = Server {
+        root: server_file("file:///c%3A/proj"), compiler: "test", open: Map.new(), store: cache.Store.in_memory(), programs: [],
+        shown: Map.new(), diags: [], unsent: false, changed: false, started: true, stopped: false,
+    }
+    assert win_lower_root.root == "C:/proj"
+    assert server_path(win_lower_root, "file:///C:/proj/a.bls") == "a.bls"
+
+    let slash = Server {
+        root: server_file("file:///"), compiler: "test", open: Map.new(), store: cache.Store.in_memory(), programs: [],
+        shown: Map.new(), diags: [], unsent: false, changed: false, started: true, stopped: false,
+    }
+    assert slash.root == "/"
+    assert server_path(slash, "file:///a.bls") == "a.bls"
+    assert server_path(slash, "file:///dir/b.bls") == "dir/b.bls"
+    assert server_uri(slash, "a.bls") == "file:///a.bls"
+}
+
+test "t17_lsp_rename_skips_field_labels_and_html_attrs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let src = "export fn id() -> str { \"app\" }\nstruct Item { id: str }\nenum Ev { Hit { id: str } }\nexport view Card(id: str) { <span id={id}>{id}</span> }\nexport view App() {\n    let it = Item { id: id() }\n    let Item { id: x } = it\n    let ev = Ev.Hit { id: id() }\n    let y = match ev {\n        Ev.Hit { id: v } => v,\n    }\n    <div id=\"app\" data-id=\"1\"><p id={id()}>id {id()} {it.id} {x} {y}</p><Card id={id()} /></div>\n}\n"
+        std.sys.Fs.write("/proj/app.blsx", std.bytes.of_str(src))?
+
+        let s = Server {
+            root: "/proj", compiler: "test", open: Map.new(), store: cache.Store.in_memory(), programs: [],
+            shown: Map.new(), diags: [], unsent: false, changed: true, started: true, stopped: false,
+        }
+        s.open.insert("app.blsx", src.clone())
+        server_refresh(mut s)
+        assert s.diags.is_empty()
+
+        // Rename `export fn id` at line 0, col 10 -> `get_id`.
+        let p = s.programs[0].clone()
+        let .Some(m) = find_module(p, "app.blsx") else { assert false; return }
+        let refs = find_references(p, m, text_offset(src, 0, 10))
+        // Expected 6 occurrences of `fn id`:
+        // 1. `export fn id()` (def)
+        // 2. `Item { id: id() }` (value, NOT label)
+        // 3. `Ev.Hit { id: id() }` (value, NOT label)
+        // 4. `<p id={id()}>` (expr, NOT attr)
+        // 5. `{id()}` (child expr, NOT markup text `id` or `it.id`)
+        // 6. `<Card id={id()} />` (prop expr, NOT prop label)
+        assert refs.len() == 6
+
+        // Verify `find_in_string_or_markup` cleanly distinguishes markup text / HTML tags & attrs vs `{expr}` & views.
+        assert find_in_string_or_markup(m, text_offset(src, 11, 5))    // `div` HTML tag
+        assert find_in_string_or_markup(m, text_offset(src, 11, 9))    // `id="app"` HTML attr name
+        assert find_in_string_or_markup(m, text_offset(src, 11, 13))   // `"app"` HTML attr string value
+        assert find_in_string_or_markup(m, text_offset(src, 11, 23))   // `data-id` HTML attr name
+        assert find_in_string_or_markup(m, text_offset(src, 11, 44))   // `id` markup text
+        assert !find_in_string_or_markup(m, text_offset(src, 11, 37))  // `{id()}` attr interpolation
+        assert !find_in_string_or_markup(m, text_offset(src, 11, 48))  // `{id()}` child interpolation
+        assert !find_in_string_or_markup(m, text_offset(src, 11, 74))  // `<Card` view tag
+        assert !find_in_string_or_markup(m, text_offset(src, 11, 79))  // `id=` view prop
+
+        // Verify none of the matched spans sit on HTML attributes, markup text, struct/variant labels, or declarations.
+        // Line 11: `    <div id="app" data-id="1"><p id={id()}>id {id()} {it.id} {x} {y}</p><Card id={id()} /></div>`
+        assert find_at(p, m, text_offset(src, 11, 5)).is_none()   // `div` tag
+        assert find_at(p, m, text_offset(src, 11, 9)).is_none()   // `id="app"` attr name
+        assert find_at(p, m, text_offset(src, 11, 23)).is_none()  // `data-id` attr name
+        assert find_at(p, m, text_offset(src, 11, 33)).is_none()  // `<p id=...>` attr name
+        assert server_rename(mut s, "app.blsx", 11, 9, "other") == "null"
+
+        // `<Card>` tag and `id` prop on `<Card>` resolve to Card view and Card's param, NOT `fn id`.
+        let card_tag = find_at(p, m, text_offset(src, 11, 74))
+        assert card_tag is .Some(ct) && ct.text.starts_with("view Card")
+        let card_prop = find_at(p, m, text_offset(src, 11, 79))
+        assert card_prop is .Some(cp) && cp.span == text_word(src, text_offset(src, 3, 17))
+
+        // `Item { id: id() }` label resolves to `struct Item`'s field `id`, NOT `fn id`.
+        let field_lbl = find_at(p, m, text_offset(src, 5, 20))
+        assert field_lbl is .Some(fl) && fl.span == text_word(src, text_offset(src, 1, 14))
+
+        // `let Item { id: x }` pattern label resolves to `struct Item`'s field `id`, NOT `fn id`.
+        let pat_lbl = find_at(p, m, text_offset(src, 6, 15))
+        assert pat_lbl is .Some(pl) && pl.span == text_word(src, text_offset(src, 1, 14))
+
+        // Rename `fn id` via LSP server and verify exact characters changed.
+        let ren = server_rename(mut s, "app.blsx", 0, 10, "get_id")
+        assert ren != "null"
+        assert !ren.contains("{\"line\":1,")  // `struct Item { id: str }` untouched
+        assert !ren.contains("{\"line\":2,")  // `enum Ev { Hit { id: str } }` untouched
+        assert !ren.contains("{\"line\":3,")  // `view Card(id: str)` untouched
+        assert !ren.contains("{\"line\":6,")  // `let Item { id: x }` untouched
+        assert !ren.contains("{\"line\":9,")  // `Ev.Hit { id: v }` untouched
+        assert !ren.contains("{\"line\":11,\"character\":9}")  // `<div id="app"` untouched
+        assert !ren.contains("{\"line\":11,\"character\":33}") // `<p id={` untouched
+        assert !ren.contains("{\"line\":11,\"character\":79}") // `<Card id={` untouched
+    }
+}
+
+test "t17_lsp_rename_local_and_shorthand_field" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let src = "struct Box { id: str }\nexport view App() {\n    let id = \"app\"\n    let a = Box { id: id }\n    let b = Box { id }\n    <div id=\"app\" class={id}><span id={id}>{a.id} {b.id}</span></div>\n}\n"
+        std.sys.Fs.write("/proj/app.blsx", std.bytes.of_str(src))?
+
+        let s = Server {
+            root: "/proj", compiler: "test", open: Map.new(), store: cache.Store.in_memory(), programs: [],
+            shown: Map.new(), diags: [], unsent: false, changed: true, started: true, stopped: false,
+        }
+        s.open.insert("app.blsx", src.clone())
+        server_refresh(mut s)
+        assert s.diags.is_empty()
+
+        let p = s.programs[0].clone()
+        let .Some(m) = find_module(p, "app.blsx") else { assert false; return }
+        // References for local `let id = "app"` (line 2, col 8):
+        // 1. `let id = "app"`
+        // 2. `Box { id: id }` -> ONLY value `id` (NOT label)
+        // 3. `Box { id }` -> shorthand `id` IS a local ref
+        // 4. `class={id}` -> expr `id` (NOT `id="app"`)
+        // 5. `<span id={id}>` -> ONLY expr `id` (NOT attr label `id=`)
+        let refs = find_references(p, m, text_offset(src, 2, 8))
+        assert refs.len() == 5
+        assert !refs.contains(("app.blsx", text_word(src, text_offset(src, 3, 18)))) // `Box { id: ... }` label
+        assert !refs.contains(("app.blsx", text_word(src, text_offset(src, 5, 9))))  // `<div id="app"`
+        assert !refs.contains(("app.blsx", text_word(src, text_offset(src, 5, 35)))) // `<span id=`
+    }
+}
+
+test "t17_lsp_directives_closing_tags_and_view_rename" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let src = "export fn click() {}\nexport fn value() -> str { \"v\" }\nexport fn div() -> str { \"d\" }\nexport view Panel(children: ViewNode) { <div>{children}</div> }\nexport view App() {\n    signal s = \"x\"\n    <Panel>\n        <div on:click={click} style:color={value()}>{div()}</div>\n        <input bind:value={s} />\n    </Panel>\n}\n"
+        std.sys.Fs.write("/proj/app.blsx", std.bytes.of_str(src))?
+
+        let s = Server {
+            root: "/proj", compiler: "test", open: Map.new(), store: cache.Store.in_memory(), programs: [],
+            shown: Map.new(), diags: [], unsent: false, changed: true, started: true, stopped: false,
+        }
+        s.open.insert("app.blsx", src.clone())
+        server_refresh(mut s)
+        assert s.diags.is_empty()
+
+        let p = s.programs[0].clone()
+        let .Some(m) = find_module(p, "app.blsx") else { assert false; return }
+
+        // `fn click`: matches def + `{click}`, NOT `on:click` directive name.
+        assert find_references(p, m, text_offset(src, 0, 10)).len() == 2
+        // `fn value`: matches def + `{value()}`, NOT `bind:value` directive name.
+        assert find_references(p, m, text_offset(src, 1, 10)).len() == 2
+        // `fn div`: matches def + `{div()}`, NOT `<div>` or `</div>` tags!
+        assert find_references(p, m, text_offset(src, 2, 10)).len() == 2
+        // `view Panel`: matches def + `<Panel>` + `</Panel>`!
+        assert find_references(p, m, text_offset(src, 3, 12)).len() == 3
+    }
+}

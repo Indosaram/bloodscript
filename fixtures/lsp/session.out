@@ -1,5 +1,5 @@
 too early: {"jsonrpc":"2.0","error":{"code":-32002,"message":"initialize comes first"},"id":1}
-capabilities: positionEncoding,textDocumentSync,hoverProvider,definitionProvider,completionProvider
+capabilities: positionEncoding,textDocumentSync,hoverProvider,definitionProvider,completionProvider,referencesProvider,renameProvider,codeActionProvider,documentSymbolProvider,workspaceSymbolProvider,signatureHelpProvider,documentFormattingProvider,semanticTokensProvider
 open: []
 inc(1)
   "fn inc(n: i32) -> i32\n\nAdds one."
@@ -49,7 +49,7 @@ print(word)
 todo.: title,done,flip
 todo.fl: title,done,flip
 Color.: Red,Rgb
-Clock.: now_ms,sleep_ms
+Clock.: now_ms,sleep_ms,monotonic_ms,now_unix_ms
 list: len,is_empty,get,push,pop
 names: c,total,todo,stamp,main,inc,Todo,Color; hidden 
 in a string: 0

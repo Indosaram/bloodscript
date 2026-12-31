@@ -35,7 +35,50 @@ export const jsI64 = /*#__PURE__*/ prim("i64", (v) => (typeof v === "bigint" && 
 export const jsU64 = /*#__PURE__*/ prim("u64", (v) => (typeof v === "bigint" && v === BigInt.asUintN(64, v) ? v : undefined));
 export const jsF64 = /*#__PURE__*/ prim("f64", (v) => (typeof v === "number" ? v : undefined));
 export const jsStr = /*#__PURE__*/ prim("str", (v) => (typeof v === "string" ? v.toWellFormed() : undefined));
-export const jsObject = /*#__PURE__*/ prim("an object", (v) => v ?? undefined);
+export const jsObject = /*#__PURE__*/ prim("an object", (v) => (v !== null && (typeof v === "object" || typeof v === "function") ? v : undefined));
+export const jsEvent = /*#__PURE__*/ prim("Event", (v) => (v !== null && typeof v === "object" && typeof v.type === "string" ? v : undefined));
+export const jsDomNode = /*#__PURE__*/ prim("DomNode", (v) => (v !== null && typeof v === "object" && typeof v.nodeType === "number" ? v : undefined));
+export const jsInstance = (className) => ({
+  in(v, where) {
+    const Ctor = globalThis[className];
+    if (typeof Ctor === "function") {
+      if (v instanceof Ctor) return v;
+      throw new BoundaryError(where, className, v);
+    }
+    return jsObject.in(v, where);
+  },
+  out: same,
+});
+export const jsRecord = (vConv) => ({
+  in(v, where) {
+    if (typeof v !== "object" || v === null || Array.isArray(v)) throw new BoundaryError(where, "a plain object", v);
+    const out = new BsMap();
+    for (const k of Object.keys(v)) {
+      const key = jsStr.in(k, where + " key");
+      out.entries.set(key, [key, vConv.in(v[k], where + "." + k)]);
+    }
+    return out;
+  },
+  out(m, ctx) {
+    const out = {};
+    for (const [k, val] of m) {
+      Object.defineProperty(out, k, {
+        value: vConv.out(val, ctx),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  },
+});
+export const jsPromise = (c) => ({
+  in(v, where) {
+    if (v == null || typeof v.then !== "function") throw new BoundaryError(where, "a Promise", v);
+    return Promise.resolve(v).then((x) => c.in(x, where));
+  },
+  out: (v, ctx) => Promise.resolve(v).then((x) => c.out(x, ctx)),
+});
 export const jsBytes = /*#__PURE__*/ prim("Uint8Array", (v) => (v instanceof Uint8Array ? v : undefined));
 export const jsF64Array = /*#__PURE__*/ prim("Float64Array", (v) => (v instanceof Float64Array ? v : undefined));
 
@@ -169,7 +212,41 @@ export const importSync = (from, target, name, params, ret, fails) =>
   syncCall(from + " " + name + "()", member(from + " " + name, target, name), params, ret, fails);
 export const importAsync = (from, target, name, params, ret, fails) =>
   asyncCall(from + " " + name + "()", member(from + " " + name, target, name), params, ret, fails);
+const defaultFn = (where, target) => (args) => {
+  const mod = target();
+  const fn = typeof mod?.default === "function" ? mod.default : mod;
+  if (typeof fn !== "function") throw new BoundaryError(where, "a function", fn);
+  return fn(...args);
+};
+export const importDefaultSync = (from, target, params, ret, fails) =>
+  syncCall(from + " default()", defaultFn(from + " default", target), params, ret, fails);
+export const importDefaultAsync = (from, target, params, ret, fails) =>
+  asyncCall(from + " default()", defaultFn(from + " default", target), params, ret, fails);
+export const importNewSync = (from, target, name, params, ret, fails) =>
+  syncCall(from + " new " + name + "()", (args) => {
+    const mod = target();
+    const Ctor = name === "default" ? (mod?.default ?? mod) : mod?.[name];
+    if (typeof Ctor !== "function") throw new BoundaryError(from + " " + name, "a constructor", Ctor);
+    return new Ctor(...args);
+  }, params, ret, fails);
+const instMethod = (where, name) => (args) => {
+  const self = args[0];
+  if (self == null || typeof self[name] !== "function") throw new BoundaryError(where, "a method " + name, self?.[name]);
+  return self[name](...args.slice(1));
+};
+export const importMethodSync = (from, name, params, ret, fails) =>
+  syncCall(from + "." + name + "()", instMethod(from + "." + name, name), params, ret, fails);
+export const importMethodAsync = (from, name, params, ret, fails) =>
+  asyncCall(from + "." + name + "()", instMethod(from + "." + name, name), params, ret, fails);
+export const importProp = (from, target, name, ret, fails) =>
+  syncCall(from + "." + name, (args) => {
+    const obj = target ? target() : args[0];
+    if (obj == null) throw new BoundaryError(from + "." + name, "an object", obj);
+    return obj[name];
+  }, target ? [] : [jsObject], ret, fails);
 
+const NULL_CTX = {};
+const UNDEF_CTX = {};
 function functions(call, wrap) {
   return (params, ret, fails) => {
     // The same function gives the same wrapper, so that JavaScript can remove a listener it added.
@@ -180,10 +257,12 @@ function functions(call, wrap) {
         return call(where + "()", (args) => f(...args), params, ret, fails);
       },
       out(f, ctx) {
+        const key = ctx === null ? NULL_CTX : ctx === undefined ? UNDEF_CTX : (typeof ctx === "object" || typeof ctx === "function") ? ctx : null;
+        if (!key) return wrap(f, ctx, params, ret, fails);
         let byCtx = known.get(f);
         if (!byCtx) known.set(f, (byCtx = new WeakMap()));
-        let g = byCtx.get(ctx);
-        if (!g) byCtx.set(ctx, (g = wrap(f, ctx, params, ret, fails)));
+        let g = byCtx.get(key);
+        if (!g) byCtx.set(key, (g = wrap(f, ctx, params, ret, fails)));
         return g;
       },
     };

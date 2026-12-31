@@ -1,0 +1,92 @@
+{
+  "name": "bloodscript",
+  "displayName": "BloodScript",
+  "description": "First-party BloodScript (.bls, .blsx) language support with TextMate syntax highlighting, bracket/tag auto-closing, and turnkey bls lsp integration.",
+  "version": "0.1.0",
+  "publisher": "bloodscript",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "activationEvents": [
+    "onLanguage:bloodscript",
+    "onLanguage:bloodscript-markup",
+    "onCommand:bloodscript.restartServer"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "bloodscript",
+        "aliases": [
+          "BloodScript",
+          "bloodscript",
+          "bls"
+        ],
+        "extensions": [
+          ".bls"
+        ],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "bloodscript-markup",
+        "aliases": [
+          "BloodScript Markup",
+          "bloodscript-markup",
+          "blsx"
+        ],
+        "extensions": [
+          ".blsx"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "bloodscript",
+        "scopeName": "source.bloodscript",
+        "path": "./syntaxes/bloodscript.tmLanguage.json"
+      },
+      {
+        "language": "bloodscript-markup",
+        "scopeName": "source.bloodscript",
+        "path": "./syntaxes/bloodscript.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "bloodscript.restartServer",
+        "title": "BloodScript: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "BloodScript",
+      "properties": {
+        "bloodscript.serverPath": {
+          "type": "string",
+          "default": "bls",
+          "scope": "resource",
+          "description": "Path to the BloodScript CLI binary (`bls`) used to launch `bls lsp` over stdio."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}

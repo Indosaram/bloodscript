@@ -411,7 +411,7 @@ priv fn flow_check_closure(
 priv fn flow_check_provide(
     env: Env,
     mut cx: Cx,
-    layers: Vec<Vec<syntax.Name>>,
+    layers: Vec<syntax.LayerArg>,
     body: syntax.Block,
     span: syntax.Span,
     expect: Option<Ty>,
@@ -420,7 +420,8 @@ priv fn flow_check_provide(
     let provided_services: Vec<str> = []
 
     for i in 0..layers.len() {
-        let path = layers[i]
+        let larg = layers[i]
+        let path = larg.path
         if path.len() == 0 {
             continue
         }
@@ -428,7 +429,24 @@ priv fn flow_check_provide(
             let nm = path[0]
             match env.lookup(mut cx, nm.text) {
                 .Some(.Layer { info }) => {
-                    layer_uses.push(LayerUse { layer: info.id.clone(), service: info.service.clone() })
+                    let targs: Vec<TExpr> = []
+                    if larg.args.len() > info.params.len() {
+                        cx.error("E_ARGS", nm.span, "layer `${nm.text}` takes ${info.params.len()} arguments, found ${larg.args.len()}")
+                    }
+                    for p_idx in 0..info.params.len() {
+                        if p_idx < larg.args.len() {
+                            targs.push(check_as(env, mut cx, larg.args[p_idx], info.params[p_idx].ty))
+                        } else if info.params[p_idx].default is .Some(def_expr) {
+                            targs.push(check_default(env, mut cx, def_expr, info.params[p_idx].ty))
+                        } else {
+                            cx.error("E_ARGS", nm.span, "layer `${nm.text}` expects ${info.params.len()} arguments, found ${larg.args.len()}")
+                            targs.push(TExpr.error(nm.span))
+                        }
+                    }
+                    if info.needs != Needs.none() {
+                        cx.use_needs(info.needs, cx.frame_needs(), nm.span)
+                    }
+                    layer_uses.push(LayerUse { layer: info.id.clone(), service: info.service.clone(), args: move targs })
                     let key = "${info.service.module}#${info.service.name}"
                     if !provided_services.contains(key) {
                         provided_services.push(key)
@@ -451,11 +469,18 @@ priv fn flow_check_provide(
     if cx.frames.len() > 0 {
         let last = cx.frames.len() - 1
         let old_needs = cx.frames[last].needs.clone()
+        let old_client = cx.client.clone()
         let extra = Needs { services: provided_services, params: [], vars: [] }
         cx.frames[last].needs = needs_union(old_needs, extra)
+        if cx.view {
+            cx.client = needs_union(old_client, extra)
+        }
         let (tbody, body_ty) = check_block(env, mut cx, body, expect)
         if cx.frames.len() > last {
             cx.frames[last].needs = old_needs
+        }
+        if cx.view {
+            cx.client = old_client
         }
         return TExpr {
             kind: .Provide { layers: move layer_uses, body: move tbody },

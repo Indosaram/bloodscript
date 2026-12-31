@@ -64,5 +64,5 @@ test "t4_env_methods_and_externs" {
     assert std.text.join(own, " ") == "new:false get:true"
     let cx = Cx.new("a.blsx")
     assert env.lookup(mut cx, "raw") is .Some(.ExternFn { info }) && info.trusted
-    assert cx.asked.contains(Question { kind: "sig", key: "a.blsx#extern m" })
+    assert cx.asked.contains(Question { kind: "sig", key: "a.blsx#raw" })
 }

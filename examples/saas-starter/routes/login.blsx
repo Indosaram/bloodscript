@@ -1,0 +1,5 @@
+export view App() {
+    let email = Signal.new("")
+    let password = Signal.new("")
+    <><Head><title>Sign in — PulseGrid</title></Head><main class="shell"><h1>Sign in to PulseGrid</h1><form method="post" action="/login" class="card form"><label>Email<input type="email" name="email" bind:value={email} required/></label><label>Password<input type="password" name="password" bind:value={password} required/></label><button class="btn" type="submit">Continue</button></form></main></>
+}

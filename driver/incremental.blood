@@ -54,11 +54,25 @@ pub fn check_all(
     target: str,
     run: |hir.Module, hir.Def, mut cache.Recorder| -> str,
 ) -> Vec<Checked> needs { std.sys.Fs } {
+    check_all_opts(g, facts, mut store, project, compiler, target, "", run)
+}
+
+/// Like `check_all`, including `options` (e.g., `bls.toml` config hash) in every cache key.
+pub fn check_all_opts(
+    g: hir.Graph,
+    facts: Facts,
+    mut store: cache.Store,
+    project: str,
+    compiler: str,
+    target: str,
+    options: str,
+    run: |hir.Module, hir.Def, mut cache.Recorder| -> str,
+) -> Vec<Checked> needs { std.sys.Fs } {
     let keys: Vec<cache.Key> = []
     for m in g.modules {
         for d in m.defs {
             keys.push(cache.Key {
-                space: "check", project: project.clone(), compiler: compiler.clone(), target: target.clone(), options: "",
+                space: "check", project: project.clone(), compiler: compiler.clone(), target: target.clone(), options: options.clone(),
                 module: d.id.module.clone(), name: d.id.name.clone(),
                 sig_hash: d.sig_hash.clone(), body_hash: d.body_hash.clone(),
             })

@@ -62,11 +62,15 @@ priv fn nest_children(g: hir.Graph, mut n: Nest, at: NestAt, items: Vec<syntax.C
 
 priv fn nest_element(g: hir.Graph, mut n: Nest, at: NestAt, el: syntax.Element) {
     let tag = el.tag.text.clone()
+    if tag.is_empty() {
+        nest_children(g, mut n, at, el.children)
+        return
+    }
     let first = tag.byte(0)
     if first >= 65 && first <= 90 {
-        // A portal's content goes somewhere else.
-        if tag == "Portal" { return }
-        if tag is "For" | "Show" | "Suspense" | "Island" {
+        // A portal, head, or json-ld tag renders outside the surrounding element flow.
+        if tag is "Portal" | "Head" | "JsonLd" { return }
+        if tag is "For" | "Show" | "Suspense" | "Island" | "Key" | "ErrorBoundary" {
             for a in el.attrs { if a.name.text is "fallback" | "error" { if a.value is .Expr { value } { nest_expr(g, mut n, at, value) } } }
             nest_children(g, mut n, at, el.children)
             return

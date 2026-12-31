@@ -1,0 +1,532 @@
+/// File-system route discovery (`routes/`) and static radix server/browser manifest codegen.
+namespace cli
+
+pub struct RouteEntry {
+    pub pattern: str,
+    pub view_file: str,
+    pub server_file: str,
+    pub layouts: Vec<str>,
+    pub layout_servers: Vec<str>,
+    pub is_api: bool,
+    pub params: Vec<str>,
+    pub catch_all: str,
+    pub error_view: str = "",
+}
+
+priv struct DiscoveredDir {
+    rel_dir: str,
+    layouts: Vec<str>,
+    layout_servers: Vec<str>,
+    error_view: str,
+}
+
+priv fn route_strip_suffix(s: str, suffix: str) -> Option<str> {
+    if !s.ends_with(suffix) { return .None }
+    .Some(s[0..s.len() - suffix.len()].clone())
+}
+
+priv fn route_strip_prefix(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return .None }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+priv fn route_normalize_rel(raw: str) -> str {
+    let cur = raw.replace("\\", "/").trim().clone()
+    cur = route_strip_prefix(cur, "./") ?? cur
+    cur = route_strip_prefix(cur, "/") ?? cur
+    cur
+}
+
+priv fn route_join_path(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    if a.ends_with("/") { "$a$b" } else { "$a/$b" }
+}
+
+/// Parse a route file path relative to `routes/` into `(url_pattern, params, catch_all)`.
+pub fn parse_route_pattern(rel: str) -> Result<(str, Vec<str>, str), str> {
+    let norm = route_normalize_rel(rel)
+    if norm.is_empty() { return .Err("route path cannot be empty") }
+    let without_ext = route_strip_suffix(norm, ".server.bls")
+        ?? route_strip_suffix(norm, ".blsx")
+        ?? route_strip_suffix(norm, ".bls")
+        ?? norm
+    let clean_parts: Vec<str> = []
+    for part in without_ext.split("/") {
+        if !part.is_empty() { clean_parts.push(part.clone()) }
+    }
+    if clean_parts.is_empty() { return .Err("route path has no segments: $rel") }
+    if clean_parts[clean_parts.len() - 1] == "index" { let _ = clean_parts.pop() ?? "" }
+
+    let params: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let catch_all = ""
+    let out_segs: Vec<str> = []
+    let count = clean_parts.len()
+    for i in 0..count {
+        let seg = clean_parts[i].clone()
+        if seg.starts_with("[") && seg.ends_with("]") {
+            let inner = seg[1..seg.len() - 1].clone()
+            if inner.starts_with("...") {
+                if i + 1 < count { return .Err("catch-all segment [$inner] must be last in route: $rel") }
+                let name = inner[3..inner.len()].clone()
+                if name.is_empty() { return .Err("catch-all segment must have a name in route: $rel") }
+                if !seen.insert(name.clone()) { return .Err("duplicate route parameter '$name' in route: $rel") }
+                catch_all = name.clone()
+                out_segs.push("[...$name]")
+            } else {
+                if inner.is_empty() { return .Err("empty route parameter '[]' in route: $rel") }
+                if !seen.insert(inner.clone()) { return .Err("duplicate route parameter '$inner' in route: $rel") }
+                params.push(inner.clone())
+                out_segs.push("[$inner]")
+            }
+        } else {
+            out_segs.push(seg)
+        }
+    }
+    let pattern = if out_segs.is_empty() { "/" } else { "/${std.text.join(out_segs, "/")}" }
+    .Ok((pattern, params, catch_all))
+}
+
+priv fn route_segment_rank(seg: str) -> u64 {
+    if seg.starts_with("[...") && seg.ends_with("]") { return 2 }
+    if seg.starts_with("[") && seg.ends_with("]") { return 1 }
+    0
+}
+
+priv fn route_split_segments(pattern: str) -> Vec<str> {
+    let trimmed = route_strip_prefix(pattern, "/") ?? pattern
+    let out: Vec<str> = []
+    if trimmed.is_empty() { return out }
+    for part in trimmed.split("/") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
+}
+
+/// Returns true when `a` sorts before `b` (static < [param] < [...catchall]).
+priv fn route_less(a: RouteEntry, b: RouteEntry) -> bool {
+    let sa = route_split_segments(a.pattern)
+    let sb = route_split_segments(b.pattern)
+    let min_len = std.num.min(sa.len(), sb.len())
+    for i in 0..min_len {
+        let ra = route_segment_rank(sa[i])
+        let rb = route_segment_rank(sb[i])
+        if ra != rb { return ra < rb }
+        if sa[i] != sb[i] { return sa[i] < sb[i] }
+    }
+    let a_catch = !a.catch_all.is_empty()
+    let b_catch = !b.catch_all.is_empty()
+    if a_catch != b_catch { return !a_catch }
+    if sa.len() != sb.len() { return sa.len() < sb.len() }
+    if a.pattern != b.pattern { return a.pattern < b.pattern }
+    !a.is_api && b.is_api
+}
+
+priv fn sort_routes(routes: Vec<RouteEntry>) -> Vec<RouteEntry> {
+    let sorted: Vec<RouteEntry> = []
+    for item in routes {
+        let pos = sorted.len()
+        for i in 0..sorted.len() {
+            if route_less(item, sorted[i]) {
+                pos = i
+                break
+            }
+        }
+        sorted.push(item.clone())
+        let k = sorted.len() - 1
+        while k > pos {
+            sorted[k] = sorted[k - 1].clone()
+            k -= 1
+        }
+        sorted[pos] = item.clone()
+    }
+    sorted
+}
+
+/// Discover routes under `$root/routes`. Returns empty Vec when `routes/` does not exist.
+pub fn discover_routes(root: str) -> Result<Vec<RouteEntry>, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let routes_root = if root == "." || root.is_empty() { "routes" } else { route_join_path(root, "routes") }
+    if !std.sys.Fs.exists(routes_root)? { return .Ok([]) }
+
+    let discovered: Vec<RouteEntry> = []
+    let stack: Vec<DiscoveredDir> = [DiscoveredDir { rel_dir: "", layouts: [], layout_servers: [], error_view: "" }]
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? DiscoveredDir { rel_dir: "", layouts: [], layout_servers: [], error_view: "" }
+        let abs_dir = route_join_path(routes_root, cur.rel_dir)
+        let entries = std.sys.Fs.list(abs_dir)?
+        let file_names: Set<str> = Set.new()
+        let dir_names: Vec<str> = []
+        let view_files: Vec<str> = []
+        let api_files: Vec<str> = []
+        for entry in entries {
+            let name = entry.name.clone()
+            if name.starts_with(".") { continue }
+            if entry.kind is .Dir {
+                if !name.starts_with("_") { dir_names.push(name) }
+            } else {
+                let _ = file_names.insert(name.clone())
+                if name.starts_with("_") { continue }
+                if name.ends_with(".blsx") {
+                    view_files.push(name)
+                } else if name.ends_with(".bls") && !name.ends_with(".server.bls") {
+                    api_files.push(name)
+                }
+            }
+        }
+        dir_names.sort()
+        view_files.sort()
+        api_files.sort()
+
+        let dir_layouts = cur.layouts.clone()
+        let dir_layout_servers = cur.layout_servers.clone()
+        let dir_error_view = cur.error_view.clone()
+        if file_names.contains("_layout.blsx") {
+            dir_layouts.push(route_join_path("routes", route_join_path(cur.rel_dir, "_layout.blsx")))
+        }
+        if file_names.contains("_layout.server.bls") {
+            dir_layout_servers.push(route_join_path("routes", route_join_path(cur.rel_dir, "_layout.server.bls")))
+        }
+        if file_names.contains("_error.blsx") {
+            dir_error_view = route_join_path("routes", route_join_path(cur.rel_dir, "_error.blsx"))
+        }
+
+        for vf in view_files {
+            let rel_view = route_join_path(cur.rel_dir, vf)
+            let stem = route_strip_suffix(vf, ".blsx") ?? vf
+            let paired = "$stem.server.bls"
+            let server_path = if file_names.contains(paired) {
+                route_join_path("routes", route_join_path(cur.rel_dir, paired))
+            } else { "" }
+            match parse_route_pattern(rel_view) {
+                .Ok((pattern, params, catch_all)) => {
+                    discovered.push(RouteEntry {
+                        pattern,
+                        view_file: route_join_path("routes", rel_view),
+                        server_file: server_path,
+                        layouts: dir_layouts.clone(),
+                        layout_servers: dir_layout_servers.clone(),
+                        is_api: false,
+                        params,
+                        catch_all,
+                        error_view: dir_error_view.clone(),
+                    })
+                }
+                .Err(err) => return .Err(err),
+            }
+        }
+
+        for af in api_files {
+            let rel_api = route_join_path(cur.rel_dir, af)
+            if rel_api == "api" || rel_api.starts_with("api/") {
+                match parse_route_pattern(rel_api) {
+                    .Ok((pattern, params, catch_all)) => {
+                        discovered.push(RouteEntry {
+                            pattern,
+                            view_file: "",
+                            server_file: route_join_path("routes", rel_api),
+                            layouts: [],
+                            layout_servers: [],
+                            is_api: true,
+                            params,
+                            catch_all,
+                            error_view: "",
+                        })
+                    }
+                    .Err(err) => return .Err(err),
+                }
+            }
+        }
+
+        for dn in dir_names {
+            stack.push(DiscoveredDir {
+                rel_dir: route_join_path(cur.rel_dir, dn),
+                layouts: dir_layouts.clone(),
+                layout_servers: dir_layout_servers.clone(),
+                error_view: dir_error_view.clone(),
+            })
+        }
+    }
+    .Ok(sort_routes(discovered))
+}
+
+priv fn route_ensure_import(file_path: str, prefix: str, mut seen: Map<str, str>, mut imports: Vec<str>) -> str {
+    if seen.lookup(file_path) is .Some(existing) { return existing }
+    let idx = seen.len()
+    let ident = "${prefix}_$idx"
+    let spec = "./modules/${js.output_path(file_path)}"
+    imports.push("import * as $ident from ${json_text(spec)};")
+    seen.insert(file_path.clone(), ident.clone())
+    ident
+}
+
+priv fn route_str_array(values: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for v in values { quoted.push(json_text(v)) }
+    "[${std.text.join(quoted, ", ")}]"
+}
+
+/// Emit ES module `routes.server.js` exporting `routes` (radix tree) and `dispatchRoute(req, ctx)`.
+pub fn emit_server_route_manifest(routes: Vec<RouteEntry>, base_path: str = "/", css_urls: Vec<str> = []) -> str {
+    let norm_base = assets_normalize_base(base_path)
+    let lines: Vec<str> = [
+        "// Generated by cli/routes.blood — zero-regex static radix server route table.",
+        "import { compileRoutes, matchRoute, paramsToBsMap, isDataRequest, formatDataResponse } from \"./runtime/router.js\";",
+        "import { renderToStringAsync } from \"./runtime/index.js\";",
+        "import { createHeadCollector, withHead, renderHead } from \"./runtime/head.js\";",
+        "import { serverServices } from \"./runtime/server_core.js\";",
+        "import { abortSignal, waitUntilSym } from \"./runtime/services.js\";",
+    ]
+    let import_map: Map<str, str> = Map.new()
+    let imports: Vec<str> = []
+    let entries: Vec<str> = []
+    for r in routes {
+        let view_ref = if r.view_file.is_empty() { "null" } else { route_ensure_import(r.view_file, "view", mut import_map, mut imports) }
+        let server_ref = if r.server_file.is_empty() { "null" } else { route_ensure_import(r.server_file, "srv", mut import_map, mut imports) }
+        let err_ref = if r.error_view.is_empty() { "null" } else { route_ensure_import(r.error_view, "errView", mut import_map, mut imports) }
+        let layout_refs: Vec<str> = []
+        for lf in r.layouts { layout_refs.push(route_ensure_import(lf, "layout", mut import_map, mut imports)) }
+        let layout_srv_refs: Vec<str> = []
+        for lsf in r.layout_servers { layout_srv_refs.push(route_ensure_import(lsf, "layoutSrv", mut import_map, mut imports)) }
+        let api_flag = if r.is_api { "true" } else { "false" }
+        let catch_val = if r.catch_all.is_empty() { "null" } else { json_text(r.catch_all) }
+        entries.push("  {\n    pattern: ${json_text(r.pattern)},\n    isApi: $api_flag,\n    params: ${route_str_array(r.params)},\n    catchAll: $catch_val,\n    view: $view_ref,\n    errorView: $err_ref,\n    server: $server_ref,\n    layouts: [${std.text.join(layout_refs, ", ")}],\n    layoutServers: [${std.text.join(layout_srv_refs, ", ")}],\n  },")
+    }
+    for imp in imports { lines.push(imp.clone()) }
+    lines.push("")
+    lines.push("const BASE_PATH = ${json_text(norm_base)};")
+    lines.push("const STATIC_CSS_LINKS = ${route_str_array(css_urls)};")
+    lines.push("let cachedCssLinks = null;")
+    lines.push("async function resolveCssLinks() {")
+    lines.push("  if (cachedCssLinks !== null) return cachedCssLinks;")
+    lines.push("  if (STATIC_CSS_LINKS.length > 0 || typeof process === \"undefined\" || !process?.versions?.node) {")
+    lines.push("    cachedCssLinks = STATIC_CSS_LINKS;")
+    lines.push("    return cachedCssLinks;")
+    lines.push("  }")
+    lines.push("  try {")
+    lines.push("    const [{ readFileSync }, { fileURLToPath }, { dirname, join }] = await Promise.all([import([\"node\", \"fs\"].join(\":\")), import([\"node\", \"url\"].join(\":\")), import([\"node\", \"path\"].join(\":\"))]);")
+    lines.push("    const root = dirname(fileURLToPath(import.meta.url));")
+    lines.push("    const raw = readFileSync(join(root, \"public\", \"asset-manifest.json\"), \"utf8\");")
+    lines.push("    const manifest = JSON.parse(raw);")
+    lines.push("    const found = [];")
+    lines.push("    if (manifest && typeof manifest === \"object\") {")
+    lines.push("      for (const href of Object.values(manifest)) {")
+    lines.push("        if (typeof href === \"string\" && href.endsWith(\".css\") && !found.includes(href)) found.push(href);")
+    lines.push("      }")
+    lines.push("    }")
+    lines.push("    cachedCssLinks = found.length > 0 ? found : STATIC_CSS_LINKS;")
+    lines.push("  } catch {")
+    lines.push("    cachedCssLinks = STATIC_CSS_LINKS;")
+    lines.push("  }")
+    lines.push("  return cachedCssLinks;")
+    lines.push("}")
+    lines.push("")
+    lines.push("const escAttr = (s) => String(s).replace(/[&\"<>]/g, (c) => (c === \"&\" ? \"&amp;\" : c === '\"' ? \"&quot;\" : c === \"<\" ? \"&lt;\" : \"&gt;\"));")
+    lines.push("const resolveView = (mod) => mod?.App ?? mod?.Page ?? mod?.Layout ?? mod?.default ?? null;")
+    lines.push("const isHttpResp = (v) => v instanceof Response || (v && typeof v === \"object\" && typeof v.status === \"number\" && \"headers\" in v && v.body && typeof v.body === \"object\" && \"tag\" in v.body);")
+    lines.push("")
+    lines.push("export const routes = compileRoutes([")
+    for e in entries { lines.push(e.clone()) }
+    lines.push("]);")
+    lines.push("")
+    lines.push("const HTTP_METHODS = [\"get\", \"post\", \"put\", \"patch\", \"delete\", \"head\", \"options\"];")
+    lines.push("const methodNameOf = (m) => (typeof m === \"string\" ? m.toLowerCase() : (HTTP_METHODS[m?.tag] ?? String(m?._0 ?? \"get\").toLowerCase()));")
+    lines.push("")
+    lines.push("export async function dispatchRoute(req, runtimeCtx = {}) {")
+    lines.push("  const rawUrl = req?.url;")
+    lines.push("  let pathname = typeof rawUrl === \"string\" ? new URL(rawUrl, \"http://localhost\").pathname : (rawUrl && typeof rawUrl.pathname === \"string\" ? (rawUrl.pathname || \"/\") : \"/\");")
+    lines.push("  if (BASE_PATH && (pathname === BASE_PATH || pathname.startsWith(BASE_PATH + \"/\"))) pathname = pathname.slice(BASE_PATH.length) || \"/\";")
+    lines.push("  const hit = matchRoute(routes, pathname);")
+    lines.push("  if (!hit) return null;")
+    lines.push("  const { route, params } = hit;")
+    lines.push("  const svcs = runtimeCtx.services ?? serverServices(runtimeCtx);")
+    lines.push("  const reqWaitUntil = runtimeCtx.waitUntil ?? runtimeCtx[waitUntilSym];")
+    lines.push("  const reqSignal = runtimeCtx.signal ?? runtimeCtx[abortSignal];")
+    lines.push("  let reqSvcs = svcs;")
+    lines.push("  if ((reqWaitUntil && svcs?.waitUntil !== reqWaitUntil) || (reqSignal && (svcs?.signal !== reqSignal || svcs?.[abortSignal] !== reqSignal))) {")
+    lines.push("    const next = { ...svcs };")
+    lines.push("    if (reqWaitUntil) {")
+    lines.push("      next.waitUntil = reqWaitUntil;")
+    lines.push("      next[waitUntilSym] = reqWaitUntil;")
+    lines.push("    }")
+    lines.push("    if (reqSignal) {")
+    lines.push("      next.signal = reqSignal;")
+    lines.push("      next[abortSignal] = reqSignal;")
+    lines.push("    }")
+    lines.push("    reqSvcs = Object.freeze(next);")
+    lines.push("  }")
+    lines.push("  const bsParams = paramsToBsMap(params);")
+    lines.push("  const method = methodNameOf(req.method);")
+    lines.push("  if (route.isApi && route.server) {")
+    lines.push("    const fn = route.server[method] ?? (method === \"delete\" ? route.server.delete$$ : undefined) ?? route.server.fetch ?? route.server.handle;")
+    lines.push("    if (typeof fn === \"function\") return fn.takesServices ? await fn(reqSvcs, req, bsParams) : await fn(req, bsParams);")
+    lines.push("    return null;")
+    lines.push("  }")
+    lines.push("  if (method === \"post\" && route.server?.action) {")
+    lines.push("    const act = route.server.action;")
+    lines.push("    return act.takesServices ? await act(reqSvcs, req, bsParams) : await act(req, bsParams);")
+    lines.push("  }")
+    lines.push("  let data = {};")
+    lines.push("  for (const ls of route.layoutServers ?? []) {")
+    lines.push("    if (typeof ls?.loader === \"function\") {")
+    lines.push("      const part = ls.loader.takesServices ? await ls.loader(reqSvcs, req, bsParams) : await ls.loader(req, bsParams);")
+    lines.push("      if (isHttpResp(part)) return part;")
+    lines.push("      if (part && typeof part === \"object\") Object.assign(data, part);")
+    lines.push("    }")
+    lines.push("  }")
+    lines.push("  if (typeof route.server?.loader === \"function\") {")
+    lines.push("    const part = route.server.loader.takesServices ? await route.server.loader(reqSvcs, req, bsParams) : await route.server.loader(req, bsParams);")
+    lines.push("    if (isHttpResp(part)) return part;")
+    lines.push("    if (part && typeof part === \"object\") Object.assign(data, part);")
+    lines.push("  }")
+    lines.push("  const pageProps = { ...params, ...data };")
+    lines.push("  if (isDataRequest(req.headers)) return formatDataResponse({ status: 200, propsByRoute: { [route.pattern]: pageProps }, data: pageProps });")
+    lines.push("  const Page = resolveView(route.view);")
+    lines.push("  if (typeof Page !== \"function\") return null;")
+    lines.push("  const layoutViews = (route.layouts ?? []).map(resolveView).filter((v) => typeof v === \"function\");")
+    lines.push("  const Composed = (ctx, props) => {")
+    lines.push("    let node = Page(ctx, props);")
+    lines.push("    for (let i = layoutViews.length - 1; i >= 0; i--) {")
+    lines.push("      const Layout = layoutViews[i];")
+    lines.push("      const childNode = node;")
+    lines.push("      node = Layout(ctx, { ...props, children: childNode });")
+    lines.push("    }")
+    lines.push("    return node;")
+    lines.push("  };")
+    lines.push("  const head = createHeadCollector();")
+    lines.push("  const RootView = (ctx, props) => (out) => {")
+    lines.push("    head.entries.clear();")
+    lines.push("    head.seq = 0;")
+    lines.push("    out.head = head;")
+    lines.push("    return withHead(head, () => Composed(ctx, props)(out));")
+    lines.push("  };")
+    lines.push("  const clientScript = (BASE_PATH || \"\") + \"/routes.client.js\";")
+    lines.push("  const rendered = await renderToStringAsync(RootView, reqSvcs, pageProps, { id: \"app\", script: clientScript, signal: reqSignal });")
+    lines.push("  const headHtml = renderHead(head);")
+    lines.push("  const cssTags = (await resolveCssLinks()).map((href) => \"<link rel=\\\"stylesheet\\\" href=\\\"\" + escAttr(href) + \"\\\">\").join(\"\\n\");")
+    lines.push("  const headParts = [\"<meta charset=\\\"utf-8\\\">\", \"<meta name=\\\"viewport\\\" content=\\\"width=device-width, initial-scale=1\\\">\"];")
+    lines.push("  if (headHtml) headParts.push(headHtml);")
+    lines.push("  if (cssTags) headParts.push(cssTags);")
+    lines.push("  const html = \"<!doctype html>\\n<html>\\n<head>\\n\" + headParts.join(\"\\n\") + \"\\n</head>\\n<body>\\n\" + rendered + \"\\n</body>\\n</html>\";")
+    lines.push("  return { status: 200, headers: new Headers({ \"content-type\": \"text/html; charset=utf-8\" }), body: { tag: 1, _0: html } };")
+    lines.push("}")
+    lines.push("export default routes;")
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Emit ES module `routes.client.js` with lazy dynamic-import chunks for browser code-splitting.
+pub fn emit_browser_route_manifest(routes: Vec<RouteEntry>, base_path: str) -> str {
+    let norm_base = assets_normalize_base(base_path)
+    let lines: Vec<str> = [
+        "// Generated by cli/routes.blood — browser lazy-chunk route manifest.",
+        "import { compileRoutes, createRouter, matchRoute, handleLinkClick } from \"./runtime/router.js\";",
+        "import { browserServices, hydrate, renderTo } from \"./runtime/index.js\";",
+        "",
+        "const BASE_PATH = ${json_text(norm_base)};",
+        "export const routeManifest = [",
+    ]
+    let chunk_idx: u64 = 0
+    for r in routes {
+        if r.is_api || r.view_file.is_empty() { continue }
+        let catch_val = if r.catch_all.is_empty() { "null" } else { json_text(r.catch_all) }
+        lines.push("  {\n    id: ${json_text(r.pattern)},\n    pattern: ${json_text(r.pattern)},\n    params: ${route_str_array(r.params)},\n    catchAll: $catch_val,\n    load: () => import(\"./route_chunks/$chunk_idx.js\"),\n  },")
+        chunk_idx += 1
+    }
+    lines.push("];")
+    lines.push("")
+    lines.push("const routeTree = compileRoutes(routeManifest);")
+    lines.push("const resolveChunkView = (mod) => mod?.Composed ?? mod?.App ?? mod?.Page ?? mod?.default ?? null;")
+    lines.push("let disposeCurrent = null;")
+    lines.push("let browserSvcs = null;")
+    lines.push("async function mountRoute(path, useHydrate, prefetchedView) {")
+    lines.push("  if (typeof document === \"undefined\") return;")
+    lines.push("  const stripped = BASE_PATH && (path === BASE_PATH || path.startsWith(BASE_PATH + \"/\")) ? (path.slice(BASE_PATH.length) || \"/\") : path;")
+    lines.push("  const hit = matchRoute(routeTree, stripped);")
+    lines.push("  if (!hit) return;")
+    lines.push("  const View = typeof prefetchedView === \"function\" ? prefetchedView : resolveChunkView(await hit.route.load());")
+    lines.push("  if (typeof View !== \"function\") return;")
+    lines.push("  const el = document.getElementById(\"app\");")
+    lines.push("  if (!el) return;")
+    lines.push("  if (!browserSvcs) browserSvcs = browserServices();")
+    lines.push("  if (disposeCurrent) { disposeCurrent(); disposeCurrent = null; }")
+    lines.push("  if (useHydrate && document.getElementById(\"app-state\")) {")
+    lines.push("    disposeCurrent = hydrate(View, browserSvcs, { id: \"app\" });")
+    lines.push("  } else {")
+    lines.push("    const allProps = router.propsByRoute();")
+    lines.push("    const routeProps = (allProps && (allProps[hit.route.id] ?? allProps[hit.route.pattern])) ?? {};")
+    lines.push("    el.textContent = \"\";")
+    lines.push("    disposeCurrent = renderTo(el, View, browserSvcs, { ...hit.params, ...routeProps });")
+    lines.push("  }")
+    lines.push("}")
+    lines.push("")
+    lines.push("export const router = createRouter({")
+    lines.push("  tree: routeTree,")
+    lines.push("  basePath: ${json_text(norm_base)},")
+    lines.push("  loadView: async (_id, route) => (typeof route?.load === \"function\" ? resolveChunkView(await route.load()) : null),")
+    lines.push("  onNavigate: (info) => { void mountRoute(info.pathname, false, info.view); },")
+    lines.push("});")
+    lines.push("")
+    lines.push("if (typeof document !== \"undefined\") {")
+    lines.push("  document.addEventListener(\"click\", (e) => {")
+    lines.push("    const anchor = e.target && typeof e.target.closest === \"function\" ? e.target.closest(\"a[href]\") : null;")
+    lines.push("    if (!anchor) return;")
+    lines.push("    const href = anchor.getAttribute(\"href\");")
+    lines.push("    if (!href) return;")
+    lines.push("    handleLinkClick(router, e, href);")
+    lines.push("  });")
+    lines.push("  if (typeof window !== \"undefined\" && window.location) {")
+    lines.push("    void mountRoute(window.location.pathname, true, null);")
+    lines.push("  }")
+    lines.push("}")
+    lines.push("export default router;")
+    "${std.text.join(lines, "\n")}\n"
+}
+
+test "t10_routes_parse_and_sort" {
+    let .Ok((p0, ps0, c0)) = parse_route_pattern("index.blsx") else { assert false; return }
+    assert p0 == "/" && ps0.is_empty() && c0.is_empty()
+    let .Ok((p1, ps1, c1)) = parse_route_pattern("[org]/[repo].blsx") else { assert false; return }
+    assert p1 == "/[org]/[repo]" && ps1.len() == 2 && c1.is_empty()
+    let .Ok((p2, _, c2)) = parse_route_pattern("docs/[...path].blsx") else { assert false; return }
+    assert p2 == "/docs/[...path]" && c2 == "path"
+    assert parse_route_pattern("[id]/items/[id].blsx").is_err()
+    assert parse_route_pattern("docs/[...rest]/edit.blsx").is_err()
+    assert parse_route_pattern("posts/[].blsx").is_err()
+
+    let r_catch = RouteEntry { pattern: "/docs/[...path]", view_file: "routes/docs/[...path].blsx", server_file: "", layouts: [], layout_servers: [], is_api: false, params: [], catch_all: "path" }
+    let r_param = RouteEntry { pattern: "/docs/[slug]", view_file: "routes/docs/[slug].blsx", server_file: "", layouts: [], layout_servers: [], is_api: false, params: ["slug"], catch_all: "" }
+    let r_static = RouteEntry { pattern: "/docs/intro", view_file: "routes/docs/intro.blsx", server_file: "", layouts: [], layout_servers: [], is_api: false, params: [], catch_all: "" }
+    let sorted = sort_routes([r_catch, r_param, r_static])
+    assert sorted[0].pattern == "/docs/intro" && sorted[1].pattern == "/docs/[slug]" && sorted[2].pattern == "/docs/[...path]"
+}
+
+test "t10_routes_emit_manifests" {
+    let r1 = RouteEntry { pattern: "/", view_file: "routes/index.blsx", server_file: "routes/index.server.bls", layouts: ["routes/_layout.blsx"], layout_servers: ["routes/_layout.server.bls"], is_api: false, params: [], catch_all: "" }
+    let r2 = RouteEntry { pattern: "/api/runs/[id]", view_file: "", server_file: "routes/api/runs/[id].bls", layouts: [], layout_servers: [], is_api: true, params: ["id"], catch_all: "" }
+    let sjs = emit_server_route_manifest([r1.clone(), r2.clone()])
+    assert sjs.contains("compileRoutes([") && sjs.contains("dispatchRoute") && sjs.contains("isApi: true")
+    assert sjs.contains("route.server.delete$$") && sjs.contains("<!doctype html>") && sjs.contains("createHeadCollector")
+    assert sjs.contains("pageProps = { ...params, ...data }") && sjs.contains("children: childNode")
+    assert !sjs.contains("node:") && sjs.contains("[\"node\", \"fs\"].join(\":\")")
+    assert sjs.contains("abortSignal") && sjs.contains("waitUntilSym")
+    assert sjs.contains("renderToStringAsync(RootView, reqSvcs, pageProps, { id: \"app\", script: clientScript, signal: reqSignal })")
+    let bjs = emit_browser_route_manifest([r1, r2], "/app/")
+    assert bjs.contains("createRouter({") && bjs.contains("basePath: \"/app\"") && !bjs.contains("/api/runs/[id]")
+    assert bjs.contains("tree: routeTree") && bjs.contains("hydrate(") && bjs.contains("handleLinkClick(")
+}
+
+test "t10_routes_excludes_underscore_files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("routes/api")?
+        std.sys.Fs.write("routes/index.blsx", std.bytes.of_str("export view App() { <div/> }"))?
+        std.sys.Fs.write("routes/_layout.blsx", std.bytes.of_str("export view App() { <div/> }"))?
+        std.sys.Fs.write("routes/_error.blsx", std.bytes.of_str("export view App() { <div/> }"))?
+        std.sys.Fs.write("routes/_error.server.bls", std.bytes.of_str(""))?
+        std.sys.Fs.write("routes/api/_helper.bls", std.bytes.of_str(""))?
+        std.sys.Fs.write("routes/api/health.bls", std.bytes.of_str(""))?
+        let .Ok(rs) = discover_routes(".")? else { assert false; return }
+        assert rs.len() == 2
+        assert rs[0].pattern == "/" && rs[0].error_view == "routes/_error.blsx"
+        assert rs[1].pattern == "/api/health" && rs[1].is_api
+    }
+}

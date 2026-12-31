@@ -21,21 +21,64 @@ priv fn test_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std
     }
 }
 
-/// What imported JavaScript is made of: the files, and the versions of packages.
-priv fn test_outside(g: hir.Graph) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    if g.externs.is_empty() { return "" }
+/// Collect every `.sql` file under `dir` as sorted relative paths.
+priv fn collect_sql_files(dir: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    let names: Vec<str> = []
+    let dirs: Set<str> = Set.new()
+    for e in entries {
+        names.push(e.name.clone())
+        if e.kind is .Dir { let _ = dirs.insert(e.name.clone()) }
+    }
+    names.sort()
+    for n in names {
+        if n.starts_with(".") { continue }
+        let path = "$dir/$n"
+        let child_rel = if rel.is_empty() { n.clone() } else { "$rel/$n" }
+        if dirs.contains(n) {
+            collect_sql_files(path, child_rel, mut out)?
+        } else if n.ends_with(".sql") {
+            out.push(child_rel)
+        }
+    }
+}
+
+/// What external inputs tests can observe: imported JavaScript, package lockfiles, and SQL migration files.
+priv fn test_outside_for(migrations: str, g: hir.Graph) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let parts: Vec<str> = []
     for x in g.externs { parts.push(x.specifier.clone()) }
     let files = extern_files(g)?
-    for f in ["package.json", "package-lock.json", "bun.lock", "pnpm-lock.yaml", "yarn.lock"] { if std.sys.Fs.exists(f)? { files.push(f.clone()) } }
+    for f in ["package.json", "package-lock.json", "bun.lock", "pnpm-lock.yaml", "yarn.lock"] {
+        if std.sys.Fs.exists(f)? { files.push(f.clone()) }
+    }
     for path in files {
         parts.push(path.clone())
         parts.push(std.text.from_utf8_lossy(std.sys.Fs.read(path)?))
     }
+    if !migrations.is_empty() && std.sys.Fs.exists(migrations)? {
+        let sql_files: Vec<str> = []
+        collect_sql_files(migrations, "", mut sql_files)?
+        sql_files.sort()
+        for rel in sql_files {
+            parts.push("sql:$rel")
+            parts.push(std.enc.hex_str(std.sys.Fs.read("$migrations/$rel")?))
+        }
+    }
+    if parts.is_empty() { return "" }
     hir.hash_parts(parts)
 }
 
+priv fn test_outside(o: Options, g: hir.Graph) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    test_outside_for(o.cfg.migrations, g)?
+}
+
 fn test_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let code = test_run_once(o)?
+    if o.watch { return test_watch(o)? }
+    code
+}
+
+priv fn test_run_once(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let files = o.files.clone()
     if files.is_empty() { test_files("", mut files)? }
     if files.is_empty() { return main_failed("there are no .bls or .blsx files here") }
@@ -60,14 +103,15 @@ fn test_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pro
     let skipped: u64 = 0
     for g in graphs {
         let env = types.Env.build(g)
-        let outside = hir.hash_parts([SOURCE_HASH, o.engine.clone(), engine.stdout.clone(), test_outside(g)?])
+        let outside = hir.hash_parts([SOURCE_HASH, o.engine.clone(), engine.stdout.clone(), test_outside(o, g)?, o.cfg.raw_hash.clone()])
         for t in driver.find_tests(g, env, outside) {
             let name = "${t.id.module}: ${t.id.name[5..t.id.name.len()]}"
+            if !o.filter.is_empty() && !name.contains(o.filter) { continue }
             if names.contains(name) { continue }
             let _ = names.insert(name.clone())
             // The entry says how the last run of this program ended. A failed test keeps the seed that broke it.
             let key = cache.Key {
-                space: "test", project: "", compiler: SOURCE_HASH, target: o.engine.clone(), options: "",
+                space: "test", project: "", compiler: SOURCE_HASH, target: o.engine.clone(), options: if o.browser { "browser" } else { "" },
                 module: t.id.module.clone(), name: t.id.name.clone(), sig_hash: "", body_hash: "",
             }
             let last = store.get(key)
@@ -82,57 +126,137 @@ fn test_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pro
         }
     }
     let failed: Vec<str> = []
+    let junit_written = false
     if !picked.is_empty() {
         let (pid, nonce) = std.sys.Fs.temp_seed("test")
         let stage = ".bls/test-$pid-$nonce"
-        let ended = try { test_run(o, graphs, stage, entries)? } catch { std.Malformed { .. } => (Option<str>.None, ""), e => fail e }
+        let ended = try { test_run(o, graphs, stage, entries)? } catch { std.Malformed { .. } => (Option<str>.None, "", ""), e => fail e }
         if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
-        let (printed, results) = ended
-        let .Some(text) = printed else { return main_failed("the tests could not be started") }
-        if o.json { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))? } else { std.sys.Stdio.write_out(text)? }
+        let (printed, err_text, results) = ended
+        let .Some(out_text) = printed else { return main_failed("the tests could not be started") }
+        if o.json {
+            let combined = "${out_text}${err_text}"
+            if !combined.is_empty() { std.sys.Stdio.write_err_bytes(std.bytes.of_str(combined))? }
+        } else if o.junit {
+            if !err_text.is_empty() { std.sys.Stdio.write_err_bytes(std.bytes.of_str(err_text))? }
+            if !out_text.trim().is_empty() {
+                std.sys.Stdio.write_out(out_text)?
+                junit_written = true
+            }
+        } else {
+            std.sys.Stdio.write_out("${out_text}${err_text}")?
+        }
         let states: Map<str, str> = Map.new()
         for line in results.split("\n") {
             let words = line.split(" ")
             if words.len() > 1 { states.insert(words[0].clone(), line[words[0].len() + 1..line.len()].clone()) }
         }
         let saved: Vec<(cache.Key, cache.Entry)> = []
-        for i in 0..picked.len() {
-            let state = states.lookup("$i") ?? "unfinished"
-            if state != "ok" { failed.push(picked[i].name.clone()) }
-            if state == "unfinished" && !o.json { std.sys.Stdio.write_out("FAIL ${picked[i].name}\n    did not finish\n")? }
-            let value = if state == "ok" { "ok ${picked[i].seed}" } else { state }
-            saved.push((picked[i].key.clone(), cache.Entry { reads: [], value }))
+        for idx in 0..picked.len() {
+            let state = states.lookup("$idx") ?? "unfinished"
+            if state != "ok" { failed.push(picked[idx].name.clone()) }
+            if state == "unfinished" && !o.json && !o.junit { std.sys.Stdio.write_out("FAIL ${picked[idx].name}\n    did not finish\n")? }
+            let value = if state == "ok" { "ok ${picked[idx].seed}" } else { state }
+            saved.push((picked[idx].key.clone(), cache.Entry { reads: [], value }))
         }
         let _ = store.put_all(saved)
     }
     let passed = picked.len() - failed.len()
     if o.json { std.sys.Stdio.write_out("{\"passed\":$passed,\"failed\":${json_list(failed)},\"unchanged\":$skipped}\n")? }
-    else { std.sys.Stdio.write_out("$passed passed, ${failed.len()} failed, $skipped unchanged\n")? }
+    else if o.junit {
+        if !junit_written {
+            std.sys.Stdio.write_out("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"${picked.len()}\" failures=\"${failed.len()}\" skipped=\"$skipped\"/>\n")?
+        }
+    } else { std.sys.Stdio.write_out("$passed passed, ${failed.len()} failed, $skipped unchanged\n")? }
     if failed.is_empty() { 0 } else { 1 }
 }
 
-/// Returns what the tests printed, and one line for each that ended.
+priv fn test_watch_script(bls_bin: str, pass_args: Vec<str>) -> str {
+    "import fs from \"node:fs\";
+import { spawn } from \"node:child_process\";
+const args = [${std.text.join(pass_args, ", ")}];
+let timer = null, running = false, queued = false;
+function trigger() {
+  if (running) { queued = true; return; }
+  running = true;
+  const child = spawn(${json_text(bls_bin)}, args, { stdio: \"inherit\" });
+  child.on(\"exit\", () => { running = false; if (queued) { queued = false; trigger(); } });
+}
+fs.watch(\".\", { recursive: true }, (_ev, f) => {
+  if (!f) return;
+  const s = String(f);
+  if (s.startsWith(\".\") || s.includes(\"node_modules\") || s.startsWith(\"out/\") || s.startsWith(\"out\\\\\")) return;
+  if (!(s.endsWith(\".bls\") || s.endsWith(\".blsx\") || s.endsWith(\".sql\") || s.endsWith(\".js\") || s.endsWith(\".mjs\") || s.endsWith(\".cjs\") || s.endsWith(\".ts\") || s.endsWith(\".mts\"))) return;
+  clearTimeout(timer);
+  timer = setTimeout(trigger, 120);
+});
+"
+}
+
+priv fn test_watch(o: Options) -> u8 needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dev_dir = ".bls/dev"
+    std.sys.Fs.make_dir_all(dev_dir)?
+    let bls_bin = if std.sys.Fs.exists("out/bls")? { "out/bls" } else if std.sys.Fs.exists("out/test-bls")? { "out/test-bls" } else { "bls" }
+    let pass_args: Vec<str> = ["\"test\""]
+    if o.all { pass_args.push("\"--all\"") }
+    if o.json { pass_args.push("\"--format\""); pass_args.push("\"json\"") }
+    if o.junit { pass_args.push("\"--format\""); pass_args.push("\"junit\"") }
+    if o.browser { pass_args.push("\"--browser\"") }
+    if !o.engine.is_empty() { pass_args.push("\"--engine\""); pass_args.push(json_text(o.engine)) }
+    if !o.filter.is_empty() { pass_args.push("\"--filter\""); pass_args.push(json_text(o.filter)) }
+    if !o.timeout.is_empty() { pass_args.push("\"--timeout\""); pass_args.push(json_text(o.timeout)) }
+    if !o.seed.is_empty() { pass_args.push("\"--seed\""); pass_args.push(json_text(o.seed)) }
+    for f in o.files { pass_args.push(json_text(f)) }
+    let script = test_watch_script(bls_bin, pass_args)
+    build_write(dev_dir, driver.OutFile { path: "test_watch.mjs", text: script })?
+    let cmd = std.sys.command(o.engine)
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    std.sys.arg(mut cmd, "$dev_dir/test_watch.mjs")
+    let r = std.sys.Process.run_status(cmd)?
+    if r.status is std.sys.Exit.Code { code: 0 } { 0 } else { 1 }
+}
+
+/// Returns `(stdout, stderr, results)` from the test runner process.
 priv fn test_run(
     o: Options, graphs: Vec<hir.Graph>, stage: str, entries: Vec<str>,
-) -> (Option<str>, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+) -> (Option<str>, str, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     for (path, text) in runtime_files() { build_write(stage, driver.OutFile { path: "runtime/$path", text: text.clone() })? }
     build_write(stage, driver.OutFile { path: "package.json", text: "{ \"type\": \"module\" }\n" })?
+    let uses_unsafe = false
     for g in graphs {
+        if graph_uses_unsafe_js(g) { uses_unsafe = true }
         for f in driver.emit_all(g, "modules", "../runtime/index.js", js.Mode.Test).files { build_write(stage, f)? }
-        for x in extern_files(g)? { build_write(stage, driver.OutFile { path: "modules/$x", text: std.sys.Fs.read_text(x)? })? }
+        for x in extern_files(g)? {
+            if extern_is_js_source(x) {
+                build_write(stage, driver.OutFile { path: "modules/$x", text: std.sys.Fs.read_text(x)? })?
+            } else {
+                build_write(stage, driver.OutFile { path: "modules/$x", text: "", data: std.sys.Fs.read(x)? })?
+            }
+        }
     }
-    let seed = if o.seed.is_empty() { "" } else { ", seed: ${o.seed}" }
+    let extra_opts = ""
+    if !o.seed.is_empty() { extra_opts = "$extra_opts, seed: ${o.seed}" }
+    if !o.timeout.is_empty() { extra_opts = "$extra_opts, timeoutMs: ${o.timeout}" }
+    if o.junit { extra_opts = "$extra_opts, format: \"junit\"" }
+    let svc_opts = if uses_unsafe { "{ unsafeJs: true }" } else { "" }
+    let dom_import = if o.browser { "const { setupDomEnv } = await import(\"./runtime/testing_dom.js\");\nconst __domCleanup = typeof setupDomEnv === \"function\" ? await setupDomEnv() : null;\n" } else { "" }
+    let dom_clean = if o.browser { "if (typeof __domCleanup === \"function\") await __domCleanup();\n" } else { "" }
     build_write(stage, driver.OutFile {
         path: "run.js"
         text: "process.setSourceMapsEnabled?.(true);
-const { runTests } = await import(\"./runtime/testing.js\");
+${dom_import}const { runTests } = await import(\"./runtime/testing.js\");
 const { serverServices } = await import(\"./runtime/server.js\");
 const tests = [];
 for (const [module, title, name, index, last] of [${std.text.join(entries, ", ")}]) {
   const { __bls_tests } = await import(\"./modules/\" + module);
   tests.push({ ...__bls_tests.find((t) => t.name === title), ...last, name, index });
 }
-await runTests(tests, serverServices(), { file: new URL(\"./results\", import.meta.url)$seed });
+try {
+  await runTests(tests, serverServices($svc_opts), { file: new URL(\"./results\", import.meta.url)$extra_opts });
+} finally {
+  ${dom_clean}
+}
 process.exit();
 "
     })?
@@ -141,5 +265,30 @@ process.exit();
     cmd.timeout_ns = 600_000_000_000
     let r = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
     let results = if std.sys.Fs.exists("$stage/results")? { std.sys.Fs.read_text("$stage/results")? } else { "" }
-    if r is .Some(x) { (.Some("${x.stdout}${x.stderr}"), results) } else { (.Some("the tests took more than 10 minutes\n"), results) }
+    if r is .Some(x) { (.Some(x.stdout.clone()), x.stderr.clone(), results) } else { (.Some(""), "the tests took more than 10 minutes\n", results) }
+}
+
+test "t10_test_outside_hashes_sql_migrations" {
+    provide { std.sys.MemFs } {
+        let g = hir.Graph { modules: [], externs: [], diags: [] }
+        let empty_h = test_outside_for("migrations", g)?
+        assert empty_h == ""
+        std.sys.Fs.make_dir_all("migrations")?
+        std.sys.Fs.write("migrations/001_init.sql", std.bytes.of_str("CREATE TABLE items (id INT);\n"))?
+        let h1 = test_outside_for("migrations", g)?
+        assert !h1.is_empty()
+        std.sys.Fs.write("migrations/001_init.sql", std.bytes.of_str("CREATE TABLE items (id INT, name TEXT);\n"))?
+        let h2 = test_outside_for("migrations", g)?
+        assert h2 != h1
+        std.sys.Fs.write("migrations/002_idx.sql", std.bytes.of_str("CREATE INDEX idx_items ON items(id);\n"))?
+        let h3 = test_outside_for("migrations", g)?
+        assert h3 != h2
+    }
+}
+
+test "t10_test_watch_watches_extern_js_ts" {
+    let s = test_watch_script("bls", ["\"test\""])
+    for ext in [".bls", ".blsx", ".sql", ".js", ".mjs", ".cjs", ".ts", ".mts"] {
+        assert s.contains("s.endsWith(\"$ext\")")
+    }
 }

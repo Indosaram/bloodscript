@@ -42,6 +42,7 @@ namespace syntax
 @derive(Eq, Show) pub struct ClosureParam { pub name: Name, pub ty: Option<Type> }
 @derive(Eq, Show) pub enum Cond { Expr { value: Expr }, Let { pattern: Pattern, value: Expr } }
 
+@derive(Eq, Show) pub struct LayerArg { pub path: Vec<Name>, pub args: Vec<Expr> = [] }
 @derive(Eq, Show) pub struct Expr { pub kind: ExprKind, pub span: Span }
 @derive(Eq, Show) pub enum ExprKind {
     Int { text: str, suffix: NumSuffix }, Float { text: str, suffix: NumSuffix }, Bool { value: bool },
@@ -58,7 +59,7 @@ namespace syntax
     If { cond: Box<Cond>, then: Block, otherwise: Option<Box<Expr>> },
     Match { subject: Box<Expr>, arms: Vec<MatchArm> },
     Closure { is_async: bool, params: Vec<ClosureParam>, ret: Option<Type>, effects: Box<Effects>, body: Block },
-    Provide { layers: Vec<Vec<Name>>, body: Block },
+    Provide { layers: Vec<LayerArg>, body: Block },
     Try { body: Block, arms: Vec<MatchArm> },
     Block { block: Block },
     Markup { element: Box<Element> },
@@ -88,9 +89,9 @@ namespace syntax
     Expr { value: Expr }, Error,
 }
 
-@derive(Copy, Eq, Show) pub enum AttrSpace { Plain, On, Bind, Class }
+@derive(Copy, Eq, Show) pub enum AttrSpace { Plain, On, Bind, Class, Style, Prop, Spread }
 @derive(Eq, Show) pub enum AttrValue { Flag, Text { value: str }, Expr { value: Expr } }
-@derive(Eq, Show) pub struct MarkupAttr { pub space: AttrSpace, pub name: Name, pub value: AttrValue, pub span: Span }
+@derive(Eq, Show) pub struct MarkupAttr { pub space: AttrSpace, pub name: Name, pub value: AttrValue, pub span: Span, pub modifiers: Vec<Name> = [] }
 @derive(Eq, Show) pub enum Child { Text { value: str, span: Span }, Expr { value: Expr }, Element { element: Element } }
 @derive(Eq, Show) pub struct Element { pub tag: Name, pub attrs: Vec<MarkupAttr>, pub children: Vec<Child>, pub self_closing: bool, pub span: Span }
 
@@ -105,7 +106,11 @@ namespace syntax
     pub attrs: Vec<Attribute>, pub is_async: bool, pub name: Name, pub generics: Vec<GenericParam>,
     pub params: Vec<Param>, pub ret: Option<Type>, pub effects: Effects, pub body: Option<Block>, pub span: Span,
 }
-@derive(Eq, Show) pub enum ExternMember { Fn { decl: FnDecl }, Type { name: Name } }
+@derive(Copy, Eq, Show) pub enum ExternFnKind { Fn, New, Method, Prop }
+@derive(Eq, Show) pub enum ExternMember {
+    Fn { decl: FnDecl, kind: ExternFnKind },
+    Type { attrs: Vec<Attribute>, name: Name, generics: Vec<GenericParam> },
+}
 @derive(Eq, Show) pub enum ItemKind {
     Fn { decl: FnDecl },
     Struct { name: Name, generics: Vec<GenericParam>, fields: Vec<FieldDef> },
@@ -115,12 +120,13 @@ namespace syntax
     Alias { name: Name, generics: Vec<GenericParam>, ty: Type },
     Const { name: Name, ty: Type, value: Expr },
     Extern { source: str, members: Vec<ExternMember> },
-    Layer { name: Name, service: Vec<Name>, methods: Vec<FnDecl> },
+    Layer { name: Name, params: Vec<Param>, service: Vec<Name>, needs: EffectSet, methods: Vec<FnDecl> },
     View { name: Name, generics: Vec<GenericParam>, params: Vec<Param>, render: EffectSet, client: EffectSet, body: Block },
     Test { title: str, params: Vec<Param>, is_property: bool, effects: Effects, body: Block },
     Error,
 }
 @derive(Eq, Show) pub struct Item { pub attrs: Vec<Attribute>, pub exported: bool, pub docs: Vec<str>, pub kind: ItemKind, pub span: Span }
-@derive(Eq, Show) pub struct Import { pub names: Vec<Name>, pub source: str, pub span: Span }
+@derive(Eq, Show) pub struct ImportName { pub name: Name, pub alias: Option<Name> = .None }
+@derive(Eq, Show) pub struct Import { pub names: Vec<ImportName>, pub source: str, pub span: Span, pub is_export: bool = false }
 @derive(Eq, Show) pub struct File { pub imports: Vec<Import>, pub items: Vec<Item>, pub comments: Vec<Token> }
 @derive(Eq, Show) pub struct ParseResult { pub file: File, pub diags: Vec<Diag> }

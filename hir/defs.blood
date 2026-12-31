@@ -53,6 +53,8 @@ priv fn defs_kind_tag(kind: DefKind) -> str {
         .Alias => "Alias",
         .Const => "Const",
         .Extern => "Extern",
+        .ExternFn => "ExternFn",
+        .ExternType => "ExternType",
         .Layer => "Layer",
         .View => "View",
         .Test => "Test",
@@ -120,9 +122,11 @@ priv fn defs_sig_item(item: syntax.Item) -> syntax.Item {
             source: source.clone(),
             members: members.clone(),
         },
-        .Layer { name, service, methods } => .Layer {
+        .Layer { name, params, service, needs, methods } => .Layer {
             name: name.clone(),
+            params: params.clone(),
             service: service.clone(),
+            needs: needs.clone(),
             methods: defs_strip_methods(methods),
         },
         .View { name, generics, params, render, client, .. } => .View {
@@ -203,6 +207,45 @@ pub fn module_defs(path: str, source: str, file: syntax.File, mut diags: Vec<Mod
     let seen = Set.new<str>()
     for idx in 0..file.items.len() {
         let item = file.items[idx]
+        if item.kind is .Extern { source: ext_src, members } {
+            for mem in members {
+                let (mkind, mname, mspan) = match mem {
+                    .Fn { decl, .. } => (DefKind.ExternFn, decl.name.text.clone(), decl.span),
+                    .Type { name, .. } => (DefKind.ExternType, name.text.clone(), name.span),
+                }
+                if seen.contains(mname) {
+                    diags.push(ModuleDiag {
+                        module: path.clone(),
+                        diag: syntax.Diag {
+                            code: "E_DUPLICATE",
+                            span: mspan,
+                            message: "duplicate definition '$mname'",
+                        },
+                    })
+                    continue
+                }
+                let _ = seen.insert(mname.clone())
+                let single = syntax.Item {
+                    attrs: item.attrs.clone(),
+                    exported: item.exported,
+                    docs: [],
+                    kind: .Extern { source: ext_src.clone(), members: [mem.clone()] },
+                    span: item.span,
+                }
+                let sig_hash = defs_sig_hash(source, file, mkind, single)
+                let body_hash = defs_body_hash(source, file, single)
+                out.push(Def {
+                    id: DefId { module: path.clone(), name: mname },
+                    kind: mkind,
+                    exported: item.exported,
+                    sig_hash,
+                    body_hash,
+                    item: idx,
+                    start: item.span.start,
+                })
+            }
+            continue
+        }
         let .Some(meta) = defs_item_meta(item) else { continue }
         let kind = meta.0
         let name = meta.1

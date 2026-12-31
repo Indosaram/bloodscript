@@ -4,7 +4,7 @@ import { BsMap, BsSet, Bytes_from_text, Bytes_to_text } from "./collections.js";
 import { Fail, showF64, str_parse_f64, Trap } from "./core.js";
 
 // The numbers are those of `trap_number` in wasm/ops.blood.
-const TRAPS = ["overflow", "divide_by_zero", "convert", "index", "surrogate", "length", "assert", "panic", "memory"];
+const TRAPS = "overflow divide_by_zero convert index surrogate length assert panic memory".split(" ");
 const VIEWS = { i32: Int32Array, u32: Uint32Array, i64: BigInt64Array, u64: BigUint64Array, f64: Float64Array };
 const utf16 = new TextDecoder("utf-16le", { ignoreBOM: true });
 
@@ -48,23 +48,27 @@ export class Io {
   }
   enter() { if (this.depth++ === 0) this.clear(); }
   // Shows the caller what the module changed.
-  leave() {
+  leave(commit = true) {
     if (--this.depth > 0) return;
-    try { for (const [value, [at, codec]] of this.sent) if (codec.changes) codec.update(this, value, at); }
-    finally { if (this.sent.size) this.sent.clear(); if (this.known.size) this.known.clear(); }
+    try { if (commit) for (const [value, [at, codec]] of this.sent) if (codec.changes) codec.update(this, value, at); }
+    finally { this.sent.clear(); this.known.clear(); }
   }
   share(value, at, codec) { this.known.set(at, value); this.sent.set(value, [at, codec]); }
+  fill(value, at, codec, f) {
+    this.share(value, at, codec);
+    try { f(); return at; } catch (e) { this.known.delete(at); this.sent.delete(value); throw e; }
+  }
 }
 
 // `id` marks codecs whose JavaScript and Wasm values are already the same.
-const plain = (wasm, put, take, id = false) => ({ wasm, put, take, plain: true, id });
-export const bool = plain("i32", (io, x) => (x ? 1 : 0), (io, r) => r !== 0);
-export const i32 = plain("i32", (io, x) => x, (io, r) => r, true);
-export const u32 = plain("i32", (io, x) => x | 0, (io, r) => r >>> 0);
-export const i64 = plain("i64", (io, x) => x, (io, r) => r, true);
-export const u64 = plain("i64", (io, x) => BigInt.asIntN(64, x), (io, r) => BigInt.asUintN(64, r));
-export const f64 = plain("f64", (io, x) => x, (io, r) => r, true);
-export const unit = plain("i32", () => 0, () => undefined);
+const plain = (wasm, put, take, id = false, kind = "") => ({ wasm, put, take, plain: true, id, kind });
+export const bool = /*#__PURE__*/ plain("i32", (io, x) => (x ? 1 : 0), (io, r) => r !== 0);
+export const i32 = /*#__PURE__*/ plain("i32", (io, x) => x, (io, r) => r, true, "i32");
+export const u32 = /*#__PURE__*/ plain("i32", (io, x) => x | 0, (io, r) => r >>> 0, false, "u32");
+export const i64 = /*#__PURE__*/ plain("i64", (io, x) => x, (io, r) => r, true, "i64");
+export const u64 = /*#__PURE__*/ plain("i64", (io, x) => BigInt.asIntN(64, x), (io, r) => BigInt.asUintN(64, r), false, "u64");
+export const f64 = /*#__PURE__*/ plain("f64", (io, x) => x, (io, r) => r, true, "f64");
+export const unit = /*#__PURE__*/ plain("i32", () => 0, () => undefined);
 
 export const str = {
   wasm: "i32",
@@ -149,7 +153,6 @@ export const shared = (changes, { make, fill, update }) => {
   return codec;
 };
 
-const numbers = new Map([[i32, "i32"], [u32, "u32"], [i64, "i64"], [u64, "u64"], [f64, "f64"]]);
 export const list = (element, changes) => {
   let codec;
   const size = () => (codec.wasm === "i32" ? 4 : 8);
@@ -157,18 +160,18 @@ export const list = (element, changes) => {
     make: () => [],
     fill(io, xs, me) {
       codec ??= element();
-      const n = xs.length, at = io.alloc(16 + n * size()), kind = numbers.get(codec);
+      const n = xs.length, at = io.alloc(16 + n * size()), kind = codec.kind;
       io.setInt(at, n);
       io.setInt(at + 4, n);
       io.setInt(at + 8, at + 16);
-      io.share(xs, at, me);
-      if (kind) io.array(kind, at + 16, n).set(xs);
-      else for (let i = 0; i < n; i++) io.write(codec, at + 16 + i * size(), xs[i]);
-      return at;
+      return io.fill(xs, at, me, () => {
+        if (kind) io.array(kind, at + 16, n).set(xs);
+        else for (let i = 0; i < n; i++) io.write(codec, at + 16 + i * size(), xs[i]);
+      });
     },
     update(io, xs, at) {
       codec ??= element();
-      const n = io.int(at), from = io.int(at + 8) >>> 0, kind = numbers.get(codec);
+      const n = io.int(at), from = io.int(at + 8) >>> 0, kind = codec.kind;
       xs.length = n;
       if (kind) { const a = io.array(kind, from, n); for (let i = 0; i < n; i++) xs[i] = a[i]; }
       else for (let i = 0; i < n; i++) xs[i] = io.read(codec, from + i * size());
@@ -183,15 +186,15 @@ const buffer = (Type) => (changes) => {
     fill(io, xs, me) {
       const at = io.alloc(8 + xs.byteLength);
       io.setInt(at, xs.length);
-      io.share(xs, at, me);
       inside(io, at).set(xs);
+      io.share(xs, at, me);
       return at;
     },
     update: (io, xs, at) => xs.set(inside(io, at)),
   });
 };
-export const bytes = buffer(Uint8Array);
-export const floats = buffer(Float64Array);
+export const bytes = /*#__PURE__*/ buffer(Uint8Array);
+export const floats = /*#__PURE__*/ buffer(Float64Array);
 
 // `into` and `from` name the module's functions between a list of entries and a map or set. `key` returns the dictionary
 // of the keys.
@@ -204,8 +207,8 @@ const keyed = (Type, entryKey) => (entries, key, into, from, changes) => shared(
     for (const e of all) m.entries.set(d.key(entryKey(e)), e);
   },
 });
-export const map = keyed(BsMap, (e) => e[0]);
-export const set = keyed(BsSet, (e) => e);
+export const map = /*#__PURE__*/ keyed(BsMap, (e) => e[0]);
+export const set = /*#__PURE__*/ keyed(BsSet, (e) => e);
 
 // Whether `run` came to its end. After anything thrown, the caller does the same work in JavaScript from the start, which
 // throws again at the right place: `run` changes nothing before it has all results.
@@ -243,26 +246,32 @@ export function wrap(io, name, params, ret, fail) {
   }
   return (...args) => {
     io.enter();
+    let ran = false;
     try {
       for (let i = 0; i < args.length; i++) args[i] = params[i].put(io, args[i]);
+      ran = true;
       const r = f(...args);
       if (!fail || io.x.failing.value === 0) return ret.take(io, r);
       throw new Fail(io.failure(fail));
-    } finally { io.leave(); }
+    } finally { io.leave(ran); }
   };
 }
 
 // `str` is how the module holds text.
 export const imports = (io, str) => ({
   trap(code, message, site) {
-    const e = new Trap(TRAPS[code], message ? str.take(io, message) : undefined), where = io.sites[site];
+    const e = new Trap(TRAPS[code], message ? str.take(io, message) : undefined), where = io.sites[site], s = String(e.stack);
     e.site = where;
-    if (where) e.stack = e.name + ": " + e.message + "\n    at " + where + String(e.stack).slice(String(e.stack).indexOf("\n"));
+    if (where) e.stack = e.name + ": " + e.message + "\n    at " + where + s.slice(s.indexOf("\n"));
     throw e;
   },
   print: (text) => { console.log(str.take(io, text)); },
   rem: (a, b) => a % b,
   f64_text: (x) => str.put(io, showF64.show(x)),
+  f64_pow: Math.pow,
+  f64_exp: Math.exp,
+  f64_ln: Math.log,
+  f64_round: Math.round,
   quote: (s) => str.put(io, JSON.stringify(str.take(io, s))),
   lower: (s) => str.put(io, str.take(io, s).toLowerCase()),
   upper: (s) => str.put(io, str.take(io, s).toUpperCase()),
@@ -282,21 +291,23 @@ const memoryImports = (io) => ({
 });
 
 // `given` is what the module imports, `options` what the engine provides.
-export async function instantiate(url, given, options) {
-  let made;
-  if (url.protocol === "file:") {
+export async function instantiate(source, given, options) {
+  let raw = source;
+  if (!globalThis.__BLS_BROWSER__ && source?.protocol === "file:") {
     // Named in a variable so that bundlers for the browser leave it alone.
     const files = "node:fs/promises";
-    made = await WebAssembly.instantiate(await (await import(files)).readFile(url), given, options);
-  } else {
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(url + " answered " + response.status);
+    raw = await (await import(files)).readFile(source);
+  } else if (source?.protocol) {
+    const res = await fetch(source);
+    if (!res.ok) throw new Error(source + " answered " + res.status);
     // Streaming works only when the server names the type.
-    made = response.headers.get("content-type")?.startsWith("application/wasm")
-      ? await WebAssembly.instantiateStreaming(response, given, options)
-      : await WebAssembly.instantiate(await response.arrayBuffer(), given, options);
+    if (res.headers.get("content-type")?.startsWith("application/wasm")) {
+      return (await WebAssembly.instantiateStreaming(res, given, options)).instance.exports;
+    }
+    raw = await res.arrayBuffer();
   }
-  return made.instance.exports;
+  const made = await WebAssembly.instantiate(raw, given, options);
+  return made.instance ? made.instance.exports : made.exports;
 }
 
 // `sites` are the source positions that the module's traps name by number.

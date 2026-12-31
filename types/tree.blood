@@ -23,7 +23,7 @@ namespace types
 @derive(Eq, Show) pub enum TStrPart { Text { value: str }, Show { value: TExpr } }
 @derive(Eq, Show) pub enum TCond { Expr { value: TExpr }, Let { pattern: TPattern, value: TExpr } }
 @derive(Eq, Show) pub struct TArm { pub pattern: TPattern, pub guard: Option<TExpr>, pub body: TExpr }
-@derive(Eq, Show) pub struct LayerUse { pub layer: hir.DefId, pub service: hir.DefId }
+@derive(Eq, Show) pub struct LayerUse { pub layer: hir.DefId, pub service: hir.DefId, pub args: Vec<TExpr> = [] }
 
 /// How `e?` leaves: `Option` returns None, `Result` returns Err, `Fails` raises to the nearest try or caller.
 @derive(Copy, Eq, Show) pub enum Leave { Option, Result, Fails }
@@ -90,7 +90,7 @@ namespace types
     Expr { value: TExpr }, Error,
 }
 
-@derive(Eq, Show) pub struct TAttr { pub space: syntax.AttrSpace, pub name: str, pub value: TExpr, pub span: syntax.Span }
+@derive(Eq, Show) pub struct TAttr { pub space: syntax.AttrSpace, pub name: str, pub value: TExpr, pub span: syntax.Span, pub modifiers: Vec<str> = [] }
 /// `Dynamic` holds text, a number, a ViewNode, or an Option or List of ViewNode. `body` and `key` are closures.
 @derive(Eq, Show) pub enum TMarkup {
     Text { value: str },
@@ -99,12 +99,16 @@ namespace types
     Dynamic { value: TExpr },
     Element { tag: str, attrs: Vec<TAttr>, children: Vec<TMarkup>, span: syntax.Span },
     View { id: hir.DefId, type_args: Vec<Ty>, props: Vec<TField>, span: syntax.Span },
-    For { each: TExpr, key: TExpr, body: TExpr, row_height: Option<TExpr> },
+    For { each: TExpr, key: TExpr, body: TExpr, row_height: Option<TExpr>, fallback: Option<TExpr> },
     Show { when: TExpr, fallback: Option<TExpr>, children: Vec<TMarkup> },
     Suspense { fallback: TExpr, error: Option<TExpr>, children: Vec<TMarkup> },
     Portal { target: TExpr, children: Vec<TMarkup> },
-    /// `view` is a `View`. `on` says when a static page loads its code: "load", "idle", or "visible".
+    /// `view` is a `View`. `on` says when a static page loads its code: "load", "idle", "visible", "interaction", "media:...", or "client_only".
     Island { on: str, view: Box<TMarkup> },
+    Key { by: TExpr, children: Vec<TMarkup> },
+    ErrorBoundary { fallback: TExpr, children: Vec<TMarkup> },
+    Head { children: Vec<TMarkup> },
+    JsonLd { data: TExpr, key: Option<TExpr> },
 }
 
 /// A function value used where another function type is expected, or a call that needs services.

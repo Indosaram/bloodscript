@@ -1,7 +1,7 @@
 // `Page` in tests: shows a view in the small DOM of dom.js and does what a person would do.
 import { None, onTaskError, trap } from "./core.js";
 import { document, install, PageEvent } from "./dom.js";
-import { renderTo } from "./ui.js";
+import { renderTo } from "./hydrate.js";
 
 let close, broken;
 export function Page_open(view) {

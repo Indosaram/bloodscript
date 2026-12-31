@@ -1,0 +1,96 @@
+import { Crypto } from "std/crypto"
+import { Db, DbError, DbValue, Env } from "std/server"
+import { Clock } from "std/shared"
+import { Csrf, Csp, HttpResponse, Request, SameSite, SetCookie } from "std/http"
+
+export async fn action(req: Request) -> HttpResponse needs { Db, Crypto, Clock, Env } {
+    let origin = match Env.get("APP_ORIGIN") {
+        Some(v) => v.trim()
+        None => {
+            return HttpResponse.text(500, "app origin not configured")
+        }
+    }
+    if origin.is_empty() {
+        return HttpResponse.text(500, "app origin not configured")
+    }
+    if !Csrf.check(req, origin) {
+        return HttpResponse.text(403, "csrf rejected")
+    }
+    let form = try {
+        await req.form(65536)?
+    } catch {
+        _ => {
+            return HttpResponse.text(400, "invalid form")
+        }
+    }
+    let email = (form.get("email") ?? "").trim()
+    let password = form.get("password") ?? ""
+    if email.is_empty() || password.len() < 8 {
+        return HttpResponse.text(400, "email and 8+ character password required")
+    }
+    let token = Crypto.random_bytes(32).to_base64url()
+    let now_ms = Clock.now_unix_ms()
+    let expires_ms = now_ms + 86400000
+    let status = try {
+        await Db.transaction(async fn() {
+            let existing = await Db.query("SELECT id, password_hash FROM users WHERE email = ?", [DbValue.Text(email)])?
+            var user_id: i64 = 0
+            if existing.is_empty() {
+                let hashed = try {
+                    await Crypto.hash_password(password)?
+                } catch {
+                    _ => {
+                        return 500
+                    }
+                }
+                let inserted = await Db.execute("INSERT INTO users (email, name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)", [DbValue.Text(email), DbValue.Text(email), DbValue.Text(hashed), DbValue.Text("member"), DbValue.Int(now_ms)])?
+                match inserted.last_insert_id {
+                    Some(id) => {
+                        user_id = id
+                    }
+                    None => {
+                        fail DbError.Failed("missing inserted user id")
+                    }
+                }
+            } else {
+                match existing[0].i64("id") {
+                    Ok(id) => {
+                        user_id = id
+                    }
+                    Err(_) => {
+                        return 500
+                    }
+                }
+                let stored_hash = match existing[0].str("password_hash") {
+                    Ok(h) => h
+                    Err(_) => {
+                        return 401
+                    }
+                }
+                if stored_hash.is_empty() {
+                    return 401
+                }
+                let verified = try {
+                    await Crypto.verify_password(password, stored_hash)?
+                } catch {
+                    _ => false
+                }
+                if !verified {
+                    return 401
+                }
+            }
+            let _ = await Db.execute("INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)", [DbValue.Text(token), DbValue.Int(user_id), DbValue.Int(expires_ms)])?
+            200
+        })?
+    } catch {
+        _ => 500
+    }
+    if status == 401 {
+        return HttpResponse.text(401, "invalid credentials")
+    }
+    if status != 200 {
+        return HttpResponse.text(500, "database error")
+    }
+    let csp = Csp.build([("default-src", "'self'"), ("style-src", "'self'")], None)
+    HttpResponse.redirect(302, "/dashboard").with_header("content-security-policy", csp).with_cookie(SetCookie { name: "session", value: token, http_only: true, secure: true, same_site: SameSite.Lax, path: "/", max_age: Some(86400) })
+}

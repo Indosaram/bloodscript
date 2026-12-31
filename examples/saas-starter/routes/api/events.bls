@@ -1,0 +1,11 @@
+import { Clock } from "std/shared"
+import { Sse } from "std/server"
+import { HttpResponse, Request } from "std/http"
+
+export fn get(req: Request) -> HttpResponse needs { Clock } {
+    Sse.stream(async fn(send) {
+        send("connected")
+        await Clock.sleep_ms(10)
+        send("heartbeat")
+    })
+}

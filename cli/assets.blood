@@ -1,0 +1,307 @@
+/// Asset pipeline: CSS bundling/minification, `public/` copying, content-hashed fingerprinting,
+/// and deterministic `asset-manifest.json` generation.
+namespace cli
+
+pub struct AssetManifest {
+    pub entries: Map<str, str>,
+}
+
+/// First 8 lowercase hex characters of the SHA-256 digest of `data`.
+pub fn content_hash8(data: [u8]) -> str {
+    let hex = std.enc.hex_str(std.crypto.sha256(data))
+    if hex.len() >= 8 { hex[0..8].clone() } else { hex }
+}
+
+/// Inserts `-<8hex>` before the last `.` in the basename of `path`.
+pub fn fingerprint_name(path: str, data: [u8]) -> str {
+    let hash = content_hash8(data)
+    let dir_end: u64 = match last_byte_index(path, 47) {
+        .Some(idx) => idx + 1,
+        .None => 0,
+    }
+    let dir = path[0..dir_end].clone()
+    let base = path[dir_end..path.len()].clone()
+    match last_byte_index(base, 46) {
+        .Some(dot) => {
+            if dot == 0 {
+                "$dir$base-$hash"
+            } else {
+                let stem = base[0..dot].clone()
+                let ext = base[dot..base.len()].clone()
+                "$dir$stem-$hash$ext"
+            }
+        }
+        .None => "$dir$base-$hash",
+    }
+}
+
+/// Bundles and minifies each CSS file via `bun build` when available, falling back to raw bytes.
+pub fn build_css_assets(
+    css_files: Vec<str>,
+    stage: str,
+    base_path: str,
+    mut files: Vec<driver.OutFile>,
+    mut manifest: AssetManifest,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if css_files.is_empty() { return "" }
+    let bp = assets_normalize_base(base_path)
+    let stage_clean = assets_trim_slash(stage)
+    let css_out_dir = "$stage_clean/css"
+    let bun_ok = assets_has_bun()
+    if bun_ok { std.sys.Fs.make_dir_all(css_out_dir)? }
+    // Count basenames to detect collisions (e.g. `a/style.css` vs `b/style.css`).
+    let base_counts: Map<str, u64> = Map.new()
+    for file in css_files {
+        let base_name = assets_basename(file)
+        let norm_base = if base_name.ends_with(".css") { base_name } else { "$base_name.css" }
+        let prev = base_counts.lookup(norm_base) ?? 0
+        base_counts.insert(norm_base, prev + 1)
+    }
+    let used_names: Set<str> = Set.new()
+    let emitted: Vec<str> = []
+    for idx in 0..css_files.len() {
+        let file = css_files[idx].clone()
+        let base_name = assets_basename(file)
+        let file_stage = "$css_out_dir/$idx"
+        if bun_ok { std.sys.Fs.make_dir_all(file_stage)? }
+        let data = read_bundled_css(file, base_name, file_stage, bun_ok)?
+        let norm_base = if base_name.ends_with(".css") { base_name.clone() } else { "$base_name.css" }
+        let css_name = if (base_counts.lookup(norm_base) ?? 0) > 1 {
+            assets_unique_css_name(file, mut used_names)
+        } else {
+            let _ = used_names.insert(norm_base.clone())
+            norm_base
+        }
+        let hashed_rel = fingerprint_name("assets/$css_name", data.view_of())
+        let out_path = "public/$hashed_rel"
+        let logical_key = "/assets/$css_name"
+        let public_url = "$bp/$hashed_rel"
+        build_push_file(mut files, driver.OutFile { path: move out_path, text: "", data: move data })
+        manifest.entries.insert(move logical_key, public_url.clone())
+        emitted.push(move public_url)
+    }
+    std.text.join(emitted, "\n")
+}
+
+/// Recursively copies files in `public_dir` (skipping dotfiles and symlinks escaping root or looping) under `out_prefix`.
+pub fn copy_public_assets(
+    public_dir: str,
+    out_prefix: str,
+    base_path: str,
+    mut files: Vec<driver.OutFile>,
+    mut manifest: AssetManifest,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = assets_trim_slash(public_dir)
+    if root.is_empty() || !std.sys.Fs.exists(root)? { return "" }
+    let canon_root = assets_trim_slash(std.sys.Fs.resolve(root)?)
+    let prefix = assets_trim_slash(out_prefix)
+    let bp = assets_normalize_base(base_path)
+    let visited_dirs: Set<str> = Set.new()
+    let _ = visited_dirs.insert(canon_root.clone())
+    let emitted: Vec<str> = []
+    copy_public_dir_rec(root, canon_root, "", prefix, bp, mut visited_dirs, mut files, mut manifest, mut emitted)?
+    std.text.join(emitted, "\n")
+}
+
+/// Renders `m.entries` as a deterministic, key-sorted JSON object.
+pub fn render_asset_manifest(m: AssetManifest) -> str {
+    let keys: Vec<str> = []
+    for (k, _) in m.entries.entries() { keys.push(k.clone()) }
+    if keys.is_empty() { return "{}" }
+    keys.sort()
+    let lines: Vec<str> = []
+    for k in keys {
+        let v = m.entries.lookup(k) ?? ""
+        lines.push("  ${json_text(k)}: ${json_text(v)}")
+    }
+    "{\n${std.text.join(lines, ",\n")}\n}"
+}
+
+priv fn assets_has_bun() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("bun")
+    std.sys.arg(mut cmd, "--version")
+    let ran = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    if ran is .Some(r) { r.status is std.sys.Exit.Code { code: 0 } } else { false }
+}
+
+priv fn assets_safe_cli_path(p: str) -> str {
+    if p.starts_with("./") || p.starts_with("../") || p.starts_with("/") { p.clone() } else { "./$p" }
+}
+
+priv fn assets_sanitize_css_path(file: str) -> str {
+    let norm = file.replace("\\", "/")
+    let stripped = if norm.starts_with("./") { norm[2..norm.len()].clone() } else if norm.starts_with("/") { norm[1..norm.len()].clone() } else { norm }
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(stripped) {
+        if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(45)
+        }
+    }
+    let s = std.text.from_utf8_lossy(out.view_of())
+    while s.starts_with("-") || s.starts_with(".") { s = s[1..s.len()].clone() }
+    if s.is_empty() { s = "style.css" }
+    if s.ends_with(".css") { s } else { "$s.css" }
+}
+
+priv fn assets_unique_css_name(file: str, mut used: Set<str>) -> str {
+    let cand = assets_sanitize_css_path(file)
+    if used.insert(cand.clone()) { return cand }
+    let h = content_hash8(std.bytes.of_str(file).view_of())
+    let stem = if cand.ends_with(".css") { cand[0..cand.len() - 4].clone() } else { cand }
+    let disambig = "$stem-$h.css"
+    let _ = used.insert(disambig.clone())
+    disambig
+}
+
+priv fn read_bundled_css(
+    file: str,
+    base_name: str,
+    css_out_dir: str,
+    bun_ok: bool,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if bun_ok {
+        let cmd = std.sys.command("bun")
+        let safe_file = assets_safe_cli_path(file)
+        let safe_out = assets_safe_cli_path(css_out_dir)
+        for a in ["build", safe_file, "--outdir=$safe_out", "--minify"] { std.sys.arg(mut cmd, a) }
+        let ran = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+        if ran is .Some(r) {
+            if r.status is std.sys.Exit.Code { code: 0 } {
+                let bundled = "$css_out_dir/$base_name"
+                if std.sys.Fs.exists(bundled)? { return std.sys.Fs.read(bundled)? }
+            }
+        }
+    }
+    std.sys.Fs.read(file)?
+}
+
+priv fn assets_path_within(root: str, target: str) -> bool {
+    if target == root { return true }
+    let prefix = if root == "/" { "/" } else { "$root/" }
+    target.starts_with(prefix)
+}
+
+priv fn copy_public_dir_rec(
+    dir: str,
+    canon_root: str,
+    rel: str,
+    out_prefix: str,
+    base_path: str,
+    mut visited_dirs: Set<str>,
+    mut files: Vec<driver.OutFile>,
+    mut manifest: AssetManifest,
+    mut emitted: Vec<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let names: Vec<str> = []
+    let kinds: Map<str, std.sys.FileKind> = Map.new()
+    for e in entries {
+        names.push(e.name.clone())
+        kinds.insert(e.name.clone(), e.kind)
+    }
+    names.sort()
+    for name in names {
+        if name.starts_with(".") { continue }
+        let child_src = "$dir/$name"
+        let child_rel = if rel.is_empty() { name.clone() } else { "$rel/$name" }
+        let resolved_opt = try { Option.Some(assets_trim_slash(std.sys.Fs.resolve(child_src)?)) } catch { std.sys.IoError { .. } => Option<str>.None }
+        let .Some(child_canon) = resolved_opt else { continue }
+        if !assets_path_within(canon_root, child_canon) { continue }
+        let kind = kinds.lookup(name) ?? std.sys.FileKind.Other
+        let is_dir = if kind is .Dir {
+            true
+        } else if kind is .Symlink {
+            let st_opt = try { Option.Some(std.sys.Fs.stat(child_canon)?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None }
+            if st_opt is .Some(st) {
+                if st.kind is .Dir { true }
+                else if st.kind is .File { false }
+                else { continue }
+            } else { continue }
+        } else if kind is .File {
+            false
+        } else {
+            continue
+        }
+        if is_dir {
+            if !visited_dirs.insert(child_canon.clone()) { continue }
+            copy_public_dir_rec(child_src, canon_root, child_rel, out_prefix, base_path, mut visited_dirs, mut files, mut manifest, mut emitted)?
+        } else {
+            let data = std.sys.Fs.read(child_src)?
+            let out_path = if out_prefix.is_empty() { child_rel.clone() } else { "$out_prefix/$child_rel" }
+            let logical_key = "/$child_rel"
+            let public_url = "$base_path/$child_rel"
+            build_push_file(mut files, driver.OutFile { path: move out_path, text: "", data: move data })
+            manifest.entries.insert(move logical_key, public_url.clone())
+            emitted.push(move public_url)
+        }
+    }
+}
+
+priv fn last_byte_index(s: str, target: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == target { found = .Some(i) }
+    }
+    found
+}
+
+priv fn assets_basename(path: str) -> str {
+    match last_byte_index(path, 47) {
+        .Some(idx) => path[idx + 1..path.len()].clone(),
+        .None => path.clone(),
+    }
+}
+
+priv fn assets_trim_slash(p: str) -> str {
+    let s = p.clone()
+    while s.len() > 1 && s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+priv fn assets_normalize_base(base_path: str) -> str {
+    let trimmed = base_path.trim().clone()
+    if trimmed.is_empty() || trimmed == "/" { return "" }
+    let s = if trimmed.starts_with("/") { trimmed } else { "/$trimmed" }
+    assets_trim_slash(s)
+}
+
+test "t10_assets_content_hash8_and_fingerprint" {
+    let data = std.bytes.of_str("h1{margin:0}")
+    let hash = content_hash8(data.view_of())
+    assert hash.len() == 8
+    assert fingerprint_name("assets/style.css", data.view_of()) == "assets/style-$hash.css"
+    assert fingerprint_name("app.min.css", data.view_of()) == "app.min-$hash.css"
+    assert fingerprint_name("assets/.env", data.view_of()) == "assets/.env-$hash"
+}
+
+test "t10_assets_manifest_and_copy" {
+    let m = AssetManifest { entries: Map.new() }
+    m.entries.insert("/z.js", "/z-11111111.js")
+    m.entries.insert("/a.css", "/a-22222222.css")
+    assert render_asset_manifest(m) == "{\n  \"/a.css\": \"/a-22222222.css\",\n  \"/z.js\": \"/z-11111111.js\"\n}"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("pub/img")?
+        std.sys.Fs.make_dir_all("pub/.git")?
+        std.sys.Fs.write("pub/favicon.ico", std.bytes.of_str("ico"))?
+        std.sys.Fs.write("pub/.DS_Store", std.bytes.of_str("skip"))?
+        std.sys.Fs.write("pub/.env", std.bytes.of_str("SECRET=1"))?
+        std.sys.Fs.write("pub/.git/HEAD", std.bytes.of_str("ref: main"))?
+        std.sys.Fs.write("pub/img/logo.svg", std.bytes.of_str("<svg/>"))?
+        let files: Vec<driver.OutFile> = []
+        let man = AssetManifest { entries: Map.new() }
+        let summary = copy_public_assets("pub", "public", "/app", mut files, mut man)?
+        assert files.len() == 2
+        assert man.entries.lookup("/favicon.ico") == .Some("/app/favicon.ico")
+        assert man.entries.lookup("/.DS_Store").is_none()
+        assert man.entries.lookup("/.env").is_none()
+        assert summary == "/app/favicon.ico\n/app/img/logo.svg"
+    }
+    assert assets_safe_cli_path("-evil.css") == "./-evil.css"
+    assert assets_safe_cli_path("./ok.css") == "./ok.css"
+    let used: Set<str> = Set.new()
+    let n1 = assets_unique_css_name("a/style.css", mut used)
+    let n2 = assets_unique_css_name("b/style.css", mut used)
+    assert n1 != n2 && n1.ends_with(".css") && n2.ends_with(".css")
+}

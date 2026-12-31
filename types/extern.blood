@@ -52,8 +52,8 @@ priv fn extern_problem(env: Env, mut cx: Cx, ty: Ty, needs: Needs, mut seen: Vec
     if seen.len() > 200 { return "`${show_ty(ty)}` grows without end" }
     seen.push(ty.clone())
     let parts: Vec<Ty> = []
-    let checked: Vec<str> = ["Option", "Result", "HttpError", "DbError", "FsError", "Response"]
-    let buffers: Vec<str> = ["List", "Map", "Set", "Bytes", "F64Array"]
+    let checked: Vec<str> = ["Option", "Result", "HttpError", "DbError", "FsError", "Response", "JsonError", "EnvError", "CryptoError", "DbValue", "ExecResult", "Method", "SameSite", "SetCookie", "Rect", "Url", "RegexMatch", "FsStat", "ResourceError", "TrapInfo"]
+    let buffers: Vec<str> = ["List", "Map", "Set", "Bytes", "F64Array", "Promise", "Event", "DomNode", "Headers", "DbRow", "File", "FormData", "DateTime", "ByteStream"]
     match ty {
         .Tuple { items } => { for t in items { parts.push(t.clone()) } }
         .Fn { sig } => {
