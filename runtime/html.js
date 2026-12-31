@@ -69,7 +69,10 @@ export const stateIn = (text) => decode(JSON.parse(text));
 // the start when that arrives, and the numbers in `log` find what was already begun.
 let part = null;
 const STOP = {}, FAILED = {};
-const newPart = (id, stream, boundary, catches) => ({ id, stream, boundary, catches, log: [], next: 0, waiting: [], missing: null });
+// Caps concurrent resource loads per render so large pages do not fan out unboundedly.
+const MAX_LOADS = 16;
+const addAll = (to, from) => { for (let i = 0; i < from.length; i++) to.push(from[i]); };
+const newPart = (id, stream, boundary, catches) => ({ id, stream, boundary, catches, log: [], next: 0, waiting: [], missing: null, need: null, islands: null, done: null });
 function inPart(p, f) {
   const outer = part;
   part = p;
@@ -90,6 +93,7 @@ export const resourceOut = (load) => logged((id) => {
     } catch (e) {
       r.value = None;
       r.state = 2;
+      r.error = e;
       stream.chunk("r" + id, {});
       stream.failed(e);
     }
@@ -104,16 +108,24 @@ const alone = (f) => { const out = newOut(); inPart(newPart("", null), () => put
 const newOut = () => Object.assign([], { select: [] });
 
 export function suspenseOut(out, content, fallback, error) {
-  const { stream } = part, b = logged((id) => newPart(id, stream, true, Boolean(error)));
+  const { stream } = part, whole = stream && stream.whole;
+  const b = logged((id) => newPart(id, stream, true, Boolean(error)));
+  if (whole && b.done) {
+    out.push("<!--" + b.done.kind + b.id + "-->" + b.done.html);
+    if (b.done.islands.length) addAll(part.islands, b.done.islands);
+    return;
+  }
   b.content = content;
   b.error = error;
   const done = attempt(b);
   if (done) {
     out.push("<!--" + done.kind + b.id + "-->" + done.html);
-    part.waiting.push(...b.waiting);
-  } else if (stream?.whole) {
-    part.missing = b.missing;
-    throw STOP;
+    if (whole) {
+      b.done = { kind: done.kind, html: done.html, islands: b.islands };
+      if (b.islands.length) addAll(part.islands, b.islands);
+    } else part.waiting.push(...b.waiting);
+  } else if (whole) {
+    addAll(part.need, b.need);
   } else {
     out.push("<!--?" + b.id + "-->" + alone(fallback));
     part.waiting.push(b);
@@ -121,15 +133,21 @@ export function suspenseOut(out, content, fallback, error) {
 }
 // The boundary's HTML, or null when it reads something that is not there yet.
 function attempt(b) {
-  const out = newOut();
+  const out = newOut(), whole = b.stream && b.stream.whole;
   b.next = 0;
   b.waiting = [];
+  b.missing = null;
+  if (whole) { b.need = []; b.islands = []; }
   try {
     inPart(b, () => putOut(out, b.content));
+    if (whole && b.need.length) return null;
     return { kind: "!", html: out.join("") };
   } catch (e) {
     b.waiting = [];
-    if (e === STOP) return null;
+    if (e === STOP) {
+      if (whole && b.missing) b.need.push(b.missing);
+      return null;
+    }
     if (e === FAILED) return { kind: "x", html: alone(b.error) };
     throw e;
   }
@@ -204,42 +222,100 @@ export function islandOut(out, name, on, view, ctx, props) {
   const { stream } = part;
   if (!stream?.islands) return view(ctx, props)(out);
   const b = logged((id) => newPart(id, { ...stream, islands: null }, true));
+  if (b.done) {
+    out.push(b.done.html);
+    part.islands.push([b.id, b.done.island]);
+    return;
+  }
   // Props can be getters, and what they read can be missing.
   props = { ...props };
+  const sub = Object.assign([], { select: out.select.slice() });
   b.next = 0;
-  out.push("<!--island:" + b.id + "-->");
-  try { inPart(b, () => view(ctx, props)(out)); } catch (e) { part.missing = b.missing; throw e; }
-  out.push("<!--]-->");
-  stream.islands.set(b.id, { name, on, props });
+  b.missing = null;
+  b.need = [];
+  try {
+    inPart(b, () => view(ctx, props)(sub));
+  } catch (e) {
+    if (e !== STOP) throw e;
+    if (b.missing) b.need.push(b.missing);
+  }
+  if (b.need.length) { addAll(part.need, b.need); return; }
+  const html = "<!--island:" + b.id + "-->" + sub.join("") + "<!--]-->";
+  const island = { name, on, props };
+  b.done = { html, island };
+  out.push(html);
+  part.islands.push([b.id, island]);
 }
 
 // A whole document, made once everything it loads has arrived. A load that fails fails the page: a mistake must not be
 // kept in a file. Without islands the page has no JavaScript; with them, script takes them over (see takeIslands).
 export async function renderToStatic(view, ctx, props = {}, { title = "", script } = {}) {
-  const sent = new Map(), islands = new Map(), tasks = [], errors = [];
+  const sent = new Map(), islands = new Map(), tasks = [], errors = [], queue = [];
+  let active = 0, head = 0;
+  const drain = () => {
+    while (head < queue.length) queue[head++]();
+    queue.length = 0;
+    head = 0;
+  };
+  const pump = () => {
+    if (errors.length) { drain(); return; }
+    while (active < MAX_LOADS && head < queue.length) {
+      const next = queue[head++];
+      if (head === queue.length) { queue.length = 0; head = 0; }
+      next();
+    }
+  };
+  // Runs resource loads under the concurrency limit, starting queued loads in page order.
+  const load = (f) => {
+    let done;
+    const work = new Promise((res) => { done = res; });
+    const run = () => {
+      if (errors.length) { done(); return; }
+      active++;
+      Promise.resolve().then(f).catch((e) => errors.push(e)).then(() => { active--; pump(); done(); });
+    };
+    tasks.push(work);
+    if (errors.length) done();
+    else if (active < MAX_LOADS) run();
+    else queue.push(run);
+    return work;
+  };
   const stream = {
     whole: true,
     islands,
-    task(f) { const work = Promise.resolve().then(f); tasks.push(work); return work; },
+    task: load,
+    load,
     chunk: (key, v) => sent.set(key, v),
-    failed: (e) => errors.push(e),
+    failed: (e) => { errors.push(e); drain(); },
   };
   const now = ctx.std$Clock.now_ms(), page = newPart("0", stream, true), still = atTime(ctx, now);
   let html;
   while (html === undefined) {
     const out = newOut();
     page.next = 0;
+    page.missing = null;
+    page.need = [];
+    page.islands = [];
     try {
       inPart(page, () => view(still, props)(out));
-      html = out.join("");
+      if (!page.need.length) html = out.join("");
     } catch (e) {
-      if (e !== STOP) throw errors.length ? errors[0] : e;
-      await page.missing.arrived;
+      if (e !== STOP) {
+        if (page.need.length) await Promise.all(page.need.map((r) => r.arrived));
+        for (const r of page.need) if (r.state === 2) throw r.error;
+        throw errors.length ? errors[0] : e;
+      }
+      if (page.missing) page.need.push(page.missing);
+    }
+    if (page.need.length) {
+      await Promise.all(page.need.map((r) => r.arrived));
+      for (const r of page.need) if (r.state === 2) throw r.error;
     }
     if (errors.length) throw errors[0];
   }
   await Promise.all(tasks);
   if (errors.length) throw errors[0];
+  for (const [id, i] of page.islands) islands.set(id, i);
   if (!/^<html[\s>]/.test(html)) {
     html = '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>' + textOut(title) + "</title></head><body>" + html + "</body></html>";
   }
