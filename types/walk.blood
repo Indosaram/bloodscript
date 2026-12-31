@@ -253,5 +253,6 @@ priv fn walk_markup(mut w: Walk, n: TMarkup) {
             walk_nodes(mut w, children)
         }
         .Portal { target, children } => { walk_expr(mut w, target); walk_nodes(mut w, children) }
+        .Island { view, .. } => walk_markup(mut w, view.view()),
     }
 }
