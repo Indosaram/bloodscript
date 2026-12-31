@@ -6,7 +6,7 @@ import { Fail, showF64, str_parse_f64, Trap } from "./core.js";
 // The numbers are those of `trap_number` in wasm/ops.blood.
 const TRAPS = ["overflow", "divide_by_zero", "convert", "index", "surrogate", "length", "assert", "panic", "memory"];
 const VIEWS = { i32: Int32Array, u32: Uint32Array, i64: BigInt64Array, u64: BigUint64Array, f64: Float64Array };
-const utf16 = new TextDecoder("utf-16le", { ignoreBOM: true });
+const utf16 = /*#__PURE__*/ new TextDecoder("utf-16le", { ignoreBOM: true });
 
 export class Io {
   constructor(sites) {
@@ -56,15 +56,15 @@ export class Io {
   share(value, at, codec) { this.known.set(at, value); this.sent.set(value, [at, codec]); }
 }
 
-// `id` marks codecs whose JavaScript and Wasm values are already the same.
-const plain = (wasm, put, take, id = false) => ({ wasm, put, take, plain: true, id });
-export const bool = plain("i32", (io, x) => (x ? 1 : 0), (io, r) => r !== 0);
-export const i32 = plain("i32", (io, x) => x, (io, r) => r, true);
-export const u32 = plain("i32", (io, x) => x | 0, (io, r) => r >>> 0);
-export const i64 = plain("i64", (io, x) => x, (io, r) => r, true);
-export const u64 = plain("i64", (io, x) => BigInt.asIntN(64, x), (io, r) => BigInt.asUintN(64, r));
-export const f64 = plain("f64", (io, x) => x, (io, r) => r, true);
-export const unit = plain("i32", () => 0, () => undefined);
+// `id` marks codecs whose JavaScript and Wasm values are already the same; `kind` names the TypedArray view for bulk copies.
+const plain = (wasm, put, take, id = false, kind) => ({ wasm, put, take, plain: true, id, kind });
+export const bool = /*#__PURE__*/ plain("i32", (io, x) => (x ? 1 : 0), (io, r) => r !== 0);
+export const i32 = /*#__PURE__*/ plain("i32", (io, x) => x, (io, r) => r, true, "i32");
+export const u32 = /*#__PURE__*/ plain("i32", (io, x) => x | 0, (io, r) => r >>> 0, false, "u32");
+export const i64 = /*#__PURE__*/ plain("i64", (io, x) => x, (io, r) => r, true, "i64");
+export const u64 = /*#__PURE__*/ plain("i64", (io, x) => BigInt.asIntN(64, x), (io, r) => BigInt.asUintN(64, r), false, "u64");
+export const f64 = /*#__PURE__*/ plain("f64", (io, x) => x, (io, r) => r, true, "f64");
+export const unit = /*#__PURE__*/ plain("i32", () => 0, () => undefined);
 
 export const str = {
   wasm: "i32",
@@ -149,7 +149,6 @@ export const shared = (changes, { make, fill, update }) => {
   return codec;
 };
 
-const numbers = new Map([[i32, "i32"], [u32, "u32"], [i64, "i64"], [u64, "u64"], [f64, "f64"]]);
 export const list = (element, changes) => {
   let codec;
   const size = () => (codec.wasm === "i32" ? 4 : 8);
@@ -157,7 +156,7 @@ export const list = (element, changes) => {
     make: () => [],
     fill(io, xs, me) {
       codec ??= element();
-      const n = xs.length, at = io.alloc(16 + n * size()), kind = numbers.get(codec);
+      const n = xs.length, at = io.alloc(16 + n * size()), kind = codec.kind;
       io.setInt(at, n);
       io.setInt(at + 4, n);
       io.setInt(at + 8, at + 16);
@@ -168,7 +167,7 @@ export const list = (element, changes) => {
     },
     update(io, xs, at) {
       codec ??= element();
-      const n = io.int(at), from = io.int(at + 8) >>> 0, kind = numbers.get(codec);
+      const n = io.int(at), from = io.int(at + 8) >>> 0, kind = codec.kind;
       xs.length = n;
       if (kind) { const a = io.array(kind, from, n); for (let i = 0; i < n; i++) xs[i] = a[i]; }
       else for (let i = 0; i < n; i++) xs[i] = io.read(codec, from + i * size());
@@ -190,8 +189,8 @@ const buffer = (Type) => (changes) => {
     update: (io, xs, at) => xs.set(inside(io, at)),
   });
 };
-export const bytes = buffer(Uint8Array);
-export const floats = buffer(Float64Array);
+export const bytes = /*#__PURE__*/ buffer(Uint8Array);
+export const floats = /*#__PURE__*/ buffer(Float64Array);
 
 // `into` and `from` name the module's functions between a list of entries and a map or set. `key` returns the dictionary
 // of the keys.
@@ -204,8 +203,8 @@ const keyed = (Type, entryKey) => (entries, key, into, from, changes) => shared(
     for (const e of all) m.entries.set(d.key(entryKey(e)), e);
   },
 });
-export const map = keyed(BsMap, (e) => e[0]);
-export const set = keyed(BsSet, (e) => e);
+export const map = /*#__PURE__*/ keyed(BsMap, (e) => e[0]);
+export const set = /*#__PURE__*/ keyed(BsSet, (e) => e);
 
 // Whether `run` came to its end. After anything thrown, the caller does the same work in JavaScript from the start, which
 // throws again at the right place: `run` changes nothing before it has all results.

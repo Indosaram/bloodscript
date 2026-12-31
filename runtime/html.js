@@ -283,7 +283,7 @@ const reveal = "$bls=(a,k,r)=>{const e=document.getElementById(a);if(e.$arrive)r
   "let n,d=0;while((n=m.nextSibling)&&(d||n.data!=']'||n.nodeType!=8)){if(n.nodeType==8)d+=n.data=='['?1:n.data==']'?-1:0;n.remove()}" +
   "r&&x(t.content,b);m.data=(t.dataset.bad==null?'!':'x')+i;m.after(t.content)}";
 
-const encoder = new TextEncoder();
+const encoder = /*#__PURE__*/ new TextEncoder();
 const BATCH = 16384;
 
 // Runs resource loads under the per-render concurrency limit, starting queued loads in page order.

@@ -9,9 +9,9 @@ export const SSR_ROWS = 40;
 const MIN_OVERSCAN = 6;
 
 // Reference-counted overflow-anchor: none so overlapping lists restore the prior value in any disposal order.
-const anchorRefs = new WeakMap();
+const anchorRefs = /*#__PURE__*/ new WeakMap();
 // Tracks windowed lists per table so aria-rowcount/aria-rowindex are omitted when >1 list shares a table.
-const tableLists = new WeakMap();
+const tableLists = /*#__PURE__*/ new WeakMap();
 
 function disableAnchor(el) {
   let rec = anchorRefs.get(el);
