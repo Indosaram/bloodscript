@@ -307,6 +307,108 @@ fn view_is_all_text(items: Vec<types.TMarkup>) -> bool {
     !items.is_empty()
 }
 
+/// Whether an element's changing content can share one text node. Both browser and server use this so hydration matches.
+fn view_one_text(tag: str, items: Vec<types.TMarkup>) -> bool {
+    if !view_is_all_text(items) { return false }
+    if items.len() == 1 || html_is_text_only(tag) { return true }
+    let static_len: u64 = 0
+    let dyn_count: u64 = 0
+    let has_str = false
+    for i in items {
+        match i {
+            .Text { value } => static_len += value.len(),
+            .Dynamic { value } => {
+                dyn_count += 1
+                if value.ty == .Str { has_str = true }
+            }
+            _ => {}
+        }
+    }
+    if static_len > 256 { return false }
+    if dyn_count <= 1 { return true }
+    let locals: Vec<u64> = []
+    let bound: Vec<u64> = []
+    for i in items {
+        if i is .Dynamic { value } && !view_is_cheap_text(value, mut locals, mut bound) { return false }
+    }
+    !has_str || locals.len() <= 1
+}
+
+/// Cheap to re-run when a neighbour changes: no calls or statements. Records outer locals read in `locals`.
+priv fn view_is_cheap_text(e: types.TExpr, mut locals: Vec<u64>, mut bound: Vec<u64>) -> bool {
+    match e.kind {
+        .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } | .Unit | .Const { .. } => true,
+        .Local { id } => {
+            if !bound.contains(id) && !locals.contains(id) { locals.push(id) }
+            true
+        }
+        .Field { target, .. } => view_is_cheap_text(target.view(), mut locals, mut bound),
+        .Index { target, index } => view_is_cheap_text(target.view(), mut locals, mut bound) && view_is_cheap_text(index.view(), mut locals, mut bound),
+        .Not { inner } | .Neg { inner } => view_is_cheap_text(inner.view(), mut locals, mut bound),
+        .Binary { left, right, .. } | .Coalesce { left, right, .. } => {
+            view_is_cheap_text(left.view(), mut locals, mut bound) && view_is_cheap_text(right.view(), mut locals, mut bound)
+        }
+        .Interp { parts } => {
+            for p in parts {
+                if p is .Show { value } {
+                    if !(value.ty is .Str | .Bool | .I32 | .U32 | .I64 | .U64 | .F64) { return false }
+                    if !view_is_cheap_text(value, mut locals, mut bound) { return false }
+                }
+            }
+            true
+        }
+        .If { cond, then, otherwise } => {
+            let mark = bound.len()
+            let cond_ok = match cond.view() {
+                .Expr { value } => view_is_cheap_text(value, mut locals, mut bound),
+                .Let { pattern, value } => {
+                    let ok = view_is_cheap_text(value, mut locals, mut bound)
+                    view_pat_binds(pattern, mut bound)
+                    ok
+                }
+            }
+            let then_ok = cond_ok && view_is_cheap_block(then, mut locals, mut bound)
+            while bound.len() > mark { let _ = bound.pop() ?? 0 }
+            if !then_ok { return false }
+            match otherwise {
+                .Some(o) => view_is_cheap_text(o.view(), mut locals, mut bound),
+                .None => true,
+            }
+        }
+        .Match { subject, arms } => {
+            if !view_is_cheap_text(subject.view(), mut locals, mut bound) { return false }
+            for a in arms {
+                let mark = bound.len()
+                view_pat_binds(a.pattern, mut bound)
+                let ok = (match a.guard { .Some(g) => view_is_cheap_text(g, mut locals, mut bound), .None => true })
+                    && view_is_cheap_text(a.body, mut locals, mut bound)
+                while bound.len() > mark { let _ = bound.pop() ?? 0 }
+                if !ok { return false }
+            }
+            true
+        }
+        .Block { block: b } => view_is_cheap_block(b, mut locals, mut bound),
+        _ => false,
+    }
+}
+
+priv fn view_is_cheap_block(b: types.TBlock, mut locals: Vec<u64>, mut bound: Vec<u64>) -> bool {
+    if !b.stmts.is_empty() { return false }
+    match b.tail {
+        .Some(t) => view_is_cheap_text(t.view(), mut locals, mut bound),
+        .None => true,
+    }
+}
+
+priv fn view_pat_binds(p: types.TPattern, mut bound: Vec<u64>) {
+    match p.kind {
+        .Bind { local } => bound.push(local),
+        .Tuple { items } | .Or { options: items } => { for x in items { view_pat_binds(x, mut bound) } }
+        .Variant { fields, .. } | .Struct { fields, .. } => { for f in fields { view_pat_binds(f.pattern, mut bound) } }
+        _ => {}
+    }
+}
+
 fn view_attr_rules(mut g: Gen, attrs: Vec<types.TAttr>) {
     for a in attrs {
         if a.space != .Plain { continue }
@@ -441,26 +543,24 @@ priv fn view_content(env: types.Env, mut g: Gen, mut v: View, tag: str, items: V
     for i in items { if !(i is .Element { .. }) { view_inside_rules(mut g, tag, i) } }
     let changes = false
     for i in items { if view_changes(i) { changes = true } }
-    let is_text = view_is_all_text(items)
     if !view_content_rules(mut g, tag, items, changes, span) { return }
     if !changes {
         if html_drops_newline(tag) && !items.is_empty() { v.html.push("\n") }
         let _ = view_children(env, mut g, mut v, items, tag, "$at.firstChild")
         return
     }
-    if items.len() == 1 || html_is_text_only(tag) {
+    if view_one_text(tag, items) {
+        // The whole content is one text node, so the element itself marks its place.
+        v.html.push(" ")
+        let node = view_node(mut g)
+        v.walk.push("const $node = $$.textIn($at);\n")
+        view_text(env, mut g, mut v, items, node)
+        return
+    }
+    if items.len() == 1 && !(items[0] is .Element { .. }) {
         // The whole content changes, so the element itself marks its place.
-        if is_text {
-            v.html.push(" ")
-            let node = view_node(mut g)
-            v.walk.push("const $node = $$.textIn($at);\n")
-            view_text(env, mut g, mut v, items, node)
-            return
-        }
-        if !(items[0] is .Element { .. }) {
-            view_part(env, mut g, mut v, items[0], at, "null")
-            return
-        }
+        view_part(env, mut g, mut v, items[0], at, "null")
+        return
     }
     if html_drops_newline(tag) { v.html.push("\n") }
     let _ = view_children(env, mut g, mut v, items, tag, "$at.firstChild")

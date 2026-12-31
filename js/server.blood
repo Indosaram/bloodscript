@@ -192,15 +192,13 @@ priv fn server_content(env: types.Env, mut g: Gen, mut p: Page, tag: str, items:
     for i in items { if view_changes(i) { changes = true } }
     if !view_content_rules(mut g, tag, items, changes, span) { return }
     if html_drops_newline(tag) && !items.is_empty() { p.text.push("\n") }
-    if changes && (items.len() == 1 || html_is_text_only(tag)) {
-        if view_is_all_text(items) {
-            server_text(env, mut g, mut p, items)
-            return
-        }
-        if !(items[0] is .Element { .. }) {
-            server_part(env, mut g, mut p, items[0])
-            return
-        }
+    if changes && view_one_text(tag, items) {
+        server_text(env, mut g, mut p, items)
+        return
+    }
+    if changes && items.len() == 1 && !(items[0] is .Element { .. }) {
+        server_part(env, mut g, mut p, items[0])
+        return
     }
     server_children(env, mut g, mut p, items, tag)
 }

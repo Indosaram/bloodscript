@@ -242,3 +242,26 @@ test("a derived prop memo stays lazy, caches handler reads, and disposes with it
   $.dispose(s);
   assert.equal(a.to.length, 0);
 });
+
+test("textIn keeps empty text detached during hydration until it becomes non-empty", () => {
+  let inserts = 0;
+  globalThis.document = { createTextNode: (data) => ({ data }) };
+  const el = {
+    firstChild: null,
+    insertBefore(node) { inserts++; this.firstChild = node; },
+  };
+  let node;
+  $.withCursor(el, () => {
+    node = $.textIn(el);
+    $.text(node, "");
+  });
+  assert.equal(inserts, 0);
+  assert.equal(el.firstChild, null);
+  $.text(node, "hi");
+  assert.equal(inserts, 1);
+  assert.equal(el.firstChild, node);
+  assert.equal(node.data, "hi");
+  $.text(node, "");
+  assert.equal(inserts, 1);
+  assert.equal(node.data, "");
+});
