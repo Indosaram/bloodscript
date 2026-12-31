@@ -313,6 +313,14 @@ jobs:
           [ "$(node out/main.js)" = "Hello, BloodScript!" ]
           echo 'test "adds" { assert_eq(1 + 1, 2) }' > sum.bls
           bls test sum.bls
+          # A whole application with a server and a database.
+          cp -R "$GITHUB_WORKSPACE/examples/board" ../board && cd ../board
+          bls check && bls build
+          PORT=4874 BOARD_DB=board.sqlite node out/main.js > server.txt 2>&1 & server=$!
+          trap 'kill $registry $server; cat server.txt' EXIT
+          for _ in $(seq 100); do grep -q http: server.txt && break; sleep 0.1; done
+          curl -fsS --retry 5 --retry-connrefused http://localhost:4874/signup | grep -q 'Create an account'
+          curl -fsS -d '{"name":"ann","password":"password123"}' http://localhost:4874/api/signup | grep -q '"name":"ann"'
       # Runners have the Visual C++ runtime, which Windows itself does not.
       - if: runner.os == 'Windows'
         name: Use without the Visual C++ runtime

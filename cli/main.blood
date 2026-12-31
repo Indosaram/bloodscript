@@ -1,7 +1,7 @@
 namespace cli
 
 pub fn version_text() -> str {
-    "bls 0.1.0 $SOURCE_HASH\n"
+    "bls 0.2.0 $SOURCE_HASH\n"
 }
 
 priv const USAGE: str = "usage:
@@ -129,5 +129,5 @@ priv fn main_options(args: Vec<str>, mut o: Options) -> str {
 }
 
 test "t1_version_names_the_tool" {
-    assert version_text().starts_with("bls 0.1.0 ")
+    assert version_text().starts_with("bls 0.2.0 ")
 }

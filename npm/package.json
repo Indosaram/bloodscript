@@ -1,6 +1,6 @@
 {
   "name": "bloodscript",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A fast, type-safe language for the web that compiles to JavaScript and WebAssembly",
   "keywords": ["language", "compiler", "javascript", "webassembly", "typescript", "reactive"],
   "license": "MIT",
