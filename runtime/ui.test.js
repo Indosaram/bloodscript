@@ -75,3 +75,26 @@ test("an effect that keeps changing what it reads is stopped", () => {
   b.set(1);
   assert.equal(runs, 2);
 });
+
+test("a derived prop memo stays lazy, caches handler reads, and disposes with its scope", () => {
+  const a = $.signal(1);
+  let runs = 0;
+  let memo;
+  const s = $.scope(() => {
+    memo = $.derived(() => { runs++; return a.get() * 10; });
+  }, true);
+  // Lazy: unread derived never runs.
+  assert.equal(runs, 0);
+  // Handler-style reads (outside render/effect) compute once per change.
+  assert.equal(memo.get(), 10);
+  assert.equal(memo.get(), 10);
+  assert.equal(runs, 1);
+  a.set(2);
+  assert.equal(memo.get(), 20);
+  assert.equal(memo.get(), 20);
+  assert.equal(runs, 2);
+  // Disposing the owning scope unlinks the derived from upstream signals.
+  assert.equal(a.to.length, 1);
+  $.dispose(s);
+  assert.equal(a.to.length, 0);
+});

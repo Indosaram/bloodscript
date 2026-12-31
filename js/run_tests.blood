@@ -156,8 +156,25 @@ test "t8_views_in_a_browser" { provide { std.sys.SystemProcess, std.sys.SystemFs
 
 test "t8_signal_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/ui.test.js"])?.contains("# pass 6\n")
-        assert run_program("bun", ["test", "runtime/ui.test.js"])?.contains(" 6 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/ui.test.js"])?.contains("# pass 7\n")
+        assert run_program("bun", ["test", "runtime/ui.test.js"])?.contains(" 7 pass")
+    }
+}
+
+test "t8_view_prop_memo" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = "out/test-prop-memo"
+        std.sys.Fs.make_dir_all("$out/server")?
+        std.sys.Fs.make_dir_all("$out/browser")?
+        let maps: Map<str, ModuleMap> = Map.new()
+        assert run_compile("fixtures/dom", "prop_memo.bsx", "$out/server", "../../../runtime/index.js", true, mut maps)? == ""
+        assert run_compile("fixtures/dom", "prop_memo.bsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
+        for f in ["prop_memo.js", "prop_memo_server.mjs"] { std.sys.Fs.write("$out/$f", std.sys.Fs.read("fixtures/dom/$f")?)? }
+        for tool in ["node", "bun"] {
+            assert run_program(tool, ["$out/prop_memo_server.mjs"])? == "server ok\n"
+        }
+        let want = "init many=2:2:2 ticks=1\nunused=ok\nhandler before=0 ticks=0\ntree items=21 ticks=20\nsusp before=wait:none\nhandler click1=10 ticks=1\nfn=2->1\nafter inc many=4:4:4 ticks=2\nhandler click2=20 ticks=2\nsusp after=none:OK\n"
+        assert run_browser("chromium", ["scripts/dom.mjs", "$out/prop_memo.js"])? == want
     }
 }
 
