@@ -63,7 +63,7 @@ priv fn prepare_serve_script(script: str) -> str needs { std.sys.Env, std.sys.Fs
         std.sys.IoError { .. } => Option<str>.None
     }
     if local is .Some(p) { return p }
-    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let tmp = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp"
     let clean = if tmp.ends_with("/") && tmp.len() > 1 { tmp[0..tmp.len() - 1].clone() } else { tmp }
     // Others can write to this folder too, so the name must not be known before.
     let (pid, nonce) = std.sys.Fs.temp_seed("serve")

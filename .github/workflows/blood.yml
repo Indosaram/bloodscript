@@ -151,6 +151,7 @@ jobs:
           Write-Host "PASS: bls.exe has no VCRUNTIME140.dll dependency"
       - if: runner.os == 'Windows'
         name: Smoke test bls.exe (Windows)
+        timeout-minutes: 20
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -203,6 +204,16 @@ jobs:
             Copy-Item -LiteralPath $bls "npm\bin\bls-win32-x64.exe"
             & node npm\bls.js --version
             if ($LASTEXITCODE -ne 0) { throw "npm launcher failed (exit $LASTEXITCODE)" }
+            $env:BLS_PLAYWRIGHT = "$work\pw\"
+            npm install --silent --no-save --prefix "$work\pw" playwright-core@1.66.1
+            & node "$work\pw\node_modules\playwright-core\cli.js" install --only-shell chromium | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "installing Chromium failed" }
+            Write-Host "=== dev and serve, with bun.exe ==="
+            & node "$env:GITHUB_WORKSPACE\fixtures\cli\dev.mjs" --bls $bls --browser chromium
+            if ($LASTEXITCODE -ne 0) { throw "bls dev failed (exit $LASTEXITCODE)" }
+            Push-Location -LiteralPath "$work\demo app"
+            try { & node "$env:GITHUB_WORKSPACE\fixtures\cli\serve.mjs" $bls } finally { Pop-Location }
+            if ($LASTEXITCODE -ne 0) { throw "bls serve failed (exit $LASTEXITCODE)" }
             Write-Host "=== site, with bun and wasm-opt only as .cmd files ==="
             $shims = Join-Path $work "shims & more"
             npm install --silent --no-save --prefix "$work\tools" binaryen@134.0.0
@@ -224,6 +235,12 @@ jobs:
             } finally {
               Pop-Location
             }
+            Write-Host "=== dev and serve, with bun.cmd ==="
+            & node "$env:GITHUB_WORKSPACE\fixtures\cli\dev.mjs" --bls $bls --browser chromium
+            if ($LASTEXITCODE -ne 0) { throw "bls dev failed (exit $LASTEXITCODE)" }
+            Push-Location -LiteralPath "$work\demo app"
+            try { & node "$env:GITHUB_WORKSPACE\fixtures\cli\serve.mjs" $bls } finally { Pop-Location }
+            if ($LASTEXITCODE -ne 0) { throw "bls serve failed (exit $LASTEXITCODE)" }
           } finally {
             Pop-Location
           }
