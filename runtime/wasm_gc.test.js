@@ -5,13 +5,12 @@ import * as lin from "./wasm.js";
 import { Io as BaseIo } from "./wasm.js";
 
 class FakeIo extends BaseIo {
-  start(exports) { this.x = exports; this.u8 = this.f64 = null; }
+  start(exports) { this.x = exports; this.staged = new Map(); }
   id(at) { return at; }
   clear() { this.x.failing.value = 0; }
   stage(Type) {
-    return Type === Uint8Array
-      ? (this.u8 ??= new Uint8Array(this.x.stage.buffer))
-      : (this.f64 ??= new Float64Array(this.x.stage.buffer));
+    if (!this.staged.has(Type)) this.staged.set(Type, new Type(this.x.stage.buffer));
+    return this.staged.get(Type);
   }
 }
 
@@ -279,14 +278,20 @@ test("nested from_text and to_text calls do not clobber staging memory", () => {
 });
 
 function makeTrackedExports(instId, base) {
-  const lookups = Object.create(null);
+  const lookups = Object.create(null), stage = new WebAssembly.Memory({ initial: 1, maximum: 1 });
+  const bulk = (of, view) => ({
+    ["list " + of]: (n) => ({ inst: instId, items: new Array(n) }),
+    ["len " + of]: (a) => a.items.length,
+    ["putn " + of]: (a, off, n) => { for (let i = 0; i < n; i++) a.items[off + i] = view[i]; },
+    ["getn " + of]: (a, off, n) => { for (let i = 0; i < n; i++) view[i] = a.items[off + i]; },
+  });
   const raw = {
+    stage,
+    ...bulk("i32", new Int32Array(stage.buffer)),
+    ...bulk("i64", new BigInt64Array(stage.buffer)),
+    ...bulk("f64", new Float64Array(stage.buffer)),
     failing: { value: 0 },
     tag: (o) => o.tag,
-    "list i32": (n) => ({ inst: instId, items: new Array(n) }),
-    "len i32": (a) => a.items.length,
-    "put i32": (a, i, v) => { a.items[i] = v; },
-    "at i32": (a, i) => a.items[i],
     "list ref": (n) => ({ inst: instId, items: new Array(n) }),
     "len ref": (a) => a.items.length,
     "put ref": (a, i, v) => { a.items[i] = v; },
@@ -431,9 +436,9 @@ test("list (inArray) resolves exports once per instance, preserves sharing, and 
   }
   for (const lookups of [t1.lookups, t2.lookups]) {
     assert.equal(lookups["list i32"], 1);
-    assert.equal(lookups["put i32"], 1);
+    assert.equal(lookups["putn i32"], 1);
     assert.equal(lookups["len i32"], 1);
-    assert.equal(lookups["at i32"], 1);
+    assert.equal(lookups["getn i32"], 1);
   }
 
   // u32 must not be treated as an identity codec (values >= 2^31 convert via |0 and >>>0).
@@ -444,6 +449,27 @@ test("list (inArray) resolves exports once per instance, preserves sharing, and 
   iou.start(tu.exports);
   const echoU32 = gc.wrap(iou, "echo_u32", [listU32], listU32);
   assert.deepEqual(echoU32([4000000000, 0, 4294967295]), [4000000000, 0, 4294967295]);
+});
+
+test("lists of numbers keep every value across staging chunks", () => {
+  const t = makeTrackedExports(1, { echo: (a) => ({ ...a }) }), io = new FakeIo([]);
+  io.start(t.exports);
+  const kinds = [
+    [gc.f64, 8192, (i) => [NaN, -0, Infinity, i / 3][i % 4]],
+    [gc.i32, 16384, (i) => (i % 2 ? -i : 2147483647 - i)],
+    [gc.u32, 16384, (i) => 4294967295 - i],
+    [gc.bool, 16384, (i) => i % 3 === 0],
+    [gc.i64, 8192, (i) => -9223372036854775808n + BigInt(i)],
+    [gc.u64, 8192, (i) => 18446744073709551615n - BigInt(i)],
+  ];
+  for (const [codec, chunk, make] of kinds) {
+    const list = gc.list(() => codec, false), echo = gc.wrap(io, "echo", [list], list);
+    for (const n of [0, 1, chunk - 1, chunk, chunk + 1]) {
+      const xs = Array.from({ length: n }, (_, i) => make(i)), out = echo(xs);
+      assert.notEqual(out, xs);
+      assert.deepEqual(out, xs);
+    }
+  }
 });
 
 test("nested structs, 5+ field structs, and recursive enums round-trip cleanly", () => {
