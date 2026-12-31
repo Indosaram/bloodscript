@@ -3,7 +3,7 @@ namespace hir
 priv fn imports_test_sig(src: str) -> str {
     let r = syntax.parse(src, false)
     let diags: Vec<ModuleDiag> = []
-    let defs = module_defs("a.bs", src, r.file, mut diags)
+    let defs = module_defs("a.bls", src, r.file, mut diags)
     defs[0].sig_hash.clone()
 }
 

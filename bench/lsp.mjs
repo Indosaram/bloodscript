@@ -1,4 +1,4 @@
-// How long a change takes to show its mistakes in "bs lsp", in a project of 500 modules.
+// How long a change takes to show its mistakes in "bls lsp", in a project of 500 modules.
 // usage: node bench/lsp.mjs [BS] [LIMIT_MS]. Exits 1 when the 95th percentile of 50 edits is over the limit.
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -6,19 +6,19 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const [bs = "out/bs", limit = "100"] = process.argv.slice(2);
-const dir = mkdtempSync(join(tmpdir(), "bs-lsp-"));
-const module = (i, step) => `import { f${i - 1} } from "./m${i - 1}.bs"
+const [bls = "out/bls", limit = "100"] = process.argv.slice(2);
+const dir = mkdtempSync(join(tmpdir(), "bls-lsp-"));
+const module = (i, step) => `import { f${i - 1} } from "./m${i - 1}.bls"
 export struct S${i} { value: i32, name: str }
 export fn make${i}(n: i32) -> S${i} { S${i} { value: n + ${step}, name: "m${i}" } }
 export fn f${i}(n: i32) -> i32 { make${i}(n).value + f${i - 1}(n) }
 `;
 mkdirSync(dir, { recursive: true });
-writeFileSync(join(dir, "m0.bs"), "export fn f0(n: i32) -> i32 { n }\n");
-for (let i = 1; i < 500; i++) writeFileSync(join(dir, `m${i}.bs`), module(i, 1));
-writeFileSync(join(dir, "main.bs"), 'import { f499 } from "./m499.bs"\nexport fn main() { print("${f499(1)}") }\n');
+writeFileSync(join(dir, "m0.bls"), "export fn f0(n: i32) -> i32 { n }\n");
+for (let i = 1; i < 500; i++) writeFileSync(join(dir, `m${i}.bls`), module(i, 1));
+writeFileSync(join(dir, "main.bls"), 'import { f499 } from "./m499.bls"\nexport fn main() { print("${f499(1)}") }\n');
 
-const child = spawn(resolve(bs), ["lsp"], { stdio: ["pipe", "pipe", "inherit"] });
+const child = spawn(resolve(bls), ["lsp"], { stdio: ["pipe", "pipe", "inherit"] });
 let buffer = Buffer.alloc(0), wake;
 const inbox = [];
 child.stdout.on("data", (d) => {
@@ -39,7 +39,7 @@ const next = async (want) => {
   }
 };
 const send = (m) => { const text = JSON.stringify({ jsonrpc: "2.0", ...m }); child.stdin.write(`Content-Length: ${Buffer.byteLength(text)}\r\n\r\n${text}`); };
-const uri = pathToFileURL(join(dir, "m250.bs")).href;
+const uri = pathToFileURL(join(dir, "m250.bls")).href;
 const shown = (bad) => next((m) => m.method === "textDocument/publishDiagnostics" && m.params.uri === uri && m.params.diagnostics.length > 0 === bad);
 
 send({ id: 1, method: "initialize", params: { rootUri: pathToFileURL(dir).href } });
