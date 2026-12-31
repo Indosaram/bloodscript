@@ -103,6 +103,8 @@ namespace types
     Show { when: TExpr, fallback: Option<TExpr>, children: Vec<TMarkup> },
     Suspense { fallback: TExpr, error: Option<TExpr>, children: Vec<TMarkup> },
     Portal { target: TExpr, children: Vec<TMarkup> },
+    /// `view` is a `View`. `on` says when a static page loads its code: "load", "idle", or "visible".
+    Island { on: str, view: Box<TMarkup> },
 }
 
 /// A function value used where another function type is expected, or a call that needs services.
