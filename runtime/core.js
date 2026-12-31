@@ -107,6 +107,9 @@ export const str_join = (s, parts) => parts.join(s);
 export const str_to_lower = (s) => s.toLowerCase();
 export const str_to_upper = (s) => s.toUpperCase();
 export const str_encode_url = (s) => encodeURIComponent(s);
+export function str_decode_url(s) {
+  try { return some(decodeURIComponent(s)); } catch { return None; }
+}
 // An empty `from` matches around every character, and never inside a surrogate pair.
 export const str_replace = (s, from, to) => (from === "" ? to + Array.from(s, (c) => c + to).join("") : s.replaceAll(from, () => to));
 export function str_parse_i32(s) {

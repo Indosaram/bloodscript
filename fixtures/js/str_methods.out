@@ -4,6 +4,9 @@ Some(13) None
 ["a", "b", "c"] a,b,c
 hello, blood_world! HELLO, BLOOD_WORLD!
 Hello, Script! a%26b%3Dc%20d%2F%C3%A9%F0%9F%99%82
+Some("a&b=c d/é🙂") Some("a+b+c") Some("é//") Some("") Some("plain")
+2 65279 None None None None None
+None None None None None None
 Some(42) None Some(3.5) None
 Some(0) Some(0) ["a", "b", ""] ["", "", "a"] XXa
 Some(1) ["a", "b", "c"] a!b!c

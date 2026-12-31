@@ -10,6 +10,10 @@ fn main() {
     print("${parts} ${",".join(parts)}")
     print("${s.to_lower()} ${s.to_upper()}")
     print("${s.replace("Blood_World", "Script")} ${"a&b=c d/é🙂".encode_url()}")
+    print("${"a&b=c d/é🙂".encode_url().decode_url()} ${"a+b%2Bc".decode_url()} ${"%c3%a9%2F%2f".decode_url()} ${"".decode_url()} ${"plain".decode_url()}")
+    let bom = "%EF%BB%BFa".decode_url() ?? ""
+    print("${bom.len()} ${bom.code_unit(0)} ${"%".decode_url()} ${"%2".decode_url()} ${"%GG".decode_url()} ${"a%2".decode_url()} ${"%2G".decode_url()}")
+    print("${"%80".decode_url()} ${"%C0%AF".decode_url()} ${"%ED%A0%80".decode_url()} ${"%F4%90%80%80".decode_url()} ${"%C3é".decode_url()} ${"%FF".decode_url()}")
     let n_ok = "42".parse_i32()
     let n_bad = "abc".parse_i32()
     let f_ok = "3.5".parse_f64()

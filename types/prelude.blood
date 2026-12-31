@@ -99,6 +99,9 @@ impl f64 {
     fn ceil(self: f64) -> f64
     fn is_nan(self: f64) -> bool
 }
+// Strings support s += part on var bindings (use interpolation, not +).
+// code_unit(at) and slice(start, end) trap with "index" out of range; slice traps with "surrogate" inside a surrogate pair.
+// encode_url() escapes like encodeURIComponent; decode_url() reverses it (None on broken % codes or invalid UTF-8; '+' stays '+').
 impl str {
     fn len(self: str) -> i32
     fn slice(self: str, start: i32, end: i32) -> str
@@ -116,6 +119,7 @@ impl str {
     fn parse_i32(self: str) -> Option<i32>
     fn parse_f64(self: str) -> Option<f64>
     fn encode_url(self: str) -> str
+    fn decode_url(self: str) -> Option<str>
 }
 impl Json {
     fn parse<T>(text: str) -> T fails str
@@ -145,6 +149,7 @@ impl<T, E> Result<T, E> {
     fn map<U, effect e>(self: Result<T, E>, f: Fn(T) -> U needs e) -> Result<U, E> needs e
     fn map_err<U, effect e>(self: Result<T, E>, f: Fn(E) -> U needs e) -> Result<T, U> needs e
 }
+// Index with xs[i] -> T and xs[i] = v (i: i32; out of range traps with "index"). Iterate with `for x in xs`.
 impl<T> List<T> {
     fn new() -> List<T>
     fn len(self: List<T>) -> i32
@@ -167,6 +172,7 @@ impl<T> List<T> {
     fn fold<U, effect e>(self: List<T>, start: U, f: Fn(U, T) -> U needs e) -> U needs e
     fn sort_by<effect e>(self: List<T>, compare: Fn(T, T) -> i32 needs e) -> List<T> needs e
 }
+// Iterate in insertion order with `for (k, v) in m`.
 impl<K: Key, V> Map<K, V> {
     fn new() -> Map<K, V>
     fn len(self: Map<K, V>) -> i32
@@ -179,6 +185,7 @@ impl<K: Key, V> Map<K, V> {
     fn values(self: Map<K, V>) -> List<V>
     fn entries(self: Map<K, V>) -> List<(K, V)>
 }
+// Iterate in insertion order with `for x in s`.
 impl<T: Key> Set<T> {
     fn new() -> Set<T>
     fn len(self: Set<T>) -> i32
@@ -188,18 +195,26 @@ impl<T: Key> Set<T> {
     fn clear(self: Set<T>)
     fn values(self: Set<T>) -> List<T>
 }
+// Index with b[i] -> u32 and b[i] = v (i: i32, v: u32; += -= *= /= %= also work).
+// Out-of-range index traps with "index"; writing v > 255 traps with "convert"; negative len in Bytes.new traps with "length".
+// Implements Eq and Show. Iterate by index with `for i in 0..b.len()`.
 impl Bytes {
     fn new(len: i32) -> Bytes
     fn from_text(text: str) -> Bytes
     fn len(self: Bytes) -> i32
     fn to_text(self: Bytes) -> Option<str>
 }
+// Index with a[i] -> f64 and a[i] = v (i: i32, v: f64; += -= *= /= %= also work).
+// Out-of-range index traps with "index"; negative len in F64Array.new traps with "length".
+// Implements Eq and Show. Iterate by index with `for i in 0..a.len()`.
 impl F64Array {
     fn new(len: i32) -> F64Array
     fn from_list(values: List<f64>) -> F64Array
     fn len(self: F64Array) -> i32
     fn to_list(self: F64Array) -> List<f64>
 }
+// Ranges: `a..b` (exclusive) and `a..=b` (inclusive) over integers (i32, u32, i64, u64), iterable with `for x in r`.
+// Tuples: access fields with `t.0`, `t.1`, etc.
 impl<T> Resource<T> {
     fn get(self: Resource<T>) -> Option<T>
     fn is_loading(self: Resource<T>) -> bool
