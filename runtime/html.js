@@ -46,6 +46,8 @@ function f64PlainShorter(v) {
   }
   return 1 + (sum / k) * n <= Math.ceil((n * 8) / 3) * 4 + 2;
 }
+// Define "__proto__" as an own field instead of calling Object.prototype.__proto__'s setter.
+const setOwn = (o, k, v) => (k === "__proto__" ? Object.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true }) : (o[k] = v));
 
 // Values as JSON. What JSON cannot say is written as [kind, data]; plain arrays become ["a", items].
 function encode(v) {
@@ -57,21 +59,39 @@ function encode(v) {
     case "object": break;
     default: return v;
   }
-  if (Array.isArray(v)) return ["a", v.map(encode)];
+  if (Array.isArray(v)) {
+    const out = new Array(v.length);
+    for (let i = 0; i < v.length; i++) out[i] = encode(v[i]);
+    return ["a", out];
+  }
   if (v instanceof BsMap) return ["m", Array.from(v.entries, ([k, e]) => [encode(k), encode(e[0]), encode(e[1])])];
   if (v instanceof BsSet) return ["s", Array.from(v.entries, ([k, x]) => [encode(k), encode(x)])];
   if (v instanceof Uint8Array) return ["b", v.length < 3 ? Array.from(v) : toB64(v)];
   if (v instanceof Float64Array) return ["d", f64PlainShorter(v) ? Array.from(v, encode) : toB64(v)];
-  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, encode(x)]));
+  const out = {};
+  for (const k of Object.keys(v)) setOwn(out, k, encode(v[k]));
+  return out;
 }
+// Values come from JSON.parse and belong to no one else, so decode updates them in place.
 function decode(v) {
-  if (typeof v !== "object") return v;
-  if (!Array.isArray(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, decode(x)]));
+  if (typeof v !== "object" || v === null) return v;
+  if (!Array.isArray(v)) {
+    for (const k of Object.keys(v)) {
+      const x = v[k], d = decode(x);
+      if (d !== x) setOwn(v, k, d);
+    }
+    return v;
+  }
   const [kind, data] = v;
   switch (kind) {
     case "n": return BigInt(data);
     case "f": return Number(data);
-    case "a": return data.map(decode);
+    case "a":
+      for (let i = 0; i < data.length; i++) {
+        const x = data[i], d = decode(x);
+        if (d !== x) data[i] = d;
+      }
+      return data;
     case "b": return typeof data === "string" ? fromB64(data) : Uint8Array.from(data);
     case "d": return typeof data === "string" ? new Float64Array(fromB64(data).buffer) : Float64Array.from(data, decode);
     case "m": case "s": {
