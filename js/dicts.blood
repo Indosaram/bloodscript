@@ -54,6 +54,16 @@ priv fn dict_auto(env: types.Env, mut g: Gen, ty: types.Ty, trait_id: hir.DefId)
         .Bool | .I32 | .U32 | .I64 | .U64 | .F64 | .Str | .Unit => dict_prim(ty, kind),
         .Never | .Error | .Var { .. } | .Fn { .. } | .Param { .. } => "undefined",
         .Tuple { items } => {
+            if kind == "eq" {
+                let checks: Vec<str> = []
+                for i in 0..items.len() {
+                    let d = dict_expr(env, mut g, items[i], trait_id)
+                    if d == "$$.eqUnit" { continue }
+                    checks.push(if d == "$$.eqPrim" { "a[$i] === b[$i]" } else { "$d.eq(a[$i], b[$i])" })
+                }
+                let body = if checks.is_empty() { "$$.eqUnit" } else { "{ eq: (a, b) => ${std.text.join(checks, " && ")} }" }
+                return dict_once(mut g, ty, kind, body)
+            }
             let parts: Vec<str> = []
             for t in items { parts.push(dict_expr(env, mut g, t, trait_id)) }
             dict_once(mut g, ty, kind, "$$.${kind}Tuple([${std.text.join(parts, ", ")}])")
@@ -156,16 +166,51 @@ priv fn dict_maker(env: types.Env, mut g: Gen, id: hir.DefId, trait_id: hir.DefI
     }
     let body = match meaning {
         .Some(.Struct { info }) => {
-            let fields = dict_fields(env, mut g, info.fields, trait_id)
-            if kind == "show" { "$$.showStruct(${gen_quote(id.name)}, $fields)" } else { "$$.${kind}Struct($fields)" }
+            if kind == "eq" {
+                let checks = dict_eq_checks(env, mut g, info.fields, trait_id)
+                if checks.is_empty() { "$$.eqUnit" } else { "{ eq: (a, b) => ${std.text.join(checks, " && ")} }" }
+            } else if kind == "show" {
+                if info.fields.is_empty() {
+                    "$$.showStruct(${gen_quote(id.name)}, [])"
+                } else {
+                    let parts: Vec<str> = []
+                    for i in 0..info.fields.len() {
+                        let f = info.fields[i]
+                        let d = dict_expr(env, mut g, f.ty, trait_id)
+                        let sep = if i == 0 { "" } else { ", " }
+                        let prefix = gen_quote("$sep${f.name}: ")
+                        parts.push("$prefix + $d.nested(a.${gen_prop(f.name)})")
+                    }
+                    let head = gen_quote("${id.name} { ")
+                    "(() => { const $$f = (a) => $head + ${std.text.join(parts, " + ")} + \" }\"; return { show: $$f, nested: $$f }; })()"
+                }
+            } else {
+                let fields = dict_fields(env, mut g, info.fields, trait_id)
+                "$$.${kind}Struct($fields)"
+            }
         }
         .Some(.Enum { info }) => {
-            let all: Vec<str> = []
-            for v in info.variants {
-                let fields = dict_fields(env, mut g, v.fields, trait_id)
-                all.push(if kind == "show" { "[${gen_quote(v.name)}, ${v.shape == .Tuple}, $fields]" } else { fields })
+            if kind == "eq" {
+                let cases: Vec<str> = []
+                for vi in 0..info.variants.len() {
+                    let checks = dict_eq_checks(env, mut g, info.variants[vi].fields, trait_id)
+                    if !checks.is_empty() {
+                        cases.push("case $vi: return ${std.text.join(checks, " && ")};")
+                    }
+                }
+                if cases.is_empty() {
+                    "{ eq: (a, b) => a.tag === b.tag }"
+                } else {
+                    "{ eq: (a, b) => { if (a.tag !== b.tag) return false; switch (a.tag) { ${std.text.join(cases, " ")} default: return true; } } }"
+                }
+            } else {
+                let all: Vec<str> = []
+                for v in info.variants {
+                    let fields = dict_fields(env, mut g, v.fields, trait_id)
+                    all.push(if kind == "show" { "[${gen_quote(v.name)}, ${v.shape == .Tuple}, $fields]" } else { fields })
+                }
+                "$$.${kind}Enum([${std.text.join(all, ", ")}])"
             }
-            "$$.${kind}Enum([${std.text.join(all, ", ")}])"
         }
         _ => "undefined",
     }
@@ -173,9 +218,21 @@ priv fn dict_maker(env: types.Env, mut g: Gen, id: hir.DefId, trait_id: hir.DefI
     if params.is_empty() {
         g.maker_code.push("const $name = /*#__PURE__*/ $body;\n")
     } else {
-        g.maker_code.push("const $name = (${std.text.join(params, ", ")}) => $body;\n")
+        g.maker_code.push("const $name = (${std.text.join(params, ", ")}) => ($body);\n")
     }
     name
+}
+
+/// Direct field equality checks; empty means all fields are unit (always equal).
+priv fn dict_eq_checks(env: types.Env, mut g: Gen, fields: Vec<types.FieldInfo>, trait_id: hir.DefId) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in fields {
+        let d = dict_expr(env, mut g, f.ty, trait_id)
+        if d == "$$.eqUnit" { continue }
+        let prop = gen_prop(f.name)
+        out.push(if d == "$$.eqPrim" { "a.$prop === b.$prop" } else { "$d.eq(a.$prop, b.$prop)" })
+    }
+    out
 }
 
 /// `[[name, dictionary], ...]`. User types are read when used, because their dictionaries may be defined later.
