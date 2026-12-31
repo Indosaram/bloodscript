@@ -1100,3 +1100,83 @@ test "t8_hot_browser_tests_pass" {
         assert run_program("bun", ["test", "runtime/hot_browser.test.js"])?.contains(" 7 pass")
     }
 }
+
+test "t8_http_layer_fallback_and_server_layer" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "out/test-http-layer"
+        std.sys.Fs.make_dir_all(root)?
+        let src = """
+import { Db, DbError, Http, HttpError, Request, Response, ServeOptions, Server, ServerError } from "std/server"
+
+provide OldHttp for Http {
+    async fn get(url: str) -> Response fails HttpError { Response { status: 200, body: "get:$${url}" } }
+    async fn post(url: str, body: str) -> Response fails HttpError { Response { status: 201, body: "post:$${url}:$${body}" } }
+}
+
+provide FullHttp for Http {
+    async fn get(url: str) -> Response fails HttpError { Response { status: 200, body: "full-get:$${url}" } }
+    async fn post(url: str, body: str) -> Response fails HttpError { Response { status: 201, body: "full-post:$${url}:$${body}" } }
+    async fn request(method: str, url: str, headers: List<(str, str)>, body: str) -> Response fails HttpError {
+        Response { status: 200, body: "req:$${method}:$${url}:$${headers.len()}:$${body}", headers, status_text: "OK" }
+    }
+}
+
+provide FakeDb for Db {
+    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError { [] }
+    async fn execute(sql: str, args: List<str>) -> i32 fails DbError { 7 }
+}
+
+provide FakeServer for Server {
+    async fn serve<effect e>(handler: async Fn(Request) -> Response needs e, options: Option<ServeOptions>) needs e fails ServerError {
+        let req = Request { method: "GET", path: "/api/ping", query: Map.new(), headers: Map.new(), cookies: Map.new(), body: "" }
+        let res = await handler(req)
+        let title = match options { None => "none", Some(o) => "$${o.host}:$${o.max_body_bytes}:$${o.title}" }
+        print("serve:$${res.status}:$${res.body}:$${res.headers.len()}:$${title}")
+    }
+}
+
+async fn answer(req: Request) -> Response needs { Db } {
+    let n = await Db.execute(req.path, []) ?? 0
+    Response { status: 200, body: "$${req.path}:$${n}" }
+}
+
+export async fn main() {
+    provide OldHttp {
+        let a = await Http.request("GET", "/a") ?? Response { status: 0, body: "" }
+        let b = await Http.request("get", "/b") ?? Response { status: 0, body: "" }
+        let c = await Http.request("POST", "/c", [("x", "1")], "hi") ?? Response { status: 0, body: "" }
+        let d = try {
+            let r = await Http.request("DELETE", "/d")?
+            r.body
+        } catch {
+            Network(why) => why
+            Timeout => "timeout"
+        }
+        print("$${a.status}:$${a.body}:$${a.headers.len()}:$${a.status_text}")
+        print("$${b.body}")
+        print("$${c.status}:$${c.body}")
+        print("del:$${d}")
+    }
+    provide FullHttp {
+        let a = await Http.request("DELETE", "/x") ?? Response { status: 0, body: "" }
+        let b = await Http.request("PUT", "/y", [("k", "v")], "data") ?? Response { status: 0, body: "" }
+        print("$${a.body}:$${a.status_text}")
+        print("$${b.body}:$${b.headers.len()}")
+    }
+    provide FakeDb, FakeServer {
+        let _ = try { await Server.serve(answer)? } catch { _ => {} }
+        let _ = try { await Server.serve(answer, Some(ServeOptions { title: "Board" }))? } catch { _ => {} }
+    }
+}
+"""
+        std.sys.Fs.write("$root/main.bls", std.bytes.of_str(src))?
+        let maps: Map<str, ModuleMap> = Map.new()
+        let problems = run_compile(root, "main.bls", root, "../../runtime/index.js", false, mut maps)?
+        assert problems == ""
+        std.sys.Fs.write("$root/run.mjs", std.bytes.of_str(run_starter("main")))?
+        let want = "200:get:/a:0:\nget:/b\n201:post:/c:hi\ndel:Http.request not implemented by layer\nreq:DELETE:/x:0::OK\nreq:PUT:/y:1:data:1\nserve:200:/api/ping:7:0:none\nserve:200:/api/ping:7:0:127.0.0.1:65536:Board\n"
+        for tool in ["node", "bun"] {
+            assert run_program(tool, ["$root/run.mjs"])? == want
+        }
+    }
+}
