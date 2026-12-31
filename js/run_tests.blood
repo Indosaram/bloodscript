@@ -118,6 +118,41 @@ test "t14_engines_without_gc_use_linear_memory" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } { assert run_wasm("test-wasm-old", "@wasm", "auto", "WebAssembly.validate = () => false;\n")? == "" }
 }
 
+/// WasmGC list caching skips copies only for deeply immutable, read-only lists in programs without @trusted_extern.
+test "t14_wasm_gc_list_cache_safety" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = "out/test-wasm-cache"
+        std.sys.Fs.make_dir_all("$out/from")?
+
+        // 1. Read-only List<Row> is cached, and every JS mutation invalidates it.
+        let p1 = "struct Row { id: i32, score: i32 }\n@wasm\nfn total(xs: List<Row>) -> i32 { var s = 0\n for r in xs { s += r.score }\n s }\nexport fn main() {\n let xs: List<Row> = []\n for i in 0..70 { xs.push(Row { id: i, score: 1 }) }\n let a = total(xs)\n let b = total(xs)\n xs[0] = Row { id: 0, score: 11 }\n let c = total(xs)\n xs.push(Row { id: 70, score: 5 })\n let d = total(xs)\n let _ = xs.pop()\n let e = total(xs)\n xs.insert(1, Row { id: 99, score: 20 })\n let f = total(xs)\n let _ = xs.remove(1)\n let g = total(xs)\n xs.clear()\n let h = total(xs)\n print(\"$${a} $${b} $${c} $${d} $${e} $${f} $${g} $${h}\")\n}\n"
+        std.sys.Fs.write("$out/from/p1.bs", std.bytes.of_str(p1))?
+        let m1: Map<str, ModuleMap> = Map.new()
+        assert run_compile("$out/from", "p1.bs", out, "../../runtime/index.js", false, mut m1)? == ""
+        assert std.sys.Fs.read_text("$out/p1.js")?.contains(", false, true)")
+        std.sys.Fs.write("$out/p1.run.mjs", std.bytes.of_str(run_starter("p1")))?
+        for tool in ["node", "bun"] { assert run_program(tool, ["$out/p1.run.mjs"])? == "70 70 80 85 80 100 80 0\n" }
+
+        // 2. Struct containing a mutable List is not cached at the outer level.
+        let p2 = "struct Bucket { items: List<i32> }\n@wasm\nfn sum_buckets(bs: List<Bucket>) -> i32 { var s = 0\n for b in bs { for x in b.items { s += x } }\n s }\nexport fn main() {\n let inner = [1, 2]\n let bs: List<Bucket> = []\n for _ in 0..70 { bs.push(Bucket { items: inner }) }\n let a = sum_buckets(bs)\n inner.push(7)\n let b = sum_buckets(bs)\n print(\"$${a} $${b}\")\n}\n"
+        std.sys.Fs.write("$out/from/p2.bs", std.bytes.of_str(p2))?
+        let m2: Map<str, ModuleMap> = Map.new()
+        assert run_compile("$out/from", "p2.bs", out, "../../runtime/index.js", false, mut m2)? == ""
+        std.sys.Fs.write("$out/p2.run.mjs", std.bytes.of_str(run_starter("p2")))?
+        for tool in ["node", "bun"] { assert run_program(tool, ["$out/p2.run.mjs"])? == "210 700\n" }
+
+        // 3. @trusted_extern disables list caching so raw JS mutation is always observed.
+        std.sys.Fs.write("$out/from/mut.js", std.bytes.of_str("export function bump(xs) { xs[0] += 100; }\n"))?
+        let p3 = "import { UnsafeJs } from \"std/web\"\nextern module \"./mut.js\" { @trusted_extern fn bump(xs: List<i32>) }\n@wasm\nfn sum_all(xs: List<i32>) -> i32 { var s = 0\n for x in xs { s += x }\n s }\nexport fn main() needs { UnsafeJs } {\n let xs: List<i32> = []\n for _ in 0..70 { xs.push(1) }\n let a = sum_all(xs)\n bump(xs)\n let b = sum_all(xs)\n print(\"$${a} $${b}\")\n}\n"
+        std.sys.Fs.write("$out/from/p3.bs", std.bytes.of_str(p3))?
+        let m3: Map<str, ModuleMap> = Map.new()
+        assert run_compile("$out/from", "p3.bs", out, "../../runtime/index.js", false, mut m3)? == ""
+        assert !std.sys.Fs.read_text("$out/p3.js")?.contains(", false, true)")
+        std.sys.Fs.write("$out/p3.run.mjs", std.bytes.of_str(run_starter("p3")))?
+        for tool in ["node", "bun"] { assert run_program(tool, ["$out/p3.run.mjs"])? == "70 170\n" }
+    }
+}
+
 /// Loops that run inside the module end as the same loops in JavaScript do.
 test "t15_loops_in_the_module_are_the_same" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
@@ -163,8 +198,8 @@ test "t8_signal_tests_pass" {
 
 test "t8_wasm_gc_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/wasm_gc.test.js"])?.contains("# pass 11\n")
-        assert run_program("bun", ["test", "runtime/wasm_gc.test.js"])?.contains(" 11 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/wasm_gc.test.js"])?.contains("# pass 20\n")
+        assert run_program("bun", ["test", "runtime/wasm_gc.test.js"])?.contains(" 20 pass")
     }
 }
 

@@ -1,7 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as gc from "./wasm_gc.js";
+import * as linear from "./wasm.js";
 import { Io as BaseIo } from "./wasm.js";
+import { List_clear, List_insert, List_pop, List_push, List_remove } from "./core.js";
+import { setIndex } from "./collections.js";
+import { jsI32, jsList } from "./ffi.js";
 
 class FakeIo extends BaseIo {
   start(exports) { this.x = exports; this.u8 = this.f64 = null; }
@@ -276,3 +280,201 @@ test("nested from_text and to_text calls do not clobber staging memory", () => {
   assert.equal(res, outerBytes);
   assert.equal(imp.to_text(res), "b".repeat(65535) + "한outer");
 });
+
+function makeListExports(extra = {}) {
+  const calls = { list: 0, put: 0, at: 0 };
+  return {
+    calls,
+    exports: {
+      failing: { value: 0 },
+      "list i32": (n) => { calls.list++; return new Array(n); },
+      "len i32": (a) => a.length,
+      "put i32": (a, i, v) => { calls.put++; a[i] = v; },
+      "at i32": (a, i) => { calls.at++; return a[i]; },
+      sum_i32: (a) => a.reduce((s, x) => s + x, 0),
+      id_i32: (a) => a,
+      same_ref: (a, b) => (a === b ? 1 : 0),
+      bump_first: (a) => { a[0] += 100; return a[0]; },
+      ...extra,
+    },
+  };
+}
+
+test("caches read-only argument lists >= 64 and skips copy on repeat calls", () => {
+  const { calls, exports } = makeListExports();
+  const io = new FakeIo([]);
+  io.start(exports);
+  const sum = gc.wrap(io, "sum_i32", [gc.list(() => gc.i32, false, true)], gc.i32);
+  const xs = Array.from({ length: 100 }, (_, i) => i + 1);
+  assert.equal(sum(xs), 5050);
+  assert.equal(calls.list, 1);
+  assert.equal(calls.put, 100);
+  // Second call with the same list skips copying completely.
+  assert.equal(sum(xs), 5050);
+  assert.equal(calls.list, 1);
+  assert.equal(calls.put, 100);
+});
+
+test("skips cache for small lists under 64 elements", () => {
+  const { calls, exports } = makeListExports();
+  const io = new FakeIo([]);
+  io.start(exports);
+  const sum = gc.wrap(io, "sum_i32", [gc.list(() => gc.i32, false, true)], gc.i32);
+  const small = Array.from({ length: 63 }, (_, i) => i);
+  assert.equal(sum(small), 1953);
+  assert.equal(sum(small), 1953);
+  assert.equal(calls.list, 2);
+  assert.equal(calls.put, 126);
+
+  calls.list = calls.put = 0;
+  const edge = Array.from({ length: 64 }, (_, i) => i);
+  assert.equal(sum(edge), 2016);
+  assert.equal(sum(edge), 2016);
+  assert.equal(calls.list, 1);
+  assert.equal(calls.put, 64);
+});
+
+test("preserves list identity when cached list is returned or aliased", () => {
+  const { calls, exports } = makeListExports();
+  const io = new FakeIo([]);
+  io.start(exports);
+  const listCodec = gc.list(() => gc.i32, false, true);
+  const id = gc.wrap(io, "id_i32", [listCodec], listCodec);
+  const same = gc.wrap(io, "same_ref", [listCodec, listCodec], gc.bool);
+  const xs = Array.from({ length: 80 }, (_, i) => i);
+  assert.equal(id(xs), xs);
+  assert.equal(id(xs), xs);
+  assert.equal(calls.list, 1);
+  assert.equal(calls.at, 0);
+  assert.equal(same(xs, xs), true);
+  assert.equal(calls.list, 1);
+});
+
+test("invalidates cached list on every JS mutating method and setIndex", () => {
+  const { calls, exports } = makeListExports();
+  const io = new FakeIo([]);
+  io.start(exports);
+  const sum = gc.wrap(io, "sum_i32", [gc.list(() => gc.i32, false, true)], gc.i32);
+  const xs = Array.from({ length: 64 }, () => 1);
+  assert.equal(sum(xs), 64);
+  assert.equal(calls.list, 1);
+
+  setIndex(xs, 0, 11);
+  assert.equal(sum(xs), 74);
+  assert.equal(calls.list, 2);
+
+  List_push(xs, 5);
+  assert.equal(sum(xs), 79);
+  assert.equal(calls.list, 3);
+
+  assert.deepEqual(List_pop(xs), { tag: 1, _0: 5 });
+  assert.equal(sum(xs), 74);
+  assert.equal(calls.list, 4);
+
+  List_insert(xs, 1, 20);
+  assert.equal(sum(xs), 94);
+  assert.equal(calls.list, 5);
+
+  assert.equal(List_remove(xs, 1), 20);
+  assert.equal(sum(xs), 74);
+  assert.equal(calls.list, 6);
+
+  List_clear(xs);
+  assert.equal(sum(xs), 0);
+  assert.equal(calls.list, 7);
+});
+
+test("never caches lists when changes is true or cache flag is false", () => {
+  const { calls, exports } = makeListExports();
+  const io = new FakeIo([]);
+  io.start(exports);
+  const bump = gc.wrap(io, "bump_first", [gc.list(() => gc.i32, true, true)], gc.i32);
+  const sumNoCache = gc.wrap(io, "sum_i32", [gc.list(() => gc.i32, false, false)], gc.i32);
+  const xs = Array.from({ length: 64 }, () => 1);
+  assert.equal(bump(xs), 101);
+  assert.equal(xs[0], 101);
+  assert.equal(bump(xs), 201);
+  assert.equal(xs[0], 201);
+  assert.equal(calls.list, 2);
+
+  calls.list = 0;
+  assert.equal(sumNoCache(xs), 264);
+  assert.equal(sumNoCache(xs), 264);
+  assert.equal(calls.list, 2);
+});
+
+test("never caches Bytes or F64Array", () => {
+  const { calls, exports } = makeBulkExports();
+  const io = new FakeIo([]);
+  io.start(exports);
+  const echoB = gc.wrap(io, "echo_bytes", [gc.bytes(false)], gc.bytes(false));
+  const echoF = gc.wrap(io, "echo_floats", [gc.floats(false)], gc.floats(false));
+  const b = new Uint8Array(128).fill(7);
+  const f = new Float64Array(128).fill(2.5);
+  echoB(b);
+  echoB(b);
+  assert.equal(calls.putnB, 2);
+  echoF(f);
+  echoF(f);
+  assert.equal(calls.putnF, 2);
+});
+
+test("invalidates cached list when updated by linear Wasm", () => {
+  const { calls, exports } = makeListExports();
+  const io = new FakeIo([]);
+  io.start(exports);
+  const sum = gc.wrap(io, "sum_i32", [gc.list(() => gc.i32, false, true)], gc.i32);
+  const xs = Array.from({ length: 64 }, () => 1);
+  assert.equal(sum(xs), 64);
+  assert.equal(calls.list, 1);
+
+  // Simulate a linear Wasm update mutating xs in place.
+  const mem = new WebAssembly.Memory({ initial: 1 });
+  const ints = new Int32Array(mem.buffer);
+  ints[0] = 64; // len
+  ints[1] = 64; // cap
+  ints[2] = 16; // data ptr
+  for (let i = 0; i < 64; i++) ints[4 + i] = 2;
+  const linIo = new linear.Io([]);
+  linIo.start({ memory: mem, heap: { value: 0 }, reset: () => {}, failing: { value: 0 } });
+  linear.list(() => linear.i32, true).update(linIo, xs, 0);
+
+  assert.equal(xs[0], 2);
+  assert.equal(sum(xs), 128);
+  assert.equal(calls.list, 2);
+});
+
+test("normal extern jsList copies both ways without corrupting cached list", () => {
+  const { calls, exports } = makeListExports();
+  const io = new FakeIo([]);
+  io.start(exports);
+  const sum = gc.wrap(io, "sum_i32", [gc.list(() => gc.i32, false, true)], gc.i32);
+  const xs = Array.from({ length: 64 }, () => 1);
+  assert.equal(sum(xs), 64);
+  assert.equal(calls.list, 1);
+
+  const conv = jsList(jsI32);
+  const passedToJs = conv.out(xs, {});
+  assert.notEqual(passedToJs, xs);
+  passedToJs[0] = 999;
+  passedToJs.push(123);
+  // Original list and its WasmGC cache remain intact.
+  assert.equal(sum(xs), 64);
+  assert.equal(calls.list, 1);
+});
+
+test("different Io instances or codecs do not collide in cache", () => {
+  const m1 = makeListExports();
+  const m2 = makeListExports();
+  const io1 = new FakeIo([]), io2 = new FakeIo([]);
+  io1.start(m1.exports);
+  io2.start(m2.exports);
+  const sum1 = gc.wrap(io1, "sum_i32", [gc.list(() => gc.i32, false, true)], gc.i32);
+  const sum2 = gc.wrap(io2, "sum_i32", [gc.list(() => gc.i32, false, true)], gc.i32);
+  const xs = Array.from({ length: 64 }, () => 3);
+  assert.equal(sum1(xs), 192);
+  assert.equal(m1.calls.list, 1);
+  assert.equal(sum2(xs), 192);
+  assert.equal(m2.calls.list, 1);
+});
+

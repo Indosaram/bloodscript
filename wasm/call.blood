@@ -37,9 +37,9 @@ priv fn impl_instance(mut w: Gen, imp: types.ImplInfo, name: str, tys: Vec<types
 /// The collection `e` is changed.
 fn Gen.note_change(mut w: Gen, mut f: Fn, e: types.TExpr) {
     if f.module == std_path() { return }
+    if e.kind is .Local { id } { if f.own.contains(id) { return } }
     let ty = "${f.ty(e.ty)}"
     let _ = w.changed.insert(ty.clone())
-    if e.kind is .Local { id } { if f.own.contains(id) { return } }
     f.changes.push(ty)
 }
 priv fn changes_it(ty: str, name: str) -> bool {

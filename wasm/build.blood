@@ -119,11 +119,13 @@ pub fn is_linear(m: hir.Module, d: hir.Def) -> bool {
 }
 
 /// Whether the type has values that several names can share and change.
-fn holds_shared(p: Program, ty: types.Ty, mut seen: Set<str>) -> bool {
+pub fn has_shared(env: types.Env, ty: types.Ty) -> bool { holds_shared_env(env, ty, mut Set.new()) }
+fn holds_shared(p: Program, ty: types.Ty, mut seen: Set<str>) -> bool { holds_shared_env(p.env, ty, mut seen) }
+priv fn holds_shared_env(env: types.Env, ty: types.Ty, mut seen: Set<str>) -> bool {
     if builtin_name(ty) is "List" | "Map" | "Set" | "Bytes" | "F64Array" { return true }
     if !seen.insert("$ty") { return false }
-    for s in record_shape(p.env, ty).slots { if holds_shared(p, s.ty, mut seen) { return true } }
-    for v in enum_variants(p.env, ty) { for s in v.shape.slots { if holds_shared(p, s.ty, mut seen) { return true } } }
+    for s in record_shape(env, ty).slots { if holds_shared_env(env, s.ty, mut seen) { return true } }
+    for v in enum_variants(env, ty) { for s in v.shape.slots { if holds_shared_env(env, s.ty, mut seen) { return true } } }
     false
 }
 

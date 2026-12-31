@@ -1,5 +1,5 @@
 // Maps, sets, buffers, and ranges.
-import { None, showF64, trap } from "./core.js";
+import { None, showF64, trap, wasmLists } from "./core.js";
 const some = (x) => ({ tag: 1, _0: x });
 const now = (d) => (typeof d === "function" ? d() : d);
 
@@ -49,6 +49,7 @@ export const index = (xs, i) => (i >= 0 && i < xs.length ? xs[i] : trap("index")
 export function setIndex(xs, i, v) {
   if (i < 0 || i >= xs.length) trap("index");
   if (xs instanceof Uint8Array && v > 255) trap("convert");
+  if (wasmLists) wasmLists.delete(xs);
   xs[i] = v;
 }
 

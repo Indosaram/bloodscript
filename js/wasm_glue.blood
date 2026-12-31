@@ -3,14 +3,27 @@ namespace js
 
 /// `built` keeps values in memory and has every function. `gc` is the same with the engine's objects, without the functions
 /// that ask for `mode = "linear"` and without loops. `path` is the output path of the file that loads them.
-pub struct WasmCode { pub built: wasm.Built, pub gc: Option<wasm.Built>, pub linear: Set<str>, pub path: str }
+pub struct WasmCode { pub built: wasm.Built, pub gc: Option<wasm.Built>, pub linear: Set<str>, pub path: str, pub has_trusted: bool }
 
 /// The WebAssembly of a program, as files beside its other output, and None when it has none.
 pub fn wasm_code(g: hir.Graph, stem: str) -> Option<WasmCode> {
     let .Some(built) = wasm.build_module(g, false) else { return .None }
     let linear: Set<str> = Set.new()
-    for m in g.modules { for d in m.defs { if wasm.is_linear(m, d) { let _ = linear.insert(types.def_key(d.id)) } } }
-    .Some(WasmCode { built, gc: wasm.build_module(g, true), linear, path: "$stem.wasm.js" })
+    let has_trusted = false
+    for m in g.modules {
+        for d in m.defs { if wasm.is_linear(m, d) { let _ = linear.insert(types.def_key(d.id)) } }
+        for item in m.file.items {
+            if item.kind is .Extern { members, .. } {
+                for a in item.attrs { if a.name.text == "trusted_extern" { has_trusted = true } }
+                for mem in members {
+                    if mem is .Fn { decl } {
+                        for a in decl.attrs { if a.name.text == "trusted_extern" { has_trusted = true } }
+                    }
+                }
+            }
+        }
+    }
+    .Some(WasmCode { built, gc: wasm.build_module(g, true), linear, path: "$stem.wasm.js", has_trusted })
 }
 /// The modules' names and contents.
 pub fn wasm_files(code: WasmCode, stem: str) -> Vec<(str, Vec<u8>)> {
@@ -64,7 +77,10 @@ priv fn glue_codec(env: types.Env, mut g: Gen, code: WasmCode, on: str, ty: type
     let changes = "${code.built.changed.contains("$ty")}"
     let args = wasm.type_args(ty)
     let made = match wasm.builtin_name(ty) {
-        "List" => "list(() => ${glue_codec(env, mut g, code, on, args[0])}, $changes)",
+        "List" => {
+            let cacheable = !code.built.changed.contains("$ty") && !code.has_trusted && !wasm.has_shared(env, args[0])
+            "list(() => ${glue_codec(env, mut g, code, on, args[0])}, $changes${if cacheable { ", true" } else { "" }})"
+        }
         "Bytes" => "bytes($changes)",
         "F64Array" => "floats($changes)",
         "Map" => glue_keyed(env, mut g, code, on, "map", ty, .Tuple { items: args.clone() }, args[0]),
@@ -145,7 +161,7 @@ fn lift_start(env: types.Env, mut g: Gen, span: syntax.Span, value: str) -> Opti
     let r = g.temp()
     let apply = "const $r = $inner(${std.text.join(args, ", ")});"
     if !value.is_empty() { apply.push(" $value = $r[0];") }
-    for i in 0..l.lists.len() { apply.push(" for (const x of $r[${i + 1}]) ${g.local(l.lists[i])}.push(x);") }
+    for i in 0..l.lists.len() { apply.push(" $.dropWasmList(${g.local(l.lists[i])}); for (const x of $r[${i + 1}]) ${g.local(l.lists[i])}.push(x);") }
     for i in 0..l.vars.len() { apply.push(" ${g.local(l.vars[i])} = $r[${i + 1 + l.lists.len()}];") }
     g.line("if (!($when && $$w.$on.tried(() => { $apply }))) {")
     .Some(l)

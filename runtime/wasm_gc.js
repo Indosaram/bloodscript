@@ -1,5 +1,6 @@
 // The same as wasm.js for a module whose values are objects of the engine. Text passes as it is. Everything else is made
 // and read by functions that the module exports, named by what the parts are: see `export_access` in wasm/layout.blood.
+import { enableWasmLists, wasmLists } from "./core.js";
 import { imports, instantiate, Io as MemoryIo, shared } from "./wasm.js";
 export { bool, f64, i32, i64, map, set, u32, u64, unit, wrap } from "./wasm.js";
 
@@ -65,23 +66,48 @@ export function choice(parts) {
   };
 }
 
-const inArray = (changes, make, name, element) => ({
-  ...shared(changes, {
-    make,
-    fill(io, xs, me) {
-      const codec = element(), of = name(codec), n = xs.length, at = io.x["list " + of](n), put = io.x["put " + of];
-      io.share(xs, at, me);
-      for (let i = 0; i < n; i++) put(at, i, codec.put(io, xs[i]));
-      return at;
-    },
-    update(io, xs, at) {
-      const codec = element(), of = name(codec), n = io.x["len " + of](at), get = io.x["at " + of];
-      if (xs.length !== n) xs.length = n;
-      for (let i = 0; i < n; i++) xs[i] = codec.take(io, get(at, i));
-    },
-  }),
-  wasm: "ref",
-});
+// Skip WeakMap overhead for short lists where copying is already cheap.
+const CACHE_MIN = 64;
+
+const inArray = (changes, make, name, element, cache) => {
+  const codec = {
+    ...shared(changes, {
+      make,
+      fill(io, xs, me) {
+        const c = element(), of = name(c), n = xs.length, at = io.x["list " + of](n), put = io.x["put " + of];
+        io.share(xs, at, me);
+        for (let i = 0; i < n; i++) put(at, i, c.put(io, xs[i]));
+        return at;
+      },
+      update(io, xs, at) {
+        if (wasmLists) wasmLists.delete(xs);
+        const c = element(), of = name(c), n = io.x["len " + of](at), get = io.x["at " + of];
+        if (xs.length !== n) xs.length = n;
+        for (let i = 0; i < n; i++) xs[i] = c.take(io, get(at, i));
+      },
+    }),
+    wasm: "ref",
+  };
+  if (cache && !changes) {
+    const basePut = codec.put;
+    codec.put = (io, xs) => {
+      const sent = io.sent.get(xs);
+      if (sent) return sent[0];
+      if (xs.length >= CACHE_MIN) {
+        const hit = wasmLists?.get(xs);
+        if (hit && hit[0] === io && hit[1] === codec) {
+          io.share(xs, hit[2], codec);
+          return hit[2];
+        }
+        const at = basePut(io, xs);
+        enableWasmLists().set(xs, [io, codec, at]);
+        return at;
+      }
+      return basePut(io, xs);
+    };
+  }
+  return codec;
+};
 
 // Bulk copy Bytes / F64Array in 64 KiB chunks via staging memory.
 const bulkArray = (Type, of) => (changes) => ({
@@ -111,7 +137,7 @@ const bulkArray = (Type, of) => (changes) => ({
   wasm: "ref",
 });
 
-export const list = (element, changes) => { let codec; return inArray(changes, () => [], (c) => c.wasm, () => (codec ??= element())); };
+export const list = (element, changes, cache = false) => { let codec; return inArray(changes, () => [], (c) => c.wasm, () => (codec ??= element()), cache); };
 export const bytes = bulkArray(Uint8Array, "Bytes");
 export const floats = bulkArray(Float64Array, "F64Array");
 

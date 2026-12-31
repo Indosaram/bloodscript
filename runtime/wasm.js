@@ -1,7 +1,7 @@
 // What JavaScript and a WebAssembly module made from `@wasm` functions exchange. Every call copies its arguments into the
 // module's memory and its result out; the next call from JavaScript starts with that memory empty again.
 import { BsMap, BsSet, Bytes_from_text, Bytes_to_text } from "./collections.js";
-import { Fail, showF64, str_parse_f64, Trap } from "./core.js";
+import { Fail, showF64, str_parse_f64, Trap, wasmLists } from "./core.js";
 
 // The numbers are those of `trap_number` in wasm/ops.blood.
 const TRAPS = ["overflow", "divide_by_zero", "convert", "index", "surrogate", "length", "assert", "panic", "memory"];
@@ -157,6 +157,7 @@ export const list = (element, changes) => {
       return at;
     },
     update(io, xs, at) {
+      if (wasmLists) wasmLists.delete(xs);
       codec ??= element();
       const n = io.int(at), from = io.int(at + 8) >>> 0, kind = numbers.get(codec);
       xs.length = n;

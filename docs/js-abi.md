@@ -46,6 +46,8 @@ Functions of the prelude keep their names: `print(text)`, `panic(message)`, `ass
 
 A built-in method is `Type_method`: `str_len(s)`, `i32_to_u32(x)`, `i64_wrapping_add(a, b)`, `List_push(xs, v)`, `List_new()`, `Option_is_some(o)`. If it has an `effect` parameter, `__bs_ctx` comes first and is passed to the callback: `List_map(ctx, xs, f)` calls `f(ctx, x)`. Methods of `Map` and `Set` take the key dictionary first: `Map_get(dKey, m, k)`. `index(xs, i)` and `setIndex(xs, i, v)` work on lists, bytes, and float arrays and trap when out of range; `Bytes` elements are `u32` and storing more than 255 traps with `convert`. Iterating a `Map` yields `[key, value]` arrays, a `Set` its values, both in insertion order.
 
+In WasmGC mode, read-only argument lists of at least 64 deeply immutable elements (when the program has no `@trusted_extern` and no `@wasm` function mutates that list type) are cached in a `WeakMap` keyed by the JS `Array` so repeated calls skip copying. BloodScript's mutating list operations (`List_push`, `List_pop`, `List_insert`, `List_remove`, `List_clear`, `setIndex`, lifted-loop pushes, and Wasm write-backs) drop the cached entry; external JavaScript calling an exported `@wasm` function directly must use those helpers (or pass a fresh array) rather than mutating a previously passed array in place.
+
 ## Services
 `browserServices()` from the runtime and `serverServices({ db, fetch })` from `runtime/server.js` return a frozen context. Each service is an object whose methods take the written arguments (preceded by `__bs_ctx` if that method has needs; no built-in one does). Their failures are `Fail` with a value of the declared enum, for example `{ tag: 0, _0: "message" }` for `HttpError.Network`.
 

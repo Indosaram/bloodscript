@@ -182,16 +182,21 @@ export const Result_is_err = (r) => r.tag === 1;
 export const Result_map = (c, r, f) => (r.tag === 0 ? { tag: 0, _0: f(c, r._0) } : r);
 export const Result_map_err = (c, r, f) => (r.tag === 1 ? { tag: 1, _0: f(c, r._0) } : r);
 
+// WasmGC list cache, allocated lazily so non-Wasm code only checks null.
+export let wasmLists = null;
+export function enableWasmLists() { return (wasmLists ??= new WeakMap()); }
+export function dropWasmList(xs) { if (wasmLists) wasmLists.delete(xs); }
+
 const at = (xs, i) => (i >= 0 && i < xs.length ? i : trap("index"));
 export const List_new = () => [];
 export const List_len = (xs) => xs.length;
 export const List_is_empty = (xs) => xs.length === 0;
 export const List_get = (xs, i) => (i >= 0 && i < xs.length ? some(xs[i]) : None);
-export const List_push = (xs, x) => { xs.push(x); };
-export const List_pop = (xs) => (xs.length ? some(xs.pop()) : None);
-export const List_insert = (xs, i, x) => { if (i !== xs.length) at(xs, i); xs.splice(i, 0, x); };
-export const List_remove = (xs, i) => xs.splice(at(xs, i), 1)[0];
-export const List_clear = (xs) => { xs.length = 0; };
+export const List_push = (xs, x) => { if (wasmLists) wasmLists.delete(xs); xs.push(x); };
+export const List_pop = (xs) => { if (!xs.length) return None; if (wasmLists) wasmLists.delete(xs); return some(xs.pop()); };
+export const List_insert = (xs, i, x) => { if (i !== xs.length) at(xs, i); if (wasmLists) wasmLists.delete(xs); xs.splice(i, 0, x); };
+export const List_remove = (xs, i) => { const k = at(xs, i); if (wasmLists) wasmLists.delete(xs); return xs.splice(k, 1)[0]; };
+export const List_clear = (xs) => { if (wasmLists) wasmLists.delete(xs); xs.length = 0; };
 export const List_copy = (xs) => xs.slice();
 export const List_slice = (xs, start, end) => (start < 0 || end < start || end > xs.length ? trap("index") : xs.slice(start, end));
 export const List_concat = (xs, ys) => xs.concat(ys);
