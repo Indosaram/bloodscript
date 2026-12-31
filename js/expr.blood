@@ -269,9 +269,10 @@ fn expr_arith(op: syntax.BinOp, ty: types.Ty, a: str, b: str) -> str {
     if int.is_empty() { "($a $sign $b)" } else { "$$.$name$int($a, $b)" }
 }
 
+/// A plain signal only: reading a derived value or a prop early could trap when the list is empty.
 priv fn row_is_outer(g: Gen, e: types.TExpr, row_id: u64) -> bool {
     let .Local { id } = e.kind else { return false }
-    id != row_id && (g.locals[id].kind is .Signal | .Derived || g.reads.contains(id))
+    id != row_id && g.locals[id].kind is .Signal
 }
 
 priv fn row_is_key(e: types.TExpr, row_id: u64) -> bool {
@@ -289,7 +290,7 @@ priv fn expr_row_select(env: types.Env, mut g: Gen, op: syntax.BinOp, left: type
         else if row_is_outer(g, right, row_id) && row_is_key(left, row_id) { (right.clone(), left.clone()) }
         else { return .None }
     let .Local { id: outer_id } = outer.kind else { return .None }
-    let src = if g.reads.get_view(outer_id) is .Some(code) { code.to_owned() } else { "${g.local(outer_id)}.get()" }
+    let src = "${g.local(outer_id)}.get()"
     let sel = match g.selectors.get_view(src) {
         .Some(name) => name.to_owned(),
         .None => {
