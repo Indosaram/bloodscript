@@ -33,8 +33,10 @@ case "$mode" in
     case "$filter" in t[3-9]_*) ;; *) blood build cli.main -o out/test-bls ;; esac
     listed="$(blood test --list -k "$filter" --no-color)"
     n="$(grep -c -F -- "$filter" <<<"$listed" || true)"
-    # Four runtimes, one after the other, take about 30 seconds on a busy runner, which is the default limit.
-    limit=(); if grep -q -F t19_four_runtimes <<<"$listed"; then limit=(--timeout=cli.t19_four_runtimes=60); fi
+    # These can take more than 30 seconds on a busy runner, which is the default limit.
+    limit=(); for slow in t19_four_runtimes t24_dev_app_server_in_firefox; do
+      if grep -q -F "$slow" <<<"$listed"; then limit+=("--timeout=cli.$slow=60"); fi
+    done
     [ "$n" -gt 0 ] || { echo "no test matches '$filter'" >&2; exit 1; }
     echo "matched tests: $n"
     blood test -k "$filter" ${limit[@]+"${limit[@]}"} --show-output || { tail -n +1 out/test-*/seen.txt 2>/dev/null; exit 1; }

@@ -38,11 +38,13 @@ let browser;
 try {
   const base = (await says(/listening on (http:\S+?)\/?\n/))[1];
   browser = await launch();
-  const page = await browser.newPage();
+  const context = await browser.newContext();
+  context.setDefaultTimeout(15000);
   const errors = [];
-  page.on("pageerror", (e) => errors.push(String(e)));
+  context.on("weberror", (e) => errors.push(String(e.error())));
   const refused = [];
-  page.on("console", (m) => { if (/Content Security Policy|Content-Security-Policy/.test(m.text())) refused.push(m.text()); });
+  context.on("console", (m) => { if (/Content Security Policy|Content-Security-Policy/.test(m.text())) refused.push(m.text()); });
+  const page = await context.newPage();
 
   // The server's pages, API, database, and public/ files.
   await page.goto(base + "/signup");
@@ -82,8 +84,10 @@ try {
   await says(/E_SERVER_CRASH/, at);
   at = await edit("main.bls", '"/no/such/dir/x.sqlite"', 'Env.get("BOARD_DB") ?? "board.sqlite"');
   await says(/reloaded in \d+ ms/, at);
-  await page.goto(base + "/");
-  await page.waitForSelector("#new-task-btn");
+  // Another tab, since this one loads itself again.
+  const tab = await context.newPage();
+  await tab.goto(base + "/");
+  await tab.waitForSelector("#new-task-btn");
   assert.deepEqual(errors, []);
   assert.deepEqual(refused, []);
   console.log(`ALL PASS (${browserName})`);
