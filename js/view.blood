@@ -769,9 +769,16 @@ priv fn view_for(env: types.Env, mut g: Gen, each: types.TExpr, key: types.TExpr
     if view_row(body) is .Some(r) {
         // The row reads its item through a signal, so a new item only updates what differs.
         let item = g.local(r.param)
+        let old_row = g.row_id
+        let old_sels = std.mem.take(mut g.selectors)
+        g.row_id = .Some(r.param)
         g.reads.insert(r.param, "$item.get()")
         let row = view_block(env, mut g, [r.node.clone()])
         let _ = g.reads.remove(r.param)
+        g.row_id = old_row
+        let sels = std.mem.take(mut g.selectors)
+        g.selectors = old_sels
+        for (src, name) in sels.entries() { g.line("const $name = $$.select(() => $src);") }
         g.line("$$.each($el, $start, ${list.code}, (x) => $call, ($item) => $.partFn(() => $row), true);")
         return
     }

@@ -1,5 +1,5 @@
 import * as $ from "../../runtime/index.js";
-import { Counter, Form, Table } from "./app.js";
+import { Counter, Form, Pick, Table } from "./app.js";
 
 const plain = (el) => el.innerHTML.replace(/<!--.*?-->/g, "");
 // Changes to the page made by f, and what they were.
@@ -78,5 +78,11 @@ export default async function () {
     $.renderTo(box, Form, ctx, { url: " java\nscript:alert(1)" });
     say("bad url", "shown");
   } catch (e) { say("bad url", e.message.replace("\n", "?")); }
+  stop = $.renderTo(box, Pick, ctx, {});
+  const picked = () => [...box.querySelectorAll("p")].map((p) => p.textContent).join();
+  const picks = [picked()];
+  for (const id of ["#fill", "#both"]) { box.querySelector(id).click(); picks.push(picked()); }
+  say("pick", picks.join("|"));
+  stop();
   return out;
 }

@@ -74,3 +74,22 @@ export view Form(url: str) {
         {[<s>1</s>, <s>2</s>]}
     </form>
 }
+
+/// The chosen value cannot be read while the list is empty.
+export view Pick() {
+    signal items: List<i32> = []
+    signal at = 0
+    signal sel = 6
+    derived current = items[at]
+    <div>
+        <button id="fill" on:click={fn() { items = [5, 6] }}>fill</button>
+        <button id="both" on:click={fn() {
+            at = 1
+            sel = 7
+            items = [7, 8]
+        }}>both</button>
+        <For each={items} key={fn(r: i32) -> i32 { r }}>{fn(r: i32) -> ViewNode {
+            <p>{r}{if current == r { "+" } else { "-" }}{if sel != r { "-" } else { "+" }}</p>
+        }}</For>
+    </div>
+}
