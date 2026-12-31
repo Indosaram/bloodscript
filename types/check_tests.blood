@@ -767,7 +767,12 @@ async fn answer(req: Request) -> Response needs { Db } {
     let _ = req.query.get("q")
     let _ = req.headers.get("host")
     let _ = req.cookies.get("sid")
-    let _ = await Db.execute("x", [req.body]) ?? 0
+    let _ = await Db.execute("x", [Some(req.body), None]) ?? 0
+    let rows = await Db.query("select a from t where b = ?", [None]) ?? []
+    let _: Option<str> = match rows.get(0) {
+        Some(r) => r.get("a") ?? None
+        None => None
+    }
     make_res()
 }
 

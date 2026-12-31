@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -222,23 +222,32 @@ describe("serverServices", () => {
     const ctx = serverServices({
       db: {
         async query(sql, args) {
-          assert.equal(sql, "select * from t where id = ?");
-          assert.deepEqual(args, ["1"]);
-          return [{ id: 1, name: "alice", note: null }];
+          assert.equal(sql, "select * from t where id = ? and note is ?");
+          assert.deepEqual(args, ["1", null]);
+          return [{ id: 1, name: "alice", empty: "", note: null }];
         },
-        async execute() {
+        async execute(sql, args) {
+          assert.equal(sql, "update t set a = ?, b = ?");
+          assert.deepEqual(args, ["1", null]);
           return 2;
         },
       },
     });
 
-    const rows = await ctx.std$Db.query("select * from t where id = ?", ["1"]);
+    const rows = await ctx.std$Db.query("select * from t where id = ? and note is ?", [
+      { tag: 1, _0: "1" },
+      { tag: 0 },
+    ]);
     assert.equal(rows.length, 1);
     assert.ok(rows[0] instanceof BsMap);
-    assert.deepEqual(Map_get(keyPrim, rows[0], "id"), { tag: 1, _0: "1" });
-    assert.deepEqual(Map_get(keyPrim, rows[0], "name"), { tag: 1, _0: "alice" });
-    assert.deepEqual(Map_get(keyPrim, rows[0], "note"), { tag: 1, _0: "" });
-    assert.equal(await ctx.std$Db.execute("update t set a = 1", []), 2);
+    assert.deepEqual(Map_get(keyPrim, rows[0], "id"), { tag: 1, _0: { tag: 1, _0: "1" } });
+    assert.deepEqual(Map_get(keyPrim, rows[0], "name"), { tag: 1, _0: { tag: 1, _0: "alice" } });
+    assert.deepEqual(Map_get(keyPrim, rows[0], "empty"), { tag: 1, _0: { tag: 1, _0: "" } });
+    assert.deepEqual(Map_get(keyPrim, rows[0], "note"), { tag: 1, _0: { tag: 0 } });
+    assert.equal(
+      await ctx.std$Db.execute("update t set a = ?, b = ?", [{ tag: 1, _0: "1" }, { tag: 0 }]),
+      2,
+    );
 
     const failing = serverServices({
       db: {
@@ -345,11 +354,20 @@ describe("serverServices", () => {
     const nulls = await ctx.std$Sqlite.query("SELECT name FROM items WHERE note IS NULL", []);
     assert.equal(nulls.length, 1);
 
-    // Same sqlite option also serves std$Db.
-    const dbRows = await ctx.std$Db.query("SELECT name, note FROM items WHERE id = ?", ["1"]);
-    assert.equal(dbRows.length, 1);
-    assert.deepEqual(Map_get(keyPrim, dbRows[0], "name"), { tag: 1, _0: "a" });
-    assert.deepEqual(Map_get(keyPrim, dbRows[0], "note"), { tag: 1, _0: "" });
+    // Same sqlite option also serves std$Db with SQL NULL distinct from empty string.
+    const dbRows = await ctx.std$Db.query("SELECT name, note FROM items ORDER BY id", []);
+    assert.equal(dbRows.length, 2);
+    assert.deepEqual(Map_get(keyPrim, dbRows[0], "name"), { tag: 1, _0: { tag: 1, _0: "a" } });
+    assert.deepEqual(Map_get(keyPrim, dbRows[0], "note"), { tag: 1, _0: { tag: 0 } });
+    assert.deepEqual(Map_get(keyPrim, dbRows[1], "note"), { tag: 1, _0: { tag: 1, _0: "" } });
+
+    assert.equal(
+      await ctx.std$Db.execute("INSERT INTO items (name, note) VALUES (?, ?)", [{ tag: 1, _0: "c" }, { tag: 0 }]),
+      1,
+    );
+    const dbNulls = await ctx.std$Db.query("SELECT name FROM items WHERE note IS NULL ORDER BY id", []);
+    assert.equal(dbNulls.length, 2);
+    assert.deepEqual(Map_get(keyPrim, dbNulls[1], "name"), { tag: 1, _0: { tag: 1, _0: "c" } });
 
     // File persistence via Sqlite.open and openSqlite.
     const dir = await mkdtemp(join(tmpdir(), "bls-sqlite-"));
@@ -369,6 +387,40 @@ describe("serverServices", () => {
       }
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("hides only the node:sqlite ExperimentalWarning in openSqlite while keeping other warnings and user listeners", () => {
+    const serverUrl = new URL("./server.js", import.meta.url).href;
+    const script = `
+      import assert from "node:assert/strict";
+      import { openSqlite } from ${JSON.stringify(serverUrl)};
+      const seen = [];
+      process.on("warning", (w) => seen.push(w.name + ":" + w.message));
+      const before = process.emitWarning;
+      const db = await openSqlite(":memory:");
+      assert.equal(process.emitWarning, before);
+      await db.exec("CREATE TABLE t (x TEXT);");
+      await db.execute("INSERT INTO t VALUES (?)", [null]);
+      const rows = await db.query("SELECT x FROM t", []);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].x, null);
+      db.close();
+      process.emitWarning("other experimental", "ExperimentalWarning");
+      process.emitWarning("custom deprecation", "DeprecationWarning");
+      await new Promise((r) => setImmediate(r));
+      console.log(JSON.stringify(seen));
+    `;
+    const isBun = typeof globalThis.Bun !== "undefined";
+    const args = isBun ? ["-e", script] : ["--input-type=module", "-e", script];
+    const res = spawnSync(process.execPath, args, { encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(!res.stderr.includes("SQLite is an experimental feature"), `unexpected sqlite warning in stderr: ${res.stderr}`);
+    const seen = JSON.parse(res.stdout.trim());
+    assert.ok(!seen.some((s) => s.includes("SQLite is an experimental feature")), `unexpected sqlite warning in listener: ${seen}`);
+    if (!isBun) {
+      assert.ok(seen.includes("ExperimentalWarning:other experimental"), `missing other ExperimentalWarning: ${seen}`);
+      assert.ok(seen.includes("DeprecationWarning:custom deprecation"), `missing DeprecationWarning: ${seen}`);
     }
   });
 });

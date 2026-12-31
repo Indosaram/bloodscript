@@ -3,21 +3,21 @@ import { Db, DbError, Request, Response, ServeOptions, Server, ServerError } fro
 import { Race, Run, races_json, read_run, runs_json } from "./model.bls"
 
 extern module "./memory_db.js" {
-    async fn select(sql: str, args: List<str>) -> List<Map<str, str>> fails str
-    async fn change(sql: str, args: List<str>) -> i32 fails str
+    async fn select(sql: str, args: List<Option<str>>) -> List<Map<str, Option<str>>> fails str
+    async fn change(sql: str, args: List<Option<str>>) -> i32 fails str
 }
 
 provide MemoryDb for Db {
-    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError {
+    async fn query(sql: str, args: List<Option<str>>) -> List<Map<str, Option<str>>> fails DbError {
         try { await select(sql, args)? } catch { why => { fail DbError.Failed(why) } }
     }
-    async fn execute(sql: str, args: List<str>) -> i32 fails DbError {
+    async fn execute(sql: str, args: List<Option<str>>) -> i32 fails DbError {
         try { await change(sql, args)? } catch { why => { fail DbError.Failed(why) } }
     }
 }
 
-fn number(row: Map<str, str>, name: str) -> f64 { (row.get(name) ?? "").parse_f64() ?? 0.0 }
-fn text(row: Map<str, str>, name: str) -> str { row.get(name) ?? "" }
+fn number(row: Map<str, Option<str>>, name: str) -> f64 { text(row, name).parse_f64() ?? 0.0 }
+fn text(row: Map<str, Option<str>>, name: str) -> str { (row.get(name) ?? None) ?? "" }
 
 async fn all_runs() -> List<Run> needs { Db } fails DbError {
     let rows = await Db.query("select id, day, km, minutes, note from runs order by day desc, id desc", [])?
@@ -45,12 +45,12 @@ async fn answer(req: Request) -> Response needs { Db } {
             "POST /api/runs" => match read_run(req.body) {
                 Err(why) => plain(400, why)
                 Ok(run) => {
-                    let _ = await Db.execute("insert into runs (day, km, minutes, note) values (?, ?, ?, ?)", [run.day, "${run.km}", "${run.minutes}", run.note])?
+                    let _ = await Db.execute("insert into runs (day, km, minutes, note) values (?, ?, ?, ?)", [Some(run.day), Some("${run.km}"), Some("${run.minutes}"), Some(run.note)])?
                     plain(201, "")
                 }
             }
             "POST /api/runs/delete" => {
-                let gone = await Db.execute("delete from runs where id = ?", [req.body])?
+                let gone = await Db.execute("delete from runs where id = ?", [Some(req.body)])?
                 if gone == 1 { plain(200, "") } else { plain(404, "This run is already gone.") }
             }
             _ => plain(404, "There is nothing here.")
@@ -77,12 +77,12 @@ export async fn main() needs { Server } fails ServerError {
 }
 
 provide Broken for Db {
-    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError { fail DbError.Failed("secret") }
-    async fn execute(sql: str, args: List<str>) -> i32 fails DbError { fail DbError.Failed("secret") }
+    async fn query(sql: str, args: List<Option<str>>) -> List<Map<str, Option<str>>> fails DbError { fail DbError.Failed("secret") }
+    async fn execute(sql: str, args: List<Option<str>>) -> i32 fails DbError { fail DbError.Failed("secret") }
 }
 provide Empty for Db {
-    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError { [] }
-    async fn execute(sql: str, args: List<str>) -> i32 fails DbError { 0 }
+    async fn query(sql: str, args: List<Option<str>>) -> List<Map<str, Option<str>>> fails DbError { [] }
+    async fn execute(sql: str, args: List<Option<str>>) -> i32 fails DbError { 0 }
 }
 
 fn req(method: str, path: str, body: str) -> Request {

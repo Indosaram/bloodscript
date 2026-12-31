@@ -304,8 +304,8 @@ export trait Dom {
     fn on_url(f: Fn(str) -> ())
 }
 export trait Db {
-    async fn query(sql: str, args: List<str>) -> List<Map<str, str>> fails DbError
-    async fn execute(sql: str, args: List<str>) -> i32 fails DbError
+    async fn query(sql: str, args: List<Option<str>>) -> List<Map<str, Option<str>>> fails DbError
+    async fn execute(sql: str, args: List<Option<str>>) -> i32 fails DbError
 }
 export trait Sqlite {
     async fn open(path: str) fails DbError
