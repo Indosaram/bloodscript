@@ -2,6 +2,10 @@ namespace js
 
 /// Compile a program and everything it imports into `out`, and record its maps by output path. Returns the mistakes.
 priv fn run_compile(root: str, entry: str, out: str, runtime: str, server: bool, mut maps: Map<str, ModuleMap>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    run_compile_mode(root, entry, out, runtime, if server { Mode.Server } else { Mode.Browser }, false, mut maps)?
+}
+
+priv fn run_compile_mode(root: str, entry: str, out: str, runtime: str, mode: Mode, hot: bool, mut maps: Map<str, ModuleMap>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let g = hir.load(root, entry)
     let env = types.Env.build(g)
     let problems: Vec<str> = []
@@ -26,7 +30,7 @@ priv fn run_compile(root: str, entry: str, out: str, runtime: str, server: bool,
             defs.push(move t)
         }
         if !problems.is_empty() { continue }
-        let js = emit_module(env, m, defs, runtime, if server { Mode.Server } else { Mode.Browser }, code, mut uses)
+        let js = emit_module(env, m, defs, runtime, mode, code, mut uses, hot)
         for x in js.diags { problems.push("${m.path}@${x.span.start} ${x.code} ${x.message}") }
         let rendered = render_marked(js.code, m.source)
         std.sys.Fs.write("$out/${js.path}", std.bytes.of_str(rendered.code))?
@@ -451,5 +455,218 @@ test "t8_text_in_one_node" {
         assert run_compile("fixtures/dom", "text_one.blsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
         std.sys.Fs.write("$out/text_one.mjs", std.sys.Fs.read("fixtures/dom/text_one.mjs")?)?
         assert run_browser("chromium", ["$out/text_one.mjs"])? == "ok: text_one\n"
+    }
+}
+
+/// Hot mode wraps views and signals, emits `$hot.module(...)`, preserves source maps, handles cycles and `@wasm`,
+/// and leaves non-hot output byte-for-byte unchanged.
+test "t10_hot_mode_codegen" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let root = "out/test-hot"
+        std.sys.Fs.make_dir_all("$root/rt")?
+        std.sys.Fs.write("$root/rt/index.js", std.bytes.of_str("export * from \"../../../runtime/index.js\";\n"))?
+        std.sys.Fs.write("$root/rt/wasm.js", std.bytes.of_str("export * from \"../../../runtime/wasm.js\";\n"))?
+        std.sys.Fs.write("$root/rt/wasm_gc.js", std.bytes.of_str("export * from \"../../../runtime/wasm_gc.js\";\n"))?
+        std.sys.Fs.write("$root/rt/window.js", std.bytes.of_str("export * from \"../../../runtime/window.js\";\n"))?
+        let stub_hot = std.text.join([
+            "import { signal as rawSignal } from \"./index.js\";",
+            "export const views = new Map();",
+            "export const modules = new Map();",
+            "export const signals = [];",
+            "export function view(id, fn) {",
+            "  views.set(id, fn);",
+            "  return function hotView(ctx, props) { return views.get(id)(ctx, props); };",
+            "}",
+            "export function signal(name, init, type) {",
+            "  const s = rawSignal(init());",
+            "  signals.push({ name, type, value: s.get() });",
+            "  return s;",
+            "}",
+            "export function module(path, info) { modules.set(path, info); }",
+            "",
+        ], "\n")
+        std.sys.Fs.write("$root/rt/hot.js", std.bytes.of_str(stub_hot))?
+
+        // 1. Views used before their definition, same-name signals, signals in nested blocks.
+        let c1 = "$root/before"
+        std.sys.Fs.make_dir_all("$c1/src")?
+        std.sys.Fs.make_dir_all("$c1/out")?
+        let before_src = std.text.join([
+            "export view First(flag: bool) {",
+            "    signal count = 0",
+            "    let a = {",
+            "        signal count = 1",
+            "        signal label: str = \"inner\"",
+            "        count",
+            "    }",
+            "    let b = if flag {",
+            "        signal count = 2",
+            "        count",
+            "    } else {",
+            "        signal count = 3",
+            "        count",
+            "    }",
+            "    <Second n={count + a + b}/>",
+            "}",
+            "view Second(n: i32) {",
+            "    signal count = n",
+            "    <p>{count}</p>",
+            "}",
+            "",
+        ], "\n")
+        std.sys.Fs.write("$c1/src/before.blsx", std.bytes.of_str(before_src))?
+        let m1: Map<str, ModuleMap> = Map.new()
+        assert run_compile_mode("$c1/src", "before.blsx", "$c1/out", "../../rt/index.js", Mode.Browser, true, mut m1)? == ""
+        let before_js = std.sys.Fs.read_text("$c1/out/before.js")?
+        assert before_js.contains("import * as $$hot from \"./../../rt/hot.js\";")
+        assert before_js.contains("export const First = $$hot.view(\"before.blsx#First\", function First(__bls_ctx, $$props) {")
+        assert before_js.contains("export const Second = $$hot.view(\"before.blsx#Second\", function Second(__bls_ctx, $$props) {")
+        assert before_js.contains("$$hot.signal(\"count\", () => 0, \"i32\")")
+        assert before_js.contains("$$hot.signal(\"count#2\", () => 1, \"i32\")")
+        assert before_js.contains("$$hot.signal(\"label\", () => \"inner\", \"str\")")
+        assert before_js.contains("$$hot.signal(\"count#3\", () => 2, \"i32\")")
+        assert before_js.contains("$$hot.signal(\"count#4\", () => 3, \"i32\")")
+        assert before_js.contains("$$hot.module(\"before.blsx\", { onlyViews: true });")
+        let check1 = std.text.join([
+            "import * as $$ from \"../../rt/index.js\";",
+            "import * as $$hot from \"./../../rt/hot.js\";",
+            "import { First, Second } from \"./before.js\";",
+            "const block = First($$.noCtx, { flag: true });",
+            "const s1 = $$hot.signals.map(s => s.name + \":\" + s.type + \"=\" + s.value).join(\",\");",
+            "if (s1 !== \"count:i32=0,count#2:i32=1,label:str=inner,count#3:i32=2\") throw new Error(\"s1=\" + s1);",
+            "$$hot.signals.length = 0;",
+            "Second($$.noCtx, { n: 7 });",
+            "const s2 = $$hot.signals.map(s => s.name + \":\" + s.type + \"=\" + s.value).join(\",\");",
+            "if (s2 !== \"count:i32=7\") throw new Error(\"s2=\" + s2);",
+            "let swapped = 0;",
+            "$$hot.views.set(\"before.blsx#Second\", (_ctx, p) => { swapped = p.n; return () => null; });",
+            "block(null, null);",
+            "if (swapped !== 3) throw new Error(\"swapped=\" + swapped);",
+            "if ($$hot.modules.get(\"before.blsx\")?.onlyViews !== true) throw new Error(\"onlyViews\");",
+            "console.log(\"before ok\");",
+            "",
+        ], "\n")
+        std.sys.Fs.write("$c1/out/check.mjs", std.bytes.of_str(check1))?
+        for tool in ["node", "bun"] { assert run_program(tool, ["$c1/out/check.mjs"])? == "before ok\n" }
+
+        // 2. Mutual view cycle in one module + cross-module view cycle via render prop
+        // (static module import cycles are rejected earlier by hir.load with E_IMPORT_CYCLE).
+        let c2 = "$root/cycle"
+        std.sys.Fs.make_dir_all("$c2/src")?
+        std.sys.Fs.make_dir_all("$c2/out")?
+        std.sys.Fs.write("$c2/src/b.blsx", std.bytes.of_str("export view B(n: i32, next: Fn(i32) -> ViewNode) {\n    signal sb = n * 2\n    next(sb)\n}\n"))?
+        std.sys.Fs.write("$c2/src/a.blsx", std.bytes.of_str("import { B } from \"./b.blsx\"\nexport view A(n: i32) {\n    signal sa = n\n    if n > 0 { <B n={n - 1} next={fn(k: i32) -> ViewNode { <A n={k}/> }}/> } else { <Peer n={sa}/> }\n}\nview Peer(n: i32) {\n    if n > 0 { <A n={0}/> } else { <p>{n}</p> }\n}\n"))?
+        let m2: Map<str, ModuleMap> = Map.new()
+        assert run_compile_mode("$c2/src", "a.blsx", "$c2/out", "../../rt/index.js", Mode.Browser, true, mut m2)? == ""
+        assert std.sys.Fs.read_text("$c2/out/a.js")?.contains("$$hot.module(\"a.blsx\", { onlyViews: true });")
+        assert std.sys.Fs.read_text("$c2/out/b.js")?.contains("$$hot.module(\"b.blsx\", { onlyViews: true });")
+        let check2 = std.text.join([
+            "import * as $$ from \"../../rt/index.js\";",
+            "import * as $$hot from \"./../../rt/hot.js\";",
+            "import { A } from \"./a.js\";",
+            "import { B } from \"./b.js\";",
+            "if (!$$hot.views.get(\"a.blsx#A\") || !$$hot.views.get(\"a.blsx#Peer\") || !$$hot.views.get(\"b.blsx#B\")) throw new Error(\"missing views\");",
+            "let reached = -1;",
+            "$$hot.views.set(\"a.blsx#A\", (_ctx, p) => { reached = p.n; return () => null; });",
+            "const blk = B($$.noCtx, { n: 6, next: (c, k) => (p, b) => A(c, { n: k })(p, b) });",
+            "if (typeof blk !== \"function\") throw new Error(\"not a block\");",
+            "if ($$hot.modules.get(\"a.blsx\")?.onlyViews !== true || $$hot.modules.get(\"b.blsx\")?.onlyViews !== true) throw new Error(\"onlyViews\");",
+            "console.log(\"cycle ok\");",
+            "",
+        ], "\n")
+        std.sys.Fs.write("$c2/out/check.mjs", std.bytes.of_str(check2))?
+        for tool in ["node", "bun"] { assert run_program(tool, ["$c2/out/check.mjs"])? == "cycle ok\n" }
+
+        // 3. Module that exports views and functions -> onlyViews: false.
+        let c3 = "$root/mixed"
+        std.sys.Fs.make_dir_all("$c3/src")?
+        std.sys.Fs.make_dir_all("$c3/out")?
+        std.sys.Fs.write("$c3/src/mixed.blsx", std.bytes.of_str("export fn double(x: i32) -> i32 { x * 2 }\nexport view Badge(x: i32) { <p>{double(x)}</p> }\n"))?
+        let m3: Map<str, ModuleMap> = Map.new()
+        assert run_compile_mode("$c3/src", "mixed.blsx", "$c3/out", "../../rt/index.js", Mode.Browser, true, mut m3)? == ""
+        let mixed_js = std.sys.Fs.read_text("$c3/out/mixed.js")?
+        assert mixed_js.contains("export function double(")
+        assert mixed_js.contains("export const Badge = $$hot.view(\"mixed.blsx#Badge\",")
+        assert mixed_js.contains("$$hot.module(\"mixed.blsx\", { onlyViews: false });")
+        let check3 = "import * as $$hot from \"./../../rt/hot.js\";\nimport { double, Badge } from \"./mixed.js\";\nif (double(21) !== 42 || typeof Badge !== \"function\" || $$hot.modules.get(\"mixed.blsx\")?.onlyViews !== false) throw new Error(\"mixed fail\");\nconsole.log(\"mixed ok\");\n"
+        std.sys.Fs.write("$c3/out/check.mjs", std.bytes.of_str(check3))?
+        for tool in ["node", "bun"] { assert run_program(tool, ["$c3/out/check.mjs"])? == "mixed ok\n" }
+
+        // 4. @wasm module imported by a hot view.
+        let c4 = "$root/wasm"
+        std.sys.Fs.make_dir_all("$c4/src")?
+        std.sys.Fs.make_dir_all("$c4/out")?
+        std.sys.Fs.write("$c4/src/math.bls", std.bytes.of_str("@wasm\nexport fn add_wasm(a: i32, b: i32) -> i32 { a + b }\n"))?
+        std.sys.Fs.write("$c4/src/app.blsx", std.bytes.of_str("import { add_wasm } from \"./math.bls\"\nexport view WasmView(x: i32) {\n    signal total = add_wasm(x, 10)\n    <p>{total}</p>\n}\n"))?
+        let m4: Map<str, ModuleMap> = Map.new()
+        assert run_compile_mode("$c4/src", "app.blsx", "$c4/out", "../../rt/index.js", Mode.Browser, true, mut m4)? == ""
+        let math_js = std.sys.Fs.read_text("$c4/out/math.js")?
+        assert math_js.contains("import * as $$hot from \"./../../rt/hot.js\";")
+        assert math_js.contains("import * as $$w from \"./app.wasm.js\";")
+        assert math_js.contains("$$hot.module(\"math.bls\", { onlyViews: false });")
+        assert std.sys.Fs.read_text("$c4/out/app.js")?.contains("$$hot.module(\"app.blsx\", { onlyViews: true });")
+        let check4 = std.text.join([
+            "import * as $$ from \"../../rt/index.js\";",
+            "import * as $$hot from \"./../../rt/hot.js\";",
+            "import { add_wasm } from \"./math.js\";",
+            "import { WasmView } from \"./app.js\";",
+            "if (add_wasm(3, 4) !== 7) throw new Error(\"wasm add\");",
+            "WasmView($$.noCtx, { x: 5 });",
+            "const last = $$hot.signals[$$hot.signals.length - 1];",
+            "if (last.name !== \"total\" || last.type !== \"i32\" || last.value !== 15) throw new Error(JSON.stringify(last));",
+            "if ($$hot.modules.get(\"math.bls\")?.onlyViews !== false || $$hot.modules.get(\"app.blsx\")?.onlyViews !== true) throw new Error(\"wasm onlyViews\");",
+            "console.log(\"wasm ok\");",
+            "",
+        ], "\n")
+        std.sys.Fs.write("$c4/out/check.mjs", std.bytes.of_str(check4))?
+        for tool in ["node", "bun"] { assert run_program(tool, ["$c4/out/check.mjs"])? == "wasm ok\n" }
+
+        // 5. Source maps still point at the right lines in hot mode.
+        let c5 = "$root/smap"
+        std.sys.Fs.make_dir_all("$c5/src")?
+        std.sys.Fs.make_dir_all("$c5/out")?
+        let smap_src = std.text.join([
+            "export view TrapBody(d: i32) {",
+            "    let x = 10 / d",
+            "    <p>{x}</p>",
+            "}",
+            "",
+            "export view TrapSignal(d: i32) {",
+            "    signal x = 10 / d",
+            "    <p>{x}</p>",
+            "}",
+            "",
+        ], "\n")
+        std.sys.Fs.write("$c5/src/smap.blsx", std.bytes.of_str(smap_src))?
+        let m5: Map<str, ModuleMap> = Map.new()
+        assert run_compile_mode("$c5/src", "smap.blsx", "$c5/out", "../../rt/index.js", Mode.Browser, true, mut m5)? == ""
+        let .Some(sm) = m5.get_view("smap.js") else { assert false; return }
+        let smap_code = std.sys.Fs.read_text("$c5/out/smap.js")?
+        std.sys.Fs.write("$c5/out/smap.js.map", std.bytes.of_str(write_map("smap.js", [sm.source.clone()], sm.mappings.clone())))?
+        std.sys.Fs.write("$c5/out/smap.js", std.bytes.of_str("$smap_code\n//# sourceMappingURL=smap.js.map\n"))?
+        let check5 = std.text.join([
+            "import * as $$ from \"../../rt/index.js\";",
+            "import { TrapBody, TrapSignal } from \"./smap.js\";",
+            "try { TrapBody($$.noCtx, { d: 0 }); } catch (e) { console.log(\"BODY:\" + e.code + \"\\n\" + e.stack); }",
+            "try { TrapSignal($$.noCtx, { d: 0 }); } catch (e) { console.log(\"SIG:\" + e.code + \"\\n\" + e.stack); }",
+            "",
+        ], "\n")
+        std.sys.Fs.write("$c5/out/check.mjs", std.bytes.of_str(check5))?
+        let trace = run_program("node", ["--enable-source-maps", "$c5/out/check.mjs"])?
+        assert trace.contains("BODY:divide_by_zero") && trace.contains("smap.blsx:2:")
+        assert trace.contains("SIG:divide_by_zero") && trace.contains("smap.blsx:7:")
+
+        // 6. Non-hot output has no `$hot` and Mode.Server ignores `hot = true`.
+        let c6 = "$root/plain"
+        std.sys.Fs.make_dir_all("$c6/bench")?
+        std.sys.Fs.make_dir_all("$c6/srv_off")?
+        std.sys.Fs.make_dir_all("$c6/srv_on")?
+        let m6: Map<str, ModuleMap> = Map.new()
+        assert run_compile_mode("bench", "app.blsx", "$c6/bench", "../../../../runtime/index.js", Mode.Browser, false, mut m6)? == ""
+        let bench_js = std.sys.Fs.read_text("$c6/bench/app.js")?
+        assert !bench_js.contains("$$hot") && bench_js.contains("export function App(") && bench_js.contains("$$.signal(")
+        assert run_compile_mode("bench", "app.blsx", "$c6/srv_off", "../../../../runtime/index.js", Mode.Server, false, mut m6)? == ""
+        assert run_compile_mode("bench", "app.blsx", "$c6/srv_on", "../../../../runtime/index.js", Mode.Server, true, mut m6)? == ""
+        assert std.sys.Fs.read_text("$c6/srv_off/app.js")? == std.sys.Fs.read_text("$c6/srv_on/app.js")?
     }
 }
