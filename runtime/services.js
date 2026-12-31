@@ -2,16 +2,22 @@
 import { Fail, trap } from "./core.js";
 
 export const message = (e) => String(e?.message ?? e);
+// Internal symbols so renderToStream can abort open GET requests without changing std$Http's shape.
+export const abortSignal = Symbol("bs.abortSignal");
+export const aborted = Symbol("bs.aborted");
 
 // A server gives its own "fetch" to answer requests to itself, which have no host, without the network.
 export function sharedServices({ httpTimeoutMs = 30000, fetch = (...args) => globalThis.fetch(...args) } = {}) {
-  const request = async (url, init) => {
-    const signal = AbortSignal.timeout(httpTimeoutMs);
+  const request = async (url, init, outer) => {
+    const timeout = AbortSignal.timeout(httpTimeoutMs);
+    const signal = outer ? AbortSignal.any([timeout, outer]) : timeout;
     try {
       const r = await fetch(url, { ...init, signal });
       return { status: r.status, body: (await r.text()).toWellFormed() };
     } catch (e) {
-      throw new Fail(signal.aborted ? { tag: 1 } : { tag: 0, _0: message(e) });
+      const err = new Fail(timeout.aborted ? { tag: 1 } : { tag: 0, _0: message(e) });
+      if (outer?.aborted && !timeout.aborted) err[aborted] = true;
+      throw err;
     }
   };
   return {
@@ -23,6 +29,10 @@ export function sharedServices({ httpTimeoutMs = 30000, fetch = (...args) => glo
     std$Http: {
       get: (url) => request(url),
       post: (url, body) => request(url, { method: "POST", body }),
+      [abortSignal]: (outer) => ({
+        get: (url) => request(url, undefined, outer),
+        post: (url, body) => request(url, { method: "POST", body }),
+      }),
     },
     std$UnsafeJs: { eval: (code) => String((0, eval)(code)).toWellFormed() },
   };
