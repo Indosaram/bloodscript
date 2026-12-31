@@ -108,7 +108,7 @@ test "t2_parse_markup_mode_switch_after_outermost" {
     assert p.at_punct("+")
 }
 
-test "t2_parse_markup_bs_file_error" {
+test "t2_parse_markup_bls_file_error" {
     let p = Parser.new("<div/>", false)
     let elem = parse_element(mut p)
     assert elem.tag.text == "div"

@@ -1,7 +1,7 @@
 namespace hir
 
-priv fn defs_test_parse(path: str, src: str, is_bsx: bool) -> (Vec<Def>, Vec<ModuleDiag>) {
-    let parsed = syntax.parse(src, is_bsx)
+priv fn defs_test_parse(path: str, src: str, is_blsx: bool) -> (Vec<Def>, Vec<ModuleDiag>) {
+    let parsed = syntax.parse(src, is_blsx)
     let diags: Vec<ModuleDiag> = []
     let defs = module_defs(path, src, parsed.file, mut diags)
     (defs, diags)
@@ -34,8 +34,8 @@ priv fn defs_test_block(val: str) -> syntax.Block {
 test "t3_body_edit_keeps_sig_hash" {
     let src1 = "fn add(a: i64, b: i64) -> i64 { a + b }"
     let src2 = "fn add(a: i64, b: i64) -> i64 { b + a + 0 }"
-    let r1 = defs_test_parse("a.bs", src1, false)
-    let r2 = defs_test_parse("a.bs", src2, false)
+    let r1 = defs_test_parse("a.bls", src1, false)
+    let r2 = defs_test_parse("a.bls", src2, false)
     assert r1.0.len() == 1
     assert r2.0.len() == 1
     assert r1.0[0].sig_hash == r2.0[0].sig_hash
@@ -45,8 +45,8 @@ test "t3_body_edit_keeps_sig_hash" {
 test "t3_param_edit_changes_sig_hash" {
     let src1 = "fn add(a: i64, b: i64) -> i64 { a + b }"
     let src2 = "fn add(a: i64, c: i64) -> i64 { a + c }"
-    let r1 = defs_test_parse("a.bs", src1, false)
-    let r2 = defs_test_parse("a.bs", src2, false)
+    let r1 = defs_test_parse("a.bls", src1, false)
+    let r2 = defs_test_parse("a.bls", src2, false)
     assert r1.0.len() == 1
     assert r2.0.len() == 1
     assert r1.0[0].sig_hash != r2.0[0].sig_hash
@@ -88,8 +88,8 @@ test "t3_effect_edit_changes_sig_hash" {
     }
     let diags1: Vec<ModuleDiag> = []
     let diags2: Vec<ModuleDiag> = []
-    let out1 = module_defs("a.bs", "fn load(){}", f1, mut diags1)
-    let out2 = module_defs("a.bs", "fn load(){}", f2, mut diags2)
+    let out1 = module_defs("a.bls", "fn load(){}", f1, mut diags1)
+    let out2 = module_defs("a.bls", "fn load(){}", f2, mut diags2)
     assert out1.len() == 1
     assert out2.len() == 1
     assert out1[0].sig_hash != out2[0].sig_hash
@@ -142,9 +142,9 @@ test "t3_client_effect_edit_changes_sig_hash" {
     let d1: Vec<ModuleDiag> = []
     let d2: Vec<ModuleDiag> = []
     let d3: Vec<ModuleDiag> = []
-    let out1 = module_defs("v.bsx", "view Card {}", syntax.File { imports: [], items: [v1], comments: [] }, mut d1)
-    let out2 = module_defs("v.bsx", "view Card {}", syntax.File { imports: [], items: [v2], comments: [] }, mut d2)
-    let out3 = module_defs("v.bsx", "view Card {}", syntax.File { imports: [], items: [v3], comments: [] }, mut d3)
+    let out1 = module_defs("v.blsx", "view Card {}", syntax.File { imports: [], items: [v1], comments: [] }, mut d1)
+    let out2 = module_defs("v.blsx", "view Card {}", syntax.File { imports: [], items: [v2], comments: [] }, mut d2)
+    let out3 = module_defs("v.blsx", "view Card {}", syntax.File { imports: [], items: [v3], comments: [] }, mut d3)
     assert out1[0].sig_hash != out2[0].sig_hash
     assert out1[0].sig_hash == out3[0].sig_hash
 }
@@ -178,16 +178,16 @@ test "t3_attr_edit_changes_sig_hash" {
     }
     let d1: Vec<ModuleDiag> = []
     let d2: Vec<ModuleDiag> = []
-    let out1 = module_defs("a.bs", "fn ping(){}", syntax.File { imports: [], items: [i1], comments: [] }, mut d1)
-    let out2 = module_defs("a.bs", "fn ping(){}", syntax.File { imports: [], items: [i2], comments: [] }, mut d2)
+    let out1 = module_defs("a.bls", "fn ping(){}", syntax.File { imports: [], items: [i1], comments: [] }, mut d1)
+    let out2 = module_defs("a.bls", "fn ping(){}", syntax.File { imports: [], items: [i2], comments: [] }, mut d2)
     assert out1[0].sig_hash != out2[0].sig_hash
 }
 
 test "t3_export_edit_changes_sig_hash" {
     let src1 = "fn f() -> i64 { 1 }"
     let src2 = "export fn f() -> i64 { 1 }"
-    let r1 = defs_test_parse("a.bs", src1, false)
-    let r2 = defs_test_parse("a.bs", src2, false)
+    let r1 = defs_test_parse("a.bls", src1, false)
+    let r2 = defs_test_parse("a.bls", src2, false)
     assert r1.0.len() == 1
     assert r2.0.len() == 1
     assert !r1.0[0].exported
@@ -198,8 +198,8 @@ test "t3_export_edit_changes_sig_hash" {
 test "t3_move_item_down_keeps_hashes" {
     let src1 = "fn f() -> i64 { 1 }"
     let src2 = "\n\n\nfn f() -> i64 { 1 }"
-    let r1 = defs_test_parse("a.bs", src1, false)
-    let r2 = defs_test_parse("a.bs", src2, false)
+    let r1 = defs_test_parse("a.bls", src1, false)
+    let r2 = defs_test_parse("a.bls", src2, false)
     assert r1.0.len() == 1
     assert r2.0.len() == 1
     assert r1.0[0].sig_hash == r2.0[0].sig_hash
@@ -209,7 +209,7 @@ test "t3_move_item_down_keeps_hashes" {
 
 test "t3_duplicate_reports_e_duplicate" {
     let src = "fn dup() -> i64 { 1 }\nfn dup() -> i64 { 2 }"
-    let res = defs_test_parse("a.bs", src, false)
+    let res = defs_test_parse("a.bls", src, false)
     assert res.0.len() == 1
     assert res.0[0].id.name == "dup"
     assert res.0[0].item == 0
@@ -241,7 +241,7 @@ test "t3_error_skipped_and_bad_utf8_span_clamped" {
         span: bad_span,
     }
     let diags: Vec<ModuleDiag> = []
-    let out = module_defs("u.bs", src, syntax.File { imports: [], items: [err_item, fn_item], comments: [] }, mut diags)
+    let out = module_defs("u.bls", src, syntax.File { imports: [], items: [err_item, fn_item], comments: [] }, mut diags)
     assert out.len() == 1
     assert out[0].id.name == "ok"
     assert out[0].item == 1

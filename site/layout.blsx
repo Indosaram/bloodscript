@@ -1,0 +1,57 @@
+/// Where the page is published. `public/sitemap.xml` has it too.
+fn site() -> str { "https://indosaram.github.io/bloodscript/" }
+
+struct Tag { property: str, content: str }
+
+/// What a link to the page looks like where it is shared. Previews need whole addresses.
+fn preview(about: str) -> List<Tag> {
+    [
+        Tag { property: "og:type", content: "website" },
+        Tag { property: "og:site_name", content: "BloodScript" },
+        Tag { property: "og:locale", content: "en_US" },
+        Tag { property: "og:url", content: site() },
+        Tag { property: "og:title", content: "BloodScript: fast blood, no clots" },
+        Tag { property: "og:description", content: about },
+        Tag { property: "og:image", content: "${site()}og.png" },
+        Tag { property: "og:image:type", content: "image/png" },
+        Tag { property: "og:image:width", content: "1200" },
+        Tag { property: "og:image:height", content: "630" },
+        Tag { property: "og:image:alt", content: "The words Fast blood. No clots. with red liquid running through the letters" },
+    ]
+}
+
+/// `listed` is false for a page that search engines should leave out.
+export view Layout(title: str, about: str, listed: bool, children: ViewNode) {
+    <html lang="en">
+        <head>
+            <meta charset="utf-8"/>
+            <meta name="viewport" content="width=device-width"/>
+            <title>{title}</title>
+            <meta name="description" content={about}/>
+            {if listed { <link rel="canonical" href={site()}/> } else { <meta name="robots" content="noindex"/> }}
+            <For each={if listed { preview(about) } else { [] }} key={fn(t) { t.property }}>{fn(t) { <meta property={t.property} content={t.content}/> }}</For>
+            <meta name="twitter:card" content="summary_large_image"/>
+            <meta name="theme-color" content="#e8eae7" media="(prefers-color-scheme: light)"/>
+            <meta name="theme-color" content="#0d0d0c" media="(prefers-color-scheme: dark)"/>
+            <script src="/theme.js"/>
+            <link rel="icon" href="/icon.svg" type="image/svg+xml"/>
+            <link rel="apple-touch-icon" href="/apple-touch-icon.png"/>
+            <link rel="preload" href="/fonts/schibsted-grotesk.woff2" as="font" type="font/woff2" crossorigin="anonymous"/>
+            <link rel="stylesheet" href="/style.css"/>
+        </head>
+        <body>
+            <a class="skip" href="#main">Skip to content</a>
+            <div class="frame">
+                <header>
+                    <a class="brand" href="/"><svg viewBox="7 3 53 58" aria-hidden="true"><path class="stem" d="M7 3H18.5V61H7Z"/><path d="M22.5 9C23.5 17.5 38 19.5 49.98 25.99A18.7 18.7 0 1 1 22.5 42.5Z"/></svg>BloodScript</a>
+                    <button id="theme" type="button" aria-label="Dark theme"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="moon" d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7z"/><path class="sun" d="M12 7.5a4.5 4.5 0 1 0 0 9a4.5 4.5 0 1 0 0-9zM12 2v1.5M12 20.5V22M2 12h1.5M20.5 12H22M4.9 4.9L6 6M18 18l1.1 1.1M4.9 19.1L6 18M18 6l1.1-1.1"/></svg></button>
+                    <nav aria-label="Main">
+                        <a href="https://github.com/Indosaram/bloodscript/blob/main/docs/semantics.md">Docs</a>
+                        <a href="https://github.com/Indosaram/bloodscript">GitHub</a>
+                    </nav>
+                </header>
+                <main id="main">{children}</main>
+            </div>
+        </body>
+    </html>
+}
