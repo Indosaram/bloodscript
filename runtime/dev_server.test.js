@@ -1299,3 +1299,59 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     }
   });
 });
+
+test("default debounceMs (0) handles truncate-then-write, atomic rename, and cached getRewritten without false errors", async () => {
+  await withProject({
+    "app.blsx": `// IMPORT: ./leaf.js\nexport const v = 0;`,
+    "leaf.blsx": `export const leaf = 1;`,
+  }, async (dir, compilerPath) => {
+    // Use default debounceMs (do not override it).
+    const srv = await startDevServer({
+      rootDir: dir,
+      port: 0,
+      restartDelayMs: 30,
+      compilerCmd: process.execPath,
+      compilerArgs: [compilerPath, dir],
+      stderr: { write: () => {} },
+    });
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      await sse.nextEvent((e) => e.type === "hello");
+      const errors = [];
+
+      // 1. Multi-step truncate-then-write
+      const appPath = join(dir, "app.blsx");
+      await truncate(appPath, 0);
+      await writeFile(appPath, `// IMPORT: ./leaf.js\nexport const v = 2;`);
+      const ev1 = await sse.nextEvent((e) => {
+        if (e.type === "error") errors.push(e);
+        return e.type === "update";
+      }, { from: sse.events.length });
+      assert.deepEqual(ev1.event.modules, ["/modules/app.js?v=1"]);
+
+      // 2. Atomic temp + rename
+      const tmpPath = join(dir, "leaf.blsx.tmp");
+      await writeFile(tmpPath, `export const leaf = 2;`);
+      await rename(tmpPath, join(dir, "leaf.blsx"));
+      const ev2 = await sse.nextEvent((e) => {
+        if (e.type === "error") errors.push(e);
+        return e.type === "update";
+      }, { from: ev1.index + 1 });
+      assert.deepEqual(ev2.event.modules, ["/modules/leaf.js?v=1"]);
+
+      // 3. Cached getRewritten reflects updated dependency versions
+      const appRewritten = srv.graph.getRewritten("/modules/app.js");
+      assert.ok(appRewritten && appRewritten.includes("./leaf.js?v=1"));
+      const httpRes = await fetch(`${srv.url}/modules/app.js?v=1`);
+      assert.equal(httpRes.status, 200);
+      assert.equal(await httpRes.text(), appRewritten);
+
+      assert.equal(errors.length, 0, `unexpected error events: ${JSON.stringify(errors)}`);
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+

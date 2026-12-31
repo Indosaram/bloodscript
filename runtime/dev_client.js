@@ -218,9 +218,17 @@ export function startDevClient(opts = {}) {
 
   async function applyUpdate(modules) {
     const list = Array.isArray(modules) ? modules : [];
-    await Promise.all(list.map((url) => importModule(url)));
-    if (closed || reloading) return;
-    if (!hot) hot = await importModule(hotUrl);
+    if (!hot) {
+      const [, loadedHot] = await Promise.all([
+        Promise.all(list.map((url) => importModule(url))),
+        importModule(hotUrl),
+      ]);
+      if (closed || reloading) return;
+      hot = loadedHot;
+    } else {
+      await Promise.all(list.map((url) => importModule(url)));
+      if (closed || reloading) return;
+    }
     if (!hot || typeof hot.apply !== "function") throw new Error("hot.apply is not available");
     const result = await hot.apply();
     if (closed || reloading) return;
