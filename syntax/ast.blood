@@ -98,9 +98,9 @@ namespace syntax
 @derive(Eq, Show) pub struct Attribute { pub name: Name, pub args: Vec<AttrArg>, pub span: Span }
 @derive(Eq, Show) pub enum GenericParam { Type { name: Name, bounds: Vec<Type> }, Effect { name: Name } }
 @derive(Eq, Show) pub struct Param { pub name: Name, pub ty: Type, pub default: Option<Expr> }
-@derive(Eq, Show) pub struct FieldDef { pub name: Name, pub ty: Type, pub default: Option<Expr> }
+@derive(Eq, Show) pub struct FieldDef { pub attrs: Vec<Attribute>, pub name: Name, pub ty: Type, pub default: Option<Expr> }
 @derive(Eq, Show) pub enum VariantBody { Unit, Tuple { items: Vec<Type> }, Record { fields: Vec<FieldDef> } }
-@derive(Eq, Show) pub struct VariantDef { pub name: Name, pub body: VariantBody }
+@derive(Eq, Show) pub struct VariantDef { pub attrs: Vec<Attribute>, pub name: Name, pub body: VariantBody }
 @derive(Eq, Show) pub struct FnDecl {
     pub attrs: Vec<Attribute>, pub is_async: bool, pub name: Name, pub generics: Vec<GenericParam>,
     pub params: Vec<Param>, pub ret: Option<Type>, pub effects: Effects, pub body: Option<Block>, pub span: Span,

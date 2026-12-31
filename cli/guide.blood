@@ -73,7 +73,8 @@ fn parse_age(text: str) -> i32 fails str {
     age
 }
 
-struct User { name: str, age: i32, email: str?, tags: List<str> = [] }
+enum Role { @json("admin") Admin, @json("member") Member }
+struct User { name: str, role: Role, @json("created-at") created: f64, email: str?, tags: List<str> = [] }
 
 async fn load(url: str) -> List<User> needs { Http } fails str {
     let r = try { await Http.get(url)? } catch {
@@ -93,8 +94,8 @@ export async fn main() needs { Http } {
 ```
 
 `Json.parse` checks everything against the type and fails with a `str` that says what is wrong where, so no JavaScript is needed for that. A
-field may be missing only if it has a default, and `T?` is the value or `null`. An enum is read by its exact variant names, so read
-`"open"` as `str` and `match` it. Limits such as "not negative" are yours to check. `i64` is not allowed in JSON.
+field may be missing only if it has a default, and `T?` is the value or `null`. Where JSON uses
+other names, write `@json("name")` before the field or the variant. Limits such as "not negative" are yours to check. `i64` is not allowed in JSON.
 
 ## Services
 Input and output go through services: `Clock`, `Http`, and `Random` from `"std/shared"`; also `Dom` from `"std/web"`, and `Db` and `Fs` from

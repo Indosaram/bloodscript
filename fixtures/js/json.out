@@ -20,4 +20,8 @@ true
 -1.0 [1.0, 2.5] 7
 nested too deeply
 /find?q=a%26b%3Dc%20d%2F%C3%A9%3F
+[Row { created: 5.0, kind: "row", states: [Open, InProgress { days: 2 }, Done] }]
+[{"created-at":5,"type":"row","states":["open",{"tag":"in_progress","days-left":2},"Done"]}]
+JSON: expected State, got string
+JSON: expected a field created-at, got object
 trap: json

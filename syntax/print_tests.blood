@@ -81,3 +81,11 @@ test "t2_print_extern_layer_test" {
     assert out.contains("test \"basic\"")
     assert out.contains("property \"comm\"(a: i64, b: i64)")
 }
+
+test "t2_print_field_attributes" {
+    let src = "struct A { @json(\"a-b\") x: i32 }\nenum E { @json(\"v\") V, W { @json(\"n\") y: i32 } }\n"
+    let out = print_assert_roundtrip(src, false)
+    assert out.contains("    @json(\"a-b\") x: i32\n")
+    assert out.contains("    @json(\"v\") V")
+    assert out.contains("W { @json(\"n\") y: i32 }")
+}

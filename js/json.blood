@@ -24,7 +24,7 @@ fn json_type(env: types.Env, mut g: Gen, ty: types.Ty) -> str {
                 .Enum { info } => {
                     let map = types.zip_types(info.generics, args)
                     let all: Vec<str> = []
-                    for v in info.variants { all.push("[${gen_quote(v.name)}, ${json_fields(env, mut g, v.fields, map, false)}]") }
+                    for v in info.variants { all.push("[${gen_quote(v.json ?? v.name)}, ${json_fields(env, mut g, v.fields, map, false)}]") }
                     "jsonEnum(${gen_quote(id.name)}, [${std.text.join(all, ", ")}])"
                 }
                 _ => return "undefined",
@@ -43,7 +43,8 @@ priv fn json_fields(env: types.Env, mut g: Gen, fields: Vec<types.FieldInfo>, ma
         let c = json_type(env, mut g, types.subst(f.ty, map, Map.new()))
         let ours = gen_quote(gen_prop(f.name))
         let other = if f.default is .Some(d) { ", () => ${json_default(d)}" } else { "" }
-        out.push("[${if plain { gen_quote(f.name) } else { ours.clone() }}, $ours, () => $c$other]")
+        let theirs = if f.json is .Some(n) { gen_quote(n) } else if plain { gen_quote(f.name) } else { ours.clone() }
+        out.push("[$theirs, $ours, () => $c$other]")
     }
     "[${std.text.join(out, ", ")}]"
 }

@@ -1,5 +1,7 @@
 enum Status { Open, Paid, Late { days: i32 }, Split(f64, str) }
 struct Order { id: i32, who: str, status: Status, due: str?, tags: List<str> = [], change: i32 = -5, note: str? = None }
+enum State { @json("open") Open, @json("in_progress") InProgress { @json("days-left") days: i32 }, Done }
+struct Row { @json("created-at") created: f64, @json("type") kind: str = "row", states: List<State> }
 struct Tree { name: str, kids: List<Tree> }
 struct Pair<T> { a: T, b: (T, bool) }
 
@@ -31,5 +33,11 @@ export fn main() {
     let close = deep.replace("0", "]}")
     print(try { "${Json.parse<Tree>("${open}${close}")?.kids.len()}" } catch { e => e })
     print("/find?q=${"a&b=c d/é?".encode_url()}")
+    let rows = "[{\"created-at\": 5, \"states\": [\"open\", {\"tag\": \"in_progress\", \"days-left\": 2}, \"Done\"]}]"
+    let read: List<Row> = Json.parse(rows) ?? []
+    print("${read}")
+    print(Json.text(read))
+    print(try { "${Json.parse<State>("\"Open\"")?}" } catch { e => e })
+    print(try { "${Json.parse<Row>("{\"created\": 5, \"states\": []}")?}" } catch { e => e })
     print(Json.text([1.5, 0.0 / 0.0]))
 }
