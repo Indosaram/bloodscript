@@ -785,7 +785,7 @@ export async function startDevServer(options = {}) {
     }
   }
 
-  // With `since`, a file saved after that time gets a digest without a hash: the compiler may have read it before the save.
+  // With `since`, a file saved after that time gets a digest without a hash and is compiled again: the compiler may have read it before the save.
   async function syncFileDigests(refreshAll = false, since = Infinity) {
     const targets = [];
     for (const rel of watchedSources) {
@@ -798,7 +798,9 @@ export async function startDevServer(options = {}) {
         const { ctimeMs } = await stat(path);
         const buf = await readFile(path);
         // The clock of the file system can be some milliseconds behind.
-        fileDigests.set(rel, { size: buf.length, hash: ctimeMs >= since - 20 ? null : hashBytes(buf), ctimeMs });
+        const late = ctimeMs >= since - 20;
+        fileDigests.set(rel, { size: buf.length, hash: late ? null : hashBytes(buf), ctimeMs });
+        if (late && !isIgnoredRelPath(rel, outRelPrefix)) pendingChanged.add(rel);
       } catch {
         fileDigests.delete(rel);
       }

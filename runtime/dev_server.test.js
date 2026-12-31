@@ -13,7 +13,7 @@ const DEV_SERVER_PATH = fileURLToPath(new URL("./dev_server.js", import.meta.url
 
 // Small fake compiler script that speaks the exact BloodScript dev-compile JSON-lines protocol.
 const FAKE_COMPILER_SRC = `
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, watch, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 
 const root = process.argv[2];
@@ -45,11 +45,9 @@ function walkSources(dir, acc = []) {
 
 function waitFileGone(flagPath) {
   if (!existsSync(flagPath)) return Promise.resolve();
+  // Not with fs.watch: the system can drop the one event this waits for, and then the compiler would never answer.
   return new Promise((res) => {
-    const w = watch(dirname(flagPath), () => {
-      if (!existsSync(flagPath)) { w.close(); res(); }
-    });
-    if (!existsSync(flagPath)) { w.close(); res(); }
+    const id = setInterval(() => { if (!existsSync(flagPath)) { clearInterval(id); res(); } }, 5);
   });
 }
 
@@ -1129,18 +1127,22 @@ test("git checkout changing 500 files and git stash / pop", async () => {
       assert.match(f499, /"b-499"/);
 
       // Edit app.blsx, git stash, then git stash pop
-      const isAppUpdate = (e) => e.type === "update" && e.modules.some((m) => m.startsWith("/modules/app.js"));
+      // A save empties the file first, so a compile that runs right then gives one more update, with the empty file.
+      const appBecomes = async (re) => {
+        let text = "";
+        while (!re.test(text)) {
+          cursor = (await sse.nextEvent((e) => e.type === "update" && e.modules.some((m) => m.startsWith("/modules/app.js")), { from: cursor })).index + 1;
+          text = await (await fetch(`${srv.url}/modules/app.js`)).text();
+        }
+      };
       await writeFile(join(dir, "app.blsx"), `export const App = "stashed-edit";`);
-      cursor = (await sse.nextEvent(isAppUpdate, { from: cursor })).index + 1;
-      assert.match(await (await fetch(`${srv.url}/modules/app.js`)).text(), /stashed-edit/);
+      await appBecomes(/stashed-edit/);
 
       git("stash", "-q");
-      cursor = (await sse.nextEvent(isAppUpdate, { from: cursor })).index + 1;
-      assert.match(await (await fetch(`${srv.url}/modules/app.js`)).text(), /branch-b/);
+      await appBecomes(/branch-b/);
 
       git("stash", "pop", "-q");
-      await sse.nextEvent(isAppUpdate, { from: cursor });
-      assert.match(await (await fetch(`${srv.url}/modules/app.js`)).text(), /stashed-edit/);
+      await appBecomes(/stashed-edit/);
     } finally {
       sse.close();
       await srv.close();
@@ -1148,7 +1150,7 @@ test("git checkout changing 500 files and git stash / pop", async () => {
   });
 });
 
-test("copied nested folder, folder rename, and recreating old folder name in per-directory mode", async () => {
+test("copied nested folder, folder rename, and recreating old folder name", async () => {
   const copySrc = await realpath(await mkdtemp(join(tmpdir(), "bls-copy-src-")));
   await mkdir(join(copySrc, "tree", "a", "b"), { recursive: true });
   await writeFile(join(copySrc, "tree", "a", "b", "leaf.blsx"), `export const Leaf = "copied";`);
@@ -1157,7 +1159,9 @@ test("copied nested folder, folder rename, and recreating old folder name in per
       "app.blsx": `export const App = "v1";`,
       "sub/mod.blsx": `export const Mod = "v1";`,
     }, async (dir, compilerPath) => {
-      const srv = await startTestServer(dir, compilerPath, { recursiveWatch: false });
+      // The way of watching is the one this system uses: one watcher per folder on Linux. On macOS such watchers can get no
+      // events at all, and nothing uses them there.
+      const srv = await startTestServer(dir, compilerPath);
       const sse = openSSE(srv.url);
       try {
         await sse.ready;
