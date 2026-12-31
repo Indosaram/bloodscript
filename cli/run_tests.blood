@@ -1084,7 +1084,7 @@ const mutateHead = (idx, val, label) => {
   const h = head.slice();
   h[idx] = val;
   lines[0] = h.join(\"\\t\");
-  fs.writeFileSync(manifestPath, lines.join(\"\\t\"));
+  fs.writeFileSync(manifestPath, lines.join(\"\\n\"));
   must([\"build\"]);
   assert(mtime(stBundlePath) !== before, label + \" did not re-bundle\");
 };
@@ -1165,6 +1165,21 @@ assert(raceRes.status === 0, \"race build failed: \" + raceRes.stdout + raceRes.
 assert(!fs.existsSync(manifestPath), \"manifest was saved despite file changing during bun build\");
 must([\"build\"]);
 assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"RACE_NEW:\"), \"next build did not pick up change made during bun build\");
+
+// 18. Custom --out directory is excluded from resolution dir snapshots like out/.
+fs.rmSync(\"custom_out\", { recursive: true, force: true });
+must([\"build\", \"--out\", \"custom_out\"]);
+const stBeforeCustomOut = mtime(stBundlePath);
+must([\"build\", \"--out\", \"custom_out\"]);
+assert(mtime(stBundlePath) === stBeforeCustomOut, \"custom --out dir creation triggered re-bundle\");
+
+// 19. Shadowing file removed again re-bundles and restores directory index.
+fs.writeFileSync(\"ext.js\", 'import { g } from \"dep\";\\nexport const label = () => g();\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"NEW_X_FILE\"), \"expected NEW_X_FILE before unlink\");
+fs.unlinkSync(\"node_modules/dep/lib/x.js\");
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"OLD_X_DIR\"), \"removing shadowing x.js did not restore x/index.js\");
 
 console.log(\"all buildskip checks ok\");
 JS

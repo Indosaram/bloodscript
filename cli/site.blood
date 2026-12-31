@@ -102,7 +102,7 @@ priv fn site_item(env: types.Env, exported: Set<str>, key: str) -> Option<types.
 }
 
 /// Render every page and bundle the islands. Returns what went wrong, or "".
-fn site_files(s: Site, mut files: Vec<driver.OutFile>) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+fn site_files(s: Site, out_dir: str, mut files: Vec<driver.OutFile>) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let server_stage = ".bls/stage/site-server"
     let server_idx = ".bls/stage/site-server.idx"
     let site_out = ".bls/stage/site-out"
@@ -165,10 +165,11 @@ takeIslands({
 ${std.text.join(loads, "")}}, $ctx);
 "
     })
+    let has_externs = !s.graph.externs.is_empty()
     let synced = sync_dir(browser_stage, browser_idx, browser_files, SyncMode { verify_disk: false, clean_if_no_index: true })?
-    let force_bundle = synced.changed || !synced.index.bundle_ok
-    let problem = build_bundle(browser_stage, "start.js", made, "site/islands/", ["--splitting", "--chunk-naming=[name]-[hash].[ext]"], force_bundle, mut files)?
-    if problem.is_empty() && force_bundle {
+    let force_bundle = synced.changed || !synced.index.bundle_ok || (!has_externs && !std.sys.Fs.exists("$browser_stage/bundle")?)
+    let problem = build_bundle(browser_stage, "start.js", made, "site/islands/", ["--splitting", "--chunk-naming=[name]-[hash].[ext]"], force_bundle, has_externs, out_dir, mut files)?
+    if problem.is_empty() && (force_bundle || !synced.index.bundle_ok) {
         let ok_idx = synced.index
         ok_idx.bundle_ok = true
         write_index(browser_idx, ok_idx)?

@@ -93,7 +93,7 @@ fn build_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pr
     let files: Vec<driver.OutFile> = []
     let problem = try {
         let found = build_files(o, checked, mut files)?
-        if found.is_empty() { if site is .Some(s) { found = site_files(s, mut files)? } }
+        if found.is_empty() { if site is .Some(s) { found = site_files(s, o.out, mut files)? } }
         found
     } catch {
         std.sys.IoError { path, .. } => "cannot read or write `$path`",
@@ -243,7 +243,7 @@ fn build_write(dir: str, f: driver.OutFile) needs { std.sys.Fs } fails { std.sys
 }
 
 /// Like `Fs.write`, which makes files only their owner can read; a web server is often another user.
-priv fn write_shared(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn write_shared(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, 420)?
     let wrote = try { std.sys.Fs.write_all(fd, data)?; Option<std.sys.IoError>.None } catch { e => Option.Some(e) }
     std.sys.Fs.close(move fd)?
@@ -345,7 +345,7 @@ priv fn build_files(
         let target = entry_target(o, entry)
         let page = build_is_page(entry)
         if target == .Browser {
-            let problem = build_app(g, env, entry, mut files)?
+            let problem = build_app(g, env, entry, o.out, mut files)?
             if !problem.is_empty() { return problem }
         }
         if target == .Server || page {
@@ -434,478 +434,12 @@ export const stream = (props = {}, { services, ...options } = {}) =>
 $extra"
 }
 
-const BUN_MISSING: str = "Bun is needed to build for the browser: https://bun.sh"
-const BUNDLE_MANIFEST_MAGIC: str = "bm2"
-const BUNDLE_MANIFEST_FILE: str = "bundle.manifest"
-const BUNDLE_META_FILE: str = "bundle.meta.json"
-const BUNDLE_STAMP_FILE: str = "bundle.stamp"
-
-@derive(Copy) struct ManifestEntry { present: bool, len: u64, mtime_ns: i64, ctime_ns: i64, inode: u64 }
-@derive(Copy) struct DirSnapshot { present: bool, track_all: bool, h1: u64, h2: u64, count: u64, mtime_ns: i64, ctime_ns: i64 }
-struct BundleManifest {
-    compiler: str,
-    bun_version: str,
-    options_hash: str,
-    inputs: Map<str, ManifestEntry>,
-    dirs: Map<str, DirSnapshot>,
-    outputs: Map<str, ManifestEntry>,
-}
-
-priv fn bundle_options_hash(start: str, into: str, options: Vec<str>) -> str {
-    let parts: Vec<str> = [
-        "bun-build-v2",
-        start.clone(),
-        into.clone(),
-        "--minify",
-        "--sourcemap=linked",
-        "--target=browser",
-    ]
-    for o in options { parts.push(o.clone()) }
-    hir.hash_parts(parts.view_of())
-}
-
-priv fn bun_version_string() -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command("bun")
-    std.sys.arg(mut cmd, "--revision")
-    let out = try { run_program(cmd)? } catch { std.sys.IoError { .. } => return .None }
-    if !(out.status is std.sys.Exit.Code { code: 0 }) { return .None }
-    let v = out.stdout.trim().clone()
-    if v.is_empty() || v.contains("\n") || v.contains("\t") { return .None }
-    .Some(v)
-}
-
-priv fn meta_path_cacheable(p: str) -> bool {
-    !p.is_empty() && !p.contains("\n") && !p.contains("\r") && !p.contains("\t") && !p.contains(":")
-}
-
-/// Read Bun's `--metafile` JSON via `std.json.Cursor`.
-/// Returns sorted unique input file paths, or `.None` if malformed or if any import is
-/// external/unresolved/non-file where soundness cannot be proved.
-priv fn parse_bun_meta(text: str) -> Option<Vec<str>> {
-    try {
-        let root = std.json.Cursor.new(std.bytes.of_str(text))
-        if !(root.kind()? is .Object) { return .None }
-        let .Some(inputs_cur) = root.opt_field("inputs")? else { return .None }
-        if !(inputs_cur.kind()? is .Object) { return .None }
-        let inputs: Vec<str> = []
-        let seen: Set<str> = Set.new()
-        let cur = inputs_cur
-        while cur.next_field()? is .Some(f) {
-            let in_path = f.key_str()?
-            if !meta_path_cacheable(in_path) { return .None }
-            if seen.insert(in_path.clone()) { inputs.push(in_path) }
-            let val = f.value
-            if !(val.kind()? is .Object) { return .None }
-            if val.opt_field("imports")? is .Some(imps_cur) {
-                if !(imps_cur.kind()? is .Array) { return .None }
-                let imps = imps_cur
-                while imps.next_elem()? is .Some(el) {
-                    if !(el.kind()? is .Object) { return .None }
-                    if el.opt_field("external")? is .Some(ext) {
-                        if ext.as_bool()? { return .None }
-                    }
-                    let .Some(pcur) = el.opt_field("path")? else { return .None }
-                    if !meta_path_cacheable(pcur.as_str()?) { return .None }
-                }
-            }
-        }
-        if inputs.is_empty() { return .None }
-        inputs.sort()
-        .Some(inputs)
-    } catch {
-        std.json.Bad { .. } => .None
-    }
-}
-
-priv fn manifest_stat_entry(path: str, follow: bool) -> Option<ManifestEntry> needs { std.sys.Fs } {
-    let st = try {
-        if follow { std.sys.Fs.stat(path)? } else { std.sys.Fs.lstat(path)? }
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound {
-                return .Some(ManifestEntry { present: false, len: 0, mtime_ns: 0, ctime_ns: 0, inode: 0 })
-            }
-            return .None
-        }
-    }
-    if !(st.kind is .File) { return .None }
-    .Some(ManifestEntry { present: true, len: st.len, mtime_ns: st.modified.ns, ctime_ns: st.changed.ns, inode: st.inode })
-}
-
-priv fn manifest_entry_matches(path: str, old: ManifestEntry, follow: bool) -> bool needs { std.sys.Fs } {
-    let .Some(cur) = manifest_stat_entry(path, follow) else { return false }
-    if cur.present != old.present { return false }
-    if !old.present { return true }
-    cur.len == old.len && cur.mtime_ns == old.mtime_ns && cur.ctime_ns == old.ctime_ns && cur.inode == old.inode
-}
-
-priv fn is_config_name(name: str) -> bool {
-    name == "package.json" || name == "tsconfig.json" || name == "jsconfig.json" || name == "bunfig.toml"
-}
-
-priv fn is_bundler_ext(name: str) -> bool {
-    for ext in [".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".json", ".wasm", ".css", ".txt", ".toml", ".yaml", ".yml", ".node", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".woff", ".woff2"] {
-        if name.ends_with(ext) { return true }
-    }
-    false
-}
-
-priv fn dir_is_above_root(dir: str) -> bool {
-    dir == ".." || dir.starts_with("../") || dir.starts_with("/")
-}
-
-priv fn is_in_node_modules(dir: str) -> bool {
-    dir == "node_modules" || dir.ends_with("/node_modules") || dir.contains("/node_modules/") || dir.starts_with("node_modules/")
-}
-
-priv fn is_nm_root_or_scope(dir: str) -> bool {
-    if dir == "node_modules" || dir.ends_with("/node_modules") { return true }
-    let parent = std.path.parent(dir) ?? ""
-    if parent == "node_modules" || parent.ends_with("/node_modules") {
-        let parts = dir.split("/")
-        let last = parts[parts.len() - 1]
-        return last.starts_with("@")
-    }
-    false
-}
-
-priv fn dir_entry_relevant(dir: str, name: str, is_dir: bool, track_all: bool) -> bool {
-    if name == ".bls" || name == ".git" { return false }
-    if dir == "." && name == "out" { return false }
-    if name == "node_modules" || is_config_name(name) { return true }
-    if is_nm_root_or_scope(dir) { return true }
-    if track_all || is_in_node_modules(dir) { return is_dir || is_bundler_ext(name) }
-    false
-}
-
-priv fn snapshot_dir(dir: str, track_all: bool) -> Option<DirSnapshot> needs { std.sys.Fs } {
-    let st = try { std.sys.Fs.stat(dir)? } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound {
-                return .Some(DirSnapshot { present: false, track_all, h1: 0, h2: 0, count: 0, mtime_ns: 0, ctime_ns: 0 })
-            }
-            return .None
-        }
-    }
-    if !(st.kind is .Dir) { return .None }
-    let listed = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return .None }
-    let names: Vec<str> = []
-    for e in listed {
-        let is_dir = e.kind is .Dir
-        if dir_entry_relevant(dir, e.name, is_dir, track_all) {
-            if e.name.contains("\n") || e.name.contains("\t") { return .None }
-            names.push(if is_dir { "D:${e.name}" } else { "F:${e.name}" })
-        }
-    }
-    names.sort()
-    let joined = std.text.join(names, "\n")
-    let d = digest_bytes(joined)
-    .Some(DirSnapshot { present: true, track_all, h1: d.h1, h2: d.h2, count: names.len(), mtime_ns: st.modified.ns, ctime_ns: st.changed.ns })
-}
-
-priv fn manifest_config_paths(inputs: Vec<str>) -> Vec<str> {
-    let dirs: Set<str> = Set.new()
-    let out: Vec<str> = []
-    let seen: Set<str> = Set.new()
-    let roots: Vec<str> = ["."]
-    for p in inputs {
-        let d = std.path.parent(p) ?? ""
-        if !d.is_empty() { roots.push(d) }
-    }
-    for start in roots {
-        let cur = start.clone()
-        for _ in 0..64 {
-            let norm = if cur.is_empty() { ".".clone() } else { cur.clone() }
-            if !dirs.insert(norm.clone()) { break }
-            for name in ["package.json", "tsconfig.json", "jsconfig.json", "bunfig.toml"] {
-                let candidate = if norm == "." { name.clone() } else { "$norm/$name" }
-                if seen.insert(candidate.clone()) { out.push(candidate) }
-            }
-            if norm == "." || norm == "/" { break }
-            let parent = std.path.parent(norm) ?? ""
-            if parent.is_empty() || parent == norm { break }
-            cur = parent
-        }
-    }
-    out.sort()
-    out
-}
-
-priv fn collect_tracked_dirs(inputs: Vec<str>, stage: str) -> Option<Map<str, bool>> needs { std.sys.Fs } {
-    let input_dirs: Set<str> = Set.new()
-    let roots: Vec<str> = ["."]
-    for p in inputs {
-        let d = std.path.parent(p) ?? ""
-        let norm = if d.is_empty() { ".".clone() } else { d }
-        if norm == stage || norm.starts_with("$stage/") { continue }
-        if input_dirs.insert(norm.clone()) { roots.push(norm) }
-    }
-    let tracked: Map<str, bool> = Map.new()
-    for start in roots {
-        let cur = start.clone()
-        let reached_end = false
-        for _ in 0..64 {
-            let norm = if cur.is_empty() { ".".clone() } else { cur.clone() }
-            let want_all = input_dirs.contains(norm) || !dir_is_above_root(norm) || is_in_node_modules(norm)
-            let prev = tracked.lookup(norm) ?? false
-            tracked.insert(norm.clone(), prev || want_all)
-            let nm = if norm == "." { "node_modules".clone() } else { "$norm/node_modules" }
-            let nm_is_dir = try {
-                let st = std.sys.Fs.stat(nm)?
-                st.kind is .Dir
-            } catch { std.sys.IoError { .. } => false }
-            if nm_is_dir {
-                tracked.insert(nm.clone(), true)
-                let listed = try { std.sys.Fs.list(nm)? } catch { std.sys.IoError { .. } => return .None }
-                for e in listed {
-                    if (e.kind is .Dir) && e.name.starts_with("@") {
-                        tracked.insert("$nm/${e.name}", true)
-                    }
-                }
-            }
-            if norm == "." || norm == "/" { reached_end = true; break }
-            let parent = std.path.parent(norm) ?? ""
-            if parent.is_empty() || parent == norm { reached_end = true; break }
-            cur = parent
-        }
-        if !reached_end { return .None }
-    }
-    .Some(tracked)
-}
-
-priv fn read_bundle_manifest(path: str) -> Option<BundleManifest> needs { std.sys.Fs } {
-    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
-    let lines = text.split("\n")
-    if lines.is_empty() { return .None }
-    let head = lines[0].split("\t")
-    if head.len() != 4 || head[0] != BUNDLE_MANIFEST_MAGIC { return .None }
-    let compiler = head[1].clone()
-    let bun_version = head[2].clone()
-    let options_hash = head[3].clone()
-    let inputs: Map<str, ManifestEntry> = Map.new()
-    let dirs: Map<str, DirSnapshot> = Map.new()
-    let outputs: Map<str, ManifestEntry> = Map.new()
-    for i in 1..lines.len() {
-        let line = lines[i]
-        if line.is_empty() { continue }
-        let parts = line.split("\t")
-        if parts.len() != 7 { return .None }
-        let kind = parts[0]
-        let present = parts[1] == "1"
-        if !present && parts[1] != "0" { return .None }
-        if kind == "D" {
-            let track_all = parts[2] == "1"
-            if !track_all && parts[2] != "0" { return .None }
-            let h1 = try { std.num.parse_u64(parts[3])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-            let h2 = try { std.num.parse_u64(parts[4])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-            let count = try { std.num.parse_u64(parts[5])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-            dirs.insert(parts[6].clone(), DirSnapshot { present, track_all, h1, h2, count, mtime_ns: 0, ctime_ns: 0 })
-        } else if kind == "I" || kind == "O" {
-            let len = try { std.num.parse_u64(parts[2])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-            let mtime_ns = try { std.num.parse_i64(parts[3])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-            let ctime_ns = try { std.num.parse_i64(parts[4])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-            let inode = try { std.num.parse_u64(parts[5])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-            let entry = ManifestEntry { present, len, mtime_ns, ctime_ns, inode }
-            if kind == "I" { inputs.insert(parts[6].clone(), entry) } else { outputs.insert(parts[6].clone(), entry) }
-        } else {
-            return .None
-        }
-    }
-    .Some(BundleManifest { compiler, bun_version, options_hash, inputs, dirs, outputs })
-}
-
-priv fn write_manifest_entry(mut buf: std.bytes.Bytes, kind: str, path: str, e: ManifestEntry) {
-    buf.push_str(kind)
-    buf.push_byte(9)
-    buf.push_str(if e.present { "1" } else { "0" })
-    buf.push_byte(9)
-    buf.push_u64(e.len)
-    buf.push_byte(9)
-    buf.push_i64(e.mtime_ns)
-    buf.push_byte(9)
-    buf.push_i64(e.ctime_ns)
-    buf.push_byte(9)
-    buf.push_u64(e.inode)
-    buf.push_byte(9)
-    buf.push_str(path)
-    buf.push_byte(10)
-}
-
-priv fn write_bundle_manifest(path: str, m: BundleManifest) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let parent = std.path.parent(path) ?? ""
-    if !parent.is_empty() && parent != "." { std.sys.Fs.make_dir_all(parent)? }
-    let buf = std.bytes.Bytes.new()
-    buf.push_str(BUNDLE_MANIFEST_MAGIC)
-    buf.push_byte(9)
-    buf.push_str(m.compiler)
-    buf.push_byte(9)
-    buf.push_str(m.bun_version)
-    buf.push_byte(9)
-    buf.push_str(m.options_hash)
-    buf.push_byte(10)
-    for k in m.inputs.keys_view() {
-        let .Some(e) = m.inputs.lookup(k) else { continue }
-        write_manifest_entry(mut buf, "I", k, e)
-    }
-    for k in m.dirs.keys_view() {
-        let .Some(d) = m.dirs.lookup(k) else { continue }
-        buf.push_str("D\t")
-        buf.push_str(if d.present { "1" } else { "0" })
-        buf.push_byte(9)
-        buf.push_str(if d.track_all { "1" } else { "0" })
-        buf.push_byte(9)
-        buf.push_u64(d.h1)
-        buf.push_byte(9)
-        buf.push_u64(d.h2)
-        buf.push_byte(9)
-        buf.push_u64(d.count)
-        buf.push_byte(9)
-        buf.push_str(k)
-        buf.push_byte(10)
-    }
-    for k in m.outputs.keys_view() {
-        let .Some(e) = m.outputs.lookup(k) else { continue }
-        write_manifest_entry(mut buf, "O", k, e)
-    }
-    std.sys.Fs.write_atomic(path, buf.view_of())?
-}
-
-priv fn bundle_manifest_valid(
-    stage: str, start: str, into: str, options: Vec<str>,
-) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let manifest_path = "$stage/$BUNDLE_MANIFEST_FILE"
-    let .Some(m) = read_bundle_manifest(manifest_path) else { return false }
-    if m.compiler != SOURCE_HASH { return false }
-    if m.options_hash != bundle_options_hash(start, into, options) { return false }
-    let .Some(bun_ver) = bun_version_string() else { return false }
-    if m.bun_version != bun_ver { return false }
-    if m.outputs.is_empty() { return false }
-    let bundle_dir = "$stage/bundle"
-    let listed = try { std.sys.Fs.list(bundle_dir)? } catch { std.sys.IoError { .. } => return false }
-    if listed.len() != m.outputs.len() { return false }
-    for e in listed {
-        if !(e.kind is .File) { return false }
-        let .Some(oe) = m.outputs.lookup(e.name) else { return false }
-        if !oe.present || !manifest_entry_matches("$bundle_dir/${e.name}", oe, false) { return false }
-    }
-    for k in m.inputs.keys_view() {
-        let .Some(ie) = m.inputs.lookup(k) else { return false }
-        if !manifest_entry_matches(k, ie, true) { return false }
-    }
-    for k in m.dirs.keys_view() {
-        let .Some(old) = m.dirs.lookup(k) else { return false }
-        let .Some(cur) = snapshot_dir(k, old.track_all) else { return false }
-        if cur.present != old.present || cur.h1 != old.h1 || cur.h2 != old.h2 || cur.count != old.count { return false }
-    }
-    true
-}
-
-priv fn record_bundle_manifest(
-    stage: str, start: str, into: str, options: Vec<str>, bun_ver: Option<str>, cutoff_ns: Option<i64>,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Some(ver) = bun_ver else { return }
-    let .Some(before_ns) = cutoff_ns else { return }
-    let meta_path = "$stage/$BUNDLE_META_FILE"
-    let meta_text = try { std.sys.Fs.read_text(meta_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
-    let .Some(meta_inputs) = parse_bun_meta(meta_text) else { return }
-    let inputs: Map<str, ManifestEntry> = Map.new()
-    for p in meta_inputs {
-        let .Some(e) = manifest_stat_entry(p, true) else { return }
-        if !e.present || e.mtime_ns >= before_ns || e.ctime_ns >= before_ns { return }
-        inputs.insert(p.clone(), e)
-    }
-    for cp in manifest_config_paths(meta_inputs) {
-        if inputs.contains(cp) { continue }
-        let .Some(e) = manifest_stat_entry(cp, true) else { return }
-        if e.present && (e.mtime_ns >= before_ns || e.ctime_ns >= before_ns) { return }
-        inputs.insert(cp.clone(), e)
-    }
-    let .Some(tracked_dirs) = collect_tracked_dirs(meta_inputs, stage) else { return }
-    let dirs: Map<str, DirSnapshot> = Map.new()
-    for dpath in tracked_dirs.keys_view() {
-        let track_all = tracked_dirs.lookup(dpath) ?? false
-        let .Some(snap) = snapshot_dir(dpath, track_all) else { return }
-        if snap.present && (snap.mtime_ns >= before_ns || snap.ctime_ns >= before_ns) { return }
-        dirs.insert(dpath.clone(), snap)
-    }
-    let outputs: Map<str, ManifestEntry> = Map.new()
-    let bundle_dir = "$stage/bundle"
-    let listed = try { std.sys.Fs.list(bundle_dir)? } catch { std.sys.IoError { .. } => return }
-    if listed.is_empty() { return }
-    for e in listed {
-        let .Some(oe) = manifest_stat_entry("$bundle_dir/${e.name}", false) else { return }
-        if !oe.present { return }
-        outputs.insert(e.name.clone(), oe)
-    }
-    write_bundle_manifest("$stage/$BUNDLE_MANIFEST_FILE", BundleManifest {
-        compiler: SOURCE_HASH.clone(),
-        bun_version: ver.clone(),
-        options_hash: bundle_options_hash(start, into, options),
-        inputs,
-        dirs,
-        outputs,
-    })?
-}
-
 /// Collect a program's modules, the runtime, and the JavaScript they import for staging.
 fn collect_stage_files(g: hir.Graph, made: driver.Emitted, mut out: Vec<driver.OutFile>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     for f in made.files { out.push(f.clone()) }
     for (path, text) in runtime_files() { out.push(driver.OutFile { path: "runtime/$path", text: text.clone() }) }
     out.push(driver.OutFile { path: "package.json", text: "{ \"type\": \"module\" }\n" })
     for x in extern_files(g)? { out.push(driver.OutFile { path: "modules/$x", text: std.sys.Fs.read_text(x)? }) }
-}
-
-/// Bundle and minify `start` for the browser with Bun. The results go to `files` with `into` before their names, and their
-/// maps name the program's sources. Skips invoking Bun when `!force_bundle` and the recorded bundle manifest proves every
-/// input, resolution directory snapshot, config file, bundler version, option set, and output file is unchanged.
-fn build_bundle(
-    stage: str, start: str, made: driver.Emitted, into: str, options: Vec<str>, force_bundle: bool, mut files: Vec<driver.OutFile>,
-) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    let run_bun = force_bundle || !bundle_manifest_valid(stage, start, into, options)
-    if run_bun {
-        let manifest_path = "$stage/$BUNDLE_MANIFEST_FILE"
-        let meta_path = "$stage/$BUNDLE_META_FILE"
-        let stamp_path = "$stage/$BUNDLE_STAMP_FILE"
-        if std.sys.Fs.exists(manifest_path)? { std.sys.Fs.remove(manifest_path)? }
-        if std.sys.Fs.exists(meta_path)? { std.sys.Fs.remove(meta_path)? }
-        if std.sys.Fs.exists(stamp_path)? { std.sys.Fs.remove(stamp_path)? }
-        if std.sys.Fs.exists("$stage/bundle")? { std.sys.Fs.remove_tree("$stage/bundle")? }
-        std.sys.Fs.make_dir_all(stage)?
-        let cutoff_ns: Option<i64> = try {
-            std.sys.Fs.write_atomic(stamp_path, "s")?
-            let st = std.sys.Fs.lstat(stamp_path)?
-            let t = if st.modified.ns < st.changed.ns { st.modified.ns } else { st.changed.ns }
-            .Some(t)
-        } catch { std.sys.IoError { .. } => .None }
-        let bun_ver = bun_version_string()
-        let cmd = std.sys.command("bun")
-        for a in ["build", "$stage/$start", "--outdir=$stage/bundle", "--minify", "--sourcemap=linked", "--target=browser", "--metafile=$meta_path"] { std.sys.arg(mut cmd, a) }
-        for a in options { std.sys.arg(mut cmd, a) }
-        let ran = try { Option.Some(run_program(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
-        let .Some(r) = ran else { return "$BUN_MISSING" }
-        if !(r.status is std.sys.Exit.Code { code: 0 }) { return "bun build failed\n${r.stderr}${r.stdout}" }
-        let maps: Map<str, js.ModuleMap> = Map.new()
-        for (path, m) in made.maps.entries() { maps.insert("../modules/$path", m.clone()) }
-        for e in std.sys.Fs.list("$stage/bundle")? {
-            if !e.name.ends_with(".js") { continue }
-            let .Some(m) = js.compose_bundle(e.name, std.sys.Fs.read_text("$stage/bundle/${e.name}.map")?, maps) else { return "Bun wrote a source map that cannot be read" }
-            write_shared("$stage/bundle/${e.name}.composed.map", m)?
-        }
-        record_bundle_manifest(stage, start, into, options, bun_ver, cutoff_ns)?
-        if std.sys.Fs.exists(stamp_path)? { std.sys.Fs.remove(stamp_path)? }
-    }
-    // The bundle looks for WebAssembly beside itself.
-    for f in made.files { if !f.data.is_empty() { files.push(driver.OutFile { path: "$into${f.path.replace("modules/", "")}", text: "", data: f.data.clone() }) } }
-    let names: Vec<str> = []
-    for e in std.sys.Fs.list("$stage/bundle")? { if e.name.ends_with(".js") { names.push(e.name.clone()) } }
-    names.sort()
-    for name in names {
-        let composed_path = "$stage/bundle/$name.composed.map"
-        if !std.sys.Fs.exists(composed_path)? { return "bundle cache missing composed source map" }
-        files.push(driver.OutFile { path: "$into$name", text: std.sys.Fs.read_text("$stage/bundle/$name")? })
-        files.push(driver.OutFile { path: "$into$name.map", text: std.sys.Fs.read_text(composed_path)? })
-    }
-    ""
 }
 
 /// The services that a view needs in the browser, None if there is no such view.
@@ -945,7 +479,7 @@ fn browser_service_code(services: Option<Vec<str>>) -> (Vec<str>, str) {
 
 /// The one file of a page or program that the browser runs as a whole, and the HTML that loads it.
 priv fn build_app(
-    g: hir.Graph, env: types.Env, entry: str, mut files: Vec<driver.OutFile>,
+    g: hir.Graph, env: types.Env, entry: str, out_dir: str, mut files: Vec<driver.OutFile>,
 ) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let made = driver.emit_all_cached(g, env, "modules", "../runtime/index.js", js.Mode.Browser, driver.EmitOpts { hot: false, need_maps: true }, SOURCE_HASH, ".bls/emit-browser.bin")
     let stage_key = hash_key("app:$entry")
@@ -989,11 +523,12 @@ main($ctx_expr);
 "
     }
     stage_files.push(driver.OutFile { path: "$stem.js", text: start })
+    let has_externs = !g.externs.is_empty()
     let synced = sync_dir(stage, stage_idx, stage_files, SyncMode { verify_disk: false, clean_if_no_index: true })?
-    let force_bundle = synced.changed || !synced.index.bundle_ok
-    let problem = build_bundle(stage, "$stem.js", made, "", [], force_bundle, mut files)?
+    let force_bundle = synced.changed || !synced.index.bundle_ok || (!has_externs && !std.sys.Fs.exists("$stage/bundle")?)
+    let problem = build_bundle(stage, "$stem.js", made, "", [], force_bundle, has_externs, out_dir, mut files)?
     if !problem.is_empty() { return problem }
-    if force_bundle {
+    if force_bundle || !synced.index.bundle_ok {
         let ok_idx = synced.index
         ok_idx.bundle_ok = true
         write_index(stage_idx, ok_idx)?
@@ -1011,7 +546,7 @@ main($ctx_expr);
 struct BuildIndex { compiler: str, dirty: bool, bundle_ok: bool, entries: Map<str, IndexEntry> }
 struct SyncResult { changed: bool, index: BuildIndex }
 
-priv fn digest_bytes(data: [u8]) -> Digest {
+fn digest_bytes(data: [u8]) -> Digest {
     Digest {
         h1: std.hash.wyhash(data, 0u64),
         h2: std.hash.wyhash(data, 0x9e37_79b9_7f4a_7c15u64),
@@ -1219,12 +754,3 @@ test "t2_browser_service_code_selects_needed_services" {
     assert ctx_unk == "browserServices()"
 }
 
-test "t3_parse_bun_meta_cursor_and_unicode" {
-    let json = "{\"inputs\":{\"\\u0061.js\":{\"imports\":[{\"path\":\"./b.js\"},{\"path\":\"./\\u0063.js\",\"external\":false}]},\"b.js\":{\"imports\":[]}},\"outputs\":{}}"
-    let .Some(inputs) = parse_bun_meta(json) else { assert false; return }
-    assert inputs == ["a.js", "b.js"]
-    let ext_json = "{\"inputs\":{\"a.js\":{\"imports\":[{\"path\":\"fs\",\"external\":true}]}}}"
-    assert parse_bun_meta(ext_json).is_none()
-    let bad_json = "{\"inputs\":{"
-    assert parse_bun_meta(bad_json).is_none()
-}
