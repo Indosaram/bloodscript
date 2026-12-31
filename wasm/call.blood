@@ -72,6 +72,7 @@ fn call(p: Program, mut w: Gen, mut f: Fn, callee: types.Callee, args: Vec<types
         }
         .Builtin { ty, name, type_args } => {
             if ty == "Json" { w.fail(f, "E_WASM_EXTERN", e.span, "WebAssembly code cannot read or write JSON"); f.op(0x00); return }
+            if ty == "Url" { w.fail(f, "E_WASM_EXTERN", e.span, "WebAssembly code cannot parse or build URLs"); f.op(0x00); return }
             expr_all(p, mut w, mut f, args)
             if changes_it(ty, name) { w.note_change(mut f, args[0]) }
             let on = if args.is_empty() { types.Ty.Unit } else { f.ty(args[0].ty) }

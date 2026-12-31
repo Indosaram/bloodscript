@@ -28,6 +28,8 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - `<` on text compares code units. Interpolation needs `Show`. `var` strings support `s += part` (binary `+` on `str` is a compile error; join text with interpolation instead).
 - `encode_url()` writes text as one part of a URL, like `encodeURIComponent`: spaces, `&`, `/`, and all but letters, digits, and `-_.!~*'()` are escaped.
 - `decode_url()` reverses `encode_url()` and returns `Option<str>`: `None` for broken percent codes or bytes that are not valid UTF-8. It does not turn `+` into a space.
+- `Url.parse(raw)` parses a relative or full URL into `Url { path: str, segments: List<str>, query: List<(str, str)>, hash: str }`: `path` is the decoded pathname, `segments` are its decoded non-empty `/`-separated parts, `query` holds all decoded `(name, value)` pairs in order, and `hash` is the fragment without `#`. `+` means a space in a query only; malformed percent codes stay literal and invalid UTF-8 bytes become U+FFFD, so `Url.parse` never crashes. `u.param(name)` returns the first matching value as `Option<str>`, and `u.params(name)` returns all values for `name` as `List<str>`.
+- `Url.build(path, query = [], hash = "")` returns `path` with `query` percent-encoded (omitted when empty) and `#hash` when `hash` is non-empty.
 
 ## JSON
 - `Json.parse(text)` fails with a `str` that names the place, such as `JSON[0].cents: expected i32, got string`. The type wanted must be known, from the context or as `Json.parse<List<Todo>>(text)`. `Json.text(value)` writes.
@@ -130,4 +132,4 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - Something thrown becomes the declared failure if it has that form; `fails str` takes any error's message. Everything else is a `js_error` trap. Constructors and properties need a small JavaScript helper.
 
 ## Names
-The prelude provides `Option Some None Result Ok Err List Map Set Json Eq Ord Show Key print assert spawn`. A variant is written `Enum.Name`, or just `Name` where the type is already known: from a declared type, a parameter, or the value being matched. Service modules come from `std/web` and `std/server`. A local name may shadow an outer local but not a parameter of the same function, an item, or an import.
+The prelude provides `Option Some None Result Ok Err List Map Set Json Url Eq Ord Show Key print assert spawn`. A variant is written `Enum.Name`, or just `Name` where the type is already known: from a declared type, a parameter, or the value being matched. Service modules come from `std/web` and `std/server`. A local name may shadow an outer local but not a parameter of the same function, an item, or an import.

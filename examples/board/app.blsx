@@ -19,38 +19,6 @@ fn state_param(s: State) -> str {
     }
 }
 
-fn url_path(raw: str) -> str {
-    match raw.index_of("?") {
-        Some(i) => raw.slice(0, i)
-        None => raw
-    }
-}
-
-fn url_query(raw: str) -> str {
-    match raw.index_of("?") {
-        Some(i) => raw.slice(i + 1, raw.len())
-        None => ""
-    }
-}
-
-fn decode(part: str) -> str { part.replace("+", " ").decode_url() ?? part }
-
-fn query_param(query: str, key: str) -> str {
-    if query == "" { return "" }
-    for pair in query.split("&") {
-        if pair == "" { continue }
-        match pair.index_of("=") {
-            Some(at) => {
-                if decode(pair.slice(0, at)) == key {
-                    return decode(pair.slice(at + 1, pair.len()))
-                }
-            }
-            None => {}
-        }
-    }
-    ""
-}
-
 fn normalize_state_filter(raw: str) -> str {
     match raw.trim().to_lower() {
         "todo" => "todo"
@@ -61,18 +29,16 @@ fn normalize_state_filter(raw: str) -> str {
 }
 
 fn task_id_from_path(path: str) -> Option<i32> {
-    let prefix = "/tasks/"
-    if !path.starts_with(prefix) { return None }
-    let rest = path.slice(prefix.len(), path.len())
-    if rest == "" || rest == "new" || rest.contains("/") { return None }
-    match rest.parse_i32() {
+    let segs = Url.parse(path).segments
+    if segs.len() != 2 || segs[0] != "tasks" { return None }
+    match segs[1].parse_i32() {
         Some(id) if id > 0 => Some(id)
         _ => None
     }
 }
 
 fn route_from_url(raw: str) -> str {
-    let path = url_path(raw)
+    let path = Url.parse(raw).path
     if path == "/signup" { return "signup" }
     if path == "/login" { return "login" }
     if path == "/tasks/new" { return "new" }
@@ -86,25 +52,19 @@ fn authed_route_from_url(raw: str) -> str {
 }
 
 fn list_url(state: str, q: str) -> str {
-    let parts: List<str> = []
-    if state != "" { parts.push("state=${state.encode_url()}") }
-    if q != "" { parts.push("q=${q.encode_url()}") }
-    if parts.is_empty() {
-        "/"
-    } else {
-        let qs = "&".join(parts)
-        "/?${qs}"
-    }
+    let params: List<(str, str)> = []
+    if state != "" { params.push(("state", state)) }
+    if q != "" { params.push(("q", q)) }
+    Url.build("/", params)
 }
 
 fn tasks_api_url(state: str, q: str, before: str, count: i32) -> str {
-    let parts: List<str> = []
-    if state != "" { parts.push("state=${state.encode_url()}") }
-    if q != "" { parts.push("q=${q.encode_url()}") }
-    if before != "" { parts.push("before=${before.encode_url()}") }
-    parts.push("count=${count}")
-    let qs = "&".join(parts)
-    "/api/tasks?${qs}"
+    let params: List<(str, str)> = []
+    if state != "" { params.push(("state", state)) }
+    if q != "" { params.push(("q", q)) }
+    if before != "" { params.push(("before", before)) }
+    params.push(("count", "${count}"))
+    Url.build("/api/tasks", params)
 }
 
 async fn fetch_me() -> Option<User> needs { Http } fails str {
@@ -431,27 +391,29 @@ view AuthedShell(
     initial_url: str,
     on_logout: Fn() -> () needs { Dom },
 ) needs { Http } client needs { Dom, Http } {
+    let initial = Url.parse(initial_url)
     signal route = authed_route_from_url(initial_url)
-    signal filter_state = normalize_state_filter(query_param(url_query(initial_url), "state"))
-    signal search_q = query_param(url_query(initial_url), "q")
-    signal detail_id: Option<i32> = task_id_from_path(url_path(initial_url))
+    signal filter_state = normalize_state_filter(initial.param("state") ?? "")
+    signal search_q = initial.param("q") ?? ""
+    signal detail_id: Option<i32> = task_id_from_path(initial.path)
 
     let sync_from_url = fn(raw: str) {
+        let parsed = Url.parse(raw)
         let next_route = authed_route_from_url(raw)
         route = next_route
         if next_route == "list" {
-            filter_state = normalize_state_filter(query_param(url_query(raw), "state"))
-            search_q = query_param(url_query(raw), "q")
+            filter_state = normalize_state_filter(parsed.param("state") ?? "")
+            search_q = parsed.param("q") ?? ""
             detail_id = None
         } else if next_route == "detail" {
-            detail_id = task_id_from_path(url_path(raw))
+            detail_id = task_id_from_path(parsed.path)
         } else {
             detail_id = None
         }
     }
 
     effect {
-        let p = url_path(Dom.location())
+        let p = Url.parse(Dom.location()).path
         if p == "/login" || p == "/signup" {
             Dom.replace_url("/")
         }

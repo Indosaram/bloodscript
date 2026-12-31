@@ -190,7 +190,7 @@ priv fn view_is_data(env: types.Env, ty: types.Ty, mut seen: Vec<types.Ty>) -> b
         .Tuple { items } => { for t in items { parts.push(t.clone()) } }
         .Named { id, args } => {
             for t in args { parts.push(t.clone()) }
-            if id.module == "std" && !(id.name is "Option" | "Result" | "List" | "Map" | "Set" | "Bytes" | "F64Array" | "Range") { return id.name is "HttpError" | "Response" }
+            if id.module == "std" && !(id.name is "Option" | "Result" | "List" | "Map" | "Set" | "Bytes" | "F64Array" | "Range") { return id.name is "HttpError" | "Response" | "Url" }
             let .Some(m) = env.meanings.get_view(types.def_key(id)) else { return false }
             match m.to_owned() {
                 .Struct { info } => {

@@ -15,7 +15,7 @@ async function withServerDir(fn) {
   const serverDir = join(root, ".bls", "dev", "out", "server");
   await mkdir(join(serverDir, "modules", "pages"), { recursive: true });
   await mkdir(join(serverDir, "runtime"), { recursive: true });
-  for (const name of ["index.js", "html.js", "site.js", "server.js", "http_server.js", "core.js", "collections.js", "services.js", "ui.js", "async.js", "forms.js"]) {
+  for (const name of ["index.js", "html.js", "site.js", "server.js", "http_server.js", "core.js", "collections.js", "services.js", "ui.js", "url.js", "async.js", "forms.js"]) {
     await cp(join(RUNTIME_DIR, name), join(serverDir, "runtime", name));
   }
   try {

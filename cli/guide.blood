@@ -87,7 +87,7 @@ async fn load(url: str) -> List<User> needs { Http } fails str {
 
 export async fn main() needs { Http } {
     print("$${parse_age("x") ?? 0}")
-    let found = try { await load("https://example.com/users?q=$${"a b".encode_url()}")? } catch { why => { print("failed: $${why}")
+    let found = try { await load(Url.build("https://example.com/users", [("q", "a b")]))? } catch { why => { print("failed: $${why}")
         [] } }
     print(Json.text(found))
 }
@@ -96,6 +96,8 @@ export async fn main() needs { Http } {
 `Json.parse` checks everything against the type and fails with a `str` that says what is wrong where, so no JavaScript is needed for that. A
 field may be missing only if it has a default, and `T?` is the value or `null`. Where JSON uses
 other names, write `@json("name")` before the field or the variant. Limits such as "not negative" are yours to check. `i64` is not allowed in JSON.
+`Url.parse(raw)` splits a URL into decoded `path`, `segments`, `query`, and `hash` (`u.param(name)` returns `Option<str>`, `u.params(name)` returns
+all values for a repeated name; `+` is a space in a query only; malformed `%` codes never crash); `Url.build(path, query, hash)` encodes a query.
 
 ## Services
 Input and output go through services: `Clock`, `Http`, and `Random` from `"std/shared"`; also `Dom` from `"std/web"`, and `Crypto`, `Db`, `Env`, `Fs`,

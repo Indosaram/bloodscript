@@ -264,22 +264,7 @@ function rewriteFromSpecs(code, specs, versions) {
 }
 
 export function rewriteImports(code, moduleUrl, versions) {
-  const specs = scanImports(code);
-  if (specs.length === 0) return code;
-  let out = "";
-  let pos = 0;
-  let changed = false;
-  for (const tok of specs) {
-    const target = resolveImportUrl(moduleUrl, tok.value);
-    if (!target || target.startsWith("/runtime/")) continue;
-    const v = versions.get(target) || 0;
-    if (v <= 0) continue;
-    const { base, hash } = splitSpec(tok.value);
-    out += code.slice(pos, tok.start) + tok.quote + base + "?v=" + v + hash + tok.quote;
-    pos = tok.end;
-    changed = true;
-  }
-  return changed ? out + code.slice(pos) : code;
+  return rewriteFromSpecs(code, parseModuleMeta(code, moduleUrl).specs, versions);
 }
 
 function toModuleUrl(relPath) {
