@@ -1,0 +1,83 @@
+extern module "./slow.js" { async fn slow(name: str) -> str }
+extern module "./count.js" { fn expensive(x: i32) -> str }
+
+export struct Item { id: i32, label: str, count: i32 }
+
+export view Page(item: Item, note: str, opt: Option<str>, mode: i32) {
+    signal km = item.count
+    signal cur = item
+    signal ok = false
+    signal cur_opt = opt
+    signal cur_mode = mode
+    signal empty = ""
+    signal a = 1
+    signal b = 2
+    signal long_a = "hello"
+    signal counter = 0
+    signal show_v = true
+    signal site = "Site"
+    <main>
+        <title>{site} - {expensive(a)}</title>
+        <style>{".x { color: red; }"}</style>
+        <button id="inc" on:click={fn() {
+            km = km + 1
+            cur = Item { id: cur.id, label: "next", count: cur.count + 1 }
+            ok = !ok
+            cur_opt = Some("3")
+            cur_mode = 1
+            empty = "hi"
+            b = b + 1
+            counter = counter + 1
+            show_v = !show_v
+            site = "New"
+        }}>inc</button>
+        <button id="bump_c" on:click={fn() { counter = counter + 1 }}>bump</button>
+        <button id="clear_empty" on:click={fn() { empty = "" }}>clear</button>
+        <table><tbody><tr>
+            <td id="km">{km} km</td>
+            <td id="id">#{cur.id} item</td>
+            <td id="both">{cur.label} ({cur.count} pts)</td>
+        </tr></tbody></table>
+        <p id="opt">{cur_opt ?? "none"} items</p>
+        <p id="ifp">{if ok { "yes" } else { "no" }}!</p>
+        <p id="mat">{match cur_mode { 0 => "zero", 1 => "one", _ => "many" }} mode</p>
+        <p id="nums">{a} / {b}</p>
+        <p id="empty">{empty}</p>
+        <select id="sel"><option id="optel" value="a">{cur.label} ({cur.count})</option></select>
+        <pre id="pre">
+{note}!</pre>
+        <textarea id="ta">
+{note}!</textarea>
+        <p id="vn">prefix {if show_v { <em>yes</em> } else { <u>no</u> }}</p>
+        <p id="optvn">prefix {if show_v { Some(<b>v</b>) } else { None }}</p>
+        <p id="indep_str">{long_a} {counter}</p>
+        <p id="exp">{expensive(a)} {counter}</p>
+        <p id="long_static">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa {counter}</p>
+    </main>
+}
+
+export view Island(label: str, start: i32) {
+    signal n = start
+    <section>
+        <button class="ibtn" on:click={fn() { n = n + 1 }}>+</button>
+        <span class="ival">{label}: {n}</span>
+        <span class="ione">{n} km</span>
+    </section>
+}
+
+export view StreamPage() {
+    resource r = slow("ready")
+    signal n = 0
+    <main>
+        <button id="sn" on:click={fn() { n = n + 1 }}>+</button>
+        <Suspense fallback={<p id="fb">wait {n}</p>}>
+            <p id="sp">streamed {r.get() ?? "none"} km</p>
+            <p id="sn_out">{n} clicks</p>
+        </Suspense>
+    </main>
+}
+
+export view TrapView(x: i32, y: i32) {
+    let xs = [10, 20]
+    <p>{1 / x} {xs[y]}</p>
+}

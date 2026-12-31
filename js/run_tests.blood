@@ -156,8 +156,21 @@ test "t8_views_in_a_browser" { provide { std.sys.SystemProcess, std.sys.SystemFs
 
 test "t8_signal_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/ui.test.js"])?.contains("# pass 6\n")
-        assert run_program("bun", ["test", "runtime/ui.test.js"])?.contains(" 6 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/ui.test.js"])?.contains("# pass 7\n")
+        assert run_program("bun", ["test", "runtime/ui.test.js"])?.contains(" 7 pass")
+    }
+}
+
+test "t8_text_in_one_node" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = "out/test-text-one"
+        std.sys.Fs.make_dir_all("$out/server")?
+        std.sys.Fs.make_dir_all("$out/browser")?
+        let maps: Map<str, ModuleMap> = Map.new()
+        assert run_compile("fixtures/dom", "text_one.bsx", "$out/server", "../../../runtime/index.js", true, mut maps)? == ""
+        assert run_compile("fixtures/dom", "text_one.bsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
+        std.sys.Fs.write("$out/text_one.mjs", std.sys.Fs.read("fixtures/dom/text_one.mjs")?)?
+        assert run_browser("chromium", ["$out/text_one.mjs"])? == "ok: text_one\n"
     }
 }
 

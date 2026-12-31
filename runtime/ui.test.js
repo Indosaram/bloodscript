@@ -75,3 +75,26 @@ test("an effect that keeps changing what it reads is stopped", () => {
   b.set(1);
   assert.equal(runs, 2);
 });
+
+test("textIn keeps empty text detached during hydration until it becomes non-empty", () => {
+  let inserts = 0;
+  globalThis.document = { createTextNode: (data) => ({ data }) };
+  const el = {
+    firstChild: null,
+    insertBefore(node) { inserts++; this.firstChild = node; },
+  };
+  let node;
+  $.withCursor(el, () => {
+    node = $.textIn(el);
+    $.text(node, "");
+  });
+  assert.equal(inserts, 0);
+  assert.equal(el.firstChild, null);
+  $.text(node, "hi");
+  assert.equal(inserts, 1);
+  assert.equal(el.firstChild, node);
+  assert.equal(node.data, "hi");
+  $.text(node, "");
+  assert.equal(inserts, 1);
+  assert.equal(node.data, "");
+});
