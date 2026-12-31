@@ -44,11 +44,16 @@ struct DevState {
     entry: str,
     explicit_entry: bool,
     has_entry: bool,
+    has_main: bool,
+    server_active: bool,
+    server_has_app: bool,
+    server_runtime_ready: bool,
     pages: Vec<str>,
     cache: hir.GraphCache,
     store: cache.Store,
     app: DevUnit,
     page: DevUnit,
+    server: DevUnit,
     written_text: Map<str, str>,
     written_data: Map<str, Vec<u8>>,
     sources_json: str,
@@ -110,11 +115,16 @@ fn dev_compile_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio,
         entry,
         explicit_entry,
         has_entry: false,
+        has_main: false,
+        server_active: false,
+        server_has_app: false,
+        server_runtime_ready: false,
         pages: [],
         cache: hir.new_cache(),
         store: cache.Store.in_memory(),
         app: dev_unit_new(),
         page: dev_unit_new(),
+        server: dev_unit_new(),
         written_text: Map.new(),
         written_data: Map.new(),
         sources_json: "[]",
@@ -177,7 +187,7 @@ priv fn dev_handle_line(mut s: DevState, line: str) -> str needs { std.sys.Fs, s
     let .Ok((id, changed)) = parsed else {
         std.sys.Stdio.eprintln("bls dev-compile: invalid JSON request")
         let ms = (std.perf.now_ns() - t0) / 1_000_000
-        return "{\"id\":0,\"ok\":false,\"errors\":[{\"file\":\"\",\"line\":1,\"column\":1,\"code\":\"E_PROTOCOL\",\"message\":\"invalid JSON request\",\"frame\":\"\"}],\"pages\":[],\"sources\":[],\"ms\":$ms}"
+        return "{\"id\":0,\"ok\":false,\"errors\":[{\"file\":\"\",\"line\":1,\"column\":1,\"code\":\"E_PROTOCOL\",\"message\":\"invalid JSON request\",\"frame\":\"\"}],\"pages\":[],\"sources\":[],\"serverEntry\":\"\",\"serverChanged\":false,\"ms\":$ms}"
     }
     dev_compile_request(mut s, id, changed, t0)?
 }
@@ -321,10 +331,12 @@ priv fn dev_sync_sources(mut s: DevState) {
     let keep_files: Set<str> = Set.new()
     for k in s.app.mod_index.keys_view() { let _ = keep_files.insert(k.clone()) }
     for k in s.page.mod_index.keys_view() { let _ = keep_files.insert(k.clone()) }
+    for k in s.server.mod_index.keys_view() { let _ = keep_files.insert(k.clone()) }
 
     let all: Set<str> = Set.new()
     for src in s.app.sources.items_view() { let _ = all.insert(src.clone()) }
     for src in s.page.sources.items_view() { let _ = all.insert(src.clone()) }
+    for src in s.server.sources.items_view() { let _ = all.insert(src.clone()) }
 
     hir.prune_cache(mut s.cache, keep_files, all)
 
@@ -427,11 +439,12 @@ priv fn dev_errors_json(diags: Vec<hir.ModuleDiag>, sources: Map<str, str>) -> s
     "[${std.text.join(items, ",")}]"
 }
 
-priv fn dev_error_sources(ag: Option<hir.Graph>, pg: Option<hir.Graph>, files: Map<str, hir.CachedFile>) -> Map<str, str> {
+priv fn dev_error_sources(ag: Option<hir.Graph>, pg: Option<hir.Graph>, sg: Option<hir.Graph>, files: Map<str, hir.CachedFile>) -> Map<str, str> {
     let sources: Map<str, str> = Map.new()
     for (k, cf) in files.entries() { sources.insert(k.clone(), cf.source.clone()) }
     if ag is .Some(g) { for m in g.modules { sources.insert(m.path.clone(), m.source.clone()) } }
     if pg is .Some(g) { for m in g.modules { sources.insert(m.path.clone(), m.source.clone()) } }
+    if sg is .Some(g) { for m in g.modules { sources.insert(m.path.clone(), m.source.clone()) } }
     sources
 }
 
@@ -821,40 +834,68 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         }
     }
 
-    // 0. Discover static pages (pages/**/*.blsx) and whether an app entry is present.
+    // 0. Discover static pages (pages/**/*.blsx), main.bls, and whether an app entry is present.
     let pages = if dev_needs_page_rescan(mut s, full_scan, changed) { site_pages()? } else { s.pages.clone() }
     let pages_changed = pages != s.pages
     s.pages = pages.clone()
+
+    let has_main = if s.explicit_entry {
+        false
+    } else if !full_scan && !dirty_files.contains("main.bls") {
+        s.has_main
+    } else {
+        dev_file_exists("main.bls")
+    }
+    let main_presence_changed = has_main != s.has_main
+    s.has_main = has_main
 
     let entry_exists = if !full_scan && !dirty_files.contains(s.entry) && s.cache.files.get_view(s.entry).is_some() {
         true
     } else {
         dev_file_exists(s.entry)
     }
-    let has_entry = s.explicit_entry || entry_exists || pages.is_empty()
+    let has_entry = s.explicit_entry || entry_exists || (pages.is_empty() && !has_main)
     let entry_presence_changed = has_entry != s.has_entry
     s.has_entry = has_entry
 
-    // Partition changed paths for incremental fast paths (unknown non-page files go to both so shadowing works).
+    // Partition changed paths for incremental fast paths (unknown non-page files go to active units so shadowing works).
     let app_changed: Vec<str> = []
     let page_changed: Vec<str> = []
+    let server_changed_files: Vec<str> = []
     for p in changed {
         let in_app = p == s.entry || s.app.mod_index.lookup(p).is_some() || s.app.sources.contains(p)
         let in_page = p == "pages" || p.starts_with("pages/") || s.page.mod_index.lookup(p).is_some() || s.page.sources.contains(p)
+        let in_server = has_main && (p == "main.bls" || s.server.mod_index.lookup(p).is_some() || s.server.sources.contains(p))
         if in_app { app_changed.push(p.clone()) }
         if in_page { page_changed.push(p.clone()) }
-        if !in_app && !in_page {
+        if in_server { server_changed_files.push(p.clone()) }
+        if !in_app && !in_page && !in_server {
             if has_entry { app_changed.push(p.clone()) }
             if !pages.is_empty() { page_changed.push(p.clone()) }
+            if has_main { server_changed_files.push(p.clone()) }
         }
     }
 
-    // 1. Load / update app graph and page graph incrementally with the shared hir.GraphCache.
+    // 1. Load / update app, page, and server graphs incrementally with the shared hir.GraphCache.
+    let want_server_app = has_main && s.server_active && has_entry && build_is_page(s.entry)
+    let server_entries: Vec<str> = if has_main {
+        if want_server_app { ["main.bls", s.entry.clone()] } else { ["main.bls"] }
+    } else {
+        []
+    }
+    let server_entries_changed = main_presence_changed || (want_server_app != s.server_has_app)
+    s.server_has_app = want_server_app
+
     let app_entries: Vec<str> = if has_entry { [s.entry.clone()] } else { [] }
     let fast_app = dev_update_unit(mut s.app, mut s.cache, app_entries, full_scan, dirty_files, app_changed, entry_presence_changed)?
     let fast_page = dev_update_unit(mut s.page, mut s.cache, pages, full_scan, dirty_files, page_changed, pages_changed)?
+    let fast_server = if !has_main && !main_presence_changed && s.server.graph.is_none() {
+        true
+    } else {
+        dev_update_unit(mut s.server, mut s.cache, server_entries, full_scan, dirty_files, server_changed_files, server_entries_changed)?
+    }
 
-    if !(fast_app && fast_page && !pages_changed && !entry_presence_changed) {
+    if !(fast_app && fast_page && fast_server && !pages_changed && !entry_presence_changed && !server_entries_changed) {
         dev_sync_sources(mut s)
     }
     let t1 = std.perf.now_ns()
@@ -863,23 +904,35 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     let ag = s.app.graph.take() ?? hir.Graph { modules: [], externs: [], diags: [] }
     let has_pg = s.page.graph.is_some()
     let pg = s.page.graph.take() ?? hir.Graph { modules: [], externs: [], diags: [] }
+    let has_sg = s.server.graph.is_some()
+    let sg = s.server.graph.take() ?? hir.Graph { modules: [], externs: [], diags: [] }
 
     let load_diags: Vec<hir.ModuleDiag> = []
     if has_ag { for d in ag.diags { load_diags.push(d.clone()) } }
     if has_pg { for d in pg.diags { load_diags.push(d.clone()) } }
+    let load_server_hint = has_main && s.server_active
+    if has_sg && !sg.diags.is_empty() {
+        let report_sg = s.server_active || if dev_read_text_opt("main.bls") is .Some(src) { src.contains("Server") } else { false }
+        if report_sg {
+            load_server_hint = true
+            for d in sg.diags { load_diags.push(d.clone()) }
+        }
+    }
 
     if !load_diags.is_empty() {
-        let errs = dev_errors_json(load_diags, dev_error_sources(if has_ag { .Some(ag.clone()) } else { .None }, if has_pg { .Some(pg.clone()) } else { .None }, s.cache.files))
+        let errs = dev_errors_json(load_diags, dev_error_sources(if has_ag { .Some(ag.clone()) } else { .None }, if has_pg { .Some(pg.clone()) } else { .None }, if has_sg { .Some(sg.clone()) } else { .None }, s.cache.files))
         s.app.graph = if has_ag { .Some(move ag) } else { .None }
         s.page.graph = if has_pg { .Some(move pg) } else { .None }
+        s.server.graph = if has_sg { .Some(move sg) } else { .None }
         let ms = (t1 - t0) / 1_000_000
         if s.timing {
             std.sys.Stdio.eprintln("dev-compile id=$id err load_us=${(t1 - t0) / 1000} check_us=0 total_us=${(t1 - t0) / 1000}")
         }
-        return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"ms\":$ms}"
+        let err_srv = if load_server_hint { "server/main.js" } else { "" }
+        return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"serverEntry\":${json_text(err_srv)},\"serverChanged\":false,\"ms\":$ms}"
     }
 
-    // 2. Type-check app graph and page graph, reusing the in-memory store.
+    // 2. Type-check app, page, and server graphs, reusing the in-memory store.
     let diags: Vec<hir.ModuleDiag> = []
     let checked_mods: Set<str> = Set.new()
     let app_checked: Option<driver.CheckResult> = .None
@@ -915,17 +968,47 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         }
         page_checked = .Some(checked)
     }
+
+    let server_checked: Option<driver.CheckResult> = .None
+    let next_server_active = false
+    if has_sg && !sg.modules.is_empty() && sg.diags.is_empty() {
+        let checked = driver.check_types(sg, mut s.store, "", SOURCE_HASH, .Server, "main.bls")
+        let needs_server = main_needs_server(sg, checked.env, "main.bls")
+        next_server_active = needs_server
+        if needs_server || s.server_active {
+            for d in checked.diags { diags.push(d.clone()) }
+            for def_id in checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
+        }
+        if needs_server && checked.diags.is_empty() {
+            if !s.server_has_app && has_entry && build_is_page(s.entry) {
+                let up_entries: Vec<str> = ["main.bls", s.entry.clone()]
+                let _ = dev_update_unit(mut s.server, mut s.cache, up_entries, false, Set.new(), [], true)?
+                s.server_has_app = true
+                dev_sync_sources(mut s)
+                sg = s.server.graph.take() ?? hir.Graph { modules: [], externs: [], diags: [] }
+                fast_server = false
+                let up_checked = driver.check_types(sg, mut s.store, "", SOURCE_HASH, .Server, "main.bls")
+                for d in up_checked.diags { diags.push(d.clone()) }
+                for def_id in up_checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
+                server_checked = .Some(up_checked)
+            } else {
+                server_checked = .Some(checked)
+            }
+        }
+    }
     let t2 = std.perf.now_ns()
 
     if !diags.is_empty() {
-        let errs = dev_errors_json(diags, dev_error_sources(if has_ag { .Some(ag.clone()) } else { .None }, if has_pg { .Some(pg.clone()) } else { .None }, s.cache.files))
+        let errs = dev_errors_json(diags, dev_error_sources(if has_ag { .Some(ag.clone()) } else { .None }, if has_pg { .Some(pg.clone()) } else { .None }, if has_sg { .Some(sg.clone()) } else { .None }, s.cache.files))
         s.app.graph = if has_ag { .Some(move ag) } else { .None }
         s.page.graph = if has_pg { .Some(move pg) } else { .None }
+        s.server.graph = if has_sg { .Some(move sg) } else { .None }
         let ms = (t2 - t0) / 1_000_000
         if s.timing {
             std.sys.Stdio.eprintln("dev-compile id=$id err load_us=${(t1 - t0) / 1000} check_us=${(t2 - t1) / 1000} total_us=${(t2 - t0) / 1000}")
         }
-        return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"ms\":$ms}"
+        let err_srv = if has_main && (next_server_active || s.server_active) { "server/main.js" } else { "" }
+        return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"serverEntry\":${json_text(err_srv)},\"serverChanged\":false,\"ms\":$ms}"
     }
 
     // 3a. Emit changed server-mode modules for static pages and collect islands.
@@ -946,11 +1029,13 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     }
 
     if !emit_diags.is_empty() {
-        let errs = dev_errors_json(emit_diags, dev_error_sources(if has_ag { .Some(ag.clone()) } else { .None }, if has_pg { .Some(pg.clone()) } else { .None }, s.cache.files))
+        let errs = dev_errors_json(emit_diags, dev_error_sources(if has_ag { .Some(ag.clone()) } else { .None }, if has_pg { .Some(pg.clone()) } else { .None }, if has_sg { .Some(sg.clone()) } else { .None }, s.cache.files))
         s.app.graph = if has_ag { .Some(move ag) } else { .None }
         s.page.graph = if has_pg { .Some(move pg) } else { .None }
+        s.server.graph = if has_sg { .Some(move sg) } else { .None }
         let ms = (std.perf.now_ns() - t0) / 1_000_000
-        return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"ms\":$ms}"
+        let err_srv = if has_main && (next_server_active || s.server_active) { "server/main.js" } else { "" }
+        return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"serverEntry\":${json_text(err_srv)},\"serverChanged\":false,\"ms\":$ms}"
     }
 
     // 3b. Emit changed browser modules (fast zero-copy path when no islands; merged graph when islands exist).
@@ -1042,14 +1127,28 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         }
         for d in app_plan.diags { emit_diags.push(d.clone()) }
     }
+
+    // 3c. Emit changed server-mode modules for the app's own server (main.bls needing Server).
+    let server_plan = dev_plan_empty()
+    if next_server_active && emit_diags.is_empty() {
+        if server_checked is .Some(sc) {
+            server_plan = dev_emit_unit(
+                mut s.server, mut sg, sc.env, checked_mods, js.Mode.Server, false,
+                "server/modules/", "server", fast_server, mut s.cache, mut s.written_text,
+            )
+            for d in server_plan.diags { emit_diags.push(d.clone()) }
+        }
+    }
     let t3 = std.perf.now_ns()
 
     if !emit_diags.is_empty() {
-        let errs = dev_errors_json(emit_diags, dev_error_sources(if has_ag { .Some(ag.clone()) } else { .None }, if has_pg { .Some(pg.clone()) } else { .None }, s.cache.files))
+        let errs = dev_errors_json(emit_diags, dev_error_sources(if has_ag { .Some(ag.clone()) } else { .None }, if has_pg { .Some(pg.clone()) } else { .None }, if has_sg { .Some(sg.clone()) } else { .None }, s.cache.files))
         s.app.graph = if has_ag { .Some(move ag) } else { .None }
         s.page.graph = if has_pg { .Some(move pg) } else { .None }
+        s.server.graph = if has_sg { .Some(move sg) } else { .None }
         let ms = (t3 - t0) / 1_000_000
-        return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"ms\":$ms}"
+        let err_srv = if has_main && (next_server_active || s.server_active) { "server/main.js" } else { "" }
+        return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"serverEntry\":${json_text(err_srv)},\"serverChanged\":false,\"ms\":$ms}"
     }
 
     // 4. Write only changed files, remove stale outputs, and commit unit caches.
@@ -1058,8 +1157,13 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
 
     let app_rt = dev_sync_runtime(mut s, browser_has_mods, s.app.runtime_ready, "runtime/", true, mut written, mut removed)?
     s.app.runtime_ready = app_rt
-    let page_rt = dev_sync_runtime(mut s, !pages.is_empty(), s.page.runtime_ready, "server/runtime/", false, mut written, mut removed)?
-    s.page.runtime_ready = page_rt
+    let before_srv_rt_w = written.len()
+    let before_srv_rt_r = removed.len()
+    let srv_rt = dev_sync_runtime(mut s, !pages.is_empty() || next_server_active, s.server_runtime_ready, "server/runtime/", false, mut written, mut removed)?
+    s.server_runtime_ready = srv_rt
+    s.page.runtime_ready = srv_rt
+    s.server.runtime_ready = srv_rt
+    let server_changed = next_server_active && (written.len() > before_srv_rt_w || removed.len() > before_srv_rt_r)
 
     let extra_browser: Vec<(str, str)> = []
     if !islands.is_empty() {
@@ -1098,6 +1202,47 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         s.page.last_outputs = next_page_outputs
     }
 
+    if next_server_active {
+        let extra_server: Vec<(str, str)> = [
+            ("server/package.json", "{ \"type\": \"module\" }\n"),
+            ("server/main.js", build_program(js.output_path("main.bls"))),
+        ]
+        if has_entry && build_is_page(entry_path) {
+            let stem = build_stem(entry_path)
+            extra_server.push(("server/$stem.server.js", build_page_server(js.output_path(entry_path), stem)))
+        }
+        let server_skip_cleanup = fast_server && !s.server.graph_dirty && s.server_active
+        let server_ext_files = s.server.ext_files.clone()
+        let prev_server_outputs = s.server.last_outputs.clone()
+        let before_srv_w = written.len()
+        let before_srv_r = removed.len()
+        if dev_write_unit_outputs(
+            mut s, prev_server_outputs, mut sg, server_plan, "server/modules/", server_ext_files,
+            extra_server, full_scan, dirty_files, server_skip_cleanup, mut written, mut removed,
+        )? is .Some(next_server_outputs) {
+            s.server.last_outputs = next_server_outputs
+        }
+        if written.len() > before_srv_w || removed.len() > before_srv_r {
+            server_changed = true
+        }
+        let server_prune = !fast_server || s.server.graph_dirty
+        dev_commit_unit(mut s.server, server_plan, mut s.cache, mut sg, server_prune)
+    } else if s.server_active {
+        for old in s.server.last_outputs.items_view() {
+            if !s.page.last_outputs.contains(old) {
+                dev_remove_output_file(mut s, old, mut removed)?
+            }
+        }
+        s.server.last_outputs = Set.new()
+        s.server.last_source_hash = Map.new()
+        s.server.last_mod_sigs = Map.new()
+        s.server.last_impl_sigs = Map.new()
+        s.server.server_uses = Map.new()
+        s.server.last_wasm_mods = Set.new()
+        s.server.last_wasm_hash = ""
+    }
+    s.server_active = next_server_active
+
     let app_prune = !browser_fast || s.app.graph_dirty
     let page_prune = !fast_page || s.page.graph_dirty
     if use_merged_browser {
@@ -1108,14 +1253,17 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     dev_commit_unit(mut s.page, page_plan, mut s.cache, mut pg, page_prune)
     s.app.graph = if has_ag { .Some(move ag) } else { .None }
     s.page.graph = if has_pg { .Some(move pg) } else { .None }
+    s.server.graph = if has_sg { .Some(move sg) } else { .None }
 
     written.sort()
     removed.sort()
     let t4 = std.perf.now_ns()
     let ms = (t4 - t0) / 1_000_000
     if s.timing {
-        std.sys.Stdio.eprintln("dev-compile id=$id ok fast_app=$fast_app fast_page=$fast_page load_us=${(t1 - t0) / 1000} check_us=${(t2 - t1) / 1000} emit_us=${(t3 - t2) / 1000} write_us=${(t4 - t3) / 1000} total_us=${(t4 - t0) / 1000}")
+        std.sys.Stdio.eprintln("dev-compile id=$id ok fast_app=$fast_app fast_page=$fast_page fast_server=$fast_server load_us=${(t1 - t0) / 1000} check_us=${(t2 - t1) / 1000} emit_us=${(t3 - t2) / 1000} write_us=${(t4 - t3) / 1000} total_us=${(t4 - t0) / 1000}")
     }
     let entry_out = if has_entry { "modules/${js.output_path(entry_path)}" } else { "" }
-    "{\"id\":$id,\"ok\":true,\"entry\":${json_text(entry_out)},\"pages\":${s.pages_json},\"written\":${json_list(written)},\"removed\":${json_list(removed)},\"sources\":${s.sources_json},\"ms\":$ms}"
+    let server_entry = if next_server_active { "server/main.js" } else { "" }
+    let server_changed_str = if server_changed { "true" } else { "false" }
+    "{\"id\":$id,\"ok\":true,\"entry\":${json_text(entry_out)},\"pages\":${s.pages_json},\"written\":${json_list(written)},\"removed\":${json_list(removed)},\"sources\":${s.sources_json},\"serverEntry\":${json_text(server_entry)},\"serverChanged\":$server_changed_str,\"ms\":$ms}"
 }

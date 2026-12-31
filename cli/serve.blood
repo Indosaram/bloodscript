@@ -70,6 +70,40 @@ priv fn prepare_serve_script(script: str) -> str needs { std.sys.Env, std.sys.Fs
     write_serve_if_changed("$clean/bls-serve-$pid-$nonce", "serve.mjs", script)?
 }
 
+/// Whether `dir` holds a server built from a `main.bls` that needs `Server`.
+priv fn serve_has_app_server(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$dir/main.js")? || !std.sys.Fs.exists("$dir/package.json")? {
+        return false
+    }
+    let text = try { std.sys.Fs.read_text("$dir/package.json")? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return false
+    }
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        if c.opt_field("blsServer")? is .Some(v) {
+            return v.as_bool()?
+        }
+        false
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn serve_child_env(port: str, host: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let k = std.text.from_utf8_lossy(entry.key.view_of())
+        let v = std.text.from_utf8_lossy(entry.value.view_of())
+        if k.is_empty() || std.text.eq_ignore_ascii_case(k, "PORT") || std.text.eq_ignore_ascii_case(k, "HOST") { continue }
+        if k == "BLOOD_PROFILE_STATS_FD" || k == "BLOOD_PROFILE_ALLOC_SITES" || k == "BLOOD_PROFILE_STATS_PPID" { continue }
+        if k.contains("=") || k.contains("\0") || v.contains("\0") { continue }
+        out.push("$k=$v")
+    }
+    out.push("PORT=$port")
+    out.push("HOST=$host")
+    out
+}
+
 fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let o = ServeOptions { dir: "out", port: "", host: "127.0.0.1", ssr: false }
     let problem = serve_options(args, mut o)
@@ -78,18 +112,29 @@ fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.s
     if !std.sys.Fs.exists(o.dir)? {
         return main_failed("no build found in `${o.dir}` (run `bls build` first)")
     }
-    if o.ssr {
-        if !std.sys.Fs.exists("${o.dir}/app.server.js")? {
-            return main_failed("no app.server.js in `${o.dir}` (run `bls build` first)")
+    let app_server = !o.ssr && serve_has_app_server(o.dir)?
+    if !app_server {
+        if o.ssr {
+            if !std.sys.Fs.exists("${o.dir}/app.server.js")? {
+                return main_failed("no app.server.js in `${o.dir}` (run `bls build` first)")
+            }
+        } else if !std.sys.Fs.exists("${o.dir}/site")? && !std.sys.Fs.exists("${o.dir}/app.html")? && !std.sys.Fs.exists("${o.dir}/index.html")? {
+            return main_failed("no build found in `${o.dir}` (run `bls build` first)")
         }
-    } else if !std.sys.Fs.exists("${o.dir}/site")? && !std.sys.Fs.exists("${o.dir}/app.html")? && !std.sys.Fs.exists("${o.dir}/index.html")? {
-        return main_failed("no build found in `${o.dir}` (run `bls build` first)")
     }
 
     let check = std.sys.command("bun")
     std.sys.arg(mut check, "--version")
     let has_bun = try { Option.Some(run_program(check)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
     if has_bun.is_none() { return main_failed("Bun is needed to serve: https://bun.sh") }
+
+    if app_server {
+        let cmd = std.sys.command("bun")
+        std.sys.arg(mut cmd, "${o.dir}/main.js")
+        let port = if !o.port.is_empty() { o.port.clone() } else { "4173" }
+        cmd.env = .Some(serve_child_env(port, o.host))
+        return run_inherited(cmd)?
+    }
 
     let .Some(script) = serve_script_text() else { return main_failed("serve.js is missing from the runtime") }
     let script_path = prepare_serve_script(script)?
@@ -105,4 +150,22 @@ fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.s
     }
 
     run_inherited(cmd)?
+}
+
+test "t23_serve_has_app_server" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("srv")?
+        std.sys.Fs.write("srv/main.js", std.bytes.of_str("console.log(1)\n"))?
+        std.sys.Fs.write("srv/package.json", std.bytes.of_str("{ \"type\": \"module\", \"blsServer\": true }\n"))?
+        assert serve_has_app_server("srv")?
+
+        std.sys.Fs.make_dir_all("cli_only")?
+        std.sys.Fs.write("cli_only/main.js", std.bytes.of_str("console.log(1)\n"))?
+        std.sys.Fs.write("cli_only/package.json", std.bytes.of_str("{ \"type\": \"module\" }\n"))?
+        assert !serve_has_app_server("cli_only")?
+
+        std.sys.Fs.make_dir_all("no_main")?
+        std.sys.Fs.write("no_main/package.json", std.bytes.of_str("{ \"type\": \"module\", \"blsServer\": true }\n"))?
+        assert !serve_has_app_server("no_main")?
+    }
 }

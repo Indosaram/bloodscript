@@ -211,7 +211,7 @@ async function withProject(files, fn) {
   try {
     return await fn(dir, compilerPath);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10 });
   }
 }
 
@@ -960,7 +960,8 @@ test("CLI prints clean error on port in use and stops cleanly if project is dele
 
       // Deleting the project while running still lets the server answer 404 for missing modules and close cleanly.
       const compPid = first.compilerPid;
-      await rm(dir, { recursive: true, force: true });
+      // The compiler may still be writing into it, so deleting is tried again.
+      await rm(dir, { recursive: true, force: true, maxRetries: 10 });
       const res = await fetch(`${first.url}/modules/app.js`);
       assert.equal(res.status, 404);
       await first.close();

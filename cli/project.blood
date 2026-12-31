@@ -246,13 +246,31 @@ priv fn write_shared(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys
 }
 
 /// "src/app.blsx" as "app".
-priv fn build_stem(path: str) -> str {
+fn build_stem(path: str) -> str {
     let parts = path.split("/")
     let name = parts[parts.len() - 1].clone()
     name.split(".")[0].clone()
 }
 
-priv fn build_is_page(path: str) -> bool { path.ends_with(".blsx") }
+fn build_is_page(path: str) -> bool { path.ends_with(".blsx") }
+
+/// Whether `entry`'s exported `main` function needs the `Server` service.
+fn main_needs_server(g: hir.Graph, env: types.Env, entry: str) -> bool {
+    if entry.is_empty() || build_is_page(entry) { return false }
+    for m in g.modules {
+        if m.path != entry { continue }
+        for d in m.defs {
+            if d.exported && d.kind == .Fn && d.id.name == "main" {
+                if env.meanings.get_view(types.def_key(d.id)) is .Some(meaning) {
+                    if meaning.to_owned() is .Fn { info } {
+                        return info.sig.needs.services.contains("std#Server")
+                    }
+                }
+            }
+        }
+    }
+    false
+}
 
 /// A program starts at `main` and a page at the view `App`.
 priv fn build_find_start(g: hir.Graph, mut r: Report) {
@@ -271,6 +289,16 @@ priv fn build_find_start(g: hir.Graph, mut r: Report) {
 priv fn build_files(
     o: Options, checked: Vec<CheckedGraph>, mut files: Vec<driver.OutFile>,
 ) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let has_server = false
+    for i in 0..checked.len() {
+        let g = checked[i].graph
+        let env = checked[i].env
+        let entry = g.modules[g.modules.len() - 1].path.clone()
+        if types.is_static_page(entry) { continue }
+        if entry_target(o, entry) == .Server && !build_is_page(entry) && build_stem(entry) == "main" && main_needs_server(g, env, entry) {
+            has_server = true
+        }
+    }
     for i in 0..checked.len() {
         let g = checked[i].graph
         let env = checked[i].env
@@ -278,7 +306,8 @@ priv fn build_files(
         if types.is_static_page(entry) { continue }
         if files.is_empty() {
             for (path, text) in runtime_files() { files.push(driver.OutFile { path: "runtime/$path", text: text.clone() }) }
-            files.push(driver.OutFile { path: "package.json", text: "{ \"type\": \"module\" }\n" })
+            let pkg = if has_server { "{ \"type\": \"module\", \"blsServer\": true }\n" } else { "{ \"type\": \"module\" }\n" }
+            files.push(driver.OutFile { path: "package.json", text: pkg })
         }
         let target = entry_target(o, entry)
         let page = build_is_page(entry)
@@ -335,8 +364,15 @@ fn extern_files(g: hir.Graph) -> Vec<str> needs { std.sys.Fs } fails { std.sys.I
     out
 }
 
-priv fn build_program(module: str) -> str {
+fn build_program(module: str) -> str {
     "process.setSourceMapsEnabled?.(true);
+if (process.env.BLS_WATCH_STDIN === \"1\") {
+  let stopping = false;
+  const stop = () => { if (!stopping) { stopping = true; process.emit(\"SIGTERM\"); } };
+  process.stdin.resume();
+  process.stdin.once(\"end\", stop);
+  process.stdin.once(\"close\", stop);
+}
 const { main } = await import(\"./modules/$module\");
 const { serverServices, Fail } = await import(\"./runtime/server.js\");
 try {
@@ -348,7 +384,7 @@ try {
 "
 }
 
-priv fn build_page_server(module: str, stem: str) -> str {
+fn build_page_server(module: str, stem: str) -> str {
     "// render(props, { services, id, nonce, script }) returns the page's HTML, which $stem.js takes over in the browser.
 // stream(...) returns a ReadableStream of it, with what <Suspense> waits for at the end.
 import { App } from \"./modules/$module\";
