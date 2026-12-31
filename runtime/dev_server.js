@@ -515,7 +515,7 @@ import * as $entry from ${JSON.stringify(entryUrl)};
 import { browserServices, hydrate, renderTo } from "/runtime/index.js";
 if ($entry.App) {
   if (document.getElementById("app-state")) hydrate($entry.App, browserServices());
-  else renderTo(document.getElementById("app"), $entry.App, browserServices());
+  else renderTo(document.getElementById("app"), $entry.App, browserServices(), $entry.App.takesUrl ? { url: location.pathname + location.search } : undefined);
 } else if ($entry.main) {
   $entry.main(browserServices());
 }

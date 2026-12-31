@@ -894,6 +894,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         if checked.diags.is_empty() && !ag.modules.is_empty() {
             let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
             build_find_start(ag, mut r)
+            if r.diags.is_empty() { build_check_app_props(checked.env, ag, mut r) }
             for d in r.diags { diags.push(d.clone()) }
         }
         app_checked = .Some(checked)

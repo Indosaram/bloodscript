@@ -1,7 +1,7 @@
 // Views as HTML on the server, whole or in parts, and the data the browser needs to take over the page.
 import { BsMap, BsSet } from "./collections.js";
 import { None, onTaskError, trap } from "./core.js";
-import { aborted, abortSignal } from "./services.js";
+import { aborted, abortSignal, checkUrl } from "./services.js";
 
 const codes = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "\r": "&#13;" };
 export const textOut = (v) => String(v).replace(/[&<>\r]/g, (c) => codes[c]);
@@ -116,7 +116,33 @@ let part = null;
 const STOP = {}, FAILED = {};
 // Caps concurrent resource loads per render so large pages do not fan out unboundedly.
 const MAX_LOADS = 16;
-const newPart = (id, stream, boundary, catches) => ({ id, stream, boundary, catches, log: [], next: 0, waiting: [], missing: [], pending: [] });
+// Page status and redirects for SSR before streaming starts, and location.replace in the browser.
+export function safeRedirectUrl(url, allowExternal = false) {
+  const s = String(url);
+  if (/[\x00-\x1f\x7f]/.test(s)) trap("panic", "refused redirect URL");
+  if (allowExternal) return checkUrl(s);
+  if (!s.startsWith("/") || s.startsWith("//") || s.startsWith("/\\")) {
+    trap("panic", "refused external redirect URL " + s);
+  }
+  return s;
+}
+export function Page_not_found() {
+  const m = part?.meta;
+  if (m && !m.sent && m.redirect === null) m.status = 404;
+}
+export function Page_redirect(url, allowExternal = false) {
+  const safe = safeRedirectUrl(url, allowExternal);
+  const m = part?.meta;
+  if (m) {
+    if (!m.sent && m.redirect === null) m.redirect = safe;
+    return;
+  }
+  if (typeof globalThis.location?.replace === "function") {
+    globalThis.location.replace(safe);
+  }
+}
+
+const newPart = (id, stream, boundary, catches, meta = stream?.meta ?? null) => ({ id, stream, boundary, catches, meta, log: [], next: 0, waiting: [], missing: [], pending: [] });
 function inPart(p, f) {
   const outer = part;
   part = p;
@@ -233,8 +259,9 @@ function attempt(b) {
 
 // Everything read from the clock while rendering is one moment, which the browser uses again for its first rendering.
 const atTime = (ctx, now) => Object.freeze({ ...ctx, std$Clock: { ...ctx.std$Clock, now_ms: () => now } });
-function shell(view, ctx, props, { id = "app", nonce, script }, stream) {
-  const now = ctx.std$Clock.now_ms(), out = newOut(), page = newPart("0", stream);
+function shell(view, ctx, props, { id = "app", nonce, script }, stream, meta = { status: 200, redirect: null, sent: false }) {
+  if (stream) stream.meta = meta;
+  const now = ctx.std$Clock.now_ms(), out = newOut(), page = newPart("0", stream, false, false, meta);
   inPart(page, () => view(atTime(ctx, now), props)(out));
   const mark = nonce === undefined ? "" : attrOut("nonce", nonce);
   const body = "<div" + attrOut("id", id) + ">" + out.join("") + "</div>";
@@ -456,7 +483,19 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
   return new ReadableStream({
     start(c) {
       control = c;
-      made = shell(view, reqCtx, props, options, stream);
+      const meta = { status: 200, redirect: null, sent: false };
+      made = shell(view, reqCtx, props, options, stream, meta);
+      meta.sent = true;
+      const head = { status: meta.redirect !== null ? 302 : meta.status, location: meta.redirect };
+      const sendBody = options.onHead ? options.onHead(head) !== false : true;
+      if (!sendBody) {
+        closed = true;
+        ac.abort();
+        loader.cancel();
+        if (made?.page) made.page.waiting = made.page.log = null;
+        control.close();
+        return;
+      }
       write(made.html);
       follow(made.page.waiting);
       tryClose();

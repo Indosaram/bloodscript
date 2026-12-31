@@ -137,6 +137,8 @@ impl Page {
     fn is_disabled(self: Page, target: str) -> bool
     fn attr(self: Page, target: str, name: str) -> Option<str>
     async fn settle(self: Page)
+    fn not_found()
+    fn redirect(url: str, allow_external: bool = false)
 }
 impl<T> Option<T> {
     fn is_some(self: Option<T>) -> bool

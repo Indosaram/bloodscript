@@ -380,12 +380,15 @@ export function createServerService({
       }
 
       let ssrStream = injectedSsrStream;
+      let ssrTakesUrl = Boolean(injectedSsrStream?.takesUrl);
       if (!ssrStream && buildDirPath) {
         // Without app.server.js there are no pages. One that does not load is an error.
         const file = join(buildDirPath, "app.server.js");
         if (existsSync(file)) {
           try {
-            ssrStream = (await import(pathToFileURL(file).href)).stream;
+            const mod = await import(pathToFileURL(file).href);
+            ssrStream = mod.stream;
+            ssrTakesUrl = Boolean(mod.takesUrl);
           } catch (e) {
             throw new Fail({ tag: 0, _0: `app.server.js does not load: ${message(e)}` });
           }
@@ -444,7 +447,8 @@ export function createServerService({
         }
       };
 
-      const handlePage = async (req, res, method) => {
+      const handlePage = async (req, res, method, pageUrl) => {
+        const isHead = method === "HEAD";
         const nonce = randomBytes(16).toString("base64");
         const csp = `default-src 'none'; script-src 'self' 'nonce-${nonce}' 'wasm-unsafe-eval'; style-src 'self'; style-src-attr 'unsafe-inline'; connect-src 'self'; img-src 'self' https: data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`;
         const pageHeaders = {
@@ -453,11 +457,6 @@ export function createServerService({
           "content-security-policy": csp,
           "cache-control": "no-cache",
         };
-        if (method === "HEAD") {
-          res.writeHead(200, pageHeaders);
-          res.end();
-          return;
-        }
         const incomingCookie = req.headers["cookie"];
         const inProcessFetch = async (url, init = {}) => {
           const target = String(url);
@@ -468,7 +467,7 @@ export function createServerService({
             return globalThis.fetch(url, init);
           }
           const rawMethod = String(init.method ?? "GET").toUpperCase();
-          const isHead = rawMethod === "HEAD";
+          const isApiHead = rawMethod === "HEAD";
           const fwdHeaders = {};
           if (incomingCookie) fwdHeaders["cookie"] = incomingCookie;
           if (init.headers) {
@@ -476,10 +475,10 @@ export function createServerService({
             for (const [k, v] of h.entries()) fwdHeaders[k.toLowerCase()] = v;
           }
           const b = init.body === undefined || init.body === null ? "" : String(init.body);
-          const r = await runHandler(isHead ? "GET" : rawMethod, u.pathname, u.search, fwdHeaders, b);
+          const r = await runHandler(isApiHead ? "GET" : rawMethod, u.pathname, u.search, fwdHeaders, b);
           const resHeaders = new Headers();
           for (const [k, v] of r.headers || []) resHeaders.append(k, v);
-          const dropBody = isHead || r.status === 204 || r.status === 304;
+          const dropBody = isApiHead || r.status === 204 || r.status === 304;
           return new Response(dropBody ? null : r.body, {
             status: r.status,
             statusText: r.status_text || "",
@@ -487,9 +486,43 @@ export function createServerService({
           });
         };
 
-        res.writeHead(200, pageHeaders);
-        res.write(buildHtmlHead(opts, nonce));
-        const readable = ssrStream({}, { services: { fetch: inProcessFetch }, nonce, script: "/app.js" });
+        let headSent = false;
+        let skipBody = false;
+        const writeHeadAndShell = (status, location = null) => {
+          if (headSent || res.writableEnded || res.destroyed) return;
+          headSent = true;
+          if (location !== null) {
+            if (UNSAFE_HEADER_VALUE_RE.test(location)) {
+              throw new Error("invalid redirect location");
+            }
+            res.writeHead(status || 302, { ...DEFAULT_SECURITY_HEADERS, "cache-control": "no-cache", location });
+            res.end();
+            skipBody = true;
+            return;
+          }
+          res.writeHead(status === 404 ? 404 : 200, pageHeaders);
+          if (isHead) {
+            res.end();
+            skipBody = true;
+            return;
+          }
+          res.write(buildHtmlHead(opts, nonce));
+        };
+        const pageProps = ssrTakesUrl ? { url: pageUrl } : {};
+        const readable = ssrStream(pageProps, {
+          services: { fetch: inProcessFetch },
+          nonce,
+          script: "/app.js",
+          onHead: (head) => {
+            writeHeadAndShell(head?.status ?? 200, head?.location ?? null);
+            return !skipBody;
+          },
+        });
+        if (!headSent) writeHeadAndShell(200, null);
+        if (skipBody) {
+          readable?.cancel?.().catch(() => {});
+          return;
+        }
         const reader = readable.getReader();
         const cancelStream = () => {
           reader.cancel().catch(() => {});
@@ -605,7 +638,9 @@ export function createServerService({
             res.end();
             return;
           }
-          return await handlePage(req, res, method);
+          const hIdx = rawUrl.indexOf("#");
+          const pageUrl = (hIdx === -1 ? rawUrl : rawUrl.slice(0, hIdx)).toWellFormed();
+          return await handlePage(req, res, method, pageUrl);
         }
 
         return sendPlain(res, 404, "There is nothing here.", method === "HEAD");
