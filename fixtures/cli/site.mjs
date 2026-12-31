@@ -30,7 +30,9 @@ async function visit(path, f, options = {}) {
   asked = [];
   const page = await browser.newPage({ viewport: { width: 800, height: 600 }, ...options });
   page.on("pageerror", (e) => console.log("pageerror: " + e.message));
-  page.on("console", (m) => { if (m.type() === "error" && !m.text().includes("404")) console.log("console: " + m.text().split(": ")[0]); });
+  const said = new Promise((ok) => {
+    page.on("console", (m) => { if (m.type() === "error" && !m.text().includes("404")) { console.log("console: " + m.text().split(": ")[0]); ok(); } });
+  });
   // Counts changes that nobody asked for: taking over an island makes none. An island is live once it listens.
   await page.addInitScript(() => {
     globalThis.live = new Promise((ok) => {
@@ -48,7 +50,7 @@ async function visit(path, f, options = {}) {
   });
   console.log("== " + path);
   await page.goto("http://localhost:" + server.address().port + path);
-  await f(page, (s) => page.locator(s).innerText());
+  await f(page, (s) => page.locator(s).innerText(), said);
   await page.close();
 }
 const loaded = () => asked.filter((p) => p.startsWith("/islands/")).sort().join(" ");
@@ -71,7 +73,8 @@ try {
     await until(page, () => document.querySelector("output").textContent === "9");
     console.log((await text(".amounts li:first-child")).replace("\n", " "));
   }, { viewport: { width: 800, height: 200 } });
-  await visit("/recipes/focaccia/?changed", async (page, text) => {
+  await visit("/recipes/focaccia/?changed", async (page, text, said) => {
+    await said;
     await page.evaluate(() => live);
     await page.click("text=+");
     await until(page, () => document.querySelector("output").textContent === "7");
