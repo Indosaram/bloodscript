@@ -1,0 +1,68 @@
+/// The converters that read and write JSON. They check like those for imported JavaScript.
+namespace js
+
+/// The converter for a type that `types.json_problem` accepts.
+fn json_type(env: types.Env, mut g: Gen, ty: types.Ty) -> str {
+    let key = "json $ty"
+    if g.autos.get_view(key) is .Some(name) { return name.to_owned() }
+    match ty {
+        .Bool => "$$.jsBool", .I32 => "$$.jsI32", .U32 => "$$.jsU32", .F64 => "$$.jsonF64", .Str => "$$.jsStr",
+        .Tuple { items } => {
+            let all: Vec<str> = []
+            for t in items { all.push(json_type(env, mut g, t)) }
+            dict_shared(mut g, key, "$$.jsTuple([${std.text.join(all, ", ")}])")
+        }
+        .Named { id, args } => {
+            if id == types.std_id("Option") { return dict_shared(mut g, key, "$$.jsonOption(${json_type(env, mut g, args[0])})") }
+            if id == types.std_id("List") { return dict_shared(mut g, key, "$$.jsList(${json_type(env, mut g, args[0])})") }
+            if id == types.std_id("Map") { return dict_shared(mut g, key, "$$.jsonMap(${json_type(env, mut g, args[1])})") }
+            let .Some(meaning) = env.meanings.get_view(types.def_key(id)) else { return "undefined" }
+            // Named before its fields are visited, so that a type may contain itself.
+            let name = dict_reserve(mut g, key)
+            let make = match meaning.to_owned() {
+                .Struct { info } => "jsonStruct(${gen_quote(id.name)}, ${json_fields(env, mut g, info.fields, types.zip_types(info.generics, args), true)})",
+                .Enum { info } => {
+                    let map = types.zip_types(info.generics, args)
+                    let all: Vec<str> = []
+                    for v in info.variants { all.push("[${gen_quote(v.name)}, ${json_fields(env, mut g, v.fields, map, false)}]") }
+                    "jsonEnum(${gen_quote(id.name)}, [${std.text.join(all, ", ")}])"
+                }
+                _ => return "undefined",
+            }
+            g.maker_code.push("const $name = /*#__PURE__*/ $$.$make;\n")
+            name
+        }
+        _ => "undefined",
+    }
+}
+
+/// `[[name in JSON, our name, converter, default], ...]`. Only a field with a default may be missing.
+priv fn json_fields(env: types.Env, mut g: Gen, fields: Vec<types.FieldInfo>, map: Map<str, types.Ty>, plain: bool) -> str {
+    let out: Vec<str> = []
+    for f in fields {
+        let c = json_type(env, mut g, types.subst(f.ty, map, Map.new()))
+        let ours = gen_quote(gen_prop(f.name))
+        let other = if f.default is .Some(d) { ", () => ${json_default(d)}" } else { "" }
+        out.push("[${if plain { gen_quote(f.name) } else { ours.clone() }}, $ours, () => $c$other]")
+    }
+    "[${std.text.join(out, ", ")}]"
+}
+
+/// The code of a default, which is one of the forms that `types.is_default` lists.
+priv fn json_default(e: syntax.Expr) -> str {
+    match e.kind {
+        .Bool { value } => "$value",
+        .Int { text, .. } => types.int_digits(text),
+        .Float { text, .. } => types.float_digits(text),
+        .Str { parts } => {
+            let all = ""
+            for p in parts { if p is .Text { value } { all.push(value) } }
+            gen_quote(all)
+        }
+        .List { .. } => "[]",
+        .Path { .. } => "$$.None",
+        // An integer has no -0.
+        .Unary { inner, .. } => if inner.view().kind is .Int { .. } { "0 - ${json_default(inner.view())}" } else { "-${json_default(inner.view())}" },
+        _ => "undefined",
+    }
+}

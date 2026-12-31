@@ -1,0 +1,35 @@
+enum Status { Open, Paid, Late { days: i32 }, Split(f64, str) }
+struct Order { id: i32, who: str, status: Status, due: str?, tags: List<str> = [], change: i32 = -5, note: str? = None }
+struct Tree { name: str, kids: List<Tree> }
+struct Pair<T> { a: T, b: (T, bool) }
+
+fn why<T>(r: Result<T, str>) -> str { match r { Ok(_) => "read", Err(e) => e } }
+fn order(text: str) -> Result<Order, str> { try { Ok(Json.parse(text)?) } catch { e => Err(e) } }
+fn orders(text: str) -> str { try { "${Json.parse<List<Order>>(text)?}" } catch { e => e } }
+
+export fn main() {
+    print(orders("[{\"id\": 1, \"who\": \"Ann\", \"due\": null, \"status\": \"Open\", \"extra\": 1}]"))
+    print(orders("[{\"id\": 2, \"who\": \"Bo\", \"due\": \"x\", \"status\": {\"tag\": \"Late\", \"days\": 3}, \"tags\": [\"a\"], \"note\": \"n\"}]"))
+    for bad in ["{", "", "{}", "[1]", "[[]]", "[{\"id\": 1, \"who\": \"A\", \"status\": \"Open\"}]", "[{\"id\": 1.5, \"who\": \"A\", \"due\": null}]",
+        "[{\"id\": 1, \"who\": null, \"due\": null}]", "[{\"id\": 1, \"who\": \"A\", \"due\": null, \"status\": \"Lost\"}]",
+        "[{\"id\": 1, \"who\": \"A\", \"due\": null, \"status\": {\"tag\": \"Late\"}}]", "[{\"id\": 1, \"who\": \"A\", \"due\": null, \"status\": \"Paid\", \"tags\": [\"a\", 2]}]"] { print(orders(bad)) }
+    print(why(order("{\"id\": 3, \"who\": \"C\", \"due\": null, \"status\": \"Paid\"}")))
+    let made = Order { id: 4, who: "D \"q\" é", status: Split(0.5, "s"), due: None }
+    print(Json.text(made))
+    print("${order(Json.text(made)) == Ok(made)}")
+    let tree = Tree { name: "a", kids: [Tree { name: "b", kids: [] }] }
+    print("${(Json.parse<Tree>(Json.text(tree)) ?? Tree { name: "", kids: [] }) == tree}")
+    let m: Map<str, Pair<i32>> = Map.new()
+    m.set("__proto__", Pair { a: 1, b: (2, true) })
+    print(Json.text(m))
+    let back: Map<str, Pair<i32>> = Json.parse(Json.text(m)) ?? Map.new()
+    print("${back}")
+    print("${Json.parse<f64>("1e999") ?? -1.0} ${Json.parse<List<f64>>("[1, 2.5]") ?? []} ${Json.parse<u32>("-1") ?? 7}")
+    var deep = "0"
+    for _ in 0..17 { deep = "${deep}${deep}" }
+    let open = deep.replace("0", "{\"name\": \"\", \"kids\": [")
+    let close = deep.replace("0", "]}")
+    print(try { "${Json.parse<Tree>("${open}${close}")?.kids.len()}" } catch { e => e })
+    print("/find?q=${"a&b=c d/é?".encode_url()}")
+    print(Json.text([1.5, 0.0 / 0.0]))
+}

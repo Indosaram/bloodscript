@@ -595,3 +595,38 @@ test "t4_for_row_height_checks" {
     assert check_test_codes("view V(xs: List<i32>, h: i64) { <div><For each={xs} key={fn(x) { x }} row_height={h}>{fn(x) { <div>{x}</div> }}</For></div> }\n").starts_with("E_TYPE")
 }
 
+test "t4_constants_are_used_like_other_values" {
+    assert check_test_codes("""
+struct P { x: i32, names: List<str> }
+let ITEMS: List<i32> = [1]
+let ORIGIN: P = P { x: 1, names: [] }
+fn f() -> i32 { ITEMS.map(fn(i) { i + 1 }).len() + ITEMS.len() + ORIGIN.x + ORIGIN.names.len() }
+""") == ""
+    assert check_test_codes("let ITEMS: List<i32> = [1]\nfn f() { ITEMS.nope() }\n") == "E_UNKNOWN_NAME: no method or field `nope` on `List<i32>`"
+}
+
+test "t4_variants_are_found_inside_other_values" {
+    let head = "enum Code { Save, Free(i32), Off { by: i32 } }\nenum Other { Save }\n"
+    assert check_test_codes("""
+$head
+fn a() -> Code? { Some(Save) }
+fn b(n: i32) -> Result<Code, str> { if n > 0 { Ok(Free(n)) } else { Err("no") } }
+fn c() -> List<Code?> { [Some(Off { by: 1 }), None] }
+fn d() { let x: Code? = Some(Free(1))
+ assert_eq(x, a()) }
+""") == ""
+    assert check_test_codes("${head}fn f() { let c = Free(1) }\n") == "E_UNKNOWN_NAME: unknown name `Free`; write `Code.Free`"
+    assert check_test_codes("${head}fn f() { let c = Save }\n") == "E_UNKNOWN_NAME: unknown name `Save`; write `Code.Save` or `Other.Save`"
+    assert check_test_codes("${head}fn f() { let c = Off { by: 1 } }\n") == "E_UNKNOWN_NAME: unknown struct `Off`; write `Code.Off`"
+}
+
+test "t4_json_types" {
+    assert check_test_codes("struct A { x: i32?, m: Map<str, List<(f64, bool)>> }\nfn f(t: str) -> A fails str { Json.parse(t)? }\nfn g(a: A) -> str { Json.text(a) }\n") == ""
+    for bad in ["i64", "Set<i32>", "Map<i32, str>", "Bytes", "Option<i32?>", "Fn() -> ()", "Show", "Promise<i32>"] {
+        let found = check_test_diags("struct A { x: List<$bad> }\nfn f(t: str) -> A fails str { Json.parse(t)? }\n")
+        assert found.len() == 1 && found[0].code == "E_JSON_TYPE"
+    }
+    assert check_test_codes("fn f<T>(x: T) -> str { Json.text(x) }\n").starts_with("E_JSON_TYPE")
+    assert check_test_codes("fn f(t: str) { let x = Json.parse(t) ?? panic(\"no\") }\n").starts_with("E_INFER")
+    assert check_test_codes("struct Json { x: i32 }\nfn f() -> i32 { Json { x: 1 }.x }\n") == ""
+}

@@ -16,6 +16,8 @@ After each change run `bls check`; `--format json` gives the same mistakes as da
 - No implicit conversion: `n.to_f64()`, `"$${n}"`. A plain integer literal is `i32` unless another type is expected, as in `1i64`.
 - Integer overflow, a zero divisor, and an index out of range stop the program. `xs.get(i)` returns an `Option` instead.
 - The last expression of a block is its value. `if` and `match` are expressions, and `match` must cover every case.
+- An enum value is `Status.Empty`. Just `Empty` works only where the type is already known: in `match`, for a parameter, a declared result, or
+  `let s: Status = Empty`.
 - Functions name every parameter type, the result, the services in `needs`, and the failure in `fails`. Closures need none of that.
 
 ## Values and functions
@@ -71,21 +73,28 @@ fn parse_age(text: str) -> i32 fails str {
     age
 }
 
-async fn load(url: str) -> str needs { Http } fails str {
+struct User { name: str, age: i32, email: str?, tags: List<str> = [] }
+
+async fn load(url: str) -> List<User> needs { Http } fails str {
     let r = try { await Http.get(url)? } catch {
         Network(why) => { fail why }
         Timeout => { fail "too slow" }
     }
     if r.status != 200 { fail "status $${r.status}" }
-    r.body
+    Json.parse<List<User>>(r.body)?
 }
 
 export async fn main() needs { Http } {
     print("$${parse_age("x") ?? 0}")
-    let text = try { await load("https://example.com")? } catch { why => "failed: $${why}" }
-    print(text)
+    let found = try { await load("https://example.com/users?q=$${"a b".encode_url()}")? } catch { why => { print("failed: $${why}")
+        [] } }
+    print(Json.text(found))
 }
 ```
+
+`Json.parse` checks everything against the type and fails with a `str` that says what is wrong where, so no JavaScript is needed for that. A
+field may be missing only if it has a default, and `T?` is the value or `null`. An enum is read by its exact variant names, so read
+`"open"` as `str` and `match` it. Limits such as "not negative" are yours to check. `i64` is not allowed in JSON.
 
 ## Services
 Input and output go through services: `Clock`, `Http`, and `Random` from `"std/shared"`; also `Dom` from `"std/web"`, and `Db` and `Fs` from
@@ -167,6 +176,8 @@ export view App() needs { Http } client needs { Dom, Http } {
 | Code | What to do |
 | --- | --- |
 | `E_UNHANDLED_FAILURE` | Add `?` and `fails` to the function, or `?? value`, or `try { .. } catch { .. }` |
+| `E_UNKNOWN_NAME` | For an enum value write `Enum.Name`; the message shows it |
+| `E_JSON_TYPE` | Use a struct of `i32`, `f64`, `str`, `bool`, `T?`, `List`, and `Map<str, T>` |
 | `E_PROMISE_DROPPED` | Add `await`, or `spawn(...)` when nobody waits for it |
 | `E_TYPE` | Convert by name, such as `.to_f64()`; the message says what is expected |
 | `E_MARKUP_DROPPED` | Put the elements of a view in one element |
