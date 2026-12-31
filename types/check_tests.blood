@@ -630,3 +630,14 @@ test "t4_json_types" {
     assert check_test_codes("fn f(t: str) { let x = Json.parse(t) ?? panic(\"no\") }\n").starts_with("E_INFER")
     assert check_test_codes("struct Json { x: i32 }\nfn f() -> i32 { Json { x: 1 }.x }\n") == ""
 }
+
+test "t4_json_names" {
+    assert check_test_codes("enum S { @json(\"open\") Open, @json(\"late\") Late { @json(\"days-left\") days: i32 } }\nstruct A { @json(\"type\") kind: S, name: str }\n") == ""
+    for bad in ["@json x: i32", "@json(1) x: i32", "@json(name = \"y\") x: i32", "@json(\"a\", \"b\") x: i32", "@nope x: i32", "@json(\"a\") @json(\"b\") x: i32"] {
+        assert check_test_codes("struct A { $bad }\n").starts_with("E_ATTRIBUTE")
+    }
+    assert check_test_codes("enum S { V { @json(\"tag\") x: i32 } }\n").starts_with("E_ATTRIBUTE")
+    assert check_test_codes("struct A { @json(\"y\") x: i32, y: i32 }\n") == "E_DUPLICATE: `y` is already a name in JSON here"
+    assert check_test_codes("enum S { @json(\"a\") A, @json(\"a\") B }\n") == "E_DUPLICATE: `a` is already a name in JSON here"
+    assert check_test_codes("struct A { @json(\"y\") x: i32, @json(\"x\") y: i32 }\n") == ""
+}

@@ -37,6 +37,12 @@ priv fn check_wasm_mode(mut cx: Cx, a: syntax.Attribute) {
     }
 }
 
+priv fn check_json_fields(mut cx: Cx, fields: Vec<syntax.FieldDef>, in_variant: bool) {
+    let all: Vec<(syntax.Name, Vec<syntax.Attribute>)> = []
+    for f in fields { all.push((f.name.clone(), f.attrs.clone())) }
+    json_check_names(mut cx, all, in_variant)
+}
+
 priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax.Item, mut bodies: Vec<TBody>) {
     if !(item.kind is .Fn { .. }) { for a in item.attrs { cx.error("E_ATTRIBUTE", a.span, "attributes can only be written on functions of a module") } }
     match item.kind {
@@ -121,6 +127,7 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
             let .Some(.Struct { info }) = env.get(mut cx, d.id) else { return }
             cx.generics = info.generics.clone()
             check_field_list(env, mut cx, m, d.exported, fields, info.fields)
+            check_json_fields(mut cx, fields, false)
             for i in 0..std.num.min(fields.len(), info.fields.len()) {
                 let seen: Vec<hir.DefId> = []
                 if check_contains(env, mut cx, info.fields[i].ty, d.id, mut seen) {
@@ -132,11 +139,14 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
             let .Some(.Enum { info }) = env.get(mut cx, d.id) else { return }
             cx.generics = info.generics.clone()
             let names: Vec<syntax.Name> = []
-            for v in variants { names.push(v.name.clone()) }
+            let renamed: Vec<(syntax.Name, Vec<syntax.Attribute>)> = []
+            for v in variants { names.push(v.name.clone()); renamed.push((v.name.clone(), v.attrs.clone())) }
             check_unique(mut cx, names)
+            json_check_names(mut cx, renamed, false)
             for i in 0..std.num.min(variants.len(), info.variants.len()) {
                 if variants[i].body is .Record { fields } {
                     check_field_list(env, mut cx, m, d.exported, fields, info.variants[i].fields)
+                    check_json_fields(mut cx, fields, true)
                 } else if d.exported {
                     for f in info.variants[i].fields { check_private(mut cx, m, f.ty, variants[i].name.span) }
                 }

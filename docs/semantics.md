@@ -32,6 +32,7 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 ## JSON
 - `Json.parse(text)` fails with a `str` that names the place, such as `JSON[0].cents: expected i32, got string`. The type wanted must be known, from the context or as `Json.parse<List<Todo>>(text)`. `Json.text(value)` writes.
 - A struct is an object, and a field may be missing only if it has a default. Other fields are ignored. `T?` is the value or `null`, `List` and tuples are arrays, and `Map<str, T>` is an object. A variant without fields is its name, any other `{ "tag": "Name", ... }` with tuple fields `_0`, `_1`.
+- `@json("created-at")` before a field or a variant gives its name in JSON: `enum Status { @json("in_progress") InProgress }`. Only that name is then read. It does not change imported JavaScript.
 - Numbers must fit their type. `i64` and `u64` are not allowed, because JSON numbers are not exact for them. Neither are an `Option` directly in an `Option`, sets, buffers, functions, traits, and type parameters (`E_JSON_TYPE`). Writing NaN or an infinity is a `json` trap.
 
 ## Binding and mutation

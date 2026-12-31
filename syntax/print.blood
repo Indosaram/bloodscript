@@ -133,26 +133,37 @@ priv fn print_import(mut out: std.bytes.Bytes, imp: Import) {
 priv fn print_attrs(mut out: std.bytes.Bytes, attrs: Vec<Attribute>, indent: u64) {
     for attr in attrs {
         print_indent(mut out, indent)
-        out.push_byte(64u8)
-        out.push_str(attr.name.text)
-        if !attr.args.is_empty() {
-            out.push_byte(40u8)
-            let i: u64 = 0
-            for arg in attr.args {
-                if i > 0 {
-                    out.push_str(", ")
-                }
-                if arg.name is .Some(n) {
-                    out.push_str(n.text)
-                    out.push_str(" = ")
-                }
-                print_expr_kind(mut out, arg.value.kind, 0, indent, false)
-                i += 1
-            }
-            out.push_byte(41u8)
-        }
+        print_attr(mut out, attr, indent)
         out.push_byte(10u8)
     }
+}
+
+/// The attributes of a field or a variant, which stay on its line.
+priv fn print_attrs_inline(mut out: std.bytes.Bytes, attrs: Vec<Attribute>, indent: u64) {
+    for attr in attrs {
+        print_attr(mut out, attr, indent)
+        out.push_byte(32u8)
+    }
+}
+
+priv fn print_attr(mut out: std.bytes.Bytes, attr: Attribute, indent: u64) {
+    out.push_byte(64u8)
+    out.push_str(attr.name.text)
+    if attr.args.is_empty() { return }
+    out.push_byte(40u8)
+    let i: u64 = 0
+    for arg in attr.args {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        if arg.name is .Some(n) {
+            out.push_str(n.text)
+            out.push_str(" = ")
+        }
+        print_expr_kind(mut out, arg.value.kind, 0, indent, false)
+        i += 1
+    }
+    out.push_byte(41u8)
 }
 
 priv fn print_item(mut out: std.bytes.Bytes, item: Item) {
@@ -199,6 +210,7 @@ priv fn print_item(mut out: std.bytes.Bytes, item: Item) {
                 out.push_str(" {\n")
                 for v in variants {
                     print_indent(mut out, 1)
+                    print_attrs_inline(mut out, v.attrs, 1)
                     out.push_str(v.name.text)
                     match v.body {
                         .Unit => {}
@@ -435,6 +447,7 @@ priv fn print_params(mut out: std.bytes.Bytes, params: Vec<Param>, indent: u64) 
 }
 
 priv fn print_field_def(mut out: std.bytes.Bytes, f: FieldDef, indent: u64) {
+    print_attrs_inline(mut out, f.attrs, indent)
     out.push_str(f.name.text)
     out.push_str(": ")
     print_type_kind(mut out, f.ty.kind)

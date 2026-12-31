@@ -249,6 +249,7 @@ priv fn parse_item_fields(mut p: Parser) -> Vec<FieldDef> {
     let fields: Vec<FieldDef> = []
     while !p.at_eof() && !p.at_punct("}") {
         let before = p.tok.span.start
+        let attrs = parse_item_attrs(mut p)
         if p.tok.kind is .Ident | .Upper {
             let fname = p.expect_name()
             let _ = p.expect_punct(":")
@@ -258,7 +259,7 @@ priv fn parse_item_fields(mut p: Parser) -> Vec<FieldDef> {
             } else {
                 .None
             }
-            fields.push(FieldDef { name: move fname, ty: move fty, default: move fdef })
+            fields.push(FieldDef { attrs: move attrs, name: move fname, ty: move fty, default: move fdef })
             let _ = p.eat_punct(",")
         } else {
             let span = p.tok.span
@@ -288,6 +289,7 @@ priv fn parse_item_enum(mut p: Parser) -> ItemKind {
     let variants: Vec<VariantDef> = []
     while !p.at_eof() && !p.at_punct("}") {
         let before = p.tok.span.start
+        let attrs = parse_item_attrs(mut p)
         if p.tok.kind is .Ident | .Upper {
             let vname = p.expect_name()
             let vbody = if p.eat_punct("(") {
@@ -309,7 +311,7 @@ priv fn parse_item_enum(mut p: Parser) -> ItemKind {
             } else {
                 VariantBody.Unit
             }
-            variants.push(VariantDef { name: move vname, body: move vbody })
+            variants.push(VariantDef { attrs: move attrs, name: move vname, body: move vbody })
             let _ = p.eat_punct(",")
         } else {
             let span = p.tok.span
