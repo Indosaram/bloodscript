@@ -252,6 +252,8 @@ real_bls=\"$$(cd \"$$(dirname \"$$bls\")\" && pwd -P)/$$(basename \"$$bls\")\"
 real_pwd=\"$$(pwd -P)\"
 EXPECT_BLS=\"$$real_bls\" EXPECT_ROOT=\"$$real_pwd\" $$bls dev; echo $$?
 EXPECT_BLS=\"$$real_bls\" EXPECT_ROOT=\"$$real_pwd\" ERR_MSG=STDERR_OK EXIT_CODE=7 $$bls dev app.blsx --host 0.0.0.0 --port 4321; echo $$?
+# A killed process stays listed until init has taken it away, and nothing announces that.
+gone() { for _ in $$(seq 200); do kill -0 \"$$1\" 2>/dev/null || return 0; sleep 0.025; done; return 1; }
 mkfifo ready.fifo
 DEV_MODE=sigint $$bls dev > sig.out 2>&1 &
 dev_pid=$$!
@@ -259,7 +261,7 @@ read -r sub_pid < ready.fifo
 kill -INT \"$$dev_pid\"
 wait \"$$dev_pid\"; echo \"sig_exit=$$?\"
 cat sig.out
-if kill -0 \"$$sub_pid\" 2>/dev/null; then echo \"LEAKED_1\"; kill -9 \"$$sub_pid\"; else echo \"CLEAN_1\"; fi
+if gone \"$$sub_pid\"; then echo \"CLEAN_1\"; else echo \"LEAKED_1\"; kill -9 \"$$sub_pid\"; fi
 mkfifo ready2.fifo sig.fifo
 DEV_MODE=stubborn $$bls dev > stub.out 2>&1 &
 dev_pid=$$!
@@ -269,7 +271,7 @@ read -r sig_ack < sig.fifo
 echo \"ack=$$sig_ack\"
 kill -INT \"$$dev_pid\"
 wait \"$$dev_pid\"; echo \"stub_exit=$$?\"
-if kill -0 \"$$sub_pid2\" 2>/dev/null; then echo \"LEAKED_2\"; kill -9 \"$$sub_pid2\"; else echo \"CLEAN_2\"; fi")?
+if gone \"$$sub_pid2\"; then echo \"CLEAN_2\"; else echo \"LEAKED_2\"; kill -9 \"$$sub_pid2\"; fi")?
         assert got == "  bls dev [FILE] [options]         run the development server
   --port N                        where bls dev (default: 5173) and bls serve (default: 4173) listen
   --host H                        the address they listen on (default: 127.0.0.1)
