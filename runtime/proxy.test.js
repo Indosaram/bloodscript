@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { parseProxyTarget, proxyHttp } from "./proxy.js";
+import { proxyHttp } from "./proxy.js";
 
 function listen(server) {
   return new Promise((resolve, reject) => {
@@ -16,23 +16,6 @@ function closeServer(server) {
     server.close(() => resolve());
   });
 }
-
-test("parseProxyTarget validates schemes and extracts host, port, and basePath", () => {
-  assert.deepEqual(parseProxyTarget("http://127.0.0.1:4000"), {
-    protocol: "http:",
-    hostname: "127.0.0.1",
-    port: 4000,
-    basePath: "",
-  });
-  assert.deepEqual(parseProxyTarget("https://example.com/sub/"), {
-    protocol: "https:",
-    hostname: "example.com",
-    port: 443,
-    basePath: "/sub",
-  });
-  assert.throws(() => parseProxyTarget("not a url"), /invalid proxy URL/);
-  assert.throws(() => parseProxyTarget("ftp://127.0.0.1:21"), /http:\/\/ or https:\/\//);
-});
 
 test("proxyHttp preserves multiple Set-Cookie headers, CSRF headers, Host, 204, and HEAD", async () => {
   let seen = null;
@@ -65,7 +48,7 @@ test("proxyHttp preserves multiple Set-Cookie headers, CSRF headers, Host, 204, 
     res.end("hello");
   });
   const upPort = await listen(upstream);
-  const target = { protocol: "http:", hostname: "127.0.0.1", port: upPort, basePath: "" };
+  const target = { hostname: "127.0.0.1", port: upPort };
 
   const proxy = createServer((req, res) => {
     proxyHttp(req, res, target);
@@ -122,7 +105,7 @@ test("proxyHttp streams response chunks immediately without buffering", async ()
   });
   const upPort = await listen(upstream);
   const proxy = createServer((req, res) => {
-    proxyHttp(req, res, { protocol: "http:", hostname: "127.0.0.1", port: upPort, basePath: "" });
+    proxyHttp(req, res, { hostname: "127.0.0.1", port: upPort });
   });
   const proxyPort = await listen(proxy);
 
@@ -159,7 +142,7 @@ test("proxyHttp never retries failed mutating requests and returns 502", async (
   });
   const upPort = await listen(upstream);
   const proxy = createServer((req, res) => {
-    proxyHttp(req, res, { protocol: "http:", hostname: "127.0.0.1", port: upPort, basePath: "" });
+    proxyHttp(req, res, { hostname: "127.0.0.1", port: upPort });
   });
   const proxyPort = await listen(proxy);
 

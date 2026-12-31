@@ -335,6 +335,13 @@ priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.Typed
         }
         .View => {
             for b in d.bodies { view_fn(env, mut g, b, d.id.name) }
+            if d.id.name == "App" && !types.is_static_page(g.module) {
+                for b in d.bodies {
+                    if b.params.len() == 1 && b.locals[b.params[0]].name == "url" && b.sig.params[0] == .Str {
+                        g.line("App.takesUrl = true;")
+                    }
+                }
+            }
             if g.server { uses.insert(types.def_key(d.id), g.uses.clone()) }
         }
         _ => {}

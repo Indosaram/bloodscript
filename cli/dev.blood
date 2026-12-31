@@ -947,6 +947,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         if checked.diags.is_empty() && !ag.modules.is_empty() {
             let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
             build_find_start(ag, mut r)
+            if r.diags.is_empty() { build_check_app_props(checked.env, ag, mut r) }
             for d in r.diags { diags.push(d.clone()) }
         }
         app_checked = .Some(checked)
@@ -1209,7 +1210,8 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         ]
         if has_entry && build_is_page(entry_path) {
             let stem = build_stem(entry_path)
-            extra_server.push(("server/$stem.server.js", build_page_server(js.output_path(entry_path), stem)))
+            let takes_url = if app_checked is .Some(ac) { app_has_url_prop(ac.env, entry_path) } else { false }
+            extra_server.push(("server/$stem.server.js", build_page_server(js.output_path(entry_path), stem, takes_url)))
         }
         let server_skip_cleanup = fast_server && !s.server.graph_dirty && s.server_active
         let server_ext_files = s.server.ext_files.clone()

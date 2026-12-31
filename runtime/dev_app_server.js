@@ -68,11 +68,11 @@ export function createAppServerManager(options = {}) {
       };
       p.once("exit", finish);
       p.once("error", finish);
-      // Close stdin first for graceful cross-platform stop (including Windows).
+      // Closing stdin asks the server to stop, on Windows too. It answers the requests it has; a signal ends it at once.
       try { p.stdin?.end(); } catch {}
       const t1 = setTimeout(() => {
         try { p.kill(process.platform === "win32" ? undefined : "SIGTERM"); } catch {}
-      }, 20);
+      }, 300);
       const t2 = setTimeout(() => {
         try { p.kill("SIGKILL"); } catch {}
         finish();
@@ -261,7 +261,7 @@ export function createAppServerManager(options = {}) {
       return { ok: false, reason: "stopped" };
     }
     if (state === "ready" && port) {
-      return { ok: true, target: { protocol: "http:", hostname: host, port, basePath: "" } };
+      return { ok: true, target: { hostname: host, port } };
     }
     if (state === "idle") {
       return { ok: false, reason: "idle" };

@@ -1,6 +1,5 @@
 // Internal streaming HTTP reverse proxy used by dev_server.js for the managed app server.
-import { request as httpRequest } from "node:http";
-import { request as httpsRequest } from "node:https";
+import { request } from "node:http";
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -13,12 +12,9 @@ const HOP_BY_HOP = new Set([
   "upgrade",
 ]);
 
-function filterHeaders(rawHeaders, extraDrop) {
+function filterHeaders(rawHeaders) {
   const out = {};
   const drop = new Set(HOP_BY_HOP);
-  if (extraDrop) {
-    for (const h of extraDrop) drop.add(h.toLowerCase());
-  }
   const conn = rawHeaders["connection"];
   if (typeof conn === "string") {
     for (const part of conn.split(",")) {
@@ -32,24 +28,6 @@ function filterHeaders(rawHeaders, extraDrop) {
     out[k] = v;
   }
   return out;
-}
-
-export function parseProxyTarget(raw) {
-  let u;
-  try {
-    u = new URL(raw);
-  } catch {
-    throw new Error(`invalid proxy URL \`${raw}\``);
-  }
-  if (u.protocol !== "http:" && u.protocol !== "https:") {
-    throw new Error(`proxy URL must use http:// or https://: \`${raw}\``);
-  }
-  return {
-    protocol: u.protocol,
-    hostname: u.hostname,
-    port: u.port ? Number(u.port) : (u.protocol === "https:" ? 443 : 80),
-    basePath: u.pathname === "/" ? "" : u.pathname.replace(/\/+$/, ""),
-  };
 }
 
 // Forward one HTTP request/response pair without buffering or retrying.
@@ -69,14 +47,7 @@ export function proxyHttp(req, res, target, opts = {}) {
     if (req.headers.host && !reqHeaders["x-forwarded-host"]) {
       reqHeaders["x-forwarded-host"] = req.headers.host;
     }
-    // Keep Host intact by default so Origin/Host CSRF checks match on localhost.
-    if (opts.changeOrigin) {
-      reqHeaders["host"] = target.port ? `${target.hostname}:${target.port}` : target.hostname;
-    }
-
-    const reqUrl = req.url || "/";
-    const path = target.basePath ? target.basePath + reqUrl : reqUrl;
-    const doRequest = target.protocol === "https:" ? httpsRequest : httpRequest;
+    // Host stays as it is, so that a comparison of Origin and Host in the app holds.
 
     let finished = false;
     const done = () => {
@@ -86,11 +57,11 @@ export function proxyHttp(req, res, target, opts = {}) {
       }
     };
 
-    const upReq = doRequest({
+    const upReq = request({
       hostname: target.hostname,
       port: target.port,
       method: req.method,
-      path,
+      path: req.url || "/",
       headers: reqHeaders,
       agent: false,
     });

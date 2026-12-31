@@ -290,8 +290,9 @@ async function resolveBuild(dir, ssr) {
       throw new Error(`${serverPath} does not export a \`stream\` function`);
     }
     ssrStream = mod.stream;
+    const ssrTakesUrl = Boolean(mod.takesUrl);
     const rootReal = await realpath(absDir);
-    return { rootDir: absDir, rootReal, indexFallback: "app.html", ssrStream, hideServerDirs: true };
+    return { rootDir: absDir, rootReal, indexFallback: "app.html", ssrStream, ssrTakesUrl, hideServerDirs: true };
   }
   const siteDir = join(absDir, "site");
   if (await isDir(siteDir)) {
@@ -310,13 +311,40 @@ async function resolveBuild(dir, ssr) {
   throw new Error(`no build found in ${dir} (run \`bls build\` first)`);
 }
 
-async function serveSsr(req, res, ssrStream) {
+async function serveSsr(req, res, ssrStream, ssrTakesUrl, pageUrl) {
   const ac = new AbortController();
   const onClose = () => { if (!res.writableEnded) ac.abort(); };
   res.on("close", onClose);
+  let headSent = false;
+  let skipBody = false;
+  const writeHead = (status, location = null) => {
+    if (headSent || res.writableEnded || res.destroyed) return;
+    headSent = true;
+    if (location !== null) {
+      if (/[\r\n\0\x01-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(location)) {
+        throw new Error("invalid redirect location");
+      }
+      res.writeHead(status || 302, { "cache-control": "no-cache", location });
+      res.end();
+      skipBody = true;
+      return;
+    }
+    res.writeHead(status === 404 ? 404 : 200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" });
+    if (req.method === "HEAD") {
+      res.end();
+      skipBody = true;
+    }
+  };
   let readable;
   try {
-    readable = await ssrStream({}, { signal: ac.signal });
+    const props = ssrTakesUrl ? { url: pageUrl } : {};
+    readable = await ssrStream(props, {
+      signal: ac.signal,
+      onHead: (head) => {
+        writeHead(head?.status ?? 200, head?.location ?? null);
+        return !skipBody;
+      },
+    });
   } catch (e) {
     console.error(e);
     res.off("close", onClose);
@@ -331,15 +359,13 @@ async function serveSsr(req, res, ssrStream) {
     res.off("close", onClose);
     return;
   }
-  if (req.method === "HEAD") {
-    res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" });
-    res.end();
+  if (!headSent) writeHead(200, null);
+  if (skipBody) {
     ac.abort();
     readable?.cancel?.().catch(() => {});
     res.off("close", onClose);
     return;
   }
-  res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" });
   const reader = readable.getReader();
   const onAbort = () => { reader.cancel().catch(() => {}); };
   ac.signal.addEventListener("abort", onAbort, { once: true });
@@ -480,7 +506,7 @@ export async function startServer(options = {}) {
   const ssr = Boolean(options.ssr);
   const cache = new CompressionCache(options.maxCacheBytes ?? DEFAULT_CACHE_BYTES);
 
-  const { rootDir, rootReal, indexFallback, ssrStream, hideServerDirs } = await resolveBuild(dir, ssr);
+  const { rootDir, rootReal, indexFallback, ssrStream, ssrTakesUrl, hideServerDirs } = await resolveBuild(dir, ssr);
 
   const server = createServer(async (req, res) => {
     try {
@@ -489,7 +515,8 @@ export async function startServer(options = {}) {
         res.end("Method Not Allowed\n");
         return;
       }
-      const parsed = decodeSafePath(req.url || "/");
+      const rawUrl = req.url || "/";
+      const parsed = decodeSafePath(rawUrl);
       if (parsed.error) {
         res.writeHead(parsed.error, { "content-type": "text/plain; charset=utf-8" });
         res.end(parsed.error === 403 ? "Forbidden\n" : "Bad Request\n");
@@ -500,8 +527,10 @@ export async function startServer(options = {}) {
         res.end(req.method === "HEAD" ? undefined : "Forbidden\n");
         return;
       }
+      const hIdx = rawUrl.indexOf("#");
+      const pageUrl = (hIdx === -1 ? rawUrl : rawUrl.slice(0, hIdx)).toWellFormed();
       if (ssrStream && parsed.path === "/") {
-        await serveSsr(req, res, ssrStream);
+        await serveSsr(req, res, ssrStream, ssrTakesUrl, pageUrl);
         return;
       }
       const found = await resolveFile(rootDir, rootReal, parsed.path, parsed.trailingSlash, indexFallback);
@@ -512,6 +541,10 @@ export async function startServer(options = {}) {
       }
       if (found.found) {
         await sendFile(req, res, found.real, found.stat, 200, cache);
+        return;
+      }
+      if (ssrStream && ssrTakesUrl) {
+        await serveSsr(req, res, ssrStream, ssrTakesUrl, pageUrl);
         return;
       }
       const notFound = await safeFile(rootReal, join(rootDir, "404.html"));
