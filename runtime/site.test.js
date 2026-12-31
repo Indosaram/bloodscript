@@ -14,7 +14,7 @@ const deferred = () => {
 };
 const tick = () => new Promise((r) => setImmediate(r));
 async function withTempDir(fn) {
-  const dir = await mkdtemp(join(tmpdir(), "bs-site-test-"));
+  const dir = await mkdtemp(join(tmpdir(), "bls-site-test-"));
   try { return await fn(dir); } finally { await rm(dir, { recursive: true, force: true }); }
 }
 async function captureErrors(fn) {
@@ -29,7 +29,7 @@ test("writes pages concurrently up to 32", async () => {
     let active = 0, maxActive = 0, started = 0;
     const ready = deferred();
     const pages = Array.from({ length: n }, (_, i) => ({
-      file: `pages/p${i}.bsx`,
+      file: `pages/p${i}.blsx`,
       load: async () => ({
         App: () => (out) => {
           const v = resourceOut(async () => {
@@ -63,7 +63,7 @@ test("keeps html.js part state isolated across overlapping awaits", async () => 
     let s1 = 0, s2 = 0;
     const all1 = deferred(), all2 = deferred();
     const pages = Array.from({ length: n }, (_, i) => ({
-      file: `pages/iso${i}.bsx`,
+      file: `pages/iso${i}.blsx`,
       load: async () => ({
         App: (ctx) => (out) => {
           suspenseOut(out, (o) => {
@@ -87,7 +87,7 @@ test("keeps html.js part state isolated across overlapping awaits", async () => 
       const html = await readFile(join(dir, `iso${i}/index.html`), "utf8");
       assert.match(html, new RegExp(`<main>first-${i}</main>`));
       assert.match(html, new RegExp(`<span>island-${i}</span>`));
-      const payload = stateIn(html.match(/id="bs-islands">([^<]+)<\/script>/)[1]);
+      const payload = stateIn(html.match(/id="bls-islands">([^<]+)<\/script>/)[1]);
       assert.equal(payload.islands[0].name, `mod#Island${i}`);
       assert.equal(payload.islands[0].props.idx, i);
       assert.equal(JSON.stringify(payload.islands[0].data).includes(`island-${i}`), true);
@@ -99,7 +99,7 @@ test("reports the earliest failure in page order and stops taking new jobs", asy
   await withTempDir(async (dir) => {
     const p0Gate = deferred(), p1Failed = deferred();
     const pages = Array.from({ length: 40 }, (_, i) => ({
-      file: `pages/p${i}.bsx`,
+      file: `pages/p${i}.blsx`,
       load: async () => ({
         App: () => (out) => {
           const v = resourceOut(async () => {
@@ -120,7 +120,7 @@ test("reports the earliest failure in page order and stops taking new jobs", asy
     });
     assert.equal(result, false);
     assert.equal(errors.length, 1);
-    assert.match(errors[0], /^pages\/p0\.bsx: failed with /);
+    assert.match(errors[0], /^pages\/p0\.blsx: failed with /);
     assert.match(errors[0], /p0-boom/);
     assert.ok(!(await readdir(dir)).includes("p39"));
   });
@@ -129,13 +129,13 @@ test("reports the earliest failure in page order and stops taking new jobs", asy
 test("reports path collision before writing any files", async () => {
   await withTempDir(async (dir) => {
     const pages = [
-      { file: "pages/a.bsx", load: async () => ({ App: () => (out) => out.push("<p>first</p>") }) },
-      { file: "pages/a/index.bsx", load: async () => ({ App: () => (out) => out.push("<p>second</p>") }) },
+      { file: "pages/a.blsx", load: async () => ({ App: () => (out) => out.push("<p>first</p>") }) },
+      { file: "pages/a/index.blsx", load: async () => ({ App: () => (out) => out.push("<p>second</p>") }) },
     ];
     const { result, errors } = await captureErrors(() => writeSite(pages, dir, "/islands/start.js"));
     assert.equal(result, false);
     assert.equal(errors.length, 1);
-    assert.match(errors[0], /^pages\/a\/index\.bsx: Error: pages\/a\.bsx makes a\/index\.html too/);
+    assert.match(errors[0], /^pages\/a\/index\.blsx: Error: pages\/a\.blsx makes a\/index\.html too/);
     assert.deepEqual(await readdir(dir), []);
   });
 });

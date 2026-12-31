@@ -22,6 +22,6 @@ test "t3_concurrent_writers_lose_nothing" {
 priv fn concurrent_key(i: u64) -> Key {
     Key {
         space: "check", project: "p", compiler: "c", target: "js", options: "",
-        module: "m.bs", name: "f$i", sig_hash: "s", body_hash: "b",
+        module: "m.bls", name: "f$i", sig_hash: "s", body_hash: "b",
     }
 }

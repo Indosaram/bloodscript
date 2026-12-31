@@ -645,10 +645,10 @@ fn view_fn(env: types.Env, mut g: Gen, b: types.TBody, name: str) {
     g.dicts = []
     g.reads = Map.new()
     g.deps = []
-    g.ctx = "__bs_ctx"
+    g.ctx = "__bls_ctx"
     g.uses = view_use(g.module, name)
     for p in b.params { g.reads.insert(p, "$$props.${gen_prop(b.locals[p].name)}") }
-    g.line("${gen_mark(b.body.span)}export function $name(__bs_ctx, $$props) {")
+    g.line("${gen_mark(b.body.span)}export function $name(__bls_ctx, $$props) {")
     if b.body.tail is .Some(tail) && !(tail.view().kind is .Markup { .. }) && tail.view().ty != .Never {
         // A view that chooses what to show chooses again when what it read changes.
         for s in b.body.stmts { stmt(env, mut g, s) }

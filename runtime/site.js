@@ -1,4 +1,4 @@
-// Writes the static pages while `bs build` runs.
+// Writes the static pages while `bls build` runs.
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { inspect } from "node:util";
@@ -16,13 +16,13 @@ export function checkPath(v) {
 
 const logError = (file, e) => console.error(file + ": " + (e instanceof Fail ? "failed with " + inspect(e.value) : e?.stack ?? e));
 
-// Each page is { file: "pages/posts/[slug].bsx", load }, where load imports its module. Returns whether all were made.
+// Each page is { file: "pages/posts/[slug].blsx", load }, where load imports its module. Returns whether all were made.
 export async function writeSite(pages, dir, script) {
   const made = new Map(), dirs = new Map(), ctx = serverServices(), jobs = [];
   for (const { file, load } of pages) {
     try {
       const { App, paths } = await load();
-      const [before, param, after] = file.slice("pages/".length, -".bsx".length).split(/[[\]]/);
+      const [before, param, after] = file.slice("pages/".length, -".blsx".length).split(/[[\]]/);
       const values = param === undefined ? [""] : await (paths.takesServices ? paths(ctx) : paths());
       for (const v of values) {
         const route = param === undefined ? before : before + checkPath(v) + after, path = fileOf(route);
