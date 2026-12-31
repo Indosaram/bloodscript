@@ -192,9 +192,10 @@ sed -i.bak 's/+ 1/+ 2/' m250.bls; $$bls check m499.bls --target shared --format 
 test "t10_embedded_runtime_is_current" {
     provide { std.sys.SystemFs } {
         for (name, text) in runtime_files() { assert text == std.sys.Fs.read_text("runtime/$name")? }
+        for (name, text) in tool_files() { assert text == std.sys.Fs.read_text("runtime/$name")? }
         let count: u64 = 0
         for e in std.sys.Fs.list("runtime")? { if !e.name.ends_with(".test.js") { count += 1 } }
-        assert count == runtime_files().len()
+        assert count == runtime_files().len() + tool_files().len()
     }
 }
 
@@ -258,8 +259,8 @@ kill -INT \"$$dev_pid\"
 wait \"$$dev_pid\"; echo \"stub_exit=$$?\"
 if kill -0 \"$$sub_pid2\" 2>/dev/null; then echo \"LEAKED_2\"; kill -9 \"$$sub_pid2\"; else echo \"CLEAN_2\"; fi")?
         assert got == "  bls dev [FILE] [options]         run the development server
-  --port N                        port for bls dev (default: 5173)
-  --host H                        host for bls dev (default: 127.0.0.1)
+  --port N                        where bls dev (default: 5173) and bls serve (default: 4173) listen
+  --host H                        the address they listen on (default: 127.0.0.1)
 2
 2
 2
@@ -285,6 +286,137 @@ bls: only one file can be named
 bls: `foo.js` is not a .bls or .blsx file
 bls: Bun is needed to build for the browser: https://bun.sh
 STDERR_OK
+"
+    }
+}
+
+/// `bls serve` serves static sites, page builds, and `--ssr`, reports missing builds and taken ports, and exits cleanly on SIGINT.
+test "t22_serve_command" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("serve", "$$bls --help | grep -c 'bls serve \\[DIR\\]'
+$$bls new demo >/dev/null
+cd demo
+$$bls serve 2>&1; echo $$?
+$$bls build >/dev/null
+mkdir -p pages
+printf 'export view App() { <h1>site-home</h1> }\n' > pages/index.blsx
+printf 'export view App() { <h1>site-about</h1> }\n' > pages/about.blsx
+printf 'export view App() { <h1>site-404</h1> }\n' > pages/404.blsx
+BLS=$$bls node -e '
+const { spawn } = require(\"node:child_process\");
+const http = require(\"node:http\");
+const bls = process.env.BLS;
+const req = (port, path) => new Promise((res, rej) => {
+  const r = http.request({ host: \"127.0.0.1\", port, path }, (m) => {
+    const bufs = [];
+    m.on(\"data\", (c) => bufs.push(c));
+    m.on(\"end\", () => res({ status: m.statusCode, ct: m.headers[\"content-type\"], body: Buffer.concat(bufs).toString() }));
+  });
+  r.on(\"error\", rej);
+  r.end();
+});
+const start = (args) => new Promise((res, rej) => {
+  const p = spawn(bls, [\"serve\", ...args], { stdio: [\"ignore\", \"pipe\", \"pipe\"] });
+  let out = \"\", err = \"\";
+  p.stderr.on(\"data\", (d) => err += d);
+  p.stdout.on(\"data\", (d) => {
+    out += d;
+    if (out.includes(\"\\n\")) {
+      const m = out.match(/http:\\/\\/127\\.0\\.0\\.1:(\\d+)/);
+      if (m) res({ p, port: Number(m[1]) });
+    }
+  });
+  p.on(\"exit\", (code) => rej(new Error(\"early exit \" + code + \" \" + err)));
+});
+const stop = async (p, port) => {
+  const done = new Promise((r) => p.once(\"exit\", (code, sig) => r({ code, sig })));
+  p.kill(\"SIGINT\");
+  await done;
+  // Wait until the port refuses connections (proving bun also exited).
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    try { await req(port, \"/\"); } catch { return true; }
+    await new Promise((r) => setImmediate(r));
+  }
+  return false;
+};
+(async () => {
+  // 1. Page build (out/app.html) + port-in-use error
+  const s1 = await start([\"--port\", \"0\"]);
+  const r1 = await req(s1.port, \"/\");
+  const r2 = await req(s1.port, \"/app.js\");
+  console.log(\"page\", r1.status, r1.body.includes(\"app.js\"), r2.status, r2.ct);
+  const taken = spawn(bls, [\"serve\", \"--port\", String(s1.port)], { stdio: [\"ignore\", \"pipe\", \"pipe\"] });
+  let takenErr = \"\";
+  taken.stderr.on(\"data\", (d) => takenErr += d);
+  const takenCode = await new Promise((r) => taken.once(\"exit\", r));
+  console.log(\"taken\", takenCode, takenErr.includes(\"already in use\"));
+  console.log(\"stopped1\", await stop(s1.p, s1.port));
+
+  // 2. SSR mode (--ssr with app.server.js)
+  const s2 = await start([\"--ssr\", \"--port\", \"0\"]);
+  const r3 = await req(s2.port, \"/\");
+  console.log(\"ssr\", r3.status, r3.body.includes(\"<h1>BloodScript</h1>\"));
+  console.log(\"stopped2\", await stop(s2.p, s2.port));
+})().catch((e) => { console.error(e); process.exit(1); });
+'
+$$bls build >/dev/null
+BLS=$$bls node -e '
+const { spawn } = require(\"node:child_process\");
+const http = require(\"node:http\");
+const bls = process.env.BLS;
+const req = (port, path) => new Promise((res, rej) => {
+  const r = http.request({ host: \"127.0.0.1\", port, path }, (m) => {
+    const bufs = [];
+    m.on(\"data\", (c) => bufs.push(c));
+    m.on(\"end\", () => res({ status: m.statusCode, body: Buffer.concat(bufs).toString() }));
+  });
+  r.on(\"error\", rej);
+  r.end();
+});
+const start = (args) => new Promise((res, rej) => {
+  const p = spawn(bls, [\"serve\", ...args], { stdio: [\"ignore\", \"pipe\", \"pipe\"] });
+  let out = \"\", err = \"\";
+  p.stderr.on(\"data\", (d) => err += d);
+  p.stdout.on(\"data\", (d) => {
+    out += d;
+    if (out.includes(\"\\n\")) {
+      const m = out.match(/http:\\/\\/127\\.0\\.0\\.1:(\\d+)/);
+      if (m) res({ p, port: Number(m[1]) });
+    }
+  });
+  p.on(\"exit\", (code) => rej(new Error(\"early exit \" + code + \" \" + err)));
+});
+(async () => {
+  const s = await start([\"--port\", \"0\"]);
+  const home = await req(s.port, \"/\");
+  const about1 = await req(s.port, \"/about\");
+  const about2 = await req(s.port, \"/about/\");
+  const nf = await req(s.port, \"/nope\");
+  const trav = await req(s.port, \"/%2e%2e/app.html\");
+  console.log(\"site\", home.status, home.body.includes(\"site-home\"), about1.status, about1.body.includes(\"site-about\"), about2.status, about2.body.includes(\"site-about\"), nf.status, nf.body.includes(\"site-404\"), trav.status);
+  const done = new Promise((r) => s.p.once(\"exit\", r));
+  s.p.kill(\"SIGINT\");
+  await done;
+  const deadline = Date.now() + 3000;
+  let closed = false;
+  while (Date.now() < deadline) {
+    try { await req(s.port, \"/\"); } catch { closed = true; break; }
+    await new Promise((r) => setImmediate(r));
+  }
+  console.log(\"stopped3\", closed);
+})().catch((e) => { console.error(e); process.exit(1); });
+'")?
+        assert got == "1
+bls: no build found in `out` (run `bls build` first)
+2
+page 200 true 200 text/javascript; charset=utf-8
+taken 2 true
+stopped1 true
+ssr 200 true
+stopped2 true
+site 200 true 200 true 200 true 404 true 403
+stopped3 true
 "
     }
 }

@@ -73,7 +73,7 @@ priv fn valid_port(s: str) -> bool {
 priv fn write_dev_server_files() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(DEV_SERVER_DIR)?
     write_if_changed("package.json", "{ \"type\": \"module\" }\n")?
-    for (name, text) in runtime_files() {
+    for (name, text) in tool_files() {
         write_if_changed(name, text)?
     }
 }
