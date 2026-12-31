@@ -37,7 +37,7 @@ assert.equal(globalThis.__ticks.susp, 1, "retry after STOP should compute once")
 
 // 3. Cheap prop border: CheapChild(item={i}, label={i.label}) must not emit $.derived.
 const browserCode = readFileSync(new URL("./browser/prop_memo.js", import.meta.url), "utf8");
-const cheapCall = browserCode.match(/CheapChild\(__bs_ctx, \{[^\n]+\}\)/)?.[0] ?? "";
+const cheapCall = browserCode.match(/CheapChild\(__bls_ctx, \{[^\n]+\}\)/)?.[0] ?? "";
 assert.ok(cheapCall.includes("get item()") && cheapCall.includes("get label()"), `unexpected CheapChild call: ${cheapCall}`);
 assert.ok(!cheapCall.includes("$t"), `cheap props must not use $.derived: ${cheapCall}`);
 

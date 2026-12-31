@@ -1,4 +1,4 @@
-import { Layout } from "../layout.bsx"
+import { Layout } from "../layout.blsx"
 
 // No island, so this page has no JavaScript.
 export view App() {

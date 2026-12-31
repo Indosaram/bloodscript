@@ -1,10 +1,10 @@
 namespace syntax
 
-priv fn print_assert_roundtrip(src: str, is_bsx: bool) -> str {
-    let r1 = parse(src, is_bsx)
+priv fn print_assert_roundtrip(src: str, is_blsx: bool) -> str {
+    let r1 = parse(src, is_blsx)
     assert r1.diags.is_empty()
     let p1 = print_file(r1.file)
-    let r2 = parse(p1, is_bsx)
+    let r2 = parse(p1, is_blsx)
     assert r2.diags.is_empty()
     let p2 = print_file(r2.file)
     assert p1 == p2

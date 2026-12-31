@@ -45,7 +45,7 @@ priv fn run_program(tool: str, args: Vec<str>) -> str needs { std.sys.Process } 
 }
 
 priv fn run_browser(name: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
-    let all: Vec<str> = ["BS_BROWSER=$name", "node"]
+    let all: Vec<str> = ["BLS_BROWSER=$name", "node"]
     for a in args { all.push(a.clone()) }
     run_program("env", all)?
 }
@@ -54,14 +54,14 @@ priv fn run_starter(name: str) -> str {
     "import { main } from \"./$name.js\";\nimport { serverServices, Trap } from \"../../runtime/server.js\";\ntry { await (main.takesServices ? main(serverServices()) : main()); } catch (e) { if (e instanceof Trap) console.log(\"trap: \" + e.code); else throw e; }\n"
 }
 
-/// Run fixtures/js/NAME.bs on Node and on Bun; both must print exactly NAME.out. Returns the differences.
+/// Run fixtures/js/NAME.bls on Node and on Bun; both must print exactly NAME.out. Returns the differences.
 priv fn run_compare(names: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let out = "out/test-js"
     std.sys.Fs.make_dir_all("$out/parts")?
     let failures: Vec<str> = []
     for name in names {
         let maps: Map<str, ModuleMap> = Map.new()
-        let problems = run_compile("fixtures/js", "$name.bs", out, "../../runtime/index.js", false, mut maps)?
+        let problems = run_compile("fixtures/js", "$name.bls", out, "../../runtime/index.js", false, mut maps)?
         if !problems.is_empty() { failures.push("== $name does not compile\n$problems"); continue }
         std.sys.Fs.write("$out/$name.run.mjs", std.bytes.of_str(run_starter(name)))?
         let want = std.sys.Fs.read_text("fixtures/js/$name.out")?
@@ -90,11 +90,11 @@ priv fn run_wasm(dir: str, mark: str, on: str, first: str) -> str needs { std.sy
     let failures: Vec<str> = []
     for name in ["closures_capture", "collections", "div_by_zero", "enums", "eval_order", "expr_early_return", "f64_edge", "failures",
         "int_arith", "int_overflow", "loops_match", "str_methods", "surrogate_slice", "traits", "wasm_values"] {
-        let read = std.sys.Fs.read_text("fixtures/js/$name.bs")?
+        let read = std.sys.Fs.read_text("fixtures/js/$name.bls")?
         let source = if name == "wasm_values" { read.replace("@wasm\n", "$mark\n") } else { read.replace("export fn main()", "fn main()").replace("fn main()", "$mark\nexport fn main()") }
-        std.sys.Fs.write("$out/from/$name.bs", std.bytes.of_str(source))?
+        std.sys.Fs.write("$out/from/$name.bls", std.bytes.of_str(source))?
         let maps: Map<str, ModuleMap> = Map.new()
-        let problems = run_compile("$out/from", "$name.bs", out, "../../runtime/index.js", false, mut maps)?
+        let problems = run_compile("$out/from", "$name.bls", out, "../../runtime/index.js", false, mut maps)?
         if !problems.is_empty() { failures.push("== $name does not compile\n$problems"); continue }
         if !std.sys.Fs.read_text("$out/$name.js")?.contains("$$w.$on.wrap(") { failures.push("== $name was not made as WebAssembly"); continue }
         std.sys.Fs.write("$out/$name.run.mjs", std.bytes.of_str("import \"./first.mjs\";\nimport * as made from \"./$name.wasm.js\";\n${run_starter(name)}const memory = made.$on.io.x.memory;\nconsole.log(!memory ? \"gc\" : memory.buffer.byteLength < 2 ** 21 ? \"linear\" : \"linear memory grew\");\n"))?
@@ -124,7 +124,7 @@ test "t15_loops_in_the_module_are_the_same" {
         let out = "out/test-wasm-loops"
         std.sys.Fs.make_dir_all(out)?
         let maps: Map<str, ModuleMap> = Map.new()
-        assert run_compile("fixtures/js", "wasm_loops.bs", out, "../../runtime/index.js", false, mut maps)? == ""
+        assert run_compile("fixtures/js", "wasm_loops.bls", out, "../../runtime/index.js", false, mut maps)? == ""
         std.sys.Fs.write("$out/run.mjs", std.sys.Fs.read("fixtures/js/wasm_loops.mjs")?)?
         for tool in ["node", "bun"] { assert run_program(tool, ["$out/run.mjs"])? == std.sys.Fs.read_text("fixtures/js/wasm_loops.out")? }
     }
@@ -135,9 +135,9 @@ test "t13_values_are_those_of_javascript" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
         let out = "out/test-wasm-plain"
         std.sys.Fs.make_dir_all("$out/from")?
-        std.sys.Fs.write("$out/from/wasm_values.bs", std.bytes.of_str(std.sys.Fs.read_text("fixtures/js/wasm_values.bs")?.replace("@wasm\n", "")))?
+        std.sys.Fs.write("$out/from/wasm_values.bls", std.bytes.of_str(std.sys.Fs.read_text("fixtures/js/wasm_values.bls")?.replace("@wasm\n", "")))?
         let maps: Map<str, ModuleMap> = Map.new()
-        assert run_compile("$out/from", "wasm_values.bs", out, "../../runtime/index.js", false, mut maps)? == ""
+        assert run_compile("$out/from", "wasm_values.bls", out, "../../runtime/index.js", false, mut maps)? == ""
         std.sys.Fs.write("$out/run.mjs", std.bytes.of_str(run_starter("wasm_values")))?
         for tool in ["node", "bun"] { assert run_program(tool, ["$out/run.mjs"])? == std.sys.Fs.read_text("fixtures/js/wasm_values.out")? }
     }
@@ -148,7 +148,7 @@ priv fn run_views(browser: str) needs { std.sys.Fs, std.sys.Process } fails { st
         let out = "out/test-dom-$browser"
         std.sys.Fs.make_dir_all(out)?
         let maps: Map<str, ModuleMap> = Map.new()
-        assert run_compile("fixtures/dom", "app.bsx", out, "../../runtime/index.js", false, mut maps)? == ""
+        assert run_compile("fixtures/dom", "app.blsx", out, "../../runtime/index.js", false, mut maps)? == ""
         std.sys.Fs.write("$out/page.js", std.sys.Fs.read("fixtures/dom/page.js")?)?
         assert run_browser(browser, ["scripts/dom.mjs", "$out/page.js"])? == std.sys.Fs.read_text("fixtures/dom/page.out")?
 }
@@ -167,8 +167,8 @@ test "t8_view_prop_memo" {
         std.sys.Fs.make_dir_all("$out/server")?
         std.sys.Fs.make_dir_all("$out/browser")?
         let maps: Map<str, ModuleMap> = Map.new()
-        assert run_compile("fixtures/dom", "prop_memo.bsx", "$out/server", "../../../runtime/index.js", true, mut maps)? == ""
-        assert run_compile("fixtures/dom", "prop_memo.bsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
+        assert run_compile("fixtures/dom", "prop_memo.blsx", "$out/server", "../../../runtime/index.js", true, mut maps)? == ""
+        assert run_compile("fixtures/dom", "prop_memo.blsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
         for f in ["prop_memo.js", "prop_memo_server.mjs"] { std.sys.Fs.write("$out/$f", std.sys.Fs.read("fixtures/dom/$f")?)? }
         for tool in ["node", "bun"] {
             assert run_program(tool, ["$out/prop_memo_server.mjs"])? == "server ok\n"
@@ -184,8 +184,8 @@ priv fn run_take_over(browser: str) needs { std.sys.Fs, std.sys.Process } fails 
         std.sys.Fs.make_dir_all("$out/server")?
         std.sys.Fs.make_dir_all("$out/browser")?
         let maps: Map<str, ModuleMap> = Map.new()
-        assert run_compile("fixtures/dom", "page_two.bsx", "$out/server", "../../../runtime/index.js", true, mut maps)? == ""
-        assert run_compile("fixtures/dom", "page_two.bsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
+        assert run_compile("fixtures/dom", "page_two.blsx", "$out/server", "../../../runtime/index.js", true, mut maps)? == ""
+        assert run_compile("fixtures/dom", "page_two.blsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
         for f in ["render.mjs", "hydrate.js", "main.js"] { std.sys.Fs.write("$out/$f", std.sys.Fs.read("fixtures/dom/$f")?)? }
         for tool in ["node", "bun"] {
             std.sys.Fs.write("$out/$tool.html", std.bytes.of_str(run_program(tool, ["$out/render.mjs"])?))?
@@ -201,8 +201,8 @@ priv fn run_stream(browser: str) needs { std.sys.Fs, std.sys.Process } fails { s
         std.sys.Fs.make_dir_all("$out/server")?
         std.sys.Fs.make_dir_all("$out/browser")?
         let maps: Map<str, ModuleMap> = Map.new()
-        assert run_compile("fixtures/dom", "page_three.bsx", "$out/server", "../../../runtime/index.js", true, mut maps)? == ""
-        assert run_compile("fixtures/dom", "page_three.bsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
+        assert run_compile("fixtures/dom", "page_three.blsx", "$out/server", "../../../runtime/index.js", true, mut maps)? == ""
+        assert run_compile("fixtures/dom", "page_three.blsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
         std.sys.Fs.write("$out/stream.mjs", std.sys.Fs.read("fixtures/dom/stream.mjs")?)?
         assert run_browser(browser, ["$out/stream.mjs"])? == std.sys.Fs.read_text("fixtures/dom/stream.out")?
 }
@@ -220,8 +220,8 @@ priv fn run_random(browser: str) needs { std.sys.Fs, std.sys.Process } fails { s
         std.sys.Fs.make_dir_all("$out/server")?
         std.sys.Fs.make_dir_all("$out/browser")?
         let maps: Map<str, ModuleMap> = Map.new()
-        assert run_compile("fixtures/dom", "random.bsx", "$out/server", "../../../runtime/index.js", true, mut maps)? == ""
-        assert run_compile("fixtures/dom", "random.bsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
+        assert run_compile("fixtures/dom", "random.blsx", "$out/server", "../../../runtime/index.js", true, mut maps)? == ""
+        assert run_compile("fixtures/dom", "random.blsx", "$out/browser", "../../../runtime/index.js", false, mut maps)? == ""
         std.sys.Fs.write("$out/run.js", std.sys.Fs.read("fixtures/dom/random.js")?)?
         let seen = run_browser(browser, ["scripts/dom.mjs", "$out/run.js?n=1000&seed=7"])?
         std.sys.Fs.write("$out/seen.txt", std.bytes.of_str(seen))?
@@ -245,13 +245,13 @@ test "t7_imports_are_checked" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } { assert run_compare(["imports"])? == "" }
 }
 
-/// An error inside a minified bundle points at the line of the `.bs` file.
+/// An error inside a minified bundle points at the line of the `.bls` file.
 test "t6_bundled_error_maps_to_the_source" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
         let out = "out/test-bundle"
         std.sys.Fs.make_dir_all("$out/lib")?
         let maps: Map<str, ModuleMap> = Map.new()
-        assert run_compile("fixtures/bundle", "main.bs", out, "../../runtime/index.js", false, mut maps)? == ""
+        assert run_compile("fixtures/bundle", "main.bls", out, "../../runtime/index.js", false, mut maps)? == ""
         std.sys.Fs.write("$out/entry.js", std.bytes.of_str("import { main } from \"./main.js\";\nmain();\n"))?
         let log = run_program("bun", ["build", "$out/entry.js", "--outdir=$out/dist", "--minify", "--sourcemap=linked", "--target=node"])?
         let map = std.sys.Fs.read_text("$out/dist/entry.js.map")?
@@ -262,8 +262,8 @@ test "t6_bundled_error_maps_to_the_source" {
         let trace = run_program("node", ["--enable-source-maps", "$out/dist/entry.js"])?
         std.sys.Fs.write("$out/trace.txt", std.bytes.of_str(trace))?
         assert trace.contains("divide_by_zero")
-        assert trace.contains("lib/math.bs:4:")
-        assert trace.contains("main.bs:5:")
+        assert trace.contains("lib/math.bls:4:")
+        assert trace.contains("main.bls:5:")
     }
 }
 
@@ -272,8 +272,8 @@ test "t6_unsupported_is_an_error" {
     provide { std.sys.SystemFs } {
         std.sys.Fs.make_dir_all("out/test-js")?
         let maps: Map<str, ModuleMap> = Map.new()
-        let found = run_compile("fixtures/bundle", "view.bsx", "out/test-js", "../../runtime/index.js", false, mut maps)?
-        assert found == "view.bsx@170 E_JS_UNSUPPORTED a bounded generic method on a trait value cannot be turned into JavaScript yet"
+        let found = run_compile("fixtures/bundle", "view.blsx", "out/test-js", "../../runtime/index.js", false, mut maps)?
+        assert found == "view.blsx@170 E_JS_UNSUPPORTED a bounded generic method on a trait value cannot be turned into JavaScript yet"
     }
 }
 
