@@ -959,8 +959,12 @@ export async function startDevServer(options = {}) {
     return false;
   }
 
+  // Requests wait for the first compile; a page from before it would have nothing to show and load twice.
+  let firstDone;
+  const first = new Promise((r) => { firstDone = r; });
   const server = createServer(async (req, res) => {
     try {
+      await first;
       if (req.method !== "GET" && req.method !== "HEAD") {
         sendError(req, res, 405, "method not allowed");
         return;
@@ -1089,12 +1093,15 @@ export async function startDevServer(options = {}) {
   const port = await listenWithPortFallback(server, host, requestedPort, strictPort);
 
   spawnCompiler();
-  await runCompileLoop();
+  // Watching comes first, so that a save during the first compile is not lost.
   await startWatcher();
+  await runCompileLoop();
+  firstDone();
 
   async function close() {
     if (closing) return;
     closing = true;
+    firstDone();
     clearInterval(keepaliveTimer);
     if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
