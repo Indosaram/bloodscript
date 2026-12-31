@@ -2,7 +2,7 @@
 namespace js
 
 /// `code` still has position marks, see `render_marked`. `imports` are module paths in the project.
-pub struct JsModule { pub path: str, pub code: str, pub imports: Vec<str>, pub diags: Vec<syntax.Diag> }
+pub struct JsModule { pub path: str, pub code: str, pub imports: Vec<str>, pub diags: Vec<syntax.Diag>, pub views: Vec<ViewUse> }
 
 /// `a/b.bs` as `a/b.js`.
 pub fn output_path(module: str) -> str {
@@ -47,7 +47,7 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
         head.push("import * as $$m$i from ${gen_quote(module_relative(m.path, output_path(g.imports[i])))};\n")
     }
     for i in 0..g.externs.len() { head.push("import * as $$j$i from ${gen_quote(g.externs[i])};\n") }
-    JsModule { path: output_path(m.path), code: "$head${g.templates}$types_code${g.maker_code}${g.shared_code}$consts$functions", imports: g.imports.clone(), diags: g.diags.clone() }
+    JsModule { path: output_path(m.path), code: "$head${g.templates}$types_code${g.maker_code}${g.shared_code}$consts$functions", imports: g.imports.clone(), diags: g.diags.clone(), views: g.views.clone() }
 }
 
 /// The mistakes in one definition that only show when it is turned into JavaScript.
@@ -236,7 +236,7 @@ priv fn module_fn(
     g.line("${gen_mark(b.body.span)}$word $name(${std.text.join(params, ", ")}) {")
     block(env, mut g, b.body, if b.sig.ret == .Unit { Dest.Discard } else { Dest.Return })
     g.line("}")
-    // The program starts by calling `main`, which cannot be asked for its type at run time.
-    if name == "main" && takes_ctx { g.line("main.takesServices = true;") }
+    // These are called from outside the program, where their types are not known.
+    if name is "main" | "paths" && takes_ctx { g.line("$name.takesServices = true;") }
     g.dicts = []
 }
