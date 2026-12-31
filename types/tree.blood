@@ -115,7 +115,7 @@ namespace types
 @derive(Eq, Hash, Show) pub struct Question { pub kind: str, pub key: str }
 
 /// One checked definition. Impls and layers have one body per method; a const has one body that yields its value;
-/// structs, enums, traits, aliases, and externs have none.
+/// structs, enums, traits, aliases, and externs have none. `defaults` holds checked default expressions for editors.
 @derive(Eq, Show) pub struct TypedDef {
-    pub id: hir.DefId, pub bodies: Vec<TBody>, pub diags: Vec<syntax.Diag>, pub asked: Vec<Question>,
+    pub id: hir.DefId, pub bodies: Vec<TBody>, pub defaults: Vec<TBody>, pub diags: Vec<syntax.Diag>, pub asked: Vec<Question>,
 }

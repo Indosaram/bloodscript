@@ -5,11 +5,12 @@ namespace types
 pub fn check_def(env: Env, m: hir.Module, d: hir.Def) -> TypedDef {
     let cx = Cx.new(m.path)
     let bodies: Vec<TBody> = []
+    let defaults: Vec<TBody> = []
     if d.item < m.file.items.len() {
         env.ask_deps(mut cx, def_key(d.id))
-        check_item(env, mut cx, m, d, m.file.items[d.item], mut bodies)
+        check_item(env, mut cx, m, d, m.file.items[d.item], mut bodies, mut defaults)
     }
-    TypedDef { id: d.id.clone(), bodies, diags: check_order(cx.diags), asked: cx.asked }
+    TypedDef { id: d.id.clone(), bodies, defaults, diags: check_order(cx.diags), asked: cx.asked }
 }
 
 /// Sorted by position, without repeats.
@@ -43,7 +44,7 @@ priv fn check_json_fields(mut cx: Cx, fields: Vec<syntax.FieldDef>, in_variant: 
     json_check_names(mut cx, all, in_variant)
 }
 
-priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax.Item, mut bodies: Vec<TBody>) {
+priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax.Item, mut bodies: Vec<TBody>, mut defaults: Vec<TBody>) {
     if !(item.kind is .Fn { .. }) { for a in item.attrs { cx.error("E_ATTRIBUTE", a.span, "attributes can only be written on functions of a module") } }
     match item.kind {
         .Fn { decl } => {
@@ -55,7 +56,7 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
                     cx.error("E_WASM_SERVICE", decl.name.span, "WebAssembly code cannot use services")
                 }
             }
-            if check_fn(env, mut cx, info, decl) is .Some(b) { bodies.push(b.clone()) }
+            if check_fn(env, mut cx, def_key(d.id), info, decl, mut defaults) is .Some(b) { bodies.push(b.clone()) }
         }
         .Test { title, params, is_property, effects, body } => {
             let tys: Vec<Ty> = []
@@ -79,7 +80,7 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
             for p in info.params { tys.push(p.ty.clone()) }
             let sig = FnTy { is_async: false, params: tys, ret: std_ty("ViewNode", []), needs: info.render.clone(), fails: .None }
             if d.exported { check_private_sig(mut cx, m, sig, item.span) }
-            check_defaults(env, mut cx, info.params)
+            check_defaults(env, mut cx, def_key(d.id), info.params, mut defaults)
             cx.view = true
             cx.client = info.client.clone()
             for s in ["Dom", "Random"] {
@@ -112,7 +113,7 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
                 if info.trait_ty.is_none() && !check_owns(m, info.self_ty) {
                     cx.error("E_IMPL_ORPHAN", at, "methods can only be added in the module that defines the type")
                 }
-                check_methods(env, mut cx, info.methods, methods, mut bodies)
+                check_methods(env, mut cx, def_key(d.id), info.methods, methods, mut bodies, mut defaults)
                 return
             }
         }
@@ -124,12 +125,12 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
                 let optional: Vec<str> = if info.service == std_id("Http") { ["request"] } else if info.service == std_id("Dom") { ["push_url", "replace_url", "on_url"] } else { [] }
                 check_conforms(env, mut cx, of.methods, info.methods, methods, Map.new(), optional, service[0].span)
             }
-            check_methods(env, mut cx, info.methods, methods, mut bodies)
+            check_methods(env, mut cx, def_key(d.id), info.methods, methods, mut bodies, mut defaults)
         }
         .Struct { fields, .. } => {
             let .Some(.Struct { info }) = env.get(mut cx, d.id) else { return }
             cx.generics = info.generics.clone()
-            check_field_list(env, mut cx, m, d.exported, fields, info.fields)
+            check_field_list(env, mut cx, m, def_key(d.id), d.exported, fields, info.fields, mut defaults)
             check_json_fields(mut cx, fields, false)
             for i in 0..std.num.min(fields.len(), info.fields.len()) {
                 let seen: Vec<hir.DefId> = []
@@ -148,7 +149,7 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
             json_check_names(mut cx, renamed, false)
             for i in 0..std.num.min(variants.len(), info.variants.len()) {
                 if variants[i].body is .Record { fields } {
-                    check_field_list(env, mut cx, m, d.exported, fields, info.variants[i].fields)
+                    check_field_list(env, mut cx, m, "${def_key(d.id)}.${info.variants[i].name}", d.exported, fields, info.variants[i].fields, mut defaults)
                     check_json_fields(mut cx, fields, true)
                 } else if d.exported {
                     for f in info.variants[i].fields { check_private(mut cx, m, f.ty, variants[i].name.span) }
@@ -158,8 +159,17 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
         .Trait { methods, .. } => {
             let .Some(.Trait { info }) = env.get(mut cx, d.id) else { return }
             check_method_names(mut cx, methods)
-            if d.exported {
-                for i in 0..std.num.min(methods.len(), info.methods.len()) { check_private_sig(mut cx, m, info.methods[i].sig, methods[i].name.span) }
+            cx.generics = info.generics.clone()
+            cx.self_ty = .Some(.Param { name: "Self" })
+            for i in 0..std.num.min(methods.len(), info.methods.len()) {
+                if d.exported { check_private_sig(mut cx, m, info.methods[i].sig, methods[i].name.span) }
+                let generics = cx.generics.clone()
+                let bounds = cx.bounds.clone()
+                for g in info.methods[i].generics { cx.generics.push(g.clone()) }
+                for b in info.methods[i].bounds { cx.bounds.push(b.clone()) }
+                check_defaults(env, mut cx, "${def_key(d.id)}.${info.methods[i].name}", info.methods[i].params, mut defaults)
+                cx.generics = move generics
+                cx.bounds = move bounds
             }
         }
         .Alias { name, .. } => {
@@ -175,7 +185,10 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
                         names.push(decl.name.clone())
                         check_param_names(mut cx, decl.params)
                         let id = hir.DefId { module: d.id.module.clone(), name: decl.name.text.clone() }
-                        if env.get(mut cx, id) is .Some(.ExternFn { info }) { check_extern_fn(env, mut cx, info, decl.name.span) }
+                        if env.get(mut cx, id) is .Some(.ExternFn { info }) {
+                            check_extern_fn(env, mut cx, info, decl.name.span)
+                            check_defaults(env, mut cx, def_key(id), info.params, mut defaults)
+                        }
                     }
                     .Type { name } => names.push(name.clone()),
                 }
@@ -206,48 +219,52 @@ priv fn check_method_names(mut cx: Cx, methods: Vec<syntax.FnDecl>) {
     check_unique(mut cx, names)
 }
 
-priv fn check_field_list(env: Env, mut cx: Cx, m: hir.Module, exported: bool, decls: Vec<syntax.FieldDef>, infos: Vec<FieldInfo>) {
+priv fn check_field_list(env: Env, mut cx: Cx, m: hir.Module, owner_key: str, exported: bool, decls: Vec<syntax.FieldDef>, infos: Vec<FieldInfo>, mut defaults: Vec<TBody>) {
     let names: Vec<syntax.Name> = []
-    for f in decls { names.push(f.name.clone()) }
+    let forbidden: Vec<str> = []
+    for f in decls { names.push(f.name.clone()); forbidden.push(f.name.text.clone()) }
     check_unique(mut cx, names)
     for i in 0..std.num.min(decls.len(), infos.len()) {
         if exported { check_private(mut cx, m, infos[i].ty, decls[i].name.span) }
-        if infos[i].default is .Some(v) { check_declared_default(env, mut cx, v, infos[i].ty) }
+        if infos[i].default is .Some(v) {
+            defaults.push(check_declared_default(env, mut cx, "$owner_key#${infos[i].name}", v, infos[i].ty, forbidden))
+        }
     }
 }
 
-priv fn check_declared_default(env: Env, mut cx: Cx, value: syntax.Expr, want: Ty) {
-    if is_default(value) {
-        let _ = check_as(env, mut cx, value, want)
-    } else {
-        cx.error("E_DEFAULT", value.span, "a default must be a literal, `None`, `()`, or `[]`")
+priv fn check_defaults(env: Env, mut cx: Cx, owner_key: str, params: Vec<ParamInfo>, mut defaults: Vec<TBody>) {
+    let forbidden: Vec<str> = []
+    for p in params { forbidden.push(p.name.clone()) }
+    for p in params {
+        if p.default is .Some(v) {
+            defaults.push(check_declared_default(env, mut cx, "$owner_key#${p.name}", v, p.ty, forbidden))
+        }
     }
-}
-
-priv fn check_defaults(env: Env, mut cx: Cx, params: Vec<ParamInfo>) {
-    for p in params { if p.default is .Some(v) { check_declared_default(env, mut cx, v, p.ty) } }
 }
 
 /// Check a function whose surrounding generics, bounds, and Self are already in `cx`.
-priv fn check_fn(env: Env, mut cx: Cx, info: FnInfo, decl: syntax.FnDecl) -> Option<TBody> {
-    let .Some(body) = decl.body else { return .None }
+priv fn check_fn(env: Env, mut cx: Cx, owner_key: str, info: FnInfo, decl: syntax.FnDecl, mut defaults: Vec<TBody>) -> Option<TBody> {
     let generics = cx.generics.clone()
     let effects = cx.effects.clone()
     let bounds = cx.bounds.clone()
     for g in info.generics { cx.generics.push(g.clone()) }
     for e in info.effects { cx.effects.push(e.clone()) }
     for b in info.bounds { cx.bounds.push(b.clone()) }
-    check_defaults(env, mut cx, info.params)
-    let out = check_body(env, mut cx, info.name, decl.params, info.sig, body)
+    check_defaults(env, mut cx, owner_key, info.params, mut defaults)
+    let out: Option<TBody> = if decl.body is .Some(body) {
+        .Some(check_body(env, mut cx, info.name, decl.params, info.sig, body))
+    } else {
+        .None
+    }
     cx.generics = move generics
     cx.effects = move effects
     cx.bounds = move bounds
-    .Some(out)
+    out
 }
 
-priv fn check_methods(env: Env, mut cx: Cx, infos: Vec<FnInfo>, decls: Vec<syntax.FnDecl>, mut bodies: Vec<TBody>) {
+priv fn check_methods(env: Env, mut cx: Cx, owner_key: str, infos: Vec<FnInfo>, decls: Vec<syntax.FnDecl>, mut bodies: Vec<TBody>, mut defaults: Vec<TBody>) {
     for i in 0..std.num.min(infos.len(), decls.len()) {
-        if check_fn(env, mut cx, infos[i], decls[i]) is .Some(b) { bodies.push(b.clone()) }
+        if check_fn(env, mut cx, "$owner_key.${infos[i].name}", infos[i], decls[i], mut defaults) is .Some(b) { bodies.push(b.clone()) }
     }
 }
 

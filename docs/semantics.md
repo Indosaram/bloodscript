@@ -57,7 +57,7 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - A trap stops the current task and cannot be caught by `try`. It reports a code and source position.
 - `await` is allowed only in async functions and closures. An async call starts immediately; dropping it without `await` or `spawn(...)` is an error, also with `let _ =` or inside a list, tuple, or `Option` that is never read.
 
-- Parameter and field defaults are literals, `None`, `()`, or `[]`.
+- Parameter, prop, and field defaults may be any expression that needs no service, is not async, cannot fail, does not use `return`, and does not refer to other parameters, fields, or itself (`E_DEFAULT`). A default is evaluated anew each time it is used (including for a missing field in `Json.parse`), with names resolved in the module where it is written.
 - `?` on a call to an async function that `fails` must be directly under `await`, where the failure appears. `spawn` takes only calls that cannot fail.
 - Inside `try`, `?` and `fail` go to its `catch`, whose arms must cover the one error type raised in the body.
 

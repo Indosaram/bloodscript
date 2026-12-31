@@ -19,6 +19,7 @@ After each change run `bls check`; `--format json` gives the same mistakes as da
 - An enum value is `Status.Empty`. Just `Empty` works only where the type is already known: in `match`, for a parameter, a declared result, or
   `let s: Status = Empty`.
 - Functions name every parameter type, the result, the services in `needs`, and the failure in `fails`. Closures need none of that.
+- Parameter, prop, and field defaults can be any pure expression (such as `Map.new()`, `Set.new()`, a struct or enum literal, a constant, or a helper call) that needs no service, is not async, cannot fail, and does not refer to other parameters or fields. Each use evaluates the default anew.
 
 ## Values and functions
 ```bls

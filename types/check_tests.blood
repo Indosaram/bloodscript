@@ -831,3 +831,91 @@ fn inspect(raw: str) -> str {
     assert check_test_codes(ok) == ""
 }
 
+test "t4_rich_defaults_allowed_and_rejected" {
+    let ok = """
+let BASE: i32 = 10
+fn make_num() -> i32 { BASE + 5 }
+fn may_fail() -> i32 fails str { fail "nope" }
+struct Point { x: i32 = -1, y: i32 = 0 }
+enum Shape { Dot, Rect { w: i32 = BASE, h: i32 = make_num() } }
+struct Bag<T> {
+    items: List<T> = [],
+    meta: Map<str, T> = Map.new(),
+    tags: Set<str> = Set.new(),
+    origin: Point = Point { x: 0, y: 0 },
+    shape: Shape = Shape.Rect { w: 2 },
+    nums: List<i32> = [1, 2, -3],
+    pair: (i32, str) = (-4, "ok"),
+    computed: i32 = {
+        let a = 2
+        a + BASE
+    },
+    caught: i32 = try { may_fail()? } catch { _ => 7 },
+}
+fn f(
+    m: Map<str, i32> = Map.new(),
+    s: Set<i32> = Set.new(),
+    p: Point = Point {},
+    n: i32 = -7,
+    xs: List<i32> = [1, 2],
+    pair: (i32, bool) = (1, true),
+) -> i32 { m.len() + s.len() + p.x + n + xs.len() + pair.0 }
+fn make_map<K: Key, V>(m: Map<K, V> = Map.new()) -> Map<K, V> { m }
+fn use_all() {
+    let _: Bag<i32> = Bag {}
+    let _ = f()
+    let _: Map<str, i32> = make_map()
+}
+"""
+    assert check_test_codes(ok) == ""
+
+    // View prop defaults in .blsx
+    let v_ok = """
+struct Point { x: i32 = -1, y: i32 = 0 }
+view Badge(p: Point = Point {}, tags: Set<str> = Set.new()) { <p>{p.x}</p> }
+view App() { <Badge /> }
+"""
+    assert check_test_codes(v_ok) == ""
+
+    // Service in default -> E_DEFAULT
+    let svc = "import { Clock } from \"std/shared\"\nfn f(t: f64 = Clock.now_ms()) -> f64 { t }\n"
+    assert check_test_codes(svc).starts_with("E_DEFAULT:")
+
+    // Async await in default -> E_DEFAULT
+    let aw = "async fn get_n() -> i32 { 1 }\nasync fn f(x: i32 = await get_n()) -> i32 { x }\n"
+    assert check_test_codes(aw).starts_with("E_DEFAULT:")
+
+    // Direct async call in default -> E_DEFAULT
+    let ac = "async fn get_n() -> i32 { 1 }\nfn f(p: Promise<i32> = get_n()) -> Promise<i32> { p }\n"
+    assert check_test_codes(ac).starts_with("E_DEFAULT:")
+
+    // Failure propagation in default -> E_DEFAULT
+    let fl = "fn bad() -> i32 fails str { fail \"x\" }\nfn f(x: i32 = bad()?) -> i32 fails str { x }\n"
+    assert check_test_codes(fl).starts_with("E_DEFAULT:")
+
+    // Explicit fail in default -> E_DEFAULT
+    let fl2 = "fn f(x: i32 = { fail \"x\" }) -> i32 fails str { x }\n"
+    assert check_test_codes(fl2).starts_with("E_DEFAULT:")
+
+    // Referring to another parameter -> E_DEFAULT
+    let rp = "fn f(a: i32, b: i32 = a + 1) -> i32 { b }\n"
+    assert check_test_codes(rp).starts_with("E_DEFAULT:")
+
+    // Referring to another struct field -> E_DEFAULT
+    let rf = "struct S { a: i32, b: i32 = a + 1 }\n"
+    assert check_test_codes(rf).starts_with("E_DEFAULT:")
+
+    // Referring to self in method default -> E_DEFAULT
+    let rs = "struct S { a: i32 }\nimpl S { fn m(self: S, x: i32 = self.a) -> i32 { x } }\n"
+    assert check_test_codes(rs).starts_with("E_DEFAULT:")
+
+    // Return inside default -> E_DEFAULT
+    let ret = "fn f(x: i32 = { return 1 }) -> i32 { x }\n"
+    assert check_test_codes(ret).starts_with("E_DEFAULT:")
+
+    // Self-referential default -> E_DEFAULT (must not loop)
+    let cyc = "fn f(x: i32 = f()) -> i32 { x }\n"
+    assert check_test_codes(cyc).starts_with("E_DEFAULT:")
+    let cyc2 = "struct Node { next: Option<Node> = Some(Node {}) }\n"
+    assert check_test_codes(cyc2).starts_with("E_DEFAULT:")
+}

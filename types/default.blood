@@ -1,0 +1,553 @@
+/// Checking and expanding parameter and field default expressions.
+namespace types
+
+/// Check a default expression where it is declared. Reports `E_DEFAULT` when it needs a service,
+/// is async, can fail, uses `return`, depends on itself, or refers to another parameter or field.
+fn check_declared_default(
+    env: Env,
+    mut cx: Cx,
+    key: str,
+    value: syntax.Expr,
+    want: Ty,
+    forbidden: Vec<str>,
+) -> TBody {
+    let dcx = Cx.new(cx.module)
+    dcx.generics = cx.generics.clone()
+    dcx.bounds = cx.bounds.clone()
+    dcx.self_ty = cx.self_ty.clone()
+    dcx.default_stack = cx.default_stack.clone()
+    dcx.default_stack.push(key.clone())
+    dcx.frames.push(Frame { ret: want.clone(), fails: .None, is_async: false, needs: Needs.none(), loops: 0, tries: [] })
+
+    let e = check_as(env, mut dcx, value, want)
+    let sig = FnTy { is_async: false, params: [], ret: want.clone(), needs: Needs.none(), fails: .None }
+    let raw = TBody {
+        name: key.clone(),
+        params: [],
+        sig: sig.clone(),
+        locals: dcx.locals.clone(),
+        body: TBlock { stmts: [], tail: .Some(Box.new(move e)), span: value.span },
+    }
+    let done = finish_body(env, mut dcx, move raw)
+    if done.body.tail is .Some(tail) {
+        default_validate_expr(tail.view(), mut dcx)
+    }
+
+    for q in dcx.asked {
+        cx.ask(q.kind, q.key)
+    }
+    for d in dcx.diags {
+        cx.diags.push(default_normalize_diag(d, forbidden))
+    }
+    done
+}
+
+/// Fill in a default expression at a use site (call, struct/variant literal, or view prop).
+/// Names resolve in `def_module`; mistakes in the default itself are reported where it is declared.
+pub fn check_default_use(
+    env: Env,
+    mut cx: Cx,
+    def_module: str,
+    owner_key: str,
+    member: str,
+    generics: Vec<str>,
+    bounds: Vec<Bound>,
+    self_ty: Option<Ty>,
+    tmap: Map<str, Ty>,
+    value: syntax.Expr,
+    decl_ty: Ty,
+    use_span: syntax.Span,
+) -> TExpr {
+    let key = "$owner_key#$member"
+    if cx.default_stack.contains(key) {
+        cx.error("E_DEFAULT", use_span, "a default cannot depend on itself")
+        return TExpr.error(use_span)
+    }
+    let dcx = Cx.new(def_module)
+    dcx.generics = generics.clone()
+    dcx.bounds = bounds.clone()
+    dcx.self_ty = self_ty.clone()
+    dcx.default_stack = cx.default_stack.clone()
+    dcx.default_stack.push(key.clone())
+    dcx.frames.push(Frame { ret: decl_ty.clone(), fails: .None, is_async: false, needs: Needs.none(), loops: 0, tries: [] })
+
+    let e = check_as(env, mut dcx, value, decl_ty)
+    let sig = FnTy { is_async: false, params: [], ret: decl_ty.clone(), needs: Needs.none(), fails: .None }
+    let raw = TBody {
+        name: key.clone(),
+        params: [],
+        sig,
+        locals: dcx.locals.clone(),
+        body: TBlock { stmts: [], tail: .Some(Box.new(move e)), span: value.span },
+    }
+    let done = finish_body(env, mut dcx, move raw)
+    if done.body.tail is .Some(tail) {
+        default_validate_expr(tail.view(), mut dcx)
+    }
+
+    for q in dcx.asked {
+        cx.ask(q.kind, q.key)
+    }
+    if !dcx.diags.is_empty() {
+        return TExpr.error(use_span)
+    }
+    let .Some(tail) = done.body.tail else { return TExpr.error(use_span) }
+    let offset = cx.locals.len()
+    let emap: Map<str, Needs> = Map.new()
+    for l in done.locals {
+        cx.locals.push(Local {
+            name: l.name.clone(),
+            ty: subst(l.ty, tmap, emap),
+            kind: l.kind,
+            span: use_span,
+        })
+    }
+    for r in dcx.read {
+        cx.read.push(r + offset)
+    }
+    subst_default_expr(tail.view().to_owned(), tmap, offset, use_span)
+}
+
+/// Evaluate a struct or enum field default for `Json.parse` code generation.
+pub fn eval_default_for_json(
+    env: Env,
+    def_module: str,
+    owner_key: str,
+    member: str,
+    generics: Vec<str>,
+    tmap: Map<str, Ty>,
+    value: syntax.Expr,
+    decl_ty: Ty,
+) -> Option<(TExpr, Vec<Local>)> {
+    let key = "$owner_key#$member"
+    let dcx = Cx.new(def_module)
+    dcx.generics = generics.clone()
+    dcx.default_stack.push(key.clone())
+    dcx.frames.push(Frame { ret: decl_ty.clone(), fails: .None, is_async: false, needs: Needs.none(), loops: 0, tries: [] })
+
+    let e = check_as(env, mut dcx, value, decl_ty)
+    let sig = FnTy { is_async: false, params: [], ret: decl_ty.clone(), needs: Needs.none(), fails: .None }
+    let raw = TBody {
+        name: key.clone(),
+        params: [],
+        sig,
+        locals: dcx.locals.clone(),
+        body: TBlock { stmts: [], tail: .Some(Box.new(move e)), span: value.span },
+    }
+    let done = finish_body(env, mut dcx, move raw)
+    if done.body.tail is .Some(tail) {
+        default_validate_expr(tail.view(), mut dcx)
+    }
+    if !dcx.diags.is_empty() {
+        return .None
+    }
+    let .Some(tail) = done.body.tail else { return .None }
+    let emap: Map<str, Needs> = Map.new()
+    let zero_span = syntax.Span { start: 0, end: 0 }
+    let locals: Vec<Local> = []
+    for l in done.locals {
+        locals.push(Local {
+            name: l.name.clone(),
+            ty: subst(l.ty, tmap, emap),
+            kind: l.kind,
+            span: zero_span,
+        })
+    }
+    let out = subst_default_expr(tail.view().to_owned(), tmap, 0, zero_span)
+    .Some((out, locals))
+}
+
+/// Return enclosing generics, bounds, and `Self` type for a function/method info.
+fn default_fn_context(env: Env, info: FnInfo) -> (Vec<str>, Vec<Bound>, Option<Ty>) {
+    let generics: Vec<str> = []
+    let bounds: Vec<Bound> = []
+    let self_ty: Option<Ty> = .None
+    if info.owner is .Some(owner) {
+        let matched = false
+        for imp in env.impls {
+            if imp.id == owner {
+                for g in imp.generics { generics.push(g.clone()) }
+                for b in imp.bounds { bounds.push(b.clone()) }
+                self_ty = .Some(imp.self_ty.clone())
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            if env.meanings.get_view(def_key(owner)) is .Some(m) {
+                if m.to_owned() is .Trait { info: tr } {
+                    for g in tr.generics { generics.push(g.clone()) }
+                    self_ty = .Some(.Param { name: "Self" })
+                }
+            }
+        }
+    }
+    for g in info.generics { generics.push(g.clone()) }
+    for b in info.bounds { bounds.push(b.clone()) }
+    (generics, bounds, self_ty)
+}
+
+/// Rewrite disallowed-in-default errors to a single clear `E_DEFAULT` code.
+priv fn default_normalize_diag(d: syntax.Diag, forbidden: Vec<str>) -> syntax.Diag {
+    if d.code == "E_NEEDS" {
+        return syntax.Diag { code: "E_DEFAULT", span: d.span, message: "a default cannot use services" }
+    }
+    if d.code == "E_AWAIT" && d.message.contains("async function") {
+        return syntax.Diag { code: "E_DEFAULT", span: d.span, message: "a default cannot be async" }
+    }
+    if d.code == "E_FAIL_TARGET" {
+        return syntax.Diag { code: "E_DEFAULT", span: d.span, message: "a default cannot fail" }
+    }
+    if d.code == "E_TYPE" && (d.message.starts_with("cannot apply '?' to ") || d.message.starts_with("'?' on Option ") || d.message.starts_with("'?' on Result ")) {
+        return syntax.Diag { code: "E_DEFAULT", span: d.span, message: "a default cannot fail" }
+    }
+    if d.code == "E_REACTIVE_OUTSIDE_VIEW" || d.code == "E_MARKUP_OUTSIDE_VIEW" {
+        return syntax.Diag { code: "E_DEFAULT", span: d.span, message: "a default cannot use view-only expressions" }
+    }
+    if d.code == "E_UNKNOWN_NAME" {
+        for name in forbidden {
+            if d.message == "unknown name `$name`" || d.message.starts_with("unknown name `$name`;") {
+                return syntax.Diag { code: "E_DEFAULT", span: d.span, message: "a default cannot refer to `$name`" }
+            }
+        }
+    }
+    d.clone()
+}
+
+/// Check for constructs that normal type checking allows without a frame, such as calling an async
+/// function directly or using `return` outside a closure.
+priv fn default_validate_expr(e: TExpr, mut cx: Cx) {
+    match e.kind {
+        .Closure { .. } => {}
+        .Interp { parts } => {
+            for p in parts { if p is .Show { value } { default_validate_expr(value, mut cx) } }
+        }
+        .Tuple { items } | .List { items } => {
+            for it in items { default_validate_expr(it, mut cx) }
+        }
+        .Struct { fields, base, .. } => {
+            for f in fields { default_validate_expr(f.value, mut cx) }
+            if base is .Some(b) { default_validate_expr(b.view(), mut cx) }
+        }
+        .Variant { fields, .. } => {
+            for f in fields { default_validate_expr(f.value, mut cx) }
+        }
+        .Field { target, .. } => default_validate_expr(target.view(), mut cx),
+        .Index { target, index } => {
+            default_validate_expr(target.view(), mut cx)
+            default_validate_expr(index.view(), mut cx)
+        }
+        .Call { callee, args, sig } => {
+            if sig.view().is_async {
+                cx.error("E_DEFAULT", e.span, "a default cannot be async")
+            }
+            if callee is .Value { callee: c } { default_validate_expr(c.view(), mut cx) }
+            for a in args { default_validate_expr(a, mut cx) }
+        }
+        .Propagate { inner, leave } => {
+            if leave != .Fails {
+                cx.error("E_DEFAULT", e.span, "a default cannot fail")
+            }
+            default_validate_expr(inner.view(), mut cx)
+        }
+        .Not { inner } | .Neg { inner } | .Await { inner } | .ToDyn { inner, .. } => {
+            default_validate_expr(inner.view(), mut cx)
+        }
+        .Coalesce { left, right, .. } | .Binary { left, right, .. } => {
+            default_validate_expr(left.view(), mut cx)
+            default_validate_expr(right.view(), mut cx)
+        }
+        .If { cond, then, otherwise } => {
+            match cond.view() {
+                .Expr { value } | .Let { value, .. } => default_validate_expr(value, mut cx),
+            }
+            default_validate_block(then, mut cx)
+            if otherwise is .Some(o) { default_validate_expr(o.view(), mut cx) }
+        }
+        .Match { subject, arms } => {
+            default_validate_expr(subject.view(), mut cx)
+            for a in arms {
+                if a.guard is .Some(g) { default_validate_expr(g, mut cx) }
+                default_validate_expr(a.body, mut cx)
+            }
+        }
+        .Provide { body, .. } | .Block { block: body } => default_validate_block(body, mut cx),
+        .Try { body, arms, .. } => {
+            default_validate_block(body, mut cx)
+            for a in arms {
+                if a.guard is .Some(g) { default_validate_expr(g, mut cx) }
+                default_validate_expr(a.body, mut cx)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn default_validate_block(b: TBlock, mut cx: Cx) {
+    for s in b.stmts {
+        match s.kind {
+            .Return { value } => {
+                cx.error("E_DEFAULT", s.span, "a default cannot use `return`")
+                if value is .Some(v) { default_validate_expr(v, mut cx) }
+            }
+            .Let { value, otherwise, .. } => {
+                default_validate_expr(value, mut cx)
+                if otherwise is .Some(ob) { default_validate_block(ob, mut cx) }
+            }
+            .Reactive { value, .. } | .Fail { value } | .Expr { value } => default_validate_expr(value, mut cx),
+            .Effect { body } => default_validate_block(body, mut cx),
+            .Assign { target, value, .. } => {
+                default_validate_expr(target, mut cx)
+                default_validate_expr(value, mut cx)
+            }
+            .For { iter, body, .. } => {
+                default_validate_expr(iter, mut cx)
+                default_validate_block(body, mut cx)
+            }
+            .While { cond, body } => {
+                default_validate_expr(cond, mut cx)
+                default_validate_block(body, mut cx)
+            }
+            .Break | .Continue | .Error => {}
+        }
+    }
+    if b.tail is .Some(t) { default_validate_expr(t.view(), mut cx) }
+}
+
+priv fn subst_default_tys(tys: Vec<Ty>, tmap: Map<str, Ty>) -> Vec<Ty> {
+    let emap: Map<str, Needs> = Map.new()
+    let out: Vec<Ty> = []
+    for t in tys { out.push(subst(t, tmap, emap)) }
+    out
+}
+
+priv fn subst_default_callee(c: Callee, tmap: Map<str, Ty>, offset: u64, sp: syntax.Span) -> Callee {
+    let emap: Map<str, Needs> = Map.new()
+    match c {
+        .Fn { id, type_args } => .Fn { id: id.clone(), type_args: subst_default_tys(type_args, tmap) },
+        .Method { owner, name, type_args } => .Method { owner: owner.clone(), name: name.clone(), type_args: subst_default_tys(type_args, tmap) },
+        .Builtin { ty, name, type_args } => .Builtin { ty: ty.clone(), name: name.clone(), type_args: subst_default_tys(type_args, tmap) },
+        .Bound { owner, name, self_ty, type_args } => .Bound {
+            owner: owner.clone(),
+            name: name.clone(),
+            self_ty: subst(self_ty, tmap, emap),
+            type_args: subst_default_tys(type_args, tmap),
+        },
+        .Dyn { owner, name } => .Dyn { owner: owner.clone(), name: name.clone() },
+        .Service { service, name, type_args } => .Service { service: service.clone(), name: name.clone(), type_args: subst_default_tys(type_args, tmap) },
+        .Extern { id, name } => .Extern { id: id.clone(), name: name.clone() },
+        .Value { callee } => .Value { callee: Box.new(subst_default_expr(callee.view().to_owned(), tmap, offset, sp)) },
+    }
+}
+
+priv fn subst_default_pat(p: TPattern, tmap: Map<str, Ty>, offset: u64, sp: syntax.Span) -> TPattern {
+    let emap: Map<str, Needs> = Map.new()
+    let kind: TPatternKind = match p.kind {
+        .Wild => .Wild,
+        .Bind { local } => .Bind { local: local + offset },
+        .Literal { value } => .Literal { value: Box.new(subst_default_expr(value.view().to_owned(), tmap, offset, sp)) },
+        .Tuple { items } => {
+            let out: Vec<TPattern> = []
+            for it in items { out.push(subst_default_pat(it, tmap, offset, sp)) }
+            .Tuple { items: out }
+        }
+        .Variant { id, index, name, fields } => {
+            let out: Vec<TFieldPattern> = []
+            for f in fields { out.push(TFieldPattern { name: f.name.clone(), pattern: subst_default_pat(f.pattern, tmap, offset, sp) }) }
+            .Variant { id: id.clone(), index, name: name.clone(), fields: out }
+        }
+        .Struct { id, fields } => {
+            let out: Vec<TFieldPattern> = []
+            for f in fields { out.push(TFieldPattern { name: f.name.clone(), pattern: subst_default_pat(f.pattern, tmap, offset, sp) }) }
+            .Struct { id: id.clone(), fields: out }
+        }
+        .Or { options } => {
+            let out: Vec<TPattern> = []
+            for o in options { out.push(subst_default_pat(o, tmap, offset, sp)) }
+            .Or { options: out }
+        }
+        .Error => .Error,
+    }
+    TPattern { kind, ty: subst(p.ty, tmap, emap), span: sp }
+}
+
+priv fn subst_default_block(b: TBlock, tmap: Map<str, Ty>, offset: u64, sp: syntax.Span) -> TBlock {
+    let stmts: Vec<TStmt> = []
+    for s in b.stmts { stmts.push(subst_default_stmt(s, tmap, offset, sp)) }
+    let tail: Option<Box<TExpr>> = match b.tail {
+        .Some(t) => .Some(Box.new(subst_default_expr(t.view().to_owned(), tmap, offset, sp))),
+        .None => .None,
+    }
+    TBlock { stmts, tail, span: sp }
+}
+
+priv fn subst_default_stmt(s: TStmt, tmap: Map<str, Ty>, offset: u64, sp: syntax.Span) -> TStmt {
+    let kind: TStmtKind = match s.kind {
+        .Let { pattern, value, otherwise } => {
+            let ob: Option<TBlock> = match otherwise {
+                .Some(b) => .Some(subst_default_block(b, tmap, offset, sp)),
+                .None => .None,
+            }
+            .Let { pattern: subst_default_pat(pattern, tmap, offset, sp), value: subst_default_expr(value, tmap, offset, sp), otherwise: ob }
+        }
+        .Reactive { local, value } => .Reactive { local: local + offset, value: subst_default_expr(value, tmap, offset, sp) },
+        .Effect { body } => .Effect { body: subst_default_block(body, tmap, offset, sp) },
+        .Assign { target, op, value } => .Assign {
+            target: subst_default_expr(target, tmap, offset, sp),
+            op,
+            value: subst_default_expr(value, tmap, offset, sp),
+        },
+        .Return { value } => {
+            let rv: Option<TExpr> = match value {
+                .Some(v) => .Some(subst_default_expr(v, tmap, offset, sp)),
+                .None => .None,
+            }
+            .Return { value: rv }
+        }
+        .Fail { value } => .Fail { value: subst_default_expr(value, tmap, offset, sp) },
+        .Break => .Break,
+        .Continue => .Continue,
+        .For { pattern, iter, body } => .For {
+            pattern: subst_default_pat(pattern, tmap, offset, sp),
+            iter: subst_default_expr(iter, tmap, offset, sp),
+            body: subst_default_block(body, tmap, offset, sp),
+        },
+        .While { cond, body } => .While {
+            cond: subst_default_expr(cond, tmap, offset, sp),
+            body: subst_default_block(body, tmap, offset, sp),
+        },
+        .Expr { value } => .Expr { value: subst_default_expr(value, tmap, offset, sp) },
+        .Error => .Error,
+    }
+    TStmt { kind, span: sp }
+}
+
+priv fn subst_default_arms(arms: Vec<TArm>, tmap: Map<str, Ty>, offset: u64, sp: syntax.Span) -> Vec<TArm> {
+    let out: Vec<TArm> = []
+    for a in arms {
+        let g: Option<TExpr> = match a.guard {
+            .Some(ge) => .Some(subst_default_expr(ge, tmap, offset, sp)),
+            .None => .None,
+        }
+        out.push(TArm {
+            pattern: subst_default_pat(a.pattern, tmap, offset, sp),
+            guard: g,
+            body: subst_default_expr(a.body, tmap, offset, sp),
+        })
+    }
+    out
+}
+
+priv fn subst_default_expr(e: TExpr, tmap: Map<str, Ty>, offset: u64, sp: syntax.Span) -> TExpr {
+    let emap: Map<str, Needs> = Map.new()
+    let kind: TExprKind = match e.kind {
+        .Bool { value } => .Bool { value },
+        .Int { text } => .Int { text: text.clone() },
+        .Float { text } => .Float { text: text.clone() },
+        .Str { value } => .Str { value: value.clone() },
+        .Unit => .Unit,
+        .Interp { parts } => {
+            let out: Vec<TStrPart> = []
+            for p in parts {
+                match p {
+                    .Text { value } => out.push(.Text { value: value.clone() }),
+                    .Show { value } => out.push(.Show { value: subst_default_expr(value, tmap, offset, sp) }),
+                }
+            }
+            .Interp { parts: out }
+        }
+        .Local { id } => .Local { id: id + offset },
+        .Const { id } => .Const { id: id.clone() },
+        .FnRef { callee } => .FnRef { callee: subst_default_callee(callee, tmap, offset, sp) },
+        .Tuple { items } => {
+            let out: Vec<TExpr> = []
+            for it in items { out.push(subst_default_expr(it, tmap, offset, sp)) }
+            .Tuple { items: out }
+        }
+        .List { items } => {
+            let out: Vec<TExpr> = []
+            for it in items { out.push(subst_default_expr(it, tmap, offset, sp)) }
+            .List { items: out }
+        }
+        .Struct { id, fields, base } => {
+            let out: Vec<TField> = []
+            for f in fields { out.push(TField { name: f.name.clone(), value: subst_default_expr(f.value, tmap, offset, sp) }) }
+            let sb: Option<Box<TExpr>> = match base {
+                .Some(b) => .Some(Box.new(subst_default_expr(b.view().to_owned(), tmap, offset, sp))),
+                .None => .None,
+            }
+            .Struct { id: id.clone(), fields: out, base: sb }
+        }
+        .Variant { id, index, name, fields } => {
+            let out: Vec<TField> = []
+            for f in fields { out.push(TField { name: f.name.clone(), value: subst_default_expr(f.value, tmap, offset, sp) }) }
+            .Variant { id: id.clone(), index, name: name.clone(), fields: out }
+        }
+        .Field { target, name } => .Field { target: Box.new(subst_default_expr(target.view().to_owned(), tmap, offset, sp)), name: name.clone() },
+        .Index { target, index } => .Index {
+            target: Box.new(subst_default_expr(target.view().to_owned(), tmap, offset, sp)),
+            index: Box.new(subst_default_expr(index.view().to_owned(), tmap, offset, sp)),
+        },
+        .Call { callee, args, sig } => {
+            let out: Vec<TExpr> = []
+            for a in args { out.push(subst_default_expr(a, tmap, offset, sp)) }
+            .Call {
+                callee: subst_default_callee(callee, tmap, offset, sp),
+                args: out,
+                sig: Box.new(subst_sig(sig.view(), tmap, emap)),
+            }
+        }
+        .Propagate { inner, leave } => .Propagate { inner: Box.new(subst_default_expr(inner.view().to_owned(), tmap, offset, sp)), leave },
+        .Coalesce { left, right, leave } => .Coalesce {
+            left: Box.new(subst_default_expr(left.view().to_owned(), tmap, offset, sp)),
+            right: Box.new(subst_default_expr(right.view().to_owned(), tmap, offset, sp)),
+            leave,
+        },
+        .Not { inner } => .Not { inner: Box.new(subst_default_expr(inner.view().to_owned(), tmap, offset, sp)) },
+        .Neg { inner } => .Neg { inner: Box.new(subst_default_expr(inner.view().to_owned(), tmap, offset, sp)) },
+        .Await { inner } => .Await { inner: Box.new(subst_default_expr(inner.view().to_owned(), tmap, offset, sp)) },
+        .Binary { op, left, right } => .Binary {
+            op,
+            left: Box.new(subst_default_expr(left.view().to_owned(), tmap, offset, sp)),
+            right: Box.new(subst_default_expr(right.view().to_owned(), tmap, offset, sp)),
+        },
+        .If { cond, then, otherwise } => {
+            let nc: TCond = match cond.view() {
+                .Expr { value } => .Expr { value: subst_default_expr(value, tmap, offset, sp) },
+                .Let { pattern, value } => .Let {
+                    pattern: subst_default_pat(pattern, tmap, offset, sp),
+                    value: subst_default_expr(value, tmap, offset, sp),
+                },
+            }
+            let no: Option<Box<TExpr>> = match otherwise {
+                .Some(o) => .Some(Box.new(subst_default_expr(o.view().to_owned(), tmap, offset, sp))),
+                .None => .None,
+            }
+            .If { cond: Box.new(nc), then: subst_default_block(then, tmap, offset, sp), otherwise: no }
+        }
+        .Match { subject, arms } => .Match {
+            subject: Box.new(subst_default_expr(subject.view().to_owned(), tmap, offset, sp)),
+            arms: subst_default_arms(arms, tmap, offset, sp),
+        },
+        .Closure { params, sig, body } => {
+            let ps: Vec<u64> = []
+            for p in params { ps.push(p + offset) }
+            .Closure {
+                params: ps,
+                sig: Box.new(subst_sig(sig.view(), tmap, emap)),
+                body: subst_default_block(body, tmap, offset, sp),
+            }
+        }
+        .Provide { layers, body } => .Provide { layers: layers.clone(), body: subst_default_block(body, tmap, offset, sp) },
+        .Try { body, error, arms } => .Try {
+            body: subst_default_block(body, tmap, offset, sp),
+            error: subst(error, tmap, emap),
+            arms: subst_default_arms(arms, tmap, offset, sp),
+        },
+        .Block { block } => .Block { block: subst_default_block(block, tmap, offset, sp) },
+        .ToDyn { inner, owner } => .ToDyn { inner: Box.new(subst_default_expr(inner.view().to_owned(), tmap, offset, sp)), owner: owner.clone() },
+        .Markup { node } => .Markup { node: node.clone() },
+        .Error => .Error,
+    }
+    TExpr { kind, ty: subst(e.ty, tmap, emap), span: sp }
+}
