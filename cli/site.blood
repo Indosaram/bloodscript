@@ -30,16 +30,28 @@ fn site_plan(graphs: Vec<hir.Graph>, mut r: Report) -> Option<Site> {
     }
     if pages.is_empty() { return .None }
     let env = types.Env.build(graph)
-    let exported: Set<str> = Set.new()
-    for m in graph.modules { for d in m.defs { if d.exported { let _ = exported.insert(types.def_key(d.id)) } } }
-    for p in pages {
-        let why = site_start(env, exported, p)
-        if !why.is_empty() { r.diags.push(site_diag(p, "E_START", syntax.Span { start: 0, end: 0 }, why)) }
-    }
+    site_check_starts(env, graph, pages, mut r.diags)
     if !r.diags.is_empty() { return .None }
     let server = driver.emit_all(graph, "modules", "../runtime/index.js", js.Mode.Server, false)
     let views: Map<str, js.ViewUse> = Map.new()
     for v in server.views { views.insert(types.def_key(v.id), v.clone()) }
+    let islands = site_collect_islands(pages, views, mut r.diags)
+    .Some(Site { graph, server, pages, islands })
+}
+
+/// Check that every static page exports `App` (and `paths() -> List<str>` when dynamic).
+fn site_check_starts(env: types.Env, graph: hir.Graph, pages: Vec<str>, mut diags: Vec<hir.ModuleDiag>) {
+    let exported: Set<str> = Set.new()
+    for m in graph.modules { for d in m.defs { if d.exported { let _ = exported.insert(types.def_key(d.id)) } } }
+    for p in pages {
+        let why = site_start(env, exported, p)
+        if !why.is_empty() { diags.push(site_diag(p, "E_START", syntax.Span { start: 0, end: 0 }, why)) }
+    }
+}
+
+/// Walk the view graph from every static page's `App`: report browser-only code outside `<Island>`,
+/// and return the deduplicated list of island view `DefId`s.
+fn site_collect_islands(pages: Vec<str>, views: Map<str, js.ViewUse>, mut diags: Vec<hir.ModuleDiag>) -> Vec<hir.DefId> {
     let islands: Vec<hir.DefId> = []
     let seen: Set<str> = Set.new()
     for p in pages {
@@ -48,12 +60,12 @@ fn site_plan(graphs: Vec<hir.Graph>, mut r: Report) -> Option<Site> {
             let key = todo.pop() ?? ""
             if !seen.insert(key.clone()) { continue }
             let .Some(v) = views.lookup(key) else { continue }
-            if v.browser_only is .Some(span) { r.diags.push(site_diag(v.id.module, "E_STATIC", span, "this only runs in the browser, but the static page `$p` shows `${v.id.name}` outside <Island>")) }
+            if v.browser_only is .Some(span) { diags.push(site_diag(v.id.module, "E_STATIC", span, "this only runs in the browser, but the static page `$p` shows `${v.id.name}` outside <Island>")) }
             for s in v.shown { todo.push(types.def_key(s)) }
             for i in v.islands { if !islands.contains(i) { islands.push(i.clone()) } }
         }
     }
-    .Some(Site { graph, server, pages, islands })
+    islands
 }
 
 priv fn site_diag(module: str, code: str, span: syntax.Span, message: str) -> hir.ModuleDiag {

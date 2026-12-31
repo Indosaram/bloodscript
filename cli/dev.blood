@@ -16,14 +16,29 @@ struct DevCachedFile {
 /// Persistent in-memory state kept across compile requests.
 struct DevState {
     entry: str,
+    explicit_entry: bool,
+    has_entry: bool,
     files: Map<str, DevCachedFile>,
     extern_hashes: Map<str, str>,
     extern_texts: Map<str, str>,
     store: cache.Store,
     graph: Option<hir.Graph>,
     mod_index: Map<str, u64>,
-    sources_json: str,
+    app_sources: Set<str>,
     ext_files: Vec<str>,
+    pages: Vec<str>,
+    page_graph: Option<hir.Graph>,
+    page_mod_index: Map<str, u64>,
+    page_sources: Set<str>,
+    page_ext_files: Vec<str>,
+    page_mod_views: Map<str, Vec<js.ViewUse>>,
+    page_last_source_hash: Map<str, str>,
+    page_last_mod_sigs: Map<str, str>,
+    page_last_wasm_mods: Set<str>,
+    page_last_wasm_hash: str,
+    page_pending_emit: Set<str>,
+    sources_json: str,
+    pages_json: str,
     last_source_hash: Map<str, str>,
     last_mod_sigs: Map<str, str>,
     last_wasm_mods: Set<str>,
@@ -31,32 +46,51 @@ struct DevState {
     written_text: Map<str, str>,
     written_data: Map<str, Vec<u8>>,
     last_outputs: Set<str>,
+    last_server_outputs: Set<str>,
     pending_emit: Set<str>,
     runtime_ready: bool,
+    server_runtime_ready: bool,
     timing: bool,
 }
 
 /// Hidden command entry point: `bls dev-compile [FILE]`.
 fn dev_compile_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let entry = "app.blsx"
+    let explicit_entry = false
     if args.len() > 2 { return main_failed("bls dev-compile takes at most one file") }
     if args.len() == 2 {
         let a = args[1].clone()
         if a.starts_with("-") { return main_failed("unknown option `$a`") }
         if !(a.ends_with(".bls") || a.ends_with(".blsx")) { return main_failed("`$a` is not a .bls or .blsx file") }
         entry = dev_norm_path(a)
+        explicit_entry = true
     }
     let timing = std.sys.Env.var("BLS_DEV_TIMING") == .Some("1")
     let state = DevState {
         entry,
+        explicit_entry,
+        has_entry: false,
         files: Map.new(),
         extern_hashes: Map.new(),
         extern_texts: Map.new(),
         store: cache.Store.in_memory(),
         graph: .None,
         mod_index: Map.new(),
-        sources_json: "[]",
+        app_sources: Set.new(),
         ext_files: [],
+        pages: [],
+        page_graph: .None,
+        page_mod_index: Map.new(),
+        page_sources: Set.new(),
+        page_ext_files: [],
+        page_mod_views: Map.new(),
+        page_last_source_hash: Map.new(),
+        page_last_mod_sigs: Map.new(),
+        page_last_wasm_mods: Set.new(),
+        page_last_wasm_hash: "",
+        page_pending_emit: Set.new(),
+        sources_json: "[]",
+        pages_json: "[]",
         last_source_hash: Map.new(),
         last_mod_sigs: Map.new(),
         last_wasm_mods: Set.new(),
@@ -64,8 +98,10 @@ fn dev_compile_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio,
         written_text: Map.new(),
         written_data: Map.new(),
         last_outputs: Set.new(),
+        last_server_outputs: Set.new(),
         pending_emit: Set.new(),
         runtime_ready: false,
+        server_runtime_ready: false,
         timing,
     }
     let input = std.bytes.Bytes.new()
@@ -277,24 +313,21 @@ priv fn dev_exported_names(defs: Vec<hir.Def>) -> Vec<str> {
     out
 }
 
-/// Fast path: when only existing modules in the cached graph changed without altering imports, externs,
-/// exported names, or parse status, patch `s.graph` in place without cloning or traversing other modules.
-priv fn dev_try_fast_update(mut s: DevState, changed: Vec<str>) -> bool needs { std.sys.Fs } {
-    if changed.is_empty() { return false }
-    let .Some(g) = s.graph.take() else { return false }
-    if !g.diags.is_empty() || g.modules.is_empty() {
-        s.graph = .Some(g)
-        return false
-    }
+/// Fast path: when only existing modules in a cached graph changed without altering imports, externs,
+/// exported names, or parse status, patch `g` in place without traversing other modules.
+priv fn dev_patch_graph(
+    mut s: DevState,
+    mut g: hir.Graph,
+    mod_index: Map<str, u64>,
+    changed: Vec<str>,
+    mut pending: Set<str>,
+) -> bool needs { std.sys.Fs } {
+    if !g.diags.is_empty() || g.modules.is_empty() { return false }
     let patches: Vec<(u64, DevCachedFile)> = []
     for p in changed {
-        let .Some(idx) = s.mod_index.lookup(p) else {
-            s.graph = .Some(g)
-            return false
-        }
+        let .Some(idx) = mod_index.lookup(p) else { return false }
         let .Some(source) = dev_read_text_opt(p) else {
             let _ = s.files.remove(p)
-            s.graph = .Some(g)
             return false
         }
         let old = g.modules[idx]
@@ -306,7 +339,6 @@ priv fn dev_try_fast_update(mut s: DevState, changed: Vec<str>) -> bool needs { 
             || dev_extern_specs(cached.file) != dev_extern_specs(old.file)
             || dev_exported_names(cached.defs) != dev_exported_names(old.defs)
         {
-            s.graph = .Some(g)
             return false
         }
         patches.push((idx, cached))
@@ -314,7 +346,7 @@ priv fn dev_try_fast_update(mut s: DevState, changed: Vec<str>) -> bool needs { 
     for (idx, cached) in patches {
         let old_imports = g.modules[idx].imports.clone()
         let path = g.modules[idx].path.clone()
-        let _ = s.pending_emit.insert(path.clone())
+        let _ = pending.insert(path.clone())
         g.modules[idx] = hir.Module {
             path,
             source: cached.source.clone(),
@@ -323,8 +355,27 @@ priv fn dev_try_fast_update(mut s: DevState, changed: Vec<str>) -> bool needs { 
             defs: cached.defs.clone(),
         }
     }
-    s.graph = .Some(g)
     true
+}
+
+priv fn dev_try_fast_update(mut s: DevState, changed: Vec<str>) -> bool needs { std.sys.Fs } {
+    let .Some(g) = s.graph.take() else { return false }
+    let idx = s.mod_index.clone()
+    let pending = s.pending_emit.clone()
+    let ok = dev_patch_graph(mut s, mut g, idx, changed, mut pending)
+    s.pending_emit = pending
+    s.graph = .Some(g)
+    ok
+}
+
+priv fn dev_try_fast_update_pages(mut s: DevState, changed: Vec<str>) -> bool needs { std.sys.Fs } {
+    let .Some(g) = s.page_graph.take() else { return false }
+    let idx = s.page_mod_index.clone()
+    let pending = s.page_pending_emit.clone()
+    let ok = dev_patch_graph(mut s, mut g, idx, changed, mut pending)
+    s.page_pending_emit = pending
+    s.page_graph = .Some(g)
+    ok
 }
 
 priv fn dev_push_diag(mut st: DevLoadState, module: str, code: str, span: syntax.Span, message: str) {
@@ -485,24 +536,107 @@ priv fn dev_load_graph(mut s: DevState, full_scan: bool, dirty: Set<str>) needs 
     let ext_files = if g.externs.is_empty() { [] } else { extern_files(g)? }
     for x in ext_files { let _ = st.sources.insert(x.clone()) }
 
-    // Drop cached files that are no longer watched so edits while unwatched are never missed.
-    let drop_files: Vec<str> = []
-    for k in s.files.keys_view() {
-        if !st.sources.contains(k) { drop_files.push(k.clone()) }
+    let mod_index: Map<str, u64> = Map.new()
+    for i in 0..g.modules.len() { mod_index.insert(g.modules[i].path.clone(), i) }
+
+    s.graph = .Some(g)
+    s.mod_index = mod_index
+    s.app_sources = st.sources
+    s.ext_files = ext_files
+}
+
+priv fn dev_load_page_graph(mut s: DevState, pages: Vec<str>, full_scan: bool, dirty: Set<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = DevLoadState {
+        visited: Set.new(),
+        visiting: [],
+        modules: [],
+        defs_by_mod: Map.new(),
+        externs: [],
+        seen_externs: Set.new(),
+        diags: [],
+        sources: Set.new(),
     }
-    for k in drop_files { let _ = s.files.remove(k) }
+    for p in pages {
+        dev_load_module(mut st, mut s, p, full_scan, dirty)
+    }
+    let g = hir.Graph { modules: st.modules, externs: st.externs, diags: st.diags }
+    let ext_files = if g.externs.is_empty() { [] } else { extern_files(g)? }
+    for x in ext_files { let _ = st.sources.insert(x.clone()) }
 
     let mod_index: Map<str, u64> = Map.new()
     for i in 0..g.modules.len() { mod_index.insert(g.modules[i].path.clone(), i) }
 
-    let sources: Vec<str> = []
-    for src in st.sources.items_view() { sources.push(src.clone()) }
-    sources.sort()
+    s.page_graph = .Some(g)
+    s.page_mod_index = mod_index
+    s.page_sources = st.sources
+    s.page_ext_files = ext_files
+}
 
-    s.graph = .Some(g)
-    s.mod_index = mod_index
+priv fn dev_sync_sources(mut s: DevState) {
+    let all: Set<str> = Set.new()
+    for src in s.app_sources.items_view() { let _ = all.insert(src.clone()) }
+    for src in s.page_sources.items_view() { let _ = all.insert(src.clone()) }
+
+    // Drop cached files that are no longer watched so edits while unwatched are never missed.
+    let drop_files: Vec<str> = []
+    for k in s.files.keys_view() {
+        if !all.contains(k) { drop_files.push(k.clone()) }
+    }
+    for k in drop_files { let _ = s.files.remove(k) }
+
+    let sources: Vec<str> = []
+    for src in all.items_view() { sources.push(src.clone()) }
+    sources.sort()
     s.sources_json = json_list(sources)
-    s.ext_files = ext_files
+    s.pages_json = json_list(s.pages)
+}
+
+priv fn dev_needs_page_rescan(s: DevState, full_scan: bool, changed: Vec<str>) -> bool needs { std.sys.Fs } {
+    if full_scan { return true }
+    if s.pages.is_empty() && dev_file_exists("pages") {
+        for p in changed { if p.starts_with("pages/") { return true } }
+    }
+    for p in changed {
+        if p.starts_with("pages/") {
+            if s.page_mod_index.lookup(p).is_none() || !dev_file_exists(p) { return true }
+        }
+    }
+    false
+}
+
+priv fn dev_island_modules(pg: hir.Graph, page_mod_index: Map<str, u64>, islands: Vec<hir.DefId>, skip: Set<str>) -> (Vec<hir.Module>, Set<str>) {
+    let needed: Set<str> = Set.new()
+    let todo: Vec<str> = []
+    for id in islands {
+        if !skip.contains(id.module) && needed.insert(id.module.clone()) { todo.push(id.module.clone()) }
+    }
+    while !todo.is_empty() {
+        let p = todo.pop() ?? ""
+        if page_mod_index.lookup(p) is .Some(idx) {
+            for imp in pg.modules[idx].imports {
+                let dep = imp.target.module
+                if !skip.contains(dep) && needed.insert(dep.clone()) { todo.push(dep.clone()) }
+            }
+        }
+    }
+    let out: Vec<hir.Module> = []
+    for m in pg.modules {
+        if needed.contains(m.path) { out.push(m.clone()) }
+    }
+    (out, needed)
+}
+
+priv fn dev_islands_start_js(islands: Vec<hir.DefId>) -> str {
+    let pairs: Vec<(str, str)> = []
+    for id in islands {
+        let key = types.def_key(id)
+        let line = "  ${json_text(key)}: () => import(${json_text("../modules/${js.output_path(id.module)}")}).then((m) => m.${id.name}),\n"
+        pairs.push((key, line))
+    }
+    pairs.sort()
+    let loads: Vec<str> = []
+    for (_, line) in pairs { loads.push(line.clone()) }
+    "import { browserServices, takeIslands } from \"../runtime/index.js\";\ntakeIslands({\n${std.text.join(loads, "")}}, browserServices());\n"
 }
 
 priv fn dev_module_sig(m: hir.Module) -> str {
@@ -526,9 +660,7 @@ priv fn dev_frame(source: str, span: syntax.Span) -> str {
     "  ${line.replace("\t", " ")}\n  ${" ".repeat(at.column - 1)}${"^".repeat(width)}"
 }
 
-priv fn dev_errors_json(diags: Vec<hir.ModuleDiag>, g: hir.Graph) -> str {
-    let sources: Map<str, str> = Map.new()
-    for m in g.modules { sources.insert(m.path.clone(), m.source.clone()) }
+priv fn dev_errors_json(diags: Vec<hir.ModuleDiag>, sources: Map<str, str>) -> str {
     let seen: Vec<hir.ModuleDiag> = []
     let items: Vec<str> = []
     for d in diags {
@@ -540,6 +672,14 @@ priv fn dev_errors_json(diags: Vec<hir.ModuleDiag>, g: hir.Graph) -> str {
         items.push("{\"file\":${json_text(d.module)},\"line\":${at.line},\"column\":${at.column},\"code\":${json_text(d.diag.code)},\"message\":${json_text(d.diag.message)},\"frame\":${json_text(frame)}}")
     }
     "[${std.text.join(items, ",")}]"
+}
+
+priv fn dev_error_sources(ag: Option<hir.Graph>, pg: Option<hir.Graph>, files: Map<str, DevCachedFile>) -> Map<str, str> {
+    let sources: Map<str, str> = Map.new()
+    for (k, cf) in files.entries() { sources.insert(k.clone(), cf.source.clone()) }
+    if ag is .Some(g) { for m in g.modules { sources.insert(m.path.clone(), m.source.clone()) } }
+    if pg is .Some(g) { for m in g.modules { sources.insert(m.path.clone(), m.source.clone()) } }
+    sources
 }
 
 priv fn dev_file_name(path: str) -> str {
@@ -583,7 +723,7 @@ priv fn dev_write_data_if_changed(mut s: DevState, rel: str, data: Vec<u8>) -> b
     true
 }
 
-/// The code of one module, made so that `hot.js` can refresh its views in place.
+/// The code of one module, made so that `hot.js` can refresh its views in place when `hot` is true.
 priv fn dev_emit_one(
     env: types.Env,
     m: hir.Module,
@@ -591,70 +731,22 @@ priv fn dev_emit_one(
     mode: js.Mode,
     code: Option<js.WasmCode>,
     mut uses: Map<str, js.ViewUse>,
+    hot: bool,
 ) -> js.JsModule {
-    js.emit_module(env, m, defs, DEV_RUNTIME, mode, code, mut uses, true)
+    js.emit_module(env, m, defs, DEV_RUNTIME, mode, code, mut uses, hot)
 }
 
-priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let full_scan = changed.is_empty()
-    let dirty_files: Set<str> = Set.new()
-    for p in changed { let _ = dirty_files.insert(p.clone()) }
-
-    // 1. Load / update module graph incrementally (in-place patch when graph topology is unchanged).
-    let fast_graph = dev_try_fast_update(mut s, changed)
-    if !fast_graph { dev_load_graph(mut s, full_scan, dirty_files)? }
-    let t1 = std.perf.now_ns()
-
-    let .Some(g) = s.graph.take() else {
-        let ms = (t1 - t0) / 1_000_000
-        return "{\"id\":$id,\"ok\":false,\"errors\":[],\"sources\":[],\"ms\":$ms}"
-    }
-
-    if !g.diags.is_empty() {
-        let errs = dev_errors_json(g.diags, g)
-        s.graph = .Some(g)
-        let ms = (t1 - t0) / 1_000_000
-        if s.timing {
-            std.sys.Stdio.eprintln("dev-compile id=$id err load_us=${(t1 - t0) / 1000} check_us=0 total_us=${(t1 - t0) / 1000}")
-        }
-        return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"sources\":${s.sources_json},\"ms\":$ms}"
-    }
-
-    // 2. Type-check reusing driver.check_types with the in-memory store.
-    let entry_path = if g.modules.is_empty() { s.entry.clone() } else { g.modules[g.modules.len() - 1].path.clone() }
-    let target = types.target_of(entry_path)
-    let checked = driver.check_types(g, mut s.store, "", SOURCE_HASH, target, entry_path)
-    let diags = checked.diags.clone()
-    if diags.is_empty() && !g.modules.is_empty() {
-        let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
-        build_find_start(g, mut r)
-        for d in r.diags { diags.push(d.clone()) }
-    }
-    let t2 = std.perf.now_ns()
-
-    if !diags.is_empty() {
-        let errs = dev_errors_json(diags, g)
-        s.graph = .Some(g)
-        let ms = (t2 - t0) / 1_000_000
-        if s.timing {
-            std.sys.Stdio.eprintln("dev-compile id=$id err load_us=${(t1 - t0) / 1000} check_us=${(t2 - t1) / 1000} total_us=${(t2 - t0) / 1000}")
-        }
-        return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"sources\":${s.sources_json},\"ms\":$ms}"
-    }
-
-    // 3. Determine which modules must be re-emitted.
-    let env = checked.env
-    let checked_mods: Set<str> = Set.new()
-    for def_id in checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
-
-    let mode = if target == .Browser { js.Mode.Browser } else { js.Mode.Server }
-    let wasm_stem = entry_path.split(".")[0].replace("/", "_").replace("[", "").replace("]", "")
+priv fn dev_collect_wasm(
+    g: hir.Graph,
+    wasm_stem: str,
+    prefix: str,
+    mut wasm_diags: Vec<hir.ModuleDiag>,
+    mut wasm_files: Vec<(str, Vec<u8>)>,
+    mut wasm_mods: Set<str>,
+) -> (Option<js.WasmCode>, str, str, str) {
     let wasm_code = js.wasm_code(g, wasm_stem)
-    let wasm_diags: Vec<hir.ModuleDiag> = []
-    let wasm_files: Vec<(str, Vec<u8>)> = []
     let wasm_loader_path = ""
     let wasm_loader_text = ""
-    let wasm_mods: Set<str> = Set.new()
     let wasm_hash_parts: Vec<str> = []
     if wasm_code is .Some(made) {
         for d in made.built.diags { wasm_diags.push(d.clone()) }
@@ -663,7 +755,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
             wasm_hash_parts.push(std.enc.hex_str(std.crypto.sha256(data.view_of())))
             wasm_files.push((name.clone(), data.clone()))
         }
-        wasm_loader_path = "modules/${made.path}"
+        wasm_loader_path = "$prefix${made.path}"
         wasm_loader_text = js.wasm_loader(made, DEV_RUNTIME, wasm_stem)
         wasm_hash_parts.push(wasm_loader_path.clone())
         wasm_hash_parts.push(wasm_loader_text.clone())
@@ -672,94 +764,471 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
             if parts.len() >= 2 { let _ = wasm_mods.insert(parts[0].clone()) }
         }
     }
-    let wasm_hash = hir.hash_parts(wasm_hash_parts)
-    let wasm_changed = wasm_hash != s.last_wasm_hash
+    (wasm_code, wasm_loader_path, wasm_loader_text, hir.hash_parts(wasm_hash_parts))
+}
 
-    // Compute signature changes only for candidate modules when on the fast path, or all modules otherwise.
-    let sig_changed: Set<str> = Set.new()
-    let emit_indices: Vec<u64> = []
-    if fast_graph && s.runtime_ready && !wasm_changed {
-        let cand_set: Set<u64> = Set.new()
-        for p in s.pending_emit.items_view() {
-            if s.mod_index.lookup(p) is .Some(idx) {
-                let _ = cand_set.insert(idx)
-                let sig = dev_module_sig(g.modules[idx])
-                if s.last_mod_sigs.get_view(p) != .Some(sig) {
-                    let _ = sig_changed.insert(p.clone())
-                    s.last_mod_sigs.insert(p.clone(), sig)
-                }
-            }
-        }
-        for p in checked_mods.items_view() {
-            if s.mod_index.lookup(p) is .Some(idx) { let _ = cand_set.insert(idx) }
-        }
-        if !sig_changed.is_empty() {
-            for i in 0..g.modules.len() {
-                if cand_set.contains(i) { continue }
-                for imp in g.modules[i].imports {
-                    if sig_changed.contains(imp.target.module) { let _ = cand_set.insert(i); break }
-                }
-            }
-        }
-        for idx in cand_set.items_view() { emit_indices.push(idx) }
-        emit_indices.sort()
+priv fn dev_remove_stale_outputs(
+    mut s: DevState,
+    prev: Set<str>,
+    current: Set<str>,
+    mut removed: Vec<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for old in prev.items_view() {
+        if current.contains(old) { continue }
+        let full = "$DEV_OUT/$old"
+        if dev_file_exists(full) { std.sys.Fs.remove(full)? }
+        let _ = s.written_text.remove(old)
+        let _ = s.written_data.remove(old)
+        let map_rel = "$old.map"
+        let map_full = "$DEV_OUT/$map_rel"
+        if dev_file_exists(map_full) { std.sys.Fs.remove(map_full)? }
+        let _ = s.written_text.remove(map_rel)
+        removed.push(old.clone())
+    }
+}
+
+priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let full_scan = changed.is_empty()
+    let dirty_files: Set<str> = Set.new()
+    for p in changed { let _ = dirty_files.insert(p.clone()) }
+
+    // 0. Discover static pages (pages/**/*.blsx) and whether an app entry is present.
+    let pages = if dev_needs_page_rescan(s, full_scan, changed) { site_pages()? } else { s.pages.clone() }
+    let pages_changed = pages != s.pages
+    s.pages = pages.clone()
+
+    let has_entry = if s.explicit_entry {
+        true
+    } else if dev_file_available(s, s.entry, full_scan, dirty_files) {
+        true
     } else {
-        for i in 0..g.modules.len() {
-            let m = g.modules[i]
-            let sig = dev_module_sig(m)
-            if s.last_mod_sigs.get_view(m.path) != .Some(sig) {
-                let _ = sig_changed.insert(m.path.clone())
-                s.last_mod_sigs.insert(m.path.clone(), sig)
-            }
+        pages.is_empty()
+    }
+    let entry_presence_changed = has_entry != s.has_entry
+    s.has_entry = has_entry
+
+    // Partition changed paths for incremental fast paths.
+    let app_changed: Vec<str> = []
+    let page_changed: Vec<str> = []
+    for p in changed {
+        if p == s.entry || s.mod_index.lookup(p).is_some() || s.app_sources.contains(p) {
+            app_changed.push(p.clone())
         }
-        for i in 0..g.modules.len() {
-            let m = g.modules[i]
-            let out_rel = "modules/${js.output_path(m.path)}"
-            let cur_hash = if s.files.get_view(m.path) is .Some(cf) { cf.source_hash.clone() } else { "" }
-            let needs_emit = s.last_source_hash.get_view(m.path) != .Some(cur_hash)
-                || checked_mods.contains(m.path)
-                || s.written_text.get_view(out_rel).is_none()
-                || (wasm_changed && (wasm_mods.contains(m.path) || s.last_wasm_mods.contains(m.path)))
-            if !needs_emit {
-                for imp in m.imports {
-                    if sig_changed.contains(imp.target.module) { needs_emit = true; break }
-                }
-            }
-            if needs_emit { emit_indices.push(i) }
+        if p.starts_with("pages/") || s.page_mod_index.lookup(p).is_some() || s.page_sources.contains(p) {
+            page_changed.push(p.clone())
         }
     }
 
-    let emit_diags = wasm_diags
-    let pending_text: Vec<(str, str)> = []
-    let uses: Map<str, js.ViewUse> = Map.new()
+    // 1. Load / update app graph and page graph incrementally.
+    let fast_app = false
+    if has_entry {
+        if !full_scan && !entry_presence_changed && s.graph.is_some() && app_changed.is_empty() {
+            let .Some(g) = s.graph.take() else { return "" }
+            let clean = g.diags.is_empty() && !g.modules.is_empty()
+            s.graph = .Some(g)
+            if clean { fast_app = true } else { dev_load_graph(mut s, full_scan, dirty_files)? }
+        } else if !full_scan && !entry_presence_changed && !app_changed.is_empty() && dev_try_fast_update(mut s, app_changed) {
+            fast_app = true
+        } else {
+            dev_load_graph(mut s, full_scan, dirty_files)?
+        }
+    } else {
+        s.graph = .None
+        s.mod_index = Map.new()
+        s.app_sources = Set.new()
+        s.ext_files = []
+    }
 
-    for idx in emit_indices {
-        let m = g.modules[idx]
-        let out_rel = "modules/${js.output_path(m.path)}"
-        let defs: Vec<types.TypedDef> = []
-        for d in m.defs { defs.push(types.check_def(env, m, d)) }
-        let made = dev_emit_one(env, m, defs, mode, wasm_code, mut uses)
-        for x in made.diags { emit_diags.push(hir.ModuleDiag { module: m.path.clone(), diag: x.clone() }) }
-        if !emit_diags.is_empty() { continue }
-        let rendered = js.render_marked(made.code, m.source)
-        let name = dev_file_name(made.path)
-        let map = js.write_map(name, [js.MapSource { path: m.path.clone(), text: m.source.clone() }], rendered.mappings)
-        pending_text.push((out_rel.clone(), "${rendered.code}\n//# sourceMappingURL=$name.map\n"))
-        pending_text.push(("$out_rel.map", map))
+    let fast_page = false
+    if !pages.is_empty() {
+        if !full_scan && !pages_changed && s.page_graph.is_some() && page_changed.is_empty() {
+            let .Some(pg) = s.page_graph.take() else { return "" }
+            let clean = pg.diags.is_empty() && !pg.modules.is_empty()
+            s.page_graph = .Some(pg)
+            if clean { fast_page = true } else { dev_load_page_graph(mut s, pages, full_scan, dirty_files)? }
+        } else if !full_scan && !pages_changed && !page_changed.is_empty() && dev_try_fast_update_pages(mut s, page_changed) {
+            fast_page = true
+        } else {
+            dev_load_page_graph(mut s, pages, full_scan, dirty_files)?
+        }
+    } else {
+        s.page_graph = .None
+        s.page_mod_index = Map.new()
+        s.page_sources = Set.new()
+        s.page_ext_files = []
+        s.page_mod_views = Map.new()
+        s.page_last_source_hash = Map.new()
+        s.page_last_mod_sigs = Map.new()
+        s.page_last_wasm_mods = Set.new()
+        s.page_last_wasm_hash = ""
+        s.page_pending_emit = Set.new()
+    }
+
+    dev_sync_sources(mut s)
+    let t1 = std.perf.now_ns()
+
+    let ag_opt = s.graph.take()
+    let pg_opt = s.page_graph.take()
+
+    let load_diags: Vec<hir.ModuleDiag> = []
+    if ag_opt is .Some(ag) { for d in ag.diags { load_diags.push(d.clone()) } }
+    if pg_opt is .Some(pg) { for d in pg.diags { load_diags.push(d.clone()) } }
+
+    if !load_diags.is_empty() {
+        let errs = dev_errors_json(load_diags, dev_error_sources(ag_opt, pg_opt, s.files))
+        s.graph = ag_opt
+        s.page_graph = pg_opt
+        let ms = (t1 - t0) / 1_000_000
+        if s.timing {
+            std.sys.Stdio.eprintln("dev-compile id=$id err load_us=${(t1 - t0) / 1000} check_us=0 total_us=${(t1 - t0) / 1000}")
+        }
+        return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"ms\":$ms}"
+    }
+
+    // 2. Type-check app graph and page graph, reusing the in-memory store.
+    let diags: Vec<hir.ModuleDiag> = []
+    let app_checked: Option<driver.CheckResult> = .None
+    let entry_path = ""
+    let app_target = types.Target.Browser
+    if ag_opt is .Some(ag) {
+        entry_path = if ag.modules.is_empty() { s.entry.clone() } else { ag.modules[ag.modules.len() - 1].path.clone() }
+        app_target = types.target_of(entry_path)
+        let checked = driver.check_types(ag, mut s.store, "", SOURCE_HASH, app_target, entry_path)
+        for d in checked.diags { diags.push(d.clone()) }
+        if checked.diags.is_empty() && !ag.modules.is_empty() {
+            let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
+            build_find_start(ag, mut r)
+            for d in r.diags { diags.push(d.clone()) }
+        }
+        app_checked = .Some(checked)
+    }
+
+    let page_checked: Option<driver.CheckResult> = .None
+    if pg_opt is .Some(pg) {
+        if !pages.is_empty() {
+            let checked = driver.check_types(pg, mut s.store, "", SOURCE_HASH, .Server, pages[0])
+            for d in checked.diags { diags.push(d.clone()) }
+            for i in 1..pages.len() {
+                if s.page_mod_index.lookup(pages[i]) is .Some(idx) {
+                    let single = hir.Graph { modules: [pg.modules[idx].clone()], externs: [], diags: [] }
+                    for d in types.check_target(single, checked.env, .Server, pages[i]) { diags.push(d.clone()) }
+                }
+            }
+            if diags.is_empty() {
+                site_check_starts(checked.env, pg, pages, mut diags)
+            }
+            page_checked = .Some(checked)
+        }
+    }
+    let t2 = std.perf.now_ns()
+
+    if !diags.is_empty() {
+        let errs = dev_errors_json(diags, dev_error_sources(ag_opt, pg_opt, s.files))
+        s.graph = ag_opt
+        s.page_graph = pg_opt
+        let ms = (t2 - t0) / 1_000_000
+        if s.timing {
+            std.sys.Stdio.eprintln("dev-compile id=$id err load_us=${(t1 - t0) / 1000} check_us=${(t2 - t1) / 1000} total_us=${(t2 - t0) / 1000}")
+        }
+        return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"ms\":$ms}"
+    }
+
+    // 3a. Emit changed server-mode modules for static pages and collect islands.
+    let emit_diags: Vec<hir.ModuleDiag> = []
+    let pending_server_text: Vec<(str, str)> = []
+    let pending_page_views: Map<str, Vec<js.ViewUse>> = Map.new()
+    let page_emit_indices: Vec<u64> = []
+    let page_wasm_files: Vec<(str, Vec<u8>)> = []
+    let page_wasm_loader_path = ""
+    let page_wasm_loader_text = ""
+    let page_wasm_mods: Set<str> = Set.new()
+    let page_wasm_hash = ""
+    let page_wasm_changed = false
+    let islands: Vec<hir.DefId> = []
+
+    if pg_opt is .Some(pg) {
+        if page_checked is .Some(pc) {
+            let penv = pc.env
+            let page_checked_mods: Set<str> = Set.new()
+            for def_id in pc.checked { let _ = page_checked_mods.insert(def_id.module.clone()) }
+
+            let (pwasm_code, pw_path, pw_text, pw_hash) = dev_collect_wasm(pg, "site", "server/modules/", mut emit_diags, mut page_wasm_files, mut page_wasm_mods)
+            page_wasm_loader_path = pw_path
+            page_wasm_loader_text = pw_text
+            page_wasm_hash = pw_hash
+            page_wasm_changed = page_wasm_hash != s.page_last_wasm_hash
+
+            let page_sig_changed: Set<str> = Set.new()
+            if fast_page && s.server_runtime_ready && !page_wasm_changed {
+                let cand_set: Set<u64> = Set.new()
+                for p in s.page_pending_emit.items_view() {
+                    if s.page_mod_index.lookup(p) is .Some(idx) {
+                        let _ = cand_set.insert(idx)
+                        let sig = dev_module_sig(pg.modules[idx])
+                        if s.page_last_mod_sigs.get_view(p) != .Some(sig) {
+                            let _ = page_sig_changed.insert(p.clone())
+                            s.page_last_mod_sigs.insert(p.clone(), sig)
+                        }
+                    }
+                }
+                for p in page_checked_mods.items_view() {
+                    if s.page_mod_index.lookup(p) is .Some(idx) { let _ = cand_set.insert(idx) }
+                }
+                if !page_sig_changed.is_empty() {
+                    for i in 0..pg.modules.len() {
+                        if cand_set.contains(i) { continue }
+                        for imp in pg.modules[i].imports {
+                            if page_sig_changed.contains(imp.target.module) { let _ = cand_set.insert(i); break }
+                        }
+                    }
+                }
+                for idx in cand_set.items_view() { page_emit_indices.push(idx) }
+                page_emit_indices.sort()
+            } else {
+                for i in 0..pg.modules.len() {
+                    let m = pg.modules[i]
+                    let sig = dev_module_sig(m)
+                    if s.page_last_mod_sigs.get_view(m.path) != .Some(sig) {
+                        let _ = page_sig_changed.insert(m.path.clone())
+                        s.page_last_mod_sigs.insert(m.path.clone(), sig)
+                    }
+                }
+                for i in 0..pg.modules.len() {
+                    let m = pg.modules[i]
+                    let out_rel = "server/modules/${js.output_path(m.path)}"
+                    let cur_hash = if s.files.get_view(m.path) is .Some(cf) { cf.source_hash.clone() } else { "" }
+                    let needs_emit = s.page_last_source_hash.get_view(m.path) != .Some(cur_hash)
+                        || page_checked_mods.contains(m.path)
+                        || s.written_text.get_view(out_rel).is_none()
+                        || s.page_mod_views.get_view(m.path).is_none()
+                        || (page_wasm_changed && (page_wasm_mods.contains(m.path) || s.page_last_wasm_mods.contains(m.path)))
+                    if !needs_emit {
+                        for imp in m.imports {
+                            if page_sig_changed.contains(imp.target.module) { needs_emit = true; break }
+                        }
+                    }
+                    if needs_emit { page_emit_indices.push(i) }
+                }
+            }
+
+            for idx in page_emit_indices {
+                let m = pg.modules[idx]
+                let out_rel = "server/modules/${js.output_path(m.path)}"
+                let defs: Vec<types.TypedDef> = []
+                for d in m.defs { defs.push(types.check_def(penv, m, d)) }
+                let mod_uses: Map<str, js.ViewUse> = Map.new()
+                let made = dev_emit_one(penv, m, defs, js.Mode.Server, pwasm_code, mut mod_uses, false)
+                for x in made.diags { emit_diags.push(hir.ModuleDiag { module: m.path.clone(), diag: x.clone() }) }
+                if !emit_diags.is_empty() { continue }
+                let uses_list: Vec<js.ViewUse> = []
+                for (_, v) in mod_uses.entries() { uses_list.push(v.clone()) }
+                pending_page_views.insert(m.path.clone(), uses_list)
+                let rendered = js.render_marked(made.code, m.source)
+                let name = dev_file_name(made.path)
+                let map = js.write_map(name, [js.MapSource { path: m.path.clone(), text: m.source.clone() }], rendered.mappings)
+                pending_server_text.push((out_rel.clone(), "${rendered.code}\n//# sourceMappingURL=$name.map\n"))
+                pending_server_text.push(("$out_rel.map", map))
+            }
+
+            if emit_diags.is_empty() {
+                let all_views: Map<str, js.ViewUse> = Map.new()
+                for m in pg.modules {
+                    if pending_page_views.get_view(m.path) is .Some(vlist) {
+                        for v in vlist { all_views.insert(types.def_key(v.id), v.clone()) }
+                    } else if s.page_mod_views.get_view(m.path) is .Some(vlist) {
+                        for v in vlist { all_views.insert(types.def_key(v.id), v.clone()) }
+                    }
+                }
+                islands = site_collect_islands(pages, all_views, mut emit_diags)
+            }
+        }
+    }
+
+    if !emit_diags.is_empty() {
+        let errs = dev_errors_json(emit_diags, dev_error_sources(ag_opt, pg_opt, s.files))
+        s.graph = ag_opt
+        s.page_graph = pg_opt
+        let ms = (std.perf.now_ns() - t0) / 1_000_000
+        return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"ms\":$ms}"
+    }
+
+    // 3b. Build browser graph (app modules + island-reachable modules) and emit changed browser modules in hot mode.
+    let browser_modules: Vec<hir.Module> = []
+    let browser_externs: Vec<hir.ExternFile> = []
+    let seen_browser_mods: Set<str> = Set.new()
+    let seen_browser_ext: Set<str> = Set.new()
+    let browser_ext_files: Vec<str> = []
+    let seen_browser_ext_files: Set<str> = Set.new()
+
+    if ag_opt is .Some(ag) {
+        for m in ag.modules {
+            if seen_browser_mods.insert(m.path.clone()) { browser_modules.push(m.clone()) }
+        }
+        for x in ag.externs {
+            let key = "${x.specifier}\n${x.path}"
+            if seen_browser_ext.insert(move key) { browser_externs.push(x.clone()) }
+        }
+        for x in s.ext_files {
+            if seen_browser_ext_files.insert(x.clone()) { browser_ext_files.push(x.clone()) }
+        }
+    }
+
+    let island_mods_present = false
+    if !islands.is_empty() {
+        if pg_opt is .Some(pg) {
+            let (imods, needed_set) = dev_island_modules(pg, s.page_mod_index, islands, seen_browser_mods)
+            if !imods.is_empty() { island_mods_present = true }
+            for m in imods { browser_modules.push(m.clone()) }
+            // Collect externs referenced by island-reachable modules.
+            let needed_ext_specs: Set<str> = Set.new()
+            for m in pg.modules {
+                if needed_set.contains(m.path) || seen_browser_mods.contains(m.path) {
+                    for item in m.file.items {
+                        if item.kind is .Extern { source, .. } { let _ = needed_ext_specs.insert(source.clone()) }
+                    }
+                }
+            }
+            for x in pg.externs {
+                if needed_ext_specs.contains(x.specifier) {
+                    let key = "${x.specifier}\n${x.path}"
+                    if seen_browser_ext.insert(move key) { browser_externs.push(x.clone()) }
+                    if !x.path.is_empty() && seen_browser_ext_files.insert(x.path.clone()) {
+                        browser_ext_files.push(x.path.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    let browser_graph = hir.Graph { modules: browser_modules, externs: browser_externs, diags: [] }
+    let pending_text: Vec<(str, str)> = []
+    let browser_emit_indices: Vec<u64> = []
+    let wasm_files: Vec<(str, Vec<u8>)> = []
+    let wasm_loader_path = ""
+    let wasm_loader_text = ""
+    let wasm_mods: Set<str> = Set.new()
+    let wasm_hash = ""
+    let wasm_changed = false
+
+    if !browser_graph.modules.is_empty() {
+        let mode = if has_entry {
+            if app_target == .Browser { js.Mode.Browser } else { js.Mode.Server }
+        } else {
+            js.Mode.Browser
+        }
+        let wasm_stem = if has_entry {
+            entry_path.split(".")[0].replace("/", "_").replace("[", "").replace("]", "")
+        } else {
+            "islands"
+        }
+        let (bwasm_code, bw_path, bw_text, bw_hash) = dev_collect_wasm(browser_graph, wasm_stem, "modules/", mut emit_diags, mut wasm_files, mut wasm_mods)
+        wasm_loader_path = bw_path
+        wasm_loader_text = bw_text
+        wasm_hash = bw_hash
+        wasm_changed = wasm_hash != s.last_wasm_hash
+
+        let checked_mods: Set<str> = Set.new()
+        if app_checked is .Some(ac) {
+            for def_id in ac.checked { let _ = checked_mods.insert(def_id.module.clone()) }
+        }
+        if page_checked is .Some(pc) {
+            for def_id in pc.checked { let _ = checked_mods.insert(def_id.module.clone()) }
+        }
+
+        let sig_changed: Set<str> = Set.new()
+        let pure_fast_app = fast_app && !island_mods_present && islands.is_empty() && s.runtime_ready && !wasm_changed
+        if pure_fast_app {
+            let cand_set: Set<u64> = Set.new()
+            for p in s.pending_emit.items_view() {
+                if s.mod_index.lookup(p) is .Some(idx) {
+                    let _ = cand_set.insert(idx)
+                    let sig = dev_module_sig(browser_graph.modules[idx])
+                    if s.last_mod_sigs.get_view(p) != .Some(sig) {
+                        let _ = sig_changed.insert(p.clone())
+                        s.last_mod_sigs.insert(p.clone(), sig)
+                    }
+                }
+            }
+            for p in checked_mods.items_view() {
+                if s.mod_index.lookup(p) is .Some(idx) { let _ = cand_set.insert(idx) }
+            }
+            if !sig_changed.is_empty() {
+                for i in 0..browser_graph.modules.len() {
+                    if cand_set.contains(i) { continue }
+                    for imp in browser_graph.modules[i].imports {
+                        if sig_changed.contains(imp.target.module) { let _ = cand_set.insert(i); break }
+                    }
+                }
+            }
+            for idx in cand_set.items_view() { browser_emit_indices.push(idx) }
+            browser_emit_indices.sort()
+        } else {
+            for i in 0..browser_graph.modules.len() {
+                let m = browser_graph.modules[i]
+                let sig = dev_module_sig(m)
+                if s.last_mod_sigs.get_view(m.path) != .Some(sig) {
+                    let _ = sig_changed.insert(m.path.clone())
+                    s.last_mod_sigs.insert(m.path.clone(), sig)
+                }
+            }
+            for i in 0..browser_graph.modules.len() {
+                let m = browser_graph.modules[i]
+                let out_rel = "modules/${js.output_path(m.path)}"
+                let cur_hash = if s.files.get_view(m.path) is .Some(cf) { cf.source_hash.clone() } else { "" }
+                let needs_emit = s.last_source_hash.get_view(m.path) != .Some(cur_hash)
+                    || checked_mods.contains(m.path)
+                    || s.written_text.get_view(out_rel).is_none()
+                    || (wasm_changed && (wasm_mods.contains(m.path) || s.last_wasm_mods.contains(m.path)))
+                if !needs_emit {
+                    for imp in m.imports {
+                        if sig_changed.contains(imp.target.module) { needs_emit = true; break }
+                    }
+                }
+                if needs_emit { browser_emit_indices.push(i) }
+            }
+        }
+
+        if !browser_emit_indices.is_empty() {
+            let benv = if !has_entry {
+                if page_checked is .Some(pc) { pc.env } else { types.Env.build(browser_graph) }
+            } else if !island_mods_present {
+                if app_checked is .Some(ac) { ac.env } else { types.Env.build(browser_graph) }
+            } else {
+                types.Env.build(browser_graph)
+            }
+            let uses: Map<str, js.ViewUse> = Map.new()
+            for idx in browser_emit_indices {
+                let m = browser_graph.modules[idx]
+                let out_rel = "modules/${js.output_path(m.path)}"
+                let defs: Vec<types.TypedDef> = []
+                for d in m.defs { defs.push(types.check_def(benv, m, d)) }
+                let made = dev_emit_one(benv, m, defs, mode, bwasm_code, mut uses, true)
+                for x in made.diags { emit_diags.push(hir.ModuleDiag { module: m.path.clone(), diag: x.clone() }) }
+                if !emit_diags.is_empty() { continue }
+                let rendered = js.render_marked(made.code, m.source)
+                let name = dev_file_name(made.path)
+                let map = js.write_map(name, [js.MapSource { path: m.path.clone(), text: m.source.clone() }], rendered.mappings)
+                pending_text.push((out_rel.clone(), "${rendered.code}\n//# sourceMappingURL=$name.map\n"))
+                pending_text.push(("$out_rel.map", map))
+            }
+        }
     }
 
     let t3 = std.perf.now_ns()
 
     if !emit_diags.is_empty() {
-        let errs = dev_errors_json(emit_diags, g)
-        s.graph = .Some(g)
+        let errs = dev_errors_json(emit_diags, dev_error_sources(ag_opt, pg_opt, s.files))
+        s.graph = ag_opt
+        s.page_graph = pg_opt
         let ms = (t3 - t0) / 1_000_000
-        return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"sources\":${s.sources_json},\"ms\":$ms}"
+        return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"ms\":$ms}"
     }
 
-    // 4. Write only changed files to .bls/dev/out/{modules,runtime} and remove deleted outputs.
+    // 4. Write only changed files to .bls/dev/out/{modules,runtime,server/{modules,runtime}} and remove deleted outputs.
     let written: Vec<str> = []
-    if !s.runtime_ready {
+    let removed: Vec<str> = []
+
+    if !browser_graph.modules.is_empty() && !s.runtime_ready {
         let files = runtime_files()
         for (path, text) in tool_files() { if path == "hot.js" { files.push((path.clone(), text.clone())) } }
         for (path, text) in files {
@@ -769,29 +1238,81 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         s.runtime_ready = true
     }
 
+    if !pages.is_empty() && !s.server_runtime_ready {
+        for (path, text) in runtime_files() {
+            let rel = "server/runtime/$path"
+            if dev_write_text_if_changed(mut s, rel, text)? { written.push(rel) }
+        }
+        s.server_runtime_ready = true
+    }
+
     for (rel, text) in pending_text {
         if dev_write_text_if_changed(mut s, rel, text)? {
             if !rel.ends_with(".map") { written.push(rel.clone()) }
         }
     }
 
-    let removed: Vec<str> = []
-    if !fast_graph || wasm_changed || !s.ext_files.is_empty() {
-        let current_outputs: Set<str> = Set.new()
-        for m in g.modules { let _ = current_outputs.insert("modules/${js.output_path(m.path)}") }
-        for (name, data) in wasm_files {
-            let rel = "modules/$name"
-            let _ = current_outputs.insert(rel.clone())
+    for (rel, text) in pending_server_text {
+        if dev_write_text_if_changed(mut s, rel, text)? {
+            if !rel.ends_with(".map") { written.push(rel.clone()) }
+        }
+    }
+
+    for (path, vlist) in pending_page_views.entries() {
+        s.page_mod_views.insert(path.clone(), vlist.clone())
+    }
+
+    // Browser outputs (modules, islands_start.js, wasm, externs) and stale cleanup.
+    let current_outputs: Set<str> = Set.new()
+    for m in browser_graph.modules { let _ = current_outputs.insert("modules/${js.output_path(m.path)}") }
+    if !islands.is_empty() {
+        let start_rel = "modules/islands_start.js"
+        let _ = current_outputs.insert(start_rel.clone())
+        let start_text = dev_islands_start_js(islands)
+        if dev_write_text_if_changed(mut s, start_rel, start_text)? { written.push(start_rel) }
+    }
+    for (name, data) in wasm_files {
+        let rel = "modules/$name"
+        let _ = current_outputs.insert(rel.clone())
+        if dev_write_data_if_changed(mut s, rel, data)? { written.push(rel) }
+    }
+    if !wasm_loader_path.is_empty() {
+        let _ = current_outputs.insert(wasm_loader_path.clone())
+        if dev_write_text_if_changed(mut s, wasm_loader_path, wasm_loader_text)? { written.push(wasm_loader_path.clone()) }
+    }
+    for x in browser_ext_files {
+        let rel = "modules/$x"
+        let _ = current_outputs.insert(rel.clone())
+        let ext_text = if !full_scan && !dirty_files.contains(x) && s.extern_texts.get_view(x).is_some() {
+            s.extern_texts.lookup(x) ?? ""
+        } else {
+            let loaded = dev_read_text_opt(x) ?? ""
+            s.extern_texts.insert(x.clone(), loaded.clone())
+            loaded
+        }
+        if dev_write_text_if_changed(mut s, rel, ext_text)? { written.push(rel) }
+    }
+    let prev_outputs = s.last_outputs
+    dev_remove_stale_outputs(mut s, prev_outputs, current_outputs, mut removed)?
+    s.last_outputs = current_outputs
+
+    // Server outputs (server/modules, wasm, externs) and stale cleanup.
+    let current_server_outputs: Set<str> = Set.new()
+    if pg_opt is .Some(pg) {
+        for m in pg.modules { let _ = current_server_outputs.insert("server/modules/${js.output_path(m.path)}") }
+        for (name, data) in page_wasm_files {
+            let rel = "server/modules/$name"
+            let _ = current_server_outputs.insert(rel.clone())
             if dev_write_data_if_changed(mut s, rel, data)? { written.push(rel) }
         }
-        if !wasm_loader_path.is_empty() {
-            let _ = current_outputs.insert(wasm_loader_path.clone())
-            if dev_write_text_if_changed(mut s, wasm_loader_path, wasm_loader_text)? { written.push(wasm_loader_path.clone()) }
+        if !page_wasm_loader_path.is_empty() {
+            let _ = current_server_outputs.insert(page_wasm_loader_path.clone())
+            if dev_write_text_if_changed(mut s, page_wasm_loader_path, page_wasm_loader_text)? { written.push(page_wasm_loader_path.clone()) }
         }
-        let ext_list = s.ext_files.clone()
-        for x in ext_list {
-            let rel = "modules/$x"
-            let _ = current_outputs.insert(rel.clone())
+        let pext_list = s.page_ext_files.clone()
+        for x in pext_list {
+            let rel = "server/modules/$x"
+            let _ = current_server_outputs.insert(rel.clone())
             let ext_text = if !full_scan && !dirty_files.contains(x) && s.extern_texts.get_view(x).is_some() {
                 s.extern_texts.lookup(x) ?? ""
             } else {
@@ -801,37 +1322,38 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
             }
             if dev_write_text_if_changed(mut s, rel, ext_text)? { written.push(rel) }
         }
-        for old in s.last_outputs.items_view() {
-            if current_outputs.contains(old) { continue }
-            let full = "$DEV_OUT/$old"
-            if dev_file_exists(full) { std.sys.Fs.remove(full)? }
-            let _ = s.written_text.remove(old)
-            let _ = s.written_data.remove(old)
-            let map_rel = "$old.map"
-            let map_full = "$DEV_OUT/$map_rel"
-            if dev_file_exists(map_full) { std.sys.Fs.remove(map_full)? }
-            let _ = s.written_text.remove(map_rel)
-            removed.push(old.clone())
-        }
-        s.last_outputs = current_outputs
     }
+    let prev_server_outputs = s.last_server_outputs
+    dev_remove_stale_outputs(mut s, prev_server_outputs, current_server_outputs, mut removed)?
+    s.last_server_outputs = current_server_outputs
 
-    for idx in emit_indices {
-        let p = g.modules[idx].path.clone()
+    for idx in browser_emit_indices {
+        let p = browser_graph.modules[idx].path.clone()
         if s.files.get_view(p) is .Some(cf) { s.last_source_hash.insert(p, cf.source_hash.clone()) }
     }
+    if pg_opt is .Some(pg) {
+        for idx in page_emit_indices {
+            let p = pg.modules[idx].path.clone()
+            if s.files.get_view(p) is .Some(cf) { s.page_last_source_hash.insert(p, cf.source_hash.clone()) }
+        }
+    }
+
     s.pending_emit = Set.new()
+    s.page_pending_emit = Set.new()
     s.last_wasm_mods = wasm_mods
     s.last_wasm_hash = wasm_hash
-    s.graph = .Some(g)
+    s.page_last_wasm_mods = page_wasm_mods
+    s.page_last_wasm_hash = page_wasm_hash
+    s.graph = ag_opt
+    s.page_graph = pg_opt
 
     written.sort()
     removed.sort()
     let t4 = std.perf.now_ns()
     let ms = (t4 - t0) / 1_000_000
     if s.timing {
-        std.sys.Stdio.eprintln("dev-compile id=$id ok fast=$fast_graph load_us=${(t1 - t0) / 1000} check_us=${(t2 - t1) / 1000} emit_us=${(t3 - t2) / 1000} write_us=${(t4 - t3) / 1000} total_us=${(t4 - t0) / 1000}")
+        std.sys.Stdio.eprintln("dev-compile id=$id ok fast_app=$fast_app fast_page=$fast_page load_us=${(t1 - t0) / 1000} check_us=${(t2 - t1) / 1000} emit_us=${(t3 - t2) / 1000} write_us=${(t4 - t3) / 1000} total_us=${(t4 - t0) / 1000}")
     }
-    let entry_out = "modules/${js.output_path(entry_path)}"
-    "{\"id\":$id,\"ok\":true,\"entry\":${json_text(entry_out)},\"written\":${json_list(written)},\"removed\":${json_list(removed)},\"sources\":${s.sources_json},\"ms\":$ms}"
+    let entry_out = if has_entry { "modules/${js.output_path(entry_path)}" } else { "" }
+    "{\"id\":$id,\"ok\":true,\"entry\":${json_text(entry_out)},\"pages\":${s.pages_json},\"written\":${json_list(written)},\"removed\":${json_list(removed)},\"sources\":${s.sources_json},\"ms\":$ms}"
 }
