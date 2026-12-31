@@ -347,7 +347,12 @@ test "t6_unsupported_is_an_error" {
 /// What failed in a run of Node's or Bun's tests, with the reason, so that a failure in CI says what it was.
 priv fn run_failed(out: str) -> str {
     let found: Vec<str> = []
+    let reason = false
     for line in out.lines() {
+        // TAP writes a reason of several lines below `error: |-`, up to the next key.
+        if reason && (line.trim().starts_with("code:") || line.trim().starts_with("stack:") || line.trim() == "...") { reason = false }
+        if reason { found.push(line.clone()); continue }
+        reason = line.trim() == "error: |-"
         if line.trim().starts_with("not ok") || line.starts_with("(fail)") || line.contains("timed out") || line.trim().starts_with("error:") && (out.contains("\n(fail)") || out.contains("not ok")) {
             found.push(line.clone())
         }
