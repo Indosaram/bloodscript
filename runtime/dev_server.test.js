@@ -1228,10 +1228,13 @@ test("case-only rename triggers full compile and node_modules changes are ignore
 
       // Case-only rename foo.blsx -> Foo.blsx must trigger a full compile (changed: [])
       await rename(join(dir, "foo.blsx"), join(dir, "Foo.blsx"));
-      await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor });
-      const reqs2 = (await readFile(join(dir, ".compiler-requests.jsonl"), "utf8"))
-        .trim().split("\n").map((l) => JSON.parse(l));
-      assert.deepEqual(reqs2.at(-1).changed, []);
+      // Other compiles may come before it (the save above) and after it (the renamed file is as new as that compile).
+      let after = [];
+      while (!after.some((req) => req.changed.length === 0)) {
+        cursor = (await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor })).index + 1;
+        after = (await readFile(join(dir, ".compiler-requests.jsonl"), "utf8"))
+          .trim().split("\n").map((l) => JSON.parse(l)).slice(reqs1.length);
+      }
     } finally {
       sse.close();
       await srv.close();
