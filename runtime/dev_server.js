@@ -772,13 +772,16 @@ export async function startDevServer(options = {}) {
   }
 
   // A file saved between its digest and the end of the compile may have been read by the compiler in another state than
-  // the digest names. Without the digest, going back to the old text (git stash) is seen as the change that it is.
-  async function dropStaleDigests(files) {
+  // the digest names, so the digest goes and the file is compiled again. There may be no event for it: on Linux, Bun
+  // drops an event that comes about 1 ms after another one of the same file.
+  async function queueFilesSavedSince(files) {
     await runPool(files, 32, async (rel) => {
       const known = fileDigests.get(rel);
       if (!known) return;
-      try { if ((await stat(join(realRoot, rel))).ctimeMs !== known.ctimeMs) fileDigests.delete(rel); }
-      catch { fileDigests.delete(rel); }
+      const now = await stat(join(realRoot, rel)).catch(() => null);
+      if (now?.ctimeMs === known.ctimeMs) return;
+      if (now) fileDigests.delete(rel);
+      pendingChanged.add(rel);
     });
   }
 
@@ -932,7 +935,7 @@ export async function startDevServer(options = {}) {
         if (closing) break;
         consecutiveCrashes = 0;
         updateWatchedSources(msg.sources);
-        if (!isInitial) await dropStaleDigests(useFull ? [...fileDigests.keys()] : changed);
+        if (!isInitial) await queueFilesSavedSince(useFull ? [...fileDigests.keys()] : changed);
         await syncFileDigests(isInitial, sentAt);
 
         if (msg.ok) {
