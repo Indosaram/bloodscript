@@ -198,7 +198,7 @@ is a server that cannot be reached.
 ## Files
 - `main.bls` exports `main` and runs on Node and Bun. `app.blsx` exports a view `App`. Each `pages/*.blsx` exports a view `App` and becomes
   an HTML file without JavaScript, except for views inside `<Island>`.
-- Import with the extension: `import { total } from "./cart.bls"`. There are no default exports and no `import *`.
+- Import with the extension: `import { total } from "./cart.bls"`, or rename with `as`: `import { Page as TaskPage } from "./model.bls"`. There are no default exports and no `import *`.
 - `extern module "./tools.js" { fn size(x: str) -> i32 }` imports JavaScript, or an npm package by name. Values coming in are checked.
 - `@wasm` before a function compiles it to WebAssembly. Use it for long calculations with numbers, not for searching or filtering lists.
 
@@ -219,7 +219,7 @@ is a server that cannot be reached.
 fn guide_text(topic: str) -> Option<str> {
     match topic {
         "" => .Some(GUIDE),
-        "std" => .Some("// Everything built in. Import services and their types from \"std/shared\", \"std/web\", or \"std/server\"; the rest needs no import.\n${types.prelude_source()}"),
+        "std" => .Some("// Everything built in. Import services, their types, and Event from \"std/shared\", \"std/web\", or \"std/server\"; the rest needs no import.\n${types.prelude_source()}"),
         _ => .None,
     }
 }

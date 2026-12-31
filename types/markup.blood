@@ -114,7 +114,7 @@ priv fn markup_check_children(env: Env, mut cx: Cx, children: Vec<syntax.Child>)
             .Expr { value } => {
                 let te = check_expr(env, mut cx, value, .None)
                 if !markup_is_child_ty(cx.infer, te.ty) {
-                    let shown = show_ty(cx.infer.resolve(te.ty))
+                    let shown = env.show_ty_in(cx.module, cx.infer.resolve(te.ty))
                     cx.error("E_CHILD_TYPE", te.span, "invalid child expression of type $shown")
                 }
                 out.push(.Dynamic { value: te })
@@ -143,13 +143,13 @@ priv fn markup_check_event_attr(env: Env, mut cx: Cx, attr: syntax.MarkupAttr) -
                     let ok_ret = cx.infer.unify(sig.view().ret.clone(), .Unit)
                     let ok_fails = sig.view().fails.is_none()
                     if !ok_params || !ok_ret || !ok_fails {
-                        let shown = show_ty(cx.infer.resolve(te.ty))
+                        let shown = env.show_ty_in(cx.module, cx.infer.resolve(te.ty))
                         cx.error("E_EVENT_HANDLER", te.span, "event handler must be a non-failing function taking () or Event and returning (), got $shown")
                     }
                     te
                 }
                 _ => {
-                    let shown = show_ty(cx.infer.resolve(te.ty))
+                    let shown = env.show_ty_in(cx.module, cx.infer.resolve(te.ty))
                     cx.error("E_EVENT_HANDLER", te.span, "event handler must be a function, got $shown")
                     te
                 }
@@ -195,11 +195,11 @@ priv fn markup_check_bind_attr(env: Env, mut cx: Cx, attr: syntax.MarkupAttr) ->
                                 }
                                 if is_value {
                                     if !(inner is .Str | .F64 | .I32) {
-                                        let shown = show_ty(cx.infer.resolve(inner))
+                                        let shown = env.show_ty_in(cx.module, cx.infer.resolve(inner))
                                         cx.error("E_BIND_TARGET", value.span, "bind:value requires a Signal of str, f64, or i32, got $shown")
                                     }
                                 } else if !(inner is .Bool) {
-                                    let shown = show_ty(cx.infer.resolve(inner))
+                                    let shown = env.show_ty_in(cx.module, cx.infer.resolve(inner))
                                     cx.error("E_BIND_TARGET", value.span, "bind:checked requires a Signal of bool, got $shown")
                                 }
                                 return te
@@ -243,7 +243,7 @@ priv fn markup_check_element(env: Env, mut cx: Cx, el: syntax.Element) -> TMarku
                     .Expr { value } => {
                         let te = check_expr(env, mut cx, value, .None)
                         if !markup_is_plain_attr_ty(cx.infer, te.ty) {
-                            let shown = show_ty(cx.infer.resolve(te.ty))
+                            let shown = env.show_ty_in(cx.module, cx.infer.resolve(te.ty))
                             cx.error("E_TYPE", te.span, "attribute '${attr.name.text}' has invalid type $shown")
                         }
                         te
@@ -342,7 +342,7 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
                     let te = check_expr(env, mut cx, value, .None)
                     let h = cx.infer.head(te.ty)
                     if !(h is .I32 | .F64 | .Error | .Never | .Var { .. }) {
-                        let shown = show_ty(cx.infer.resolve(te.ty))
+                        let shown = env.show_ty_in(cx.module, cx.infer.resolve(te.ty))
                         cx.error("E_TYPE", te.span, "For 'row_height' expects i32 or f64, got $shown")
                     }
                     row_height_opt = .Some(te)
@@ -383,13 +383,13 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
                 .Fn { sig } => {
                     cx.use_needs(sig.view().needs, cx.frame_needs(), kte.span)
                     if sig.view().params.len() != 1 || !cx.infer.unify(sig.view().params[0].clone(), elem_ty) {
-                        let shown = show_ty(cx.infer.resolve(kte.ty))
+                        let shown = env.show_ty_in(cx.module, cx.infer.resolve(kte.ty))
                         cx.error("E_KEY_TYPE", kte.span, "For key must take one item parameter, got $shown")
                     } else {
                         let ret_ty = cx.infer.head(sig.view().ret.clone())
                         if !(ret_ty is .Error | .Never | .Var { .. }) {
                             if !implements(env, mut cx, ret_ty, std_id("Key")) {
-                                let shown = show_ty(cx.infer.resolve(ret_ty))
+                                let shown = env.show_ty_in(cx.module, cx.infer.resolve(ret_ty))
                                 cx.error("E_KEY_TYPE", kte.span, "For key type $shown does not implement Key")
                             }
                         }
@@ -397,7 +397,7 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
                     kte
                 }
                 _ => {
-                    let shown = show_ty(cx.infer.resolve(kte.ty))
+                    let shown = env.show_ty_in(cx.module, cx.infer.resolve(kte.ty))
                     cx.error("E_KEY_TYPE", kte.span, "For key must be a function, got $shown")
                     kte
                 }
@@ -423,13 +423,13 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
                         let ok_param = sig.view().params.len() == 1 && cx.infer.unify(sig.view().params[0].clone(), elem_ty)
                         let ok_ret = cx.infer.unify(sig.view().ret.clone(), std_ty("ViewNode", []))
                         if !ok_param || !ok_ret {
-                            let shown = show_ty(cx.infer.resolve(bte.ty))
+                            let shown = env.show_ty_in(cx.module, cx.infer.resolve(bte.ty))
                             cx.error("E_CHILD_TYPE", bte.span, "For body must be a function returning ViewNode, got $shown")
                         }
                         bte
                     }
                     _ => {
-                        let shown = show_ty(cx.infer.resolve(bte.ty))
+                        let shown = env.show_ty_in(cx.module, cx.infer.resolve(bte.ty))
                         cx.error("E_CHILD_TYPE", bte.span, "For body must be a function returning ViewNode, got $shown")
                         bte
                     }
@@ -594,7 +594,7 @@ priv fn markup_check_island(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup
     if children[0] is .View { id, span, .. } && env.get(mut cx, id) is .Some(.View { info }) {
         let there = Target.Browser.services()
         for s in needs_union(info.render, info.client).services {
-            if !there.contains(s) { cx.error("E_ISLAND_SERVICE", span, "`${id.name}` needs `${service_name(s)}`, which the browser does not provide; load it outside and pass the result") }
+            if !there.contains(s) { cx.error("E_ISLAND_SERVICE", span, "`${env.display_name(cx.module, id)}` needs `${env.display_service(cx.module, s)}`, which the browser does not provide; load it outside and pass the result") }
         }
     }
     .Island { on, view: Box.new(children[0].clone()) }

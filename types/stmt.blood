@@ -43,7 +43,7 @@ priv fn stmt_check_block_inner(env: Env, mut cx: Cx, b: syntax.Block, expect: Op
                     .Some(want) => {
                         let found = check_expr(env, mut cx, tail_expr.view(), .Some(want.clone()))
                         if cx.infer.head(want) == .Unit && stmt_unwrap_std1(cx, found.ty, "Promise").is_some() {
-                            stmt_check_dropped(mut cx, found.ty, found.span)
+                            stmt_check_dropped(env, mut cx, found.ty, found.span)
                             found
                         } else {
                             coerce(env, mut cx, move found, want)
@@ -114,7 +114,7 @@ priv fn stmt_check_stmt(env: Env, mut cx: Cx, s: syntax.Stmt) -> (TStmt, bool) {
         },
         .Expr { value } => {
             let tv = check_expr(env, mut cx, value, .None)
-            stmt_check_dropped(mut cx, tv.ty, tv.span)
+            stmt_check_dropped(env, mut cx, tv.ty, tv.span)
             let diverges = stmt_is_never(cx, tv.ty)
             (TStmt { kind: .Expr { value: tv }, span: s.span }, diverges)
         },
@@ -143,14 +143,14 @@ priv fn stmt_check_let(env: Env, mut cx: Cx, mutable: bool, pattern: syntax.Patt
         let tb = res.0
         let else_ty = res.1
         if !stmt_is_never(cx, else_ty) && !stmt_is_error(cx, else_ty) {
-            let shown = show_ty(cx.infer.resolve(else_ty))
+            let shown = env.show_ty_in(cx.module, cx.infer.resolve(else_ty))
             cx.error("E_ELSE_CONTINUES", else_blk.span, "else block of let must diverge, found $shown")
         }
         t_else = .Some(tb)
     }
     stmt_check_shadow_pat(mut cx, pattern)
     let t_pat = check_pattern(env, mut cx, pattern, pat_ty, mutable)
-    if pattern.kind is .Wild && holds_promise(cx, pat_ty) { stmt_promise_dropped(mut cx, pat_ty, value.span) }
+    if pattern.kind is .Wild && holds_promise(cx, pat_ty) { stmt_promise_dropped(env, mut cx, pat_ty, value.span) }
     if otherwise.is_none() && t_pat.kind != .Error && !stmt_is_error(cx, pat_ty) {
         if !is_irrefutable(env, mut cx, t_pat) {
             cx.error("E_LET_REFUTABLE", pattern.span, "refutable pattern in let binding requires an else block")
@@ -235,7 +235,7 @@ priv fn stmt_check_resource(env: Env, mut cx: Cx, name: syntax.Name, ty: Option<
                         local_ty = std_ty("Resource", move rargs)
                     },
                     .None => {
-                        let shown = show_ty(cx.infer.resolve(val.ty))
+                        let shown = env.show_ty_in(cx.module, cx.infer.resolve(val.ty))
                         cx.error("E_TYPE", val.span, "resource value must have type Promise<T>, found $shown")
                         local_ty = .Error
                     },
@@ -261,18 +261,18 @@ priv fn stmt_check_effect(env: Env, mut cx: Cx, body: syntax.Block, span: syntax
 
 priv fn stmt_check_assign(env: Env, mut cx: Cx, target: syntax.Expr, op: syntax.AssignOp, value: syntax.Expr, span: syntax.Span) -> (TStmt, bool) {
     let t_target = check_expr(env, mut cx, target, .None)
-    let target_ty = stmt_check_assign_target(mut cx, t_target)
+    let target_ty = stmt_check_assign_target(env, mut cx, t_target)
     let t_val = if stmt_is_error(cx, target_ty) {
         check_expr(env, mut cx, value, .None)
     } else {
-        stmt_check_assign_op(mut cx, op, target_ty, span)
+        stmt_check_assign_op(env, mut cx, op, target_ty, span)
         check_as(env, mut cx, value, target_ty)
     }
     let diverges = stmt_is_never(cx, t_target.ty) || stmt_is_never(cx, t_val.ty)
     (TStmt { kind: .Assign { target: t_target, op, value: t_val }, span }, diverges)
 }
 
-priv fn stmt_check_assign_target(mut cx: Cx, target: TExpr) -> Ty {
+priv fn stmt_check_assign_target(env: Env, mut cx: Cx, target: TExpr) -> Ty {
     if stmt_is_error(cx, target.ty) { return .Error }
     match target.kind {
         .Error => .Error,
@@ -301,7 +301,7 @@ priv fn stmt_check_assign_target(mut cx: Cx, target: TExpr) -> Ty {
             if stmt_is_mutable_indexable(cx, base.view().ty.clone()) {
                 target.ty.clone()
             } else {
-                let shown = show_ty(cx.infer.resolve(base.view().ty.clone()))
+                let shown = env.show_ty_in(cx.module, cx.infer.resolve(base.view().ty.clone()))
                 cx.error("E_ASSIGN_TARGET", target.span, "cannot assign to index of $shown")
                 .Error
             }
@@ -313,20 +313,20 @@ priv fn stmt_check_assign_target(mut cx: Cx, target: TExpr) -> Ty {
     }
 }
 
-priv fn stmt_check_assign_op(mut cx: Cx, op: syntax.AssignOp, ty: Ty, span: syntax.Span) {
+priv fn stmt_check_assign_op(env: Env, mut cx: Cx, op: syntax.AssignOp, ty: Ty, span: syntax.Span) {
     let head = cx.infer.head(ty)
     if head == .Error || head == .Never { return }
     match op {
         .Set => {},
         .Add => {
             if head != .Str && !stmt_is_numeric(cx, ty) {
-                let shown = show_ty(cx.infer.resolve(ty))
+                let shown = env.show_ty_in(cx.module, cx.infer.resolve(ty))
                 cx.error("E_TYPE", span, "cannot use += on $shown")
             }
         },
         .Sub | .Mul | .Div | .Rem => {
             if !stmt_is_numeric(cx, ty) {
-                let shown = show_ty(cx.infer.resolve(ty))
+                let shown = env.show_ty_in(cx.module, cx.infer.resolve(ty))
                 cx.error("E_TYPE", span, "compound assignment requires a numeric type, found $shown")
             }
         },
@@ -374,7 +374,7 @@ priv fn stmt_check_fail(env: Env, mut cx: Cx, value: syntax.Expr, span: syntax.S
 priv fn stmt_check_for(env: Env, mut cx: Cx, pattern: syntax.Pattern, iter: syntax.Expr, body: syntax.Block, span: syntax.Span) -> (TStmt, bool) {
     let t_iter = check_expr(env, mut cx, iter, .None)
     let diverges = stmt_is_never(cx, t_iter.ty)
-    let elem_ty = stmt_iter_elem(mut cx, t_iter.ty, t_iter.span)
+    let elem_ty = stmt_iter_elem(env, mut cx, t_iter.ty, t_iter.span)
     cx.push_scope()
     stmt_check_shadow_pat(mut cx, pattern)
     let t_pat = check_pattern(env, mut cx, pattern, elem_ty, false)
@@ -387,7 +387,7 @@ priv fn stmt_check_for(env: Env, mut cx: Cx, pattern: syntax.Pattern, iter: synt
     let res = check_block(env, mut cx, body, .None)
     let t_body = res.0
     if t_body.tail is .Some(tail_expr) {
-        stmt_check_dropped(mut cx, tail_expr.view().ty.clone(), tail_expr.view().span)
+        stmt_check_dropped(env, mut cx, tail_expr.view().ty.clone(), tail_expr.view().span)
     }
     if has_frame { stmt_leave_loop(mut cx) }
     cx.pop_scope()
@@ -401,13 +401,13 @@ priv fn stmt_check_while(env: Env, mut cx: Cx, cond: syntax.Expr, body: syntax.B
     let res = check_block(env, mut cx, body, .None)
     let t_body = res.0
     if t_body.tail is .Some(tail_expr) {
-        stmt_check_dropped(mut cx, tail_expr.view().ty.clone(), tail_expr.view().span)
+        stmt_check_dropped(env, mut cx, tail_expr.view().ty.clone(), tail_expr.view().span)
     }
     if has_frame { stmt_leave_loop(mut cx) }
     (TStmt { kind: .While { cond: t_cond, body: t_body }, span }, diverges)
 }
 
-priv fn stmt_iter_elem(mut cx: Cx, iter_ty: Ty, span: syntax.Span) -> Ty {
+priv fn stmt_iter_elem(env: Env, mut cx: Cx, iter_ty: Ty, span: syntax.Span) -> Ty {
     let head = cx.infer.head(iter_ty)
     match head {
         .Error => .Error,
@@ -421,20 +421,20 @@ priv fn stmt_iter_elem(mut cx: Cx, iter_ty: Ty, span: syntax.Span) -> Ty {
                     return .Tuple { items: [args[0].clone(), args[1].clone()] }
                 }
             }
-            let shown = show_ty(cx.infer.resolve(iter_ty))
+            let shown = env.show_ty_in(cx.module, cx.infer.resolve(iter_ty))
             cx.error("E_NOT_ITERABLE", span, "cannot iterate over $shown")
             .Error
         },
         _ => {
-            let shown = show_ty(cx.infer.resolve(iter_ty))
+            let shown = env.show_ty_in(cx.module, cx.infer.resolve(iter_ty))
             cx.error("E_NOT_ITERABLE", span, "cannot iterate over $shown")
             .Error
         },
     }
 }
 
-priv fn stmt_promise_dropped(mut cx: Cx, ty: Ty, span: syntax.Span) {
-    let shown = show_ty(cx.infer.resolve(ty))
+priv fn stmt_promise_dropped(env: Env, mut cx: Cx, ty: Ty, span: syntax.Span) {
+    let shown = env.show_ty_in(cx.module, cx.infer.resolve(ty))
     cx.error("E_PROMISE_DROPPED", span, "unused $shown; use await or spawn")
 }
 
@@ -455,9 +455,9 @@ fn holds_promise(cx: Cx, ty: Ty) -> bool {
 }
 
 /// Values that are always meant to be used.
-priv fn stmt_check_dropped(mut cx: Cx, ty: Ty, span: syntax.Span) {
+priv fn stmt_check_dropped(env: Env, mut cx: Cx, ty: Ty, span: syntax.Span) {
     if holds_promise(cx, ty) {
-        stmt_promise_dropped(mut cx, ty, span)
+        stmt_promise_dropped(env, mut cx, ty, span)
     } else if cx.infer.head(ty) is .Named { id, .. } && id.module == "std" && id.name == "ViewNode" {
         cx.error("E_MARKUP_DROPPED", span, "this markup is not shown; only the last expression of a block is, so put both in one element")
     }

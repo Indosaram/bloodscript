@@ -121,6 +121,8 @@ namespace syntax
     Error,
 }
 @derive(Eq, Show) pub struct Item { pub attrs: Vec<Attribute>, pub exported: bool, pub docs: Vec<str>, pub kind: ItemKind, pub span: Span }
-@derive(Eq, Show) pub struct Import { pub names: Vec<Name>, pub source: str, pub span: Span }
+@derive(Eq, Show) pub struct ImportName { pub name: Name, pub alias: Option<Name> }
+pub fn ImportName.local(n: ImportName) -> Name { if n.alias is .Some(a) { a.clone() } else { n.name.clone() } }
+@derive(Eq, Show) pub struct Import { pub names: Vec<ImportName>, pub source: str, pub span: Span }
 @derive(Eq, Show) pub struct File { pub imports: Vec<Import>, pub items: Vec<Item>, pub comments: Vec<Token> }
 @derive(Eq, Show) pub struct ParseResult { pub file: File, pub diags: Vec<Diag> }

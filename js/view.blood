@@ -698,7 +698,7 @@ priv fn view_part(env: types.Env, mut g: Gen, mut v: View, n: types.TMarkup, el:
         if view.view() is .View { props, .. } {
             for p in props {
                 let seen: Vec<types.Ty> = []
-                if !view_is_data(env, p.value.ty, mut seen) { view_error(mut g, "E_ISLAND_PROP", p.value.span, "`${p.name}` is sent to the browser with the page, so it must be data, not ${types.show_ty(p.value.ty)}") }
+                if !view_is_data(env, p.value.ty, mut seen) { view_error(mut g, "E_ISLAND_PROP", p.value.span, "`${p.name}` is sent to the browser with the page, so it must be data, not ${env.show_ty_in(g.module, p.value.ty)}") }
             }
         }
         view_part(env, mut g, mut v, view.view(), el, start)

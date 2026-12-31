@@ -1,7 +1,7 @@
 namespace types
 
 /// Report a failure nobody takes. `?`, `??`, and `await` check their operand with `check_operand`, which skips this.
-pub fn check_handled(mut cx: Cx, e: TExpr) {
+pub fn check_handled(env: Env, mut cx: Cx, e: TExpr) {
     if e.kind is .Propagate { inner, .. } {
         if flow_is_async_failing(inner.view()) {
             cx.error("E_ASYNC_FAILURE", e.span, "the failure of an async call appears when it is awaited; write `await` before the call")
@@ -11,7 +11,7 @@ pub fn check_handled(mut cx: Cx, e: TExpr) {
     if flow_failing_err(e) is .Some(err_ty) {
         let resolved = cx.infer.resolve(err_ty)
         if resolved != .Error {
-            cx.error("E_UNHANDLED_FAILURE", e.span, "unhandled failure of type `${show_ty(resolved)}`; handle it with `?`, `??`, or `try`")
+            cx.error("E_UNHANDLED_FAILURE", e.span, "unhandled failure of type `${env.show_ty_in(cx.module, resolved)}`; handle it with `?`, `??`, or `try`")
         }
     }
 }
@@ -88,7 +88,7 @@ pub fn check_coalesce(env: Env, mut cx: Cx, left: syntax.Expr, right: syntax.Exp
     }
 
     let resolved = cx.infer.resolve(l.ty)
-    cx.error("E_TYPE", l.span, "cannot apply '??' to ${show_ty(resolved)}; expected Option, Result, or a failing call")
+    cx.error("E_TYPE", l.span, "cannot apply '??' to ${env.show_ty_in(cx.module, resolved)}; expected Option, Result, or a failing call")
     let _ = check_expr(env, mut cx, right, expect)
     TExpr.error(span)
 }
@@ -393,8 +393,8 @@ priv fn flow_check_closure(
     let r_head = cx.infer.head(ret_ty)
     if b_head != .Never && b_head != .Error && r_head != .Error {
         if !cx.infer.unify(body_ty, ret_ty) {
-            let got = show_ty(cx.infer.resolve(body_ty))
-            let want = show_ty(cx.infer.resolve(ret_ty))
+            let got = env.show_ty_in(cx.module, cx.infer.resolve(body_ty))
+            let want = env.show_ty_in(cx.module, cx.infer.resolve(ret_ty))
             cx.error("E_TYPE", tbody.span, "closure body has type $got, expected $want")
         }
     }
@@ -537,7 +537,7 @@ priv fn flow_check_propagate(env: Env, mut cx: Cx, inner: Box<syntax.Expr>, span
         if cx.frames.len() == 0 {
             let resolved = cx.infer.resolve(err_ty)
             if resolved != .Error {
-                cx.error("E_FAIL_TARGET", span, "cannot propagate failure of type ${show_ty(resolved)} outside a function or try")
+                cx.error("E_FAIL_TARGET", span, "cannot propagate failure of type ${env.show_ty_in(cx.module, resolved)} outside a function or try")
             }
         } else {
             let last = cx.frames.len() - 1
@@ -553,8 +553,8 @@ priv fn flow_check_propagate(env: Env, mut cx: Cx, inner: Box<syntax.Expr>, span
                         let got_head = cx.infer.head(err_ty)
                         let want_head = cx.infer.head(want_err)
                         if got_head != .Error && want_head != .Error {
-                            let got = show_ty(cx.infer.resolve(err_ty))
-                            let want = show_ty(cx.infer.resolve(want_err))
+                            let got = env.show_ty_in(cx.module, cx.infer.resolve(err_ty))
+                            let want = env.show_ty_in(cx.module, cx.infer.resolve(want_err))
                             cx.error("E_TYPE", span, "failure of type $got does not match expected failure type $want")
                         }
                     }
@@ -562,7 +562,7 @@ priv fn flow_check_propagate(env: Env, mut cx: Cx, inner: Box<syntax.Expr>, span
                 .None => {
                     let resolved = cx.infer.resolve(err_ty)
                     if resolved != .Error {
-                        cx.error("E_FAIL_TARGET", span, "cannot propagate failure of type ${show_ty(resolved)} in a function without 'fails' or enclosing 'try'")
+                        cx.error("E_FAIL_TARGET", span, "cannot propagate failure of type ${env.show_ty_in(cx.module, resolved)} in a function without 'fails' or enclosing 'try'")
                     }
                 }
             }
@@ -593,7 +593,7 @@ priv fn flow_check_propagate(env: Env, mut cx: Cx, inner: Box<syntax.Expr>, span
                     }
                     _ => {
                         if flow_option_inner(ret_ty).is_none() {
-                            let got = show_ty(cx.infer.resolve(ret_ty))
+                            let got = env.show_ty_in(cx.module, cx.infer.resolve(ret_ty))
                             cx.error("E_TYPE", span, "'?' on Option requires enclosing function to return Option, found $got")
                         }
                     }
@@ -626,14 +626,14 @@ priv fn flow_check_propagate(env: Env, mut cx: Cx, inner: Box<syntax.Expr>, span
                                     let got_head = cx.infer.head(err_ty)
                                     let want_head = cx.infer.head(want_err)
                                     if got_head != .Error && want_head != .Error {
-                                        let got = show_ty(cx.infer.resolve(err_ty))
-                                        let want = show_ty(cx.infer.resolve(want_err))
+                                        let got = env.show_ty_in(cx.module, cx.infer.resolve(err_ty))
+                                        let want = env.show_ty_in(cx.module, cx.infer.resolve(want_err))
                                         cx.error("E_TYPE", span, "Result error type $got does not match function return error type $want")
                                     }
                                 }
                             }
                             .None => {
-                                let got = show_ty(cx.infer.resolve(ret_ty))
+                                let got = env.show_ty_in(cx.module, cx.infer.resolve(ret_ty))
                                 cx.error("E_TYPE", span, "'?' on Result requires enclosing function to return Result, found $got")
                             }
                         }
@@ -649,6 +649,6 @@ priv fn flow_check_propagate(env: Env, mut cx: Cx, inner: Box<syntax.Expr>, span
     }
 
     let resolved = cx.infer.resolve(inner_e.ty)
-    cx.error("E_TYPE", span, "cannot apply '?' to ${show_ty(resolved)}; expected Option, Result, or a failing call")
+    cx.error("E_TYPE", span, "cannot apply '?' to ${env.show_ty_in(cx.module, resolved)}; expected Option, Result, or a failing call")
     TExpr.error(span)
 }

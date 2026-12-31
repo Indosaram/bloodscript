@@ -4,18 +4,18 @@ namespace types
 /// Why values of the type cannot be read from or written as JSON, or "".
 pub fn json_problem(env: Env, mut cx: Cx, ty: Ty, mut seen: Vec<Ty>) -> str {
     if seen.contains(ty) || ty == .Error { return "" }
-    if seen.len() > 200 { return "`${show_ty(ty)}` grows without end" }
+    if seen.len() > 200 { return "`${env.show_ty_in(cx.module, ty)}` grows without end" }
     seen.push(ty.clone())
     let parts: Vec<Ty> = []
     match ty {
         .Bool | .I32 | .U32 | .F64 | .Str => {}
-        .I64 | .U64 => return "JSON numbers are not exact for `${show_ty(ty)}`; use `i32`, `f64`, or `str`",
-        .Param { .. } => return "the values of type `${show_ty(ty)}` are not known here; name the type",
+        .I64 | .U64 => return "JSON numbers are not exact for `${env.show_ty_in(cx.module, ty)}`; use `i32`, `f64`, or `str`",
+        .Param { .. } => return "the values of type `${env.show_ty_in(cx.module, ty)}` are not known here; name the type",
         .Tuple { items } => { for t in items { parts.push(t.clone()) } }
         .Named { id, args } => {
             let plain = id.module == "std"
             if plain && id.name == "Option" && args[0] is .Named { id: inner, .. } && inner == std_id("Option") {
-                return "`${show_ty(ty)}` cannot be told apart in JSON, where None is null"
+                return "`${env.show_ty_in(cx.module, ty)}` cannot be told apart in JSON, where None is null"
             }
             if plain && id.name == "Map" {
                 if args[0] != .Str { return "the keys of a JSON object are text; use `Map<str, ..>`" }
@@ -36,7 +36,7 @@ pub fn json_problem(env: Env, mut cx: Cx, ty: Ty, mut seen: Vec<Ty>) -> str {
                 }
             }
         }
-        _ => return "`${show_ty(ty)}` cannot be read from or written as JSON",
+        _ => return "`${env.show_ty_in(cx.module, ty)}` cannot be read from or written as JSON",
     }
     for t in parts {
         let why = json_problem(env, mut cx, t, mut seen)

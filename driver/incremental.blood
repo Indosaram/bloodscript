@@ -14,7 +14,7 @@ pub fn Facts.new(g: hir.Graph) -> Facts {
             sigs.insert(key.clone(), d.sig_hash.clone())
             bodies.insert(key.clone(), d.body_hash.clone())
             if d.kind is .Impl {
-                for s in impl_subjects(d.id.name) {
+                for s in impl_subjects_in(m, d.id.name) {
                     let old = impls.get(s) ?? ""
                     impls.insert(s.clone(), hir.hash_parts([old, key.clone(), d.sig_hash.clone()]))
                 }
@@ -26,6 +26,14 @@ pub fn Facts.new(g: hir.Graph) -> Facts {
         for i in m.imports {
             let key = "${m.path}#${i.name.text}"
             if sigs.get_view(key).is_none() { sigs.insert(key, "import ${i.target.module}#${i.target.name}") }
+        }
+        for imp in m.file.imports {
+            if !imp.source.starts_with("std/") { continue }
+            for entry in imp.names {
+                let local = entry.local()
+                let key = "${m.path}#${local.text}"
+                if sigs.get_view(key).is_none() { sigs.insert(key, "import std#${entry.name.text}") }
+            }
         }
     }
     Facts { sigs, bodies, impls }

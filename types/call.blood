@@ -37,7 +37,7 @@ pub fn check_path(env: Env, mut cx: Cx, segments: Vec<syntax.Name>, span: syntax
                 if call_find_variant(info.variants, var_name) is .Some(pair) {
                     return call_unit_variant_expr(mut cx, info, pair.0, pair.1, span)
                 }
-                cx.error("E_UNKNOWN_NAME", segments[1].span, "unknown variant `$var_name` on `${info.id.name}`")
+                cx.error("E_UNKNOWN_NAME", segments[1].span, "unknown variant `$var_name` on `${env.display_name(cx.module, info.id)}`")
                 return TExpr.error(span)
             }
         }
@@ -113,7 +113,7 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                         }
                         .Trait { info } => {
                             if !info.is_service {
-                                cx.error("E_TYPE", lhs_span, "trait `${info.id.name}` is not a service")
+                                cx.error("E_TYPE", lhs_span, "trait `${env.display_name(cx.module, info.id)}` is not a service")
                                 return TExpr.error(span)
                             }
                             if call_find_method_info(info.methods, rhs) is .Some(minfo) {
@@ -121,7 +121,7 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                                 let c = Callee.Service { service: info.id.clone(), name: rhs, type_args: [] }
                                 return call_invoke_fn(env, mut cx, c, minfo, Map.new(), type_args, .None, args, span, .Some(svc_key))
                             }
-                            cx.error("E_UNKNOWN_NAME", rhs_span, "no method `$rhs` on service `${info.id.name}`")
+                            cx.error("E_UNKNOWN_NAME", rhs_span, "no method `$rhs` on service `${env.display_name(cx.module, info.id)}`")
                             return TExpr.error(span)
                         }
                         .Struct { info } => {
@@ -189,7 +189,7 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                 let field_expr = TExpr { kind: .Field { target: Box.new(move recv), name: name.text.clone() }, ty: fty, span: callee.span }
                 return call_invoke_value(env, mut cx, move field_expr, type_args, args, span)
             }
-            cx.error("E_UNKNOWN_NAME", name.span, "no method or field `${name.text}` on `${show_ty(recv_ty)}`")
+            cx.error("E_UNKNOWN_NAME", name.span, "no method or field `${name.text}` on `${env.show_ty_in(cx.module, recv_ty)}`")
             // The value before the dot is kept for editors.
             TExpr { kind: .Field { target: Box.new(move recv), name: name.text.clone() }, ty: .Error, span }
         }
@@ -210,7 +210,7 @@ pub fn check_struct(env: Env, mut cx: Cx, path: Vec<syntax.Name>, fields: Vec<sy
         if env.lookup(mut cx, name) is .Some(meaning) {
             if meaning is .Struct { info } {
                 if info.builtin {
-                    cx.error("E_NO_LITERAL", span, "cannot construct builtin struct `${info.id.name}` with a literal")
+                    cx.error("E_NO_LITERAL", span, "cannot construct builtin struct `${env.display_name(cx.module, info.id)}` with a literal")
                     return TExpr.error(span)
                 }
                 return call_check_record_fields(env, mut cx, info.id, info.generics, info.fields, fields, base, span, expect, .None)
@@ -243,7 +243,7 @@ pub fn check_struct(env: Env, mut cx: Cx, path: Vec<syntax.Name>, fields: Vec<sy
                     cx.error("E_TYPE", path[1].span, "variant `${vinfo.name}` is not a record variant")
                     return TExpr.error(span)
                 }
-                cx.error("E_UNKNOWN_NAME", path[1].span, "unknown variant `$var_name` on `${info.id.name}`")
+                cx.error("E_UNKNOWN_NAME", path[1].span, "unknown variant `$var_name` on `${env.display_name(cx.module, info.id)}`")
                 return TExpr.error(span)
             }
         }
@@ -263,7 +263,7 @@ pub fn check_field(env: Env, mut cx: Cx, target: syntax.Expr, name: syntax.Name,
     if call_lookup_field_ty(env, mut cx, ty, name.text) is .Some(fty) {
         return TExpr { kind: .Field { target: Box.new(move t), name: name.text.clone() }, ty: fty, span }
     }
-    cx.error("E_FIELD_UNKNOWN", name.span, "no field `${name.text}` on `${show_ty(ty)}`")
+    cx.error("E_FIELD_UNKNOWN", name.span, "no field `${name.text}` on `${env.show_ty_in(cx.module, ty)}`")
     TExpr { kind: .Field { target: Box.new(move t), name: name.text.clone() }, ty: .Error, span }
 }
 
@@ -581,7 +581,7 @@ priv fn call_invoke_value(env: Env, mut cx: Cx, move fn_expr: TExpr, type_args: 
         let res_ty = if s.is_async { std_ty("Promise", [s.ret.clone()]) } else { s.ret.clone() }
         return TExpr { kind: .Call { callee: .Value { callee: Box.new(move fn_expr) }, args: targs, sig: Box.new(move s) }, ty: res_ty, span }
     }
-    cx.error("E_TYPE", fn_expr.span, "cannot call value of type `${show_ty(fn_ty)}`")
+    cx.error("E_TYPE", fn_expr.span, "cannot call value of type `${env.show_ty_in(cx.module, fn_ty)}`")
     TExpr.error(span)
 }
 
@@ -663,7 +663,7 @@ priv fn call_invoke_fn(
                 let tr_sub = subst(tr, tmap, emap)
                 if tr_sub is .Named { id: trait_id, args: _ } {
                     if !implements(env, mut cx, resolved, trait_id) {
-                        cx.error("E_BOUND", span, "`${show_ty(resolved)}` does not implement `${trait_id.name}`")
+                        cx.error("E_BOUND", span, "`${env.show_ty_in(cx.module, resolved)}` does not implement `${env.display_name(cx.module, trait_id)}`")
                     }
                 }
             }
@@ -759,7 +759,7 @@ priv fn call_check_record_fields(
             }
             tfields.push(TField { name: fi.name.text.clone(), value: move val })
         } else {
-            cx.error("E_FIELD_UNKNOWN", fi.name.span, "unknown field `${fi.name.text}` on `${show_ty(result_ty)}`")
+            cx.error("E_FIELD_UNKNOWN", fi.name.span, "unknown field `${fi.name.text}` on `${env.show_ty_in(cx.module, result_ty)}`")
         }
     }
     if tbase.is_none() {
@@ -770,7 +770,7 @@ priv fn call_check_record_fields(
                     let val = check_default(env, mut cx, def_expr, fty)
                     tfields.push(TField { name: fdef.name.clone(), value: move val })
                 } else {
-                    cx.error("E_FIELD_MISSING", span, "missing field `${fdef.name}` in `${show_ty(result_ty)}`")
+                    cx.error("E_FIELD_MISSING", span, "missing field `${fdef.name}` in `${env.show_ty_in(cx.module, result_ty)}`")
                 }
             }
         }

@@ -201,7 +201,13 @@ priv fn dev_import_specs(file: syntax.File) -> Vec<str> {
     let out: Vec<str> = []
     for imp in file.imports {
         let names: Vec<str> = []
-        for n in imp.names { names.push(n.text.clone()) }
+        for entry in imp.names {
+            if entry.alias is .Some(a) {
+                names.push("${entry.name.text} as ${a.text}")
+            } else {
+                names.push(entry.name.text.clone())
+            }
+        }
         out.push("${imp.source}:${std.text.join(names, ",")}")
     }
     out

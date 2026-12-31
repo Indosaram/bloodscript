@@ -18,7 +18,7 @@ pub fn find_tests(g: hir.Graph, env: types.Env, outside: str) -> Vec<TestCase> {
             // Constants run when their module loads, so every test depends on all of them.
             if d.kind == .Const { consts.push(key.clone()) }
             if d.kind == .Impl {
-                for s in impl_subjects(d.id.name) {
+                for s in impl_subjects_in(g.modules[i], d.id.name) {
                     let list = subjects.lookup(s) ?? []
                     list.push(key.clone())
                     subjects.insert(s.clone(), list)
@@ -70,5 +70,26 @@ fn impl_subjects(name: str) -> Vec<str> {
     let words = name.split(" ")
     let out: Vec<str> = [words[1].split("<")[0].clone()]
     if words.len() > 3 { out.push(words[3].split("<")[0].clone()) }
+    out
+}
+
+/// Resolve any renamed imported subject to its original definition name, matching what `cx.ask("impls", ...)` queries.
+fn impl_subjects_in(m: hir.Module, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in impl_subjects(name) {
+        let resolved = raw.clone()
+        for imp in m.imports {
+            if imp.name.text == raw { resolved = imp.target.name.clone(); break }
+        }
+        if resolved == raw {
+            for imp in m.file.imports {
+                if !imp.source.starts_with("std/") { continue }
+                for entry in imp.names {
+                    if entry.local().text == raw { resolved = entry.name.text.clone(); break }
+                }
+            }
+        }
+        if !out.contains(resolved) { out.push(resolved) }
+    }
     out
 }

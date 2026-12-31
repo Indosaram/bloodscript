@@ -66,3 +66,101 @@ test "t4_env_methods_and_externs" {
     assert env.lookup(mut cx, "raw") is .Some(.ExternFn { info }) && info.trusted
     assert cx.asked.contains(Question { kind: "sig", key: "a.blsx#extern m" })
 }
+
+test "t4_env_import_as_all_kinds_and_std" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/model.blsx", std.bytes.of_str("""
+export struct Page { title: str }
+export enum Status { Open, Done }
+export type Id = i32
+export trait Label { fn label(self: Self) -> str }
+export trait CustomSvc { fn ping() -> str }
+export provide LiveSvc for CustomSvc { fn ping() -> str { "pong" } }
+export fn greet(p: Page) -> str { p.title }
+export let LIMIT: i32 = 7
+export view Card(p: Page) { <p>{p.title}</p> }
+"""))?
+        std.sys.Fs.write("/p/app.blsx", std.bytes.of_str("""
+import { Page as TaskPage, Status as JobStatus, Id as TaskId, Label as Tag, CustomSvc as Svc, LiveSvc as AppSvc, greet as hello, LIMIT as MAX, Card as Panel } from "./model.blsx"
+import { Http as Net } from "std/shared"
+import { Event as DomEvent } from "std/web"
+
+struct LocalBox { title: str }
+impl Tag for LocalBox {
+    fn label(self: LocalBox) -> str { self.title }
+}
+
+export fn check_all(p: TaskPage, s: JobStatus, id: TaskId, ev: DomEvent) -> str needs { Net, Svc } {
+    let _ = ev.value()
+    let _ = id + MAX
+    let _ = Svc.ping()
+    let b = LocalBox { title: p.title }
+    match s {
+        JobStatus.Open => hello(p),
+        JobStatus.Done => b.label(),
+    }
+}
+
+export view Main(p: TaskPage) {
+    <Panel p={p} />
+}
+
+test "user Page beside builtin Page" {
+    let p = TaskPage { title: "hi" }
+    let page = Page.open(<Main p={p} />)
+    let _ = page.text("p") == "hi"
+}
+"""))?
+        let g = hir.load("/p", "app.blsx")
+        assert g.diags.is_empty()
+        let env = Env.build(g)
+        for d in env.diags { assert "$d" == "" }
+        for m in g.modules {
+            for d in m.defs {
+                let res = check_def(env, m, d)
+                for diag in res.diags { assert "${diag.code}: ${diag.message}" == "" }
+            }
+        }
+    }
+}
+
+test "t4_env_import_as_errors_show_local_name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/model.blsx", std.bytes.of_str("""
+import { Dom } from "std/web"
+export struct Page { title: str }
+export trait Label { fn label(self: Self) -> str }
+export view IslandBox() client needs { Dom } { <div/> }
+"""))?
+        std.sys.Fs.write("/p/bad.blsx", std.bytes.of_str("""
+import { Page as TaskPage, Label as Tag } from "./model.blsx"
+import { Http as Net } from "std/shared"
+
+fn bad_type(p: TaskPage) -> i32 { p }
+fn bad_needs() -> str { Net.get("https://example.com") }
+fn need_tag<T: Tag>(x: T) -> str { x.label() }
+fn bad_bound(p: TaskPage) -> str { need_tag(p) }
+"""))?
+        let g = hir.load("/p", "bad.blsx")
+        assert g.diags.is_empty()
+        let env = Env.build(g)
+        assert env.diags.is_empty()
+        let msgs: Vec<str> = []
+        for m in g.modules {
+            if m.path == "bad.blsx" {
+                for d in m.defs {
+                    for diag in check_def(env, m, d).diags { msgs.push("${diag.code}: ${diag.message}") }
+                }
+            }
+        }
+        let joined = std.text.join(msgs, "\n")
+        assert joined.contains("TaskPage")
+        assert !joined.contains("found Page")
+        assert joined.contains("Net")
+        assert !joined.contains("needs { Http }")
+        assert joined.contains("Tag")
+        assert !joined.contains("implement Label")
+    }
+}

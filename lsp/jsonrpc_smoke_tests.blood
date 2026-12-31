@@ -20,3 +20,60 @@ test "t1_jsonrpc_malformed" {
     }
     assert failed
 }
+
+test "t1_lsp_import_as_hover_def_completion" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lsp")?
+        std.sys.Fs.write("/lsp/model.bls", std.bytes.of_str("""
+/// A user page model.
+export struct Page { title: str }
+impl Page {
+    fn blank() -> Page { Page { title: "" } }
+}
+export fn greet(p: Page) -> str { p.title }
+"""))?
+        let app_src = """
+import { Page as TaskPage, greet as hello } from "./model.bls"
+export fn use_it(p: TaskPage) -> str {
+    let q = TaskPage.blank()
+    hello(p) + q.title
+}
+"""
+        std.sys.Fs.write("/lsp/app.bls", std.bytes.of_str(app_src))?
+        let g = hir.load("/lsp", "app.bls")
+        let env = types.Env.build(g)
+        let p = Program { entry: "app.bls", graph: g, env }
+        let .Some(m) = find_module(p, "app.bls") else { assert false; return }
+
+        // Hover / go-to-definition on original name `Page` in import list.
+        let imp_orig_at = app_src.find("Page as")?
+        let .Some(f_orig) = find_at(p, m, imp_orig_at + 1) else { assert false; return }
+        assert f_orig.module == "model.bls" && f_orig.text.contains("struct Page")
+
+        // Hover / go-to-definition on alias `TaskPage` in import list.
+        let imp_alias_at = app_src.find("TaskPage,")?
+        let .Some(f_alias) = find_at(p, m, imp_alias_at + 2) else { assert false; return }
+        assert f_alias.module == "model.bls" && f_alias.text.contains("struct TaskPage")
+
+        // Hover / go-to-definition on aliased function call `hello(p)`.
+        let call_at = app_src.find("hello(p)")?
+        let .Some(f_call) = find_at(p, m, call_at + 1) else { assert false; return }
+        assert f_call.module == "model.bls" && f_call.text.contains("fn hello(p: TaskPage) -> str")
+
+        // Completion suggests alias `TaskPage` and `hello`, and `TaskPage.` suggests `blank`.
+        let names = suggest_names(p, m, call_at)
+        let has_task_page = false
+        let has_hello = false
+        for s in names {
+            if s.name == "TaskPage" { has_task_page = true }
+            if s.name == "hello" { has_hello = true }
+        }
+        assert has_task_page && has_hello
+
+        let dot_at = app_src.find("TaskPage.blank")?
+        let members = suggest_members(p, m, dot_at + 8)
+        let has_blank = false
+        for s in members { if s.name == "blank" { has_blank = true } }
+        assert has_blank
+    }
+}

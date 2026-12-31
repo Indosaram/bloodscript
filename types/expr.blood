@@ -10,7 +10,7 @@ pub fn check_as(env: Env, mut cx: Cx, e: syntax.Expr, want: Ty) -> TExpr {
 /// Check an expression. `expect` is only a hint for literals, closures, and generic calls; the result may differ.
 pub fn check_expr(env: Env, mut cx: Cx, e: syntax.Expr, expect: Option<Ty>) -> TExpr {
     let found = check_operand(env, mut cx, e, expect)
-    check_handled(mut cx, found)
+    check_handled(env, mut cx, found)
     found
 }
 
@@ -131,7 +131,7 @@ priv fn expr_str(env: Env, mut cx: Cx, parts: Vec<syntax.StrPart>, span: syntax.
                 has_values = true
                 let v = check_expr(env, mut cx, expr, .None)
                 if !implements(env, mut cx, v.ty, std_id("Show")) {
-                    cx.error("E_NEEDS_SHOW", expr.span, "`${show_ty(cx.infer.resolve(v.ty))}` cannot be turned into text; implement Show")
+                    cx.error("E_NEEDS_SHOW", expr.span, "`${env.show_ty_in(cx.module, cx.infer.resolve(v.ty))}` cannot be turned into text; implement Show")
                 }
                 out.push(TStrPart.Show { value: v })
             }
@@ -156,7 +156,7 @@ priv fn expr_index(env: Env, mut cx: Cx, target: syntax.Expr, index: syntax.Expr
         Option<Ty>.None
     }
     let .Some(ty) = elem else {
-        cx.error("E_OPERATOR", span, "`${show_ty(cx.infer.resolve(head))}` cannot be indexed")
+        cx.error("E_OPERATOR", span, "`${env.show_ty_in(cx.module, cx.infer.resolve(head))}` cannot be indexed")
         return TExpr.error(span)
     }
     expr_new(.Index { target: Box.new(t), index: Box.new(i) }, ty, span)
@@ -183,7 +183,7 @@ priv fn expr_unary(env: Env, mut cx: Cx, op: syntax.UnOp, inner: syntax.Expr, sp
             let head = cx.infer.head(v.ty)
             if head == .Error { return TExpr.error(span) }
             if !is_number(cx, head, true) || head is .U32 | .U64 {
-                cx.error("E_OPERATOR", span, "`${show_ty(head)}` cannot be negated")
+                cx.error("E_OPERATOR", span, "`${env.show_ty_in(cx.module, head)}` cannot be negated")
                 return TExpr.error(span)
             }
             expr_new(.Neg { inner: Box.new(v) }, head, span)
@@ -197,7 +197,7 @@ priv fn expr_unary(env: Env, mut cx: Cx, op: syntax.UnOp, inner: syntax.Expr, sp
             if head is .Named { id, args } && id == std_id("Promise") && args.len() == 1 {
                 return expr_new(.Await { inner: Box.new(v) }, args[0].clone(), span)
             }
-            cx.error("E_AWAIT", span, "`${show_ty(cx.infer.resolve(head))}` is not something to wait for")
+            cx.error("E_AWAIT", span, "`${env.show_ty_in(cx.module, cx.infer.resolve(head))}` is not something to wait for")
             TExpr.error(span)
         }
     }
@@ -231,10 +231,10 @@ priv fn expr_binary(env: Env, mut cx: Cx, op: syntax.BinOp, left: syntax.Expr, r
         return if is_compare { expr_new(.Error, .Bool, span) } else { TExpr.error(span) }
     }
     if !cx.infer.unify(l.ty, r.ty) {
-        cx.error("E_OPERATOR", span, "both sides must have the same type, found `${show_ty(cx.infer.resolve(l.ty))}` and `${show_ty(cx.infer.resolve(r.ty))}`")
+        cx.error("E_OPERATOR", span, "both sides must have the same type, found `${env.show_ty_in(cx.module, cx.infer.resolve(l.ty))}` and `${env.show_ty_in(cx.module, cx.infer.resolve(r.ty))}`")
         return if is_compare { expr_new(.Error, .Bool, span) } else { TExpr.error(span) }
     }
-    let shown = show_ty(cx.infer.resolve(ty))
+    let shown = env.show_ty_in(cx.module, cx.infer.resolve(ty))
     let result: Ty = match op {
         .Eq | .Ne => {
             if !implements(env, mut cx, ty, std_id("Eq")) { cx.error("E_NEEDS_EQ", span, "`$shown` cannot be compared; implement Eq") }

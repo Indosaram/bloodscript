@@ -62,7 +62,7 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
             for p in params {
                 let t = env.lower(mut cx, p.ty)
                 if is_property && !check_can_generate(t) {
-                    cx.error("E_PROPERTY_TYPE", p.ty.span, "no random values can be made for `${show_ty(t)}`")
+                    cx.error("E_PROPERTY_TYPE", p.ty.span, "no random values can be made for `${env.show_ty_in(cx.module, t)}`")
                 }
                 tys.push(move t)
             }
@@ -84,7 +84,7 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
             cx.client = info.client.clone()
             for s in ["Dom", "Random"] {
                 if info.render.services.contains("std#$s") {
-                    cx.error("E_RENDER_SERVICE", item.span, "`$s` cannot be used while rendering; move it to `client needs`")
+                    cx.error("E_RENDER_SERVICE", item.span, "`${env.display_service(cx.module, "std#$s")}` cannot be used while rendering; move it to `client needs`")
                 }
             }
             bodies.push(check_body(env, mut cx, "render", params, sig, body))
@@ -120,7 +120,7 @@ priv fn check_item(env: Env, mut cx: Cx, m: hir.Module, d: hir.Def, item: syntax
             let .Some(.Layer { info }) = env.get(mut cx, d.id) else { return }
             check_method_names(mut cx, methods)
             if env.get(mut cx, info.service) is .Some(.Trait { info: of }) && !service.is_empty() {
-                check_conforms(mut cx, of.methods, info.methods, methods, Map.new(), service[0].span)
+                check_conforms(env, mut cx, of.methods, info.methods, methods, Map.new(), service[0].span)
             }
             check_methods(env, mut cx, info.methods, methods, mut bodies)
         }
@@ -362,7 +362,7 @@ priv fn check_open(mut cx: Cx, generics: Vec<str>) -> Map<str, Ty> {
 priv fn check_impl_of(env: Env, mut cx: Cx, m: hir.Module, info: ImplInfo, of: Ty, decls: Vec<syntax.FnDecl>, at: syntax.Span) {
     let .Named { id, args } = of else { return }
     if id.module != m.path && !check_owns(m, info.self_ty) {
-        cx.error("E_IMPL_ORPHAN", at, "write this impl in the module of `${id.name}` or of the type")
+        cx.error("E_IMPL_ORPHAN", at, "write this impl in the module of `${env.display_name(cx.module, id)}` or of the type")
     }
     cx.ask("impls", id.name)
     for other in env.impls {
@@ -373,7 +373,7 @@ priv fn check_impl_of(env: Env, mut cx: Cx, m: hir.Module, info: ImplInfo, of: T
             let a: Vec<Ty> = [subst(info.self_ty, mine, Map.new()), subst(of, mine, Map.new())]
             let b: Vec<Ty> = [subst(other.self_ty, theirs, Map.new()), subst(o, theirs, Map.new())]
             if info.self_ty != .Error && other.self_ty != .Error && cx.infer.unify(Ty.Tuple { items: a }, Ty.Tuple { items: b }) {
-                cx.error("E_IMPL_OVERLAP", at, "`${id.name}` is already implemented for this type")
+                cx.error("E_IMPL_OVERLAP", at, "`${env.display_name(cx.module, id)}` is already implemented for this type")
             }
         }
     }
@@ -381,18 +381,18 @@ priv fn check_impl_of(env: Env, mut cx: Cx, m: hir.Module, info: ImplInfo, of: T
     let types: Map<str, Ty> = Map.new()
     types.insert("Self", info.self_ty.clone())
     for i in 0..std.num.min(t.generics.len(), args.len()) { types.insert(t.generics[i].clone(), args[i].clone()) }
-    check_conforms(mut cx, t.methods, info.methods, decls, types, at)
+    check_conforms(env, mut cx, t.methods, info.methods, decls, types, at)
 }
 
 /// Compare the methods written with the methods required. `types` replaces the trait's own parameters.
-priv fn check_conforms(mut cx: Cx, wanted: Vec<FnInfo>, found: Vec<FnInfo>, decls: Vec<syntax.FnDecl>, types: Map<str, Ty>, at: syntax.Span) {
+priv fn check_conforms(env: Env, mut cx: Cx, wanted: Vec<FnInfo>, found: Vec<FnInfo>, decls: Vec<syntax.FnDecl>, types: Map<str, Ty>, at: syntax.Span) {
     for w in wanted {
         let present = false
         for i in 0..std.num.min(found.len(), decls.len()) {
             if found[i].name != w.name { continue }
             present = true
             if !check_same_sig(w, found[i], types) {
-                cx.error("E_IMPL_SIGNATURE", decls[i].name.span, "`${w.name}` must be `${show_ty(Ty.Fn { sig: Box.new(subst_sig(w.sig, types, Map.new())) })}`")
+                cx.error("E_IMPL_SIGNATURE", decls[i].name.span, "`${w.name}` must be `${env.show_ty_in(cx.module, Ty.Fn { sig: Box.new(subst_sig(w.sig, types, Map.new())) })}`")
             }
         }
         if !present { cx.error("E_IMPL_MISSING", at, "missing `${w.name}`") }

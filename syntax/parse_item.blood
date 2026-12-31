@@ -107,10 +107,22 @@ priv fn parse_item_import(mut p: Parser) -> Import {
     let start = p.tok.span.start
     p.bump()
     let _ = p.expect_punct("{")
-    let names: Vec<Name> = []
+    let names: Vec<ImportName> = []
     while !p.at_eof() && !p.at_punct("}") {
         if p.tok.kind is .Ident | .Upper {
-            names.push(p.expect_name())
+            let name = p.expect_name()
+            let alias: Option<Name> = if p.eat_word("as") {
+                if p.tok.kind is .Ident | .Upper {
+                    .Some(p.expect_name())
+                } else {
+                    let span = p.tok.span
+                    p.error("E_EXPECTED", span, "expected alias name after `as`")
+                    .None
+                }
+            } else {
+                .None
+            }
+            names.push(ImportName { name, alias })
             if !p.eat_punct(",") {
                 break
             }

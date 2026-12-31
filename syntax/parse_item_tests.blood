@@ -220,3 +220,30 @@ property "limit positive" (n: u64) {
     assert res.file.imports.len() == 1
     assert res.file.items.len() == 12
 }
+
+test "t2_parse_item_import_as" {
+    let src = """
+import { Page as TaskPage, User, DEFAULT_LIMIT as MAX } from "./model.bls"
+import { Http as Net, Event as DomEvent } from "std/web"
+
+fn keep_as(as: i32) -> i32 {
+    as
+}
+"""
+    let res = parse(src, false)
+    assert res.diags.len() == 0
+    assert res.file.imports.len() == 2
+    assert res.file.imports[0].names.len() == 3
+    assert res.file.imports[0].names[0].name.text == "Page"
+    assert res.file.imports[0].names[0].local().text == "TaskPage"
+    assert res.file.imports[0].names[1].name.text == "User"
+    assert res.file.imports[0].names[1].alias.is_none()
+    assert res.file.imports[0].names[2].name.text == "DEFAULT_LIMIT"
+    assert res.file.imports[0].names[2].local().text == "MAX"
+    assert res.file.imports[1].names[0].local().text == "Net"
+    assert res.file.imports[1].names[1].local().text == "DomEvent"
+
+    let bad = parse("import { Page as } from \"./model.bls\"\n", false)
+    assert bad.diags.len() > 0
+    assert bad.diags[0].code == "E_EXPECTED"
+}
