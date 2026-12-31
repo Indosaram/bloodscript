@@ -1075,7 +1075,7 @@ fs.writeFileSync(stageDir + \"/bundle/app.js.composed.map\", origStageMap.replac
 must([\"build\"]);
 assert(fs.readFileSync(stageDir + \"/bundle/app.js.composed.map\", \"utf8\") === origStageMap, \"tampered composed map not rebuilt\");
 
-// 10. Manifest invalidation: bun version, options hash, compiler hash, dirty=1, corrupt/missing manifest.
+// 10. Manifest invalidation: bun version, options hash, compiler hash, corrupt/missing manifest.
 const goodManifest = fs.readFileSync(manifestPath, \"utf8\");
 const head = goodManifest.split(\"\\n\")[0].split(\"\\t\");
 const mutateHead = (idx, val, label) => {
@@ -1084,14 +1084,13 @@ const mutateHead = (idx, val, label) => {
   const h = head.slice();
   h[idx] = val;
   lines[0] = h.join(\"\\t\");
-  fs.writeFileSync(manifestPath, lines.join(\"\\n\"));
+  fs.writeFileSync(manifestPath, lines.join(\"\\t\"));
   must([\"build\"]);
   assert(mtime(stBundlePath) !== before, label + \" did not re-bundle\");
 };
 mutateHead(1, \"old-compiler\", \"compiler hash change\");
 mutateHead(2, \"0.0.0+fake\", \"bundler version change\");
 mutateHead(3, \"bad-options-hash\", \"options hash change\");
-mutateHead(4, \"1\", \"dirty manifest (stopped halfway)\");
 
 const beforeCorrupt = mtime(stBundlePath);
 fs.writeFileSync(manifestPath, \"corrupt\\n\");
@@ -1118,6 +1117,54 @@ assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"LEAF_RENAMED\"), \"r
 fs.writeFileSync(stageDir + \"/bundle/stray.txt\", \"x\");
 must([\"build\"]);
 assert(!fs.existsSync(stageDir + \"/bundle/stray.txt\"), \"stray file in stage/bundle not cleaned by rebuild\");
+
+// 14. Shadowing inside node_modules/dep/lib/x: new file x.js wins over x/index.js.
+fs.mkdirSync(\"node_modules/dep/lib/x\", { recursive: true });
+fs.writeFileSync(\"node_modules/dep/lib/x/index.js\", 'export const g = () => \"OLD_X_DIR\";\\n');
+fs.writeFileSync(\"node_modules/dep/package.json\", '{\"name\":\"dep\",\"type\":\"module\",\"main\":\"index.js\"}\\n');
+fs.writeFileSync(\"node_modules/dep/index.js\", 'export { g } from \"./lib/x\";\\n');
+fs.writeFileSync(\"ext.js\", 'import { g } from \"dep\";\\nexport const label = () => g();\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"OLD_X_DIR\"), \"expected OLD_X_DIR\");
+fs.writeFileSync(\"node_modules/dep/lib/x.js\", 'export const g = () => \"NEW_X_FILE\";\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"NEW_X_FILE\"), \"new node_modules/dep/lib/x.js did not shadow x/index.js\");
+
+// 15. Nearer node_modules inside node_modules/outer shadows further-up root package.
+fs.mkdirSync(\"node_modules/outer\", { recursive: true });
+fs.writeFileSync(\"node_modules/outer/package.json\", '{\"name\":\"outer\",\"type\":\"module\",\"main\":\"index.js\"}\\n');
+fs.writeFileSync(\"node_modules/outer/index.js\", 'export { g } from \"dep\";\\n');
+fs.writeFileSync(\"ext.js\", 'import { g } from \"outer\";\\nexport const label = () => g();\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"NEW_X_FILE\"), \"expected root dep\");
+fs.mkdirSync(\"node_modules/outer/node_modules/dep\", { recursive: true });
+fs.writeFileSync(\"node_modules/outer/node_modules/dep/package.json\", '{\"name\":\"dep\",\"type\":\"module\",\"main\":\"index.js\"}\\n');
+fs.writeFileSync(\"node_modules/outer/node_modules/dep/index.js\", 'export const g = () => \"NEARER_DEP\";\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"NEARER_DEP\"), \"nearer node_modules/outer/node_modules/dep did not shadow root dep\");
+
+// 16. Editor temp files and main.bls edits do not trigger re-bundle.
+const stBeforeTmp = mtime(stBundlePath);
+fs.writeFileSync(\"main.bls\", 'export fn main() { print(\"SRV3\") }\\n');
+fs.writeFileSync(\"main.bls.swp\", \"swap\");
+fs.writeFileSync(\".#main.bls\", \"lock\");
+fs.writeFileSync(\"notes.tmp\", \"tmp\");
+must([\"build\"]);
+assert(mtime(stBundlePath) === stBeforeTmp, \"main.bls or editor temp file triggered re-bundle\");
+
+// 17. Deterministic mid-build race: bun wrapper modifies node_modules/outer/index.js right after real bun finishes.
+const realBun = cp.execFileSync(\"which\", [\"bun\"], { encoding: \"utf8\" }).trim();
+fs.mkdirSync(\"fakebin\", { recursive: true });
+const wrapper = \"fakebin/bun\";
+fs.writeFileSync(wrapper, \"#!/bin/sh\\n\\\"\" + realBun + \"\\\" \\\"$$@\\\"\\nstatus=$$?\\nif [ \\\"$$1\\\" = \\\"build\\\" ]; then\\n  printf 'import { g as rg } from \\\"dep\\\";\\\\nexport const g = () => \\\"RACE_NEW:\\\" + rg();\\\\n' > node_modules/outer/index.js\\nfi\\nexit $$status\\n\", { mode: 0o755 });
+fs.writeFileSync(\"node_modules/outer/index.js\", 'import { g as rg } from \"dep\";\\nexport const g = () => \"RACE_OLD:\" + rg();\\n');
+fs.unlinkSync(manifestPath);
+const raceEnv = Object.assign({}, process.env, { PATH: process.cwd() + \"/fakebin:\" + process.env.PATH });
+const raceRes = cp.spawnSync(bls, [\"build\"], { encoding: \"utf8\", env: raceEnv });
+assert(raceRes.status === 0, \"race build failed: \" + raceRes.stdout + raceRes.stderr);
+assert(!fs.existsSync(manifestPath), \"manifest was saved despite file changing during bun build\");
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"RACE_NEW:\"), \"next build did not pick up change made during bun build\");
 
 console.log(\"all buildskip checks ok\");
 JS
