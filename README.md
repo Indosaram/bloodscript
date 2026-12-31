@@ -16,10 +16,10 @@ There is no virtual DOM. The compiler knows which node reads which value, and wr
 | Render, script and layout | **81.5 ms** | 82.6 ms | 185.1 ms |
 | Change one cell, script and layout | **0.22 ms** | 0.24 ms | 0.72 ms |
 | Replace one row, script and layout | 12.1 ms | **7.5 ms** | 13.3 ms |
-| JavaScript sent, gzip | **4.8 kB** | 6.3 kB | 58.8 kB |
+| JavaScript sent, gzip | **5.2 kB** | 6.3 kB | 58.8 kB |
 
 - **Checking:** 67 ms for `bls check` after an edit in a project of 500 modules, and 13 ms in the editor.
-- **WebAssembly:** put `@wasm` above a function. Across six kernels it is 2.4 times as fast as the JavaScript version on Node 22, and 1.7 times on Bun 1.4.
+- **WebAssembly:** put `@wasm` above a function. Across six kernels it is 1.7 times as fast as the JavaScript version on Node 22, and 1.4 times on Bun 1.4.
 
 Medians on an Apple M4 Max with Chrome 159. Repeat them with `node bench/gate.mjs`, `node bench/final.mjs`, and `node bench/lsp.mjs`.
 
