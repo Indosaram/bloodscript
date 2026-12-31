@@ -16,12 +16,19 @@ priv const NEW_APP: str = "export view App() {
 }
 "
 
+priv const NEW_AGENTS: str = "This is a BloodScript project. `.bls` files hold code and `.blsx` files hold views.
+
+- Run `bls guide` before writing any BloodScript: it is not TypeScript or Rust. `bls guide std` lists every built-in function.
+- After each change run `bls check`, then `bls test`. `bls build` writes to `out/`, which is never edited by hand.
+"
+
 /// Returns why the project cannot be created, or "".
 fn new_project(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists(dir)? && !std.sys.Fs.list(dir)?.is_empty() { return "`$dir` is not empty" }
     std.sys.Fs.make_dir_all(dir)?
     write_shared("$dir/main.bls", NEW_MAIN)?
     write_shared("$dir/app.blsx", NEW_APP)?
+    write_shared("$dir/AGENTS.md", NEW_AGENTS)?
     write_shared("$dir/.gitignore", ".bls/\nout/\n")?
     ""
 }

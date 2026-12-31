@@ -74,6 +74,8 @@ node out/main.js
 
 `.bls` files hold code and `.blsx` files hold pages. Building a page needs [Bun](https://bun.sh).
 
+`bls guide` explains the language in one page, and `bls guide std` lists everything built in. A new project has an `AGENTS.md` that sends coding agents there first.
+
 To build `bls` itself, use Blood 0.0.28: `blood build cli.main --release -o out/bls`.
 
 ## Examples

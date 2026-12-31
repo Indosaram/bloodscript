@@ -76,6 +76,14 @@ test "t16_properties" {
     }
 }
 
+/// Every example of the guide, and how a new project leads to it.
+test "t10_guide_examples_build" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("guide", std.sys.Fs.read_text("fixtures/cli/guide.sh")?)?
+        assert got == std.sys.Fs.read_text("fixtures/cli/guide.out")?
+    }
+}
+
 test "t10_new_project_builds_and_runs" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
         let got = cli_run("new", "$$bls new demo && cd demo && $$bls check && $$bls build && node out/main.js && bun out/main.js && ls out && find . -name \"*.js\" ! -perm 644

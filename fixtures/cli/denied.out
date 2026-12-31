@@ -11,6 +11,7 @@
 2
 .bls
 .gitignore
+AGENTS.md
 app.blsx
 main.bls
 main.bls:2:1: E_TARGET `main` needs `Dom`, which a server build does not provide
