@@ -79,8 +79,8 @@ test "t9_server_merges_output_and_skips_prim_escape" {
             "}",
             "export view Throwing(x: i32) { <p>{trace(\"pre\", 1)}{10 / x}{trace(\"post\", 2)}</p> }",
         ], "\n")
-        std.sys.Fs.write("$out/src/page.bsx", std.bytes.of_str("$page\n"))?
-        assert server_compile_one("$out/src", "page.bsx", out)? == ""
+        std.sys.Fs.write("$out/src/page.blsx", std.bytes.of_str("$page\n"))?
+        assert server_compile_one("$out/src", "page.blsx", out)? == ""
         let emitted = std.sys.Fs.read_text("$out/page.js")?
         // Fails on old code: table row merges into one out.push and skips textOut on i32.
         assert emitted.contains("out.push(\"<tr class=\\\"row\\\"><td>\" + r")

@@ -173,7 +173,7 @@ describe("serverServices", () => {
   it("reads and writes files with Fs and maps ENOENT and invalid UTF-8", async () => {
     const ctx = serverServices();
     assert.equal(Object.isFrozen(ctx), true);
-    const dir = await mkdtemp(join(tmpdir(), "bs-fs-"));
+    const dir = await mkdtemp(join(tmpdir(), "bls-fs-"));
     try {
       const file = join(dir, "hello.txt");
       await ctx.std$Fs.write_text(file, "world");
