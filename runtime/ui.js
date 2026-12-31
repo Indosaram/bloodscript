@@ -88,11 +88,11 @@ function run(node) {
     if (node.to) for (const o of node.to) if (o.state === CHECK) o.state = DIRTY;
   }
 }
-function inside(newOwner, newWatcher, f) {
+function inside(newOwner, newWatcher, f, arg) {
   const o = owner, w = watcher;
   owner = newOwner;
   watcher = newWatcher;
-  try { return f(); } finally { owner = o; watcher = w; }
+  try { return f(arg); } finally { owner = o; watcher = w; }
 }
 function flush() {
   let failed = false, error;
@@ -130,11 +130,9 @@ export function effect(fn) {
   if (!depth) flush();
 }
 export function scope(f, free) {
-  const node = new Node(), o = owner, w = watcher;
+  const node = new Node();
   if (!free) adopt(node);
-  owner = node;
-  watcher = null;
-  try { f(node); } finally { owner = o; watcher = w; }
+  inside(node, null, f, node);
   return node;
 }
 // While hydrating, cursor is the next existing node to take over; otherwise it is undefined.
@@ -143,11 +141,8 @@ export const template = (html, single, svg) => ({ html, single, svg, node: null 
 function parse(t) {
   const el = document.createElement("template");
   el.innerHTML = t.svg ? "<svg>" + t.html + "</svg>" : t.html;
-  let content = el.content;
-  if (t.svg) {
-    content = document.createDocumentFragment();
-    content.append(...el.content.firstChild.childNodes);
-  }
+  const content = el.content;
+  if (t.svg) content.replaceChildren(...content.firstChild.childNodes);
   return (t.node = t.single ? content.firstChild : content);
 }
 export function open(t) {
@@ -167,8 +162,11 @@ export function close(first, last, parent, before) {
 // The comment that ends the changing part started by the given one.
 export function end(start) {
   let node = start.nextSibling;
-  if (cursor !== undefined) for (let open = 0; open || node.data !== "]" || node.nodeType !== 8; node = node.nextSibling) {
-    if (node.nodeType === 8) open += node.data === "[" ? 1 : node.data === "]" ? -1 : 0;
+  if (cursor !== undefined) for (let open = 1; ; node = node.nextSibling) {
+    if (node.nodeType === 8) {
+      if (node.data === "[") open++;
+      else if (node.data === "]" && !--open) return node;
+    }
   }
   return node;
 }
@@ -178,7 +176,7 @@ export function place(el, start) {
   if (cursor !== undefined) cursor = start ? start.nextSibling : el.firstChild;
   return {
     before,
-    get parent() { return before ? before.parentNode : el; },
+    get parent() { return before?.parentNode ?? el; },
     empty() {
       if (!start) el.textContent = ""; else while (start.nextSibling !== before) start.nextSibling.remove();
     },
@@ -231,50 +229,55 @@ export function each(el, start, list, key, body, live) {
   render(() => {
     const items = list();
     untrack(() => {
-      const old = rows, next = new Array(items.length), n = items.length;
-      const seen = new Set();
-      const keys = items.map((x) => {
-        const k = key(x);
-        if (seen.has(k)) trap("duplicate_key", String(k));
-        seen.add(k);
-        return k;
-      });
-      if (!old.length) {
-        rows = items.map((x, i) => create(keys[i], x, at.before));
-        return;
-      }
+      const old = rows, ol = old.length, n = items.length;
       if (!n) {
         rows = [];
         for (const row of old) dispose(row.scope);
         at.empty();
         return;
       }
+      const next = new Array(n);
+      let head = 0, hi = n, oh = ol;
       // Rows at both ends that kept their place need no work.
-      let head = 0, tail = 0;
-      while (head < n && head < old.length && old[head].k === keys[head]) next[head] = old[head++];
-      while (tail < n - head && tail < old.length - head && old[old.length - 1 - tail].k === keys[n - 1 - tail]) next[n - 1 - tail] = old[old.length - 1 - tail++];
-      const from = new Map();
-      for (let i = head; i < old.length - tail; i++) {
-        if (seen.has(old[i].k)) from.set(old[i].k, i); else remove(old[i]);
-      }
-      const olds = [];
-      for (let i = head; i < n - tail; i++) olds.push(from.get(keys[i]) ?? -1);
-      const stay = longest(olds);
-      let before = n - tail < n ? next[n - tail].first : at.before;
-      for (let i = n - tail - 1; i >= head; i--) {
-        const o = olds[i - head];
-        const row = (next[i] = o < 0 ? create(keys[i], items[i], before) : old[o]);
-        if (o >= 0 && !stay.has(i - head)) { const to = before; nodes(row, (n) => at.parent.insertBefore(n, to)); }
-        before = row.first;
+      while (head < hi && head < oh && old[head].k === key(items[head])) next[head] = old[head++];
+      while (head < hi && head < oh && old[oh - 1].k === key(items[hi - 1])) next[--hi] = old[--oh];
+      if (head === hi) {
+        for (let i = head; i < oh; i++) remove(old[i]);
+      } else {
+        // Build the key index only for the changed middle, then check it against the skipped ends.
+        const add = head === oh, seen = add ? new Set() : new Map();
+        for (let i = head; i < hi; i++) {
+          const k = key(items[i]);
+          if (seen.has(k)) trap("duplicate_key", String(k));
+          add ? seen.add(k) : seen.set(k, -1);
+        }
+        for (let i = 0; i < head; i++) if (seen.has(old[i].k)) trap("duplicate_key", String(old[i].k));
+        for (let i = oh; i < ol; i++) if (seen.has(old[i].k)) trap("duplicate_key", String(old[i].k));
+        let before = next[hi]?.first ?? at.before;
+        if (add) {
+          let i = head;
+          for (const k of seen) next[i] = create(k, items[i++], before);
+        } else {
+          for (let i = head; i < oh; i++) if (seen.has(old[i].k)) seen.set(old[i].k, i); else remove(old[i]);
+          const olds = [...seen.values()];
+          let [keep, prev] = longest(olds);
+          for (let i = hi - 1; i >= head; i--) {
+            const o = olds[i - head];
+            const row = (next[i] = o < 0 ? create(key(items[i]), items[i], before) : old[o]);
+            if (i - head === keep) keep = prev[keep];
+            else if (o >= 0) nodes(row, (m) => at.parent.insertBefore(m, before));
+            before = row.first;
+          }
+        }
       }
       rows = next;
-      for (let i = 0; i < n; i++) {
+      if (ol) for (let i = 0; i < n; i++) {
         const row = next[i];
         if (live) row.item.set(items[i]);
         else if (row.item !== items[i]) {
           const after = row.last.nextSibling;
           remove(row);
-          next[i] = create(keys[i], items[i], after);
+          next[i] = create(row.k, items[i], after);
         }
       }
     });
@@ -282,7 +285,7 @@ export function each(el, start, list, key, body, live) {
 }
 // Positions of a longest rising run, ignoring -1. Those rows need not move.
 function longest(xs) {
-  const ends = [], prev = new Array(xs.length);
+  const ends = [], prev = [];
   for (let i = 0; i < xs.length; i++) {
     if (xs[i] < 0) continue;
     let lo = 0, hi = ends.length;
@@ -293,9 +296,7 @@ function longest(xs) {
     prev[i] = lo ? ends[lo - 1] : -1;
     ends[lo] = i;
   }
-  const out = new Set();
-  for (let i = ends.length ? ends[ends.length - 1] : -1; i >= 0; i = prev[i]) out.add(i);
-  return out;
+  return [ends.at(-1) ?? -1, prev];
 }
 
 // The text inside an element whose only child is text. An empty one has no node after parsing; while hydrating it stays
@@ -367,14 +368,11 @@ export function renderTo(el, view, ctx, props = {}, done) {
 }
 // The same, with the nodes the server already made.
 export function hydrateIn(el, view, ctx, props, done) {
-  cursor = el.firstChild;
-  try {
-    return renderTo(el, view, ctx, props, () => {
-      if (cursor) throw new Error("extra nodes");
-      cursor = undefined;
-      done();
-    });
-  } finally { cursor = undefined; }
+  return withCursor(el.firstChild, () => renderTo(el, view, ctx, props, () => {
+    if (cursor) throw new Error("extra nodes");
+    cursor = undefined;
+    done();
+  }));
 }
 export const nextNode = () => cursor;
 // Run f taking over nodes from the given one, or making new ones when it is undefined.
