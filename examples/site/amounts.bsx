@@ -1,0 +1,15 @@
+import { Item, show_grams } from "./recipes.bs"
+
+export view Amounts(serves: i32, items: List<Item>) {
+    signal people = serves
+    <section class="amounts">
+        <h2>For <output>{people}</output></h2>
+        <div class="buttons">
+            <button type="button" aria-label="Fewer people" disabled={people == 1} on:click={fn() { people = people - 1 }}>−</button>
+            <button type="button" aria-label="More people" disabled={people == 40} on:click={fn() { people = people + 1 }}>+</button>
+        </div>
+        <ul><For each={items} key={fn(i) { i.name }}>{fn(i) {
+            <li><span>{i.name}</span><b>{show_grams(i.grams * people.to_f64() / serves.to_f64())}</b></li>
+        }}</For></ul>
+    </section>
+}

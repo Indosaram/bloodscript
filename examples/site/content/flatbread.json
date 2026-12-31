@@ -1,0 +1,29 @@
+{
+  "title": "Flatbread",
+  "about": "Ready in half an hour, in a pan.",
+  "serves": 4,
+  "items": [
+    {
+      "name": "White flour",
+      "grams": 300
+    },
+    {
+      "name": "Yoghurt",
+      "grams": 200
+    },
+    {
+      "name": "Water",
+      "grams": 40
+    },
+    {
+      "name": "Salt",
+      "grams": 6
+    }
+  ],
+  "steps": [
+    "Knead everything for 3 minutes.",
+    "Rest for 15 minutes.",
+    "Roll out four pieces.",
+    "Fry each for 2 minutes a side."
+  ]
+}

@@ -3,6 +3,8 @@
 1
 {"diagnostics":[{"file":"app.bsx","line":1,"column":24,"end_line":1,"end_column":36,"code":"E_HTML_NESTING","message":"<div> cannot be inside <p>"}],"checked":["app.bsx#App"],"reused":0,"written":[]}
 1
+{"diagnostics":[{"file":"app.bsx","line":1,"column":100,"end_line":1,"end_column":121,"code":"E_HTML_NESTING","message":"<tr> belongs in thead, tbody, or tfoot"}],"checked":["app.bsx#App"],"reused":0,"written":[]}
+1
 {"diagnostics":[{"file":"main.bs","line":1,"column":1,"end_line":1,"end_column":1,"code":"E_START","message":"a program must have `export fn main`"}],"checked":["main.bs#helper"],"reused":0,"written":[]}
 1
 1
