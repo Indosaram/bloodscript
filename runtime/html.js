@@ -18,7 +18,7 @@ export function eachOut(out, items, key, body) {
     const k = key(x);
     if (seen.has(k)) trap("duplicate_key", String(k));
     seen.add(k);
-    body(x)(out);
+    partOut(out, (o) => body(x)(o));
   }
 }
 
@@ -66,7 +66,7 @@ export const stateIn = (text) => decode(JSON.parse(text));
 // the start when that arrives, and the numbers in `log` find what was already begun.
 let part = null;
 const STOP = {}, FAILED = {};
-const newPart = (id, stream, boundary, catches) => ({ id, stream, boundary, catches, log: [], next: 0, waiting: [], missing: null });
+const newPart = (id, stream, boundary, catches) => ({ id, stream, boundary, catches, log: [], next: 0, waiting: [], missing: [] });
 function inPart(p, f) {
   const outer = part;
   part = p;
@@ -94,8 +94,25 @@ export const resourceOut = (load) => logged((id) => {
   return r;
 });
 function read(r) {
-  if (part.boundary && !r.state) { part.missing = r; throw STOP; }
+  if (part.boundary && !r.state) { part.missing.push(r); throw STOP; }
   if (part.catches && r.state === 2) throw FAILED;
+}
+// Runs a sibling view or row in its own sub-part so a missing resource discards only its output and lets siblings load together.
+export function partOut(out, f) {
+  if (!part.boundary) return f(out);
+  const p = logged((id) => newPart(id, part.stream, true, part.catches));
+  const sub = Object.assign([], { select: out.select.slice() });
+  p.next = 0;
+  p.waiting = [];
+  p.missing = [];
+  try {
+    inPart(p, () => f(sub));
+    for (let i = 0; i < sub.length; i++) out.push(sub[i]);
+    for (let i = 0; i < p.waiting.length; i++) part.waiting.push(p.waiting[i]);
+  } catch (e) {
+    if (e !== STOP) throw e;
+    for (let i = 0; i < p.missing.length; i++) part.missing.push(p.missing[i]);
+  }
 }
 const alone = (f) => { const out = newOut(); inPart(newPart("", null), () => putOut(out, f())); return out.join(""); };
 const newOut = () => Object.assign([], { select: [] });
@@ -118,8 +135,10 @@ function attempt(b) {
   const out = newOut();
   b.next = 0;
   b.waiting = [];
+  b.missing = [];
   try {
     inPart(b, () => putOut(out, b.content));
+    if (b.missing.length) { b.waiting = []; return null; }
     return { kind: "!", html: out.join("") };
   } catch (e) {
     b.waiting = [];
@@ -170,9 +189,24 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
   };
   const follow = (boundaries) => {
     for (const b of boundaries) stream.task(async () => {
-      let done = null;
+      const seen = new Set();
+      let done = null, wake = null, queued = false;
+      const notify = () => {
+        if (queued) return;
+        queued = true;
+        queueMicrotask(() => { queued = false; if (wake) { const w = wake; wake = null; w(); } });
+      };
+      const waitAny = () => {
+        let ready = false;
+        for (const r of b.missing) {
+          if (r.state) ready = true;
+          else if (!seen.has(r)) { seen.add(r); r.arrived.then(notify); }
+        }
+        return ready ? Promise.resolve() : new Promise((res) => { wake = res; });
+      };
       while (!done && !closed) {
-        await b.missing.arrived;
+        await waitAny();
+        if (closed) return;
         done = attempt(b);
       }
       if (closed) return;

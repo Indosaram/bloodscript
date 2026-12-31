@@ -20,8 +20,9 @@ fn server_block(env: types.Env, mut g: Gen, nodes: Vec<types.TMarkup>) -> str {
     view_flatten(nodes, mut items)
     let p = Page { text: "" }
     g.open()
-    if items.len() == 1 && items[0] is .View { .. } {
-        server_part(env, mut g, mut p, items[0])
+    if items.len() == 1 && items[0] is .View { id, props, .. } {
+        let call = view_call(env, mut g, id, props)
+        g.line("$call(out);")
         return "((out) => {\n${g.close()}})"
     }
     server_children(env, mut g, mut p, items, "")
@@ -155,7 +156,7 @@ priv fn server_part(env: types.Env, mut g: Gen, mut p: Page, n: types.TMarkup) {
         }
         .View { id, props, .. } => {
             let call = view_call(env, mut g, id, props)
-            g.line("$call(out);")
+            g.line("$$.partOut(out, (out) => $call(out));")
         }
         .Show { when, fallback, children } => {
             let cond = expr(env, mut g, when)
