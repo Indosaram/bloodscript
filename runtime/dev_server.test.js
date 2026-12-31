@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { watch } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, truncate, unlink, utimes, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { createServer, request as httpRequest } from "node:http";
+import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createModuleGraph, parseModuleMeta, rewriteImports, startDevServer } from "./dev_server.js";
+import { createModuleGraph, isAllowedWsOrigin, parseModuleMeta, rewriteImports, startDevServer, wsFrame } from "./dev_server.js";
 
 const DEV_SERVER_PATH = fileURLToPath(new URL("./dev_server.js", import.meta.url));
 
@@ -230,11 +232,8 @@ function startTestServer(dir, compilerPath, extra = {}) {
 }
 
 function openSSE(url) {
-  const ac = new AbortController();
   const events = [];
-  const comments = [];
   const waiters = [];
-  const commentWaiters = [];
 
   const notify = () => {
     for (let i = waiters.length - 1; i >= 0; i--) {
@@ -248,42 +247,15 @@ function openSSE(url) {
     }
   };
 
-  const notifyComment = () => {
-    while (commentWaiters.length > 0 && comments.length > 0) {
-      const w = commentWaiters.shift();
-      clearTimeout(w.timer);
-      w.resolve(comments[comments.length - 1]);
-    }
-  };
-
-  const ready = fetch(`${url}/@bls/events`, { signal: ac.signal }).then(async (res) => {
-    assert.equal(res.status, 200);
-    assert.match(res.headers.get("content-type"), /text\/event-stream/);
-    assert.equal(res.headers.get("cache-control"), "no-cache");
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-    let buf = "";
-    (async () => {
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buf += dec.decode(value, { stream: true });
-          let nl;
-          while ((nl = buf.indexOf("\n")) >= 0) {
-            const line = buf.slice(0, nl).replace(/\r$/, "");
-            buf = buf.slice(nl + 1);
-            if (line.startsWith("data:")) {
-              events.push(JSON.parse(line.slice(5).trim()));
-              notify();
-            } else if (line.startsWith(":")) {
-              comments.push(line);
-              notifyComment();
-            }
-          }
-        }
-      } catch {}
-    })();
+  const wsUrl = url.replace(/^http/, "ws") + "/@bls/ws";
+  const ws = new WebSocket(wsUrl);
+  const ready = new Promise((resolve, reject) => {
+    ws.addEventListener("open", () => resolve(), { once: true });
+    ws.addEventListener("error", () => reject(new Error("WebSocket failed to open")), { once: true });
+  });
+  ws.addEventListener("message", (ev) => {
+    events.push(JSON.parse(String(ev.data)));
+    notify();
   });
 
   function nextEvent(pred = () => true, { from = 0, timeoutMs = 5000 } = {}) {
@@ -293,28 +265,18 @@ function openSSE(url) {
       const timer = setTimeout(() => {
         const i = waiters.indexOf(w);
         if (i >= 0) waiters.splice(i, 1);
-        reject(new Error(`timed out waiting for SSE event; seen=${JSON.stringify(events)}`));
+        reject(new Error(`timed out waiting for dev event; seen=${JSON.stringify(events)}`));
       }, timeoutMs);
       const w = { pred, from, resolve, timer };
       waiters.push(w);
     });
   }
 
-  function nextComment(timeoutMs = 5000) {
-    if (comments.length > 0) return Promise.resolve(comments[comments.length - 1]);
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("timed out waiting for SSE keepalive comment")), timeoutMs);
-      commentWaiters.push({ resolve, timer });
-    });
-  }
-
   return {
     ready,
     events,
-    comments,
     nextEvent,
-    nextComment,
-    close: () => ac.abort(),
+    close: () => ws.close(),
   };
 }
 
@@ -430,7 +392,7 @@ test("HTTP serves /, /@bls/client.js, /modules, /runtime, public/, no-cache, and
   });
 });
 
-test("version propagation: onlyViews boundary vs full reload and SSE keepalive", async () => {
+test("version propagation: onlyViews boundary vs full reload", async () => {
   await withProject({
     "app.blsx": `// IMPORT: ./view.js\n// IMPORT: ./core_util.js\n// ONLY_VIEWS: false\nexport const App = 1;`,
     "view.blsx": `// IMPORT: ./helper.js\nexport const Card = 1;`,
@@ -444,10 +406,6 @@ test("version propagation: onlyViews boundary vs full reload and SSE keepalive",
       const { event: hello, index: hIdx } = await sse.nextEvent((e) => e.type === "hello");
       const html = await (await fetch(srv.url)).text();
       assert.equal(html.match(/client\.js\?build=(\d+)/)[1], String(hello.build));
-
-      // Verify SSE keepalive comment line is emitted
-      const comment = await sse.nextComment();
-      assert.ok(comment.startsWith(":"));
 
       // 1. Edit helper.bls (onlyViews: false) imported by view.blsx (onlyViews: true) -> bumps helper & view, stops at view!
       await writeFile(join(dir, "helper.bls"), `// ONLY_VIEWS: false\nexport const fmt = () => "v2";`);
@@ -1354,4 +1312,166 @@ test("default debounceMs (0) handles truncate-then-write, atomic rename, and cac
     }
   });
 });
+
+function rawWsUpgrade(port, path, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const key = "dGhlIHNhbXBsZSBub25jZQ==";
+    const sock = netConnect(port, "127.0.0.1");
+    const hdrs = {
+      Host: `127.0.0.1:${port}`,
+      Upgrade: "websocket",
+      Connection: "Upgrade",
+      "Sec-WebSocket-Key": key,
+      "Sec-WebSocket-Version": "13",
+      ...headers,
+    };
+    const reqText = `GET ${path} HTTP/1.1\r\n` + Object.entries(hdrs).map(([k, v]) => `${k}: ${v}`).join("\r\n") + "\r\n\r\n";
+    let buf = Buffer.alloc(0);
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const idx = buf.indexOf("\r\n\r\n");
+      if (idx >= 0) {
+        sock.off("data", onData);
+        const head = buf.subarray(0, idx).toString("utf8");
+        const rest = buf.subarray(idx + 4);
+        const status = Number(head.split("\r\n")[0].split(" ")[1]);
+        resolve({ status, head, rest, sock, key });
+      }
+    };
+    sock.on("data", onData);
+    sock.once("error", reject);
+    sock.write(reqText);
+  });
+}
+
+function makeMaskedClientFrame(opcode, payload = Buffer.alloc(0)) {
+  const data = Buffer.from(payload);
+  const mask = Buffer.from([0x12, 0x34, 0x56, 0x78]);
+  const masked = Buffer.allocUnsafe(data.length);
+  for (let i = 0; i < data.length; i++) masked[i] = data[i] ^ mask[i & 3];
+  return Buffer.concat([Buffer.from([0x80 | opcode, 0x80 | data.length]), mask, masked]);
+}
+
+function readServerFrames(sock, initial) {
+  let buf = Buffer.from(initial);
+  const frames = [];
+  const waiters = [];
+  const parse = () => {
+    while (buf.length >= 2) {
+      const opcode = buf[0] & 0x0f;
+      let len = buf[1] & 0x7f;
+      let off = 2;
+      if (len === 126) { if (buf.length < 4) break; len = buf.readUInt16BE(2); off = 4; }
+      else if (len === 127) { if (buf.length < 10) break; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+      if (buf.length < off + len) break;
+      const payload = buf.subarray(off, off + len);
+      buf = buf.subarray(off + len);
+      frames.push({ opcode, payload });
+      for (let i = waiters.length - 1; i >= 0; i--) {
+        if (waiters[i].pred(frames[frames.length - 1])) {
+          const w = waiters.splice(i, 1)[0];
+          clearTimeout(w.timer);
+          w.resolve(frames[frames.length - 1]);
+        }
+      }
+    }
+  };
+  sock.on("data", (chunk) => { buf = Buffer.concat([buf, chunk]); parse(); });
+  parse();
+  return {
+    nextFrame(pred, timeoutMs = 5000) {
+      const found = frames.find(pred);
+      if (found) return Promise.resolve(found);
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timed out waiting for frame; seen opcodes=${frames.map((f) => f.opcode)}`)), timeoutMs);
+        waiters.push({ pred, resolve, timer });
+      });
+    },
+  };
+}
+
+test("WebSocket Origin check, keepalive ping, client ping/pong, close, SSE removed, and non-/@bls/ws upgrade passthrough", async () => {
+  // Unit checks for isAllowedWsOrigin
+  assert.equal(isAllowedWsOrigin("http://127.0.0.1:5173", "127.0.0.1:5173"), true);
+  assert.equal(isAllowedWsOrigin("http://192.168.1.42:5173", "192.168.1.42:5173"), true);
+  assert.equal(isAllowedWsOrigin("http://[::1]:5173", "[::1]:5173"), true);
+  assert.equal(isAllowedWsOrigin("http://localhost", "localhost:80"), true);
+  assert.equal(isAllowedWsOrigin("https://dev.example.com", "dev.example.com:443"), true);
+  assert.equal(isAllowedWsOrigin(undefined, "127.0.0.1:5173"), true);
+  assert.equal(isAllowedWsOrigin("https://evil.example", "127.0.0.1:5173"), false);
+  assert.equal(isAllowedWsOrigin("http://127.0.0.1:9999", "127.0.0.1:5173"), false);
+  assert.equal(isAllowedWsOrigin("null", "127.0.0.1:5173"), false);
+  assert.equal(isAllowedWsOrigin("http://127.0.0.1:5173", ""), false);
+
+  // Frame encoder length boundaries (short + 16-bit extended)
+  const longText = "a".repeat(200);
+  const longFrame = wsFrame(0x1, longText);
+  assert.equal(longFrame[0], 0x81);
+  assert.equal(longFrame[1], 126);
+  assert.equal(longFrame.readUInt16BE(2), 200);
+  assert.equal(longFrame.subarray(4).toString("utf8"), longText);
+
+  await withProject({
+    "app.blsx": `export const App = 1;`,
+  }, async (dir, compilerPath) => {
+    const srv = await startTestServer(dir, compilerPath, { keepaliveMs: 50 });
+    try {
+      // 1. Old SSE endpoint is completely removed (404)
+      const oldSse = await fetch(`${srv.url}/@bls/events`);
+      assert.equal(oldSse.status, 404);
+
+      // 2. Cross-origin and null-origin WebSocket upgrades are rejected with 403
+      const bad1 = await rawWsUpgrade(srv.port, "/@bls/ws", { Origin: "https://evil.example" });
+      assert.equal(bad1.status, 403);
+      bad1.sock.destroy();
+
+      const bad2 = await rawWsUpgrade(srv.port, "/@bls/ws", { Origin: "null" });
+      assert.equal(bad2.status, 403);
+      bad2.sock.destroy();
+
+      // 3. Same-origin WebSocket upgrade succeeds, sends hello, keepalive ping, answers ping->pong, and echoes close
+      const ok = await rawWsUpgrade(srv.port, "/@bls/ws", { Origin: `http://127.0.0.1:${srv.port}` });
+      assert.equal(ok.status, 101);
+      const expectedAccept = createHash("sha1").update(ok.key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+      assert.ok(ok.head.includes(`Sec-WebSocket-Accept: ${expectedAccept}`));
+
+      const reader = readServerFrames(ok.sock, ok.rest);
+      const helloFrame = await reader.nextFrame((f) => f.opcode === 0x1);
+      assert.equal(JSON.parse(helloFrame.payload.toString("utf8")).type, "hello");
+
+      // Keepalive ping frame arrives automatically
+      const keepalivePing = await reader.nextFrame((f) => f.opcode === 0x9);
+      assert.equal(keepalivePing.opcode, 0x9);
+
+      // Client ping gets pong with matching payload
+      ok.sock.write(makeMaskedClientFrame(0x9, Buffer.from("hi")));
+      const pong = await reader.nextFrame((f) => f.opcode === 0xa);
+      assert.equal(pong.payload.toString("utf8"), "hi");
+
+      // Client close gets close echo and closes cleanly
+      const closed = new Promise((r) => ok.sock.once("end", r));
+      ok.sock.write(makeMaskedClientFrame(0x8, Buffer.from([0x03, 0xe8])));
+      const closeReply = await reader.nextFrame((f) => f.opcode === 0x8);
+      assert.deepEqual([...closeReply.payload], [0x03, 0xe8]);
+      await closed;
+      ok.sock.destroy();
+
+      // 4. Non-/@bls/ws upgrade requests are not disturbed by dev_server
+      let appUpgradePath = null;
+      srv.server.on("upgrade", (req, socket) => {
+        if (req.url === "/api/ws") {
+          appUpgradePath = req.url;
+          socket.end("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        }
+      });
+      const passthrough = await rawWsUpgrade(srv.port, "/api/ws", { Origin: `http://127.0.0.1:${srv.port}` });
+      assert.equal(passthrough.status, 101);
+      assert.equal(appUpgradePath, "/api/ws");
+      passthrough.sock.destroy();
+    } finally {
+      await srv.close();
+    }
+  });
+});
+
 

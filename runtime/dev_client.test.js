@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import http from "node:http";
 import { startDevClient } from "./dev_client.js";
+import { wsFrame } from "./dev_server.js";
 
 function deferred() {
   let resolve, reject;
@@ -132,63 +134,7 @@ function createFakeHot() {
   };
 }
 
-// Tiny HTTP EventSource over node:http so tests run on both Node and Bun against a real SSE server.
-function createHttpEventSourceClass() {
-  return class HttpEventSource {
-    constructor(url) {
-      this.url = url;
-      this.closed = false;
-      this.onopen = null;
-      this.onmessage = null;
-      this.onerror = null;
-      this._req = null;
-      this._res = null;
-      let buf = "";
-
-      const fail = () => {
-        if (this.closed) return;
-        this.closed = true;
-        this.onerror?.(new Event("error"));
-      };
-
-      const req = http.get(url, { agent: false, headers: { connection: "close" } }, (res) => {
-        if (this.closed) { res.destroy(); return; }
-        if (res.statusCode !== 200) { res.resume(); fail(); return; }
-        this._res = res;
-        this.onopen?.(new Event("open"));
-        res.setEncoding("utf8");
-        res.on("data", (chunk) => {
-          if (this.closed) return;
-          buf += chunk;
-          let idx;
-          while ((idx = buf.indexOf("\n\n")) !== -1) {
-            const block = buf.slice(0, idx);
-            buf = buf.slice(idx + 2);
-            const dataLines = [];
-            for (const line of block.split("\n")) {
-              if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
-            }
-            if (dataLines.length) this.onmessage?.({ data: dataLines.join("\n") });
-          }
-        });
-        res.on("end", fail);
-        res.on("close", fail);
-        res.on("error", fail);
-      });
-      this._req = req;
-      req.on("error", fail);
-      req.on("close", () => { if (!this._res) fail(); });
-    }
-    close() {
-      if (this.closed) return;
-      this.closed = true;
-      this._res?.destroy();
-      this._req?.destroy();
-    }
-  };
-}
-
-// Tiny fake SSE server supporting drops and full stop/restart on the same port.
+// Tiny fake WebSocket server supporting drops and full stop/restart on the same port.
 async function createFakeServer(initialBuild = 1) {
   let build = initialBuild;
   let server = null;
@@ -208,20 +154,27 @@ async function createFakeServer(initialBuild = 1) {
 
   async function start(listenPort = 0) {
     server = http.createServer((req, res) => {
-      if (req.url === "/@bls/events") {
-        res.writeHead(200, {
-          "content-type": "text/event-stream",
-          "cache-control": "no-cache",
-          connection: "keep-alive",
-        });
-        clients.add(res);
+      res.writeHead(404).end();
+    });
+    server.on("upgrade", (req, socket) => {
+      if (req.url === "/@bls/ws") {
+        const key = req.headers["sec-websocket-key"];
+        const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+        socket.write(
+          "HTTP/1.1 101 Switching Protocols\r\n" +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n" +
+          `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+        );
+        clients.add(socket);
         connections += 1;
-        res.write(`data: ${JSON.stringify({ type: "hello", build })}\n\n`);
-        res.on("close", () => clients.delete(res));
+        socket.write(wsFrame(0x1, JSON.stringify({ type: "hello", build })));
+        socket.on("close", () => clients.delete(socket));
+        socket.on("error", () => clients.delete(socket));
         notifyWaiters();
         return;
       }
-      res.writeHead(404).end();
+      socket.destroy();
     });
     await new Promise((resolve, reject) => {
       server.once("error", reject);
@@ -233,23 +186,22 @@ async function createFakeServer(initialBuild = 1) {
   await start(0);
 
   return {
-    get url() { return `http://127.0.0.1:${port}/@bls/events`; },
+    get url() { return `ws://127.0.0.1:${port}/@bls/ws`; },
     get port() { return port; },
     get connections() { return connections; },
     setBuild(k) { build = k; },
     send(msg) {
-      const payload = `data: ${JSON.stringify(msg)}\n\n`;
-      for (const res of clients) res.write(payload);
+      const payload = wsFrame(0x1, JSON.stringify(msg));
+      for (const socket of clients) socket.write(payload);
     },
-    sendComment(text) {
-      for (const res of clients) res.write(`: ${text}\n\n`);
+    sendPing() {
+      const frame = wsFrame(0x9, Buffer.alloc(0));
+      for (const socket of clients) socket.write(frame);
     },
     dropAll() {
-      for (const res of [...clients]) {
-        clients.delete(res);
-        res.end();
-        res.socket?.destroy();
-        res.destroy();
+      for (const socket of [...clients]) {
+        clients.delete(socket);
+        socket.destroy();
       }
     },
     async stop() {
@@ -273,7 +225,7 @@ async function createFakeServer(initialBuild = 1) {
   };
 }
 
-test("imports all update modules before calling hot.apply once and ignores comments", async () => {
+test("imports all update modules before calling hot.apply once and ignores pings", async () => {
   const srv = await createFakeServer(1);
   const { document, window } = createFakeDom();
   const { hot, applies, setOnApply } = createFakeHot();
@@ -284,8 +236,7 @@ test("imports all update modules before calling hot.apply once and ignores comme
   setOnApply(() => applied.resolve());
 
   const client = startDevClient({
-    eventsUrl: srv.url,
-    EventSource: createHttpEventSourceClass(),
+    wsUrl: srv.url,
     document,
     window,
     reload: () => { reloaded += 1; },
@@ -299,7 +250,7 @@ test("imports all update modules before calling hot.apply once and ignores comme
 
   try {
     await srv.waitConnections(1);
-    srv.sendComment("keepalive");
+    srv.sendPing();
     srv.send({ type: "update", build: 2, modules: ["/modules/a.js?v=1", "/modules/b.js?v=1"] });
     await applied.promise;
 
@@ -328,8 +279,7 @@ test("serializes updates that arrive while one is being applied and preserves ne
   });
 
   const client = startDevClient({
-    eventsUrl: srv.url,
-    EventSource: createHttpEventSourceClass(),
+    wsUrl: srv.url,
     document,
     window,
     reload: () => { throw new Error("unexpected reload"); },
@@ -382,8 +332,7 @@ test("serializes updates that arrive while one is being applied and preserves ne
     // Close and start a fresh client with gated import to test update-then-error race.
     client.close();
     const client2 = startDevClient({
-      eventsUrl: srv.url,
-      EventSource: createHttpEventSourceClass(),
+      wsUrl: srv.url,
       document,
       window,
       reload: () => { throw new Error("unexpected reload"); },
@@ -424,8 +373,7 @@ test("reloads when a module throws during import or hot.apply throws", async () 
   const reloaded1 = deferred();
   let count1 = 0;
   const c1 = startDevClient({
-    eventsUrl: srv.url,
-    EventSource: createHttpEventSourceClass(),
+    wsUrl: srv.url,
     document,
     window,
     reload: () => { count1 += 1; reloaded1.resolve(); },
@@ -448,8 +396,7 @@ test("reloads when a module throws during import or hot.apply throws", async () 
   let count2 = 0;
   setOnApply(() => { throw new Error("apply crashed"); });
   const c2 = startDevClient({
-    eventsUrl: srv.url,
-    EventSource: createHttpEventSourceClass(),
+    wsUrl: srv.url,
     document,
     window,
     reload: () => { count2 += 1; reloaded2.resolve(); },
@@ -485,8 +432,7 @@ test("shows compile error in shadow DOM, closes on Escape or button, and disappe
   };
 
   const client = startDevClient({
-    eventsUrl: srv.url,
-    EventSource: createHttpEventSourceClass(),
+    wsUrl: srv.url,
     document,
     window,
     reload: () => { throw new Error("unexpected reload"); },
@@ -580,8 +526,7 @@ test("shows runtime errors from window events and hot.apply results, clearing on
   setOnApply(() => [{ file: "src/view.blsx", line: 7, column: 2, message: "render boom" }]);
 
   const client = startDevClient({
-    eventsUrl: srv.url,
-    EventSource: createHttpEventSourceClass(),
+    wsUrl: srv.url,
     document,
     window,
     reload: () => { throw new Error("unexpected reload"); },
@@ -622,7 +567,7 @@ test("shows runtime errors from window events and hot.apply results, clearing on
 test("handles overlay with very long error text and with many errors", async () => {
   const { document, window, findAll } = createFakeDom();
   const client = startDevClient({
-    EventSource: null,
+    WebSocket: null,
     document,
     window,
   });
@@ -666,7 +611,7 @@ test("handles overlay with very long error text and with many errors", async () 
 test("renders HTML in error text strictly as plain text without innerHTML", async () => {
   const { document, window, findAll } = createFakeDom();
   const client = startDevClient({
-    EventSource: null,
+    WebSocket: null,
     document,
     window,
   });
@@ -698,7 +643,7 @@ test("renders HTML in error text strictly as plain text without innerHTML", asyn
 test("reconnects with growing delays up to 2 s and resets delay after reconnecting", () => {
   const { document, window } = createFakeDom();
   const instances = [];
-  class FakeEventSource {
+  class FakeWebSocket {
     constructor(url) {
       this.url = url;
       this.closed = false;
@@ -710,8 +655,8 @@ test("reconnects with growing delays up to 2 s and resets delay after reconnecti
   const delays = [];
   let nextTask = null;
   const client = startDevClient({
-    eventsUrl: "/@bls/events",
-    EventSource: FakeEventSource,
+    wsUrl: "/@bls/ws",
+    WebSocket: FakeWebSocket,
     document,
     window,
     setTimeout(fn, ms) {
@@ -752,8 +697,7 @@ test("handles connection drop and server restart, reloading only when build chan
   let reloadCount = 0;
 
   const client = startDevClient({
-    eventsUrl: srv.url,
-    EventSource: createHttpEventSourceClass(),
+    wsUrl: srv.url,
     document,
     window,
     initialDelay: 5,
@@ -790,8 +734,7 @@ test("reloads immediately on reload event", async () => {
   let reloadCount = 0;
 
   const client = startDevClient({
-    eventsUrl: srv.url,
-    EventSource: createHttpEventSourceClass(),
+    wsUrl: srv.url,
     document,
     window,
     reload: () => { reloadCount += 1; reloaded.resolve(); },
