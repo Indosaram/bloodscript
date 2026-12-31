@@ -166,7 +166,7 @@ export function place(el, start) {
   if (cursor !== undefined) cursor = start ? start.nextSibling : el.firstChild;
   return {
     before,
-    get parent() { return before ? before.parentNode : el; },
+    get parent() { return before?.parentNode ?? el; },
     empty() {
       if (!start) el.textContent = ""; else while (start.nextSibling !== before) start.nextSibling.remove();
     },
@@ -229,40 +229,44 @@ export function each(el, start, list, key, body, live) {
   render(() => {
     const items = list();
     untrack(() => {
-      const old = rows, next = new Array(items.length), n = items.length;
-      const seen = new Set();
-      const keys = items.map((x) => {
-        const k = key(x);
-        if (seen.has(k)) trap("duplicate_key", String(k));
-        seen.add(k);
-        return k;
-      });
-      if (!old.length) {
-        rows = items.map((x, i) => create(keys[i], x, at.before));
-        return;
-      }
+      const old = rows, n = items.length;
       if (!n) {
         rows = [];
         for (const row of old) dispose(row.scope);
         at.empty();
         return;
       }
-      // Rows at both ends that kept their place need no work.
-      let head = 0, tail = 0;
-      while (head < n && head < old.length && old[head].k === keys[head]) next[head] = old[head++];
-      while (tail < n - head && tail < old.length - head && old[old.length - 1 - tail].k === keys[n - 1 - tail]) next[n - 1 - tail] = old[old.length - 1 - tail++];
-      const from = new Map();
-      for (let i = head; i < old.length - tail; i++) {
-        if (seen.has(old[i].k)) from.set(old[i].k, i); else remove(old[i]);
+      const seen = new Map();
+      const add = (x) => {
+        const k = key(x);
+        if (seen.has(k)) trap("duplicate_key", String(k));
+        seen.set(k, -1);
+        return k;
+      };
+      if (!old.length) {
+        const keys = items.map(add);
+        rows = items.map((x, i) => create(keys[i], x, at.before));
+        return;
       }
-      const olds = [];
-      for (let i = head; i < n - tail; i++) olds.push(from.get(keys[i]) ?? -1);
-      const stay = longest(olds);
-      let before = n - tail < n ? next[n - tail].first : at.before;
-      for (let i = n - tail - 1; i >= head; i--) {
+      const next = new Array(n);
+      let head = 0, hi = n, oh = old.length;
+      // Rows at both ends that kept their place need no work.
+      while (head < hi && head < oh && old[head].k === key(items[head])) next[head] = old[head++];
+      while (head < hi && head < oh && old[oh - 1].k === key(items[hi - 1])) next[--hi] = old[--oh];
+      const keys = items.slice(head, hi).map(add);
+      if (seen.size) for (let i = 0; i < old.length; i++) {
+        const k = old[i].k;
+        if (seen.has(k)) i < head || i >= oh ? trap("duplicate_key", String(k)) : seen.set(k, i);
+      }
+      for (let i = head; i < oh; i++) if (!seen.has(old[i].k)) remove(old[i]);
+      let before = next[hi]?.first ?? at.before;
+      const olds = [...seen.values()];
+      let [keep, prev] = longest(olds);
+      for (let i = hi - 1; i >= head; i--) {
         const o = olds[i - head];
-        const row = (next[i] = o < 0 ? create(keys[i], items[i], before) : old[o]);
-        if (o >= 0 && !stay.has(i - head)) { const to = before; nodes(row, (n) => at.parent.insertBefore(n, to)); }
+        const row = (next[i] = o < 0 ? create(keys[i - head], items[i], before) : old[o]);
+        if (i - head === keep) keep = prev[keep];
+        else if (o >= 0) nodes(row, (m) => at.parent.insertBefore(m, before));
         before = row.first;
       }
       rows = next;
@@ -272,7 +276,7 @@ export function each(el, start, list, key, body, live) {
         else if (row.item !== items[i]) {
           const after = row.last.nextSibling;
           remove(row);
-          next[i] = create(keys[i], items[i], after);
+          next[i] = create(row.k, items[i], after);
         }
       }
     });
@@ -280,7 +284,7 @@ export function each(el, start, list, key, body, live) {
 }
 // Positions of a longest rising run, ignoring -1. Those rows need not move.
 function longest(xs) {
-  const ends = [], prev = new Array(xs.length);
+  const ends = [], prev = [];
   for (let i = 0; i < xs.length; i++) {
     if (xs[i] < 0) continue;
     let lo = 0, hi = ends.length;
@@ -288,12 +292,10 @@ function longest(xs) {
       const mid = (lo + hi) >> 1;
       if (xs[ends[mid]] < xs[i]) lo = mid + 1; else hi = mid;
     }
-    prev[i] = lo ? ends[lo - 1] : -1;
+    prev[i] = ends[lo - 1];
     ends[lo] = i;
   }
-  const out = new Set();
-  for (let i = ends.length ? ends[ends.length - 1] : -1; i >= 0; i = prev[i]) out.add(i);
-  return out;
+  return [ends.at(-1), prev];
 }
 
 // The text inside an element whose only child is text. An empty one has no node after parsing; while hydrating it stays
