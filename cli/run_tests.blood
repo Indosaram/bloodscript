@@ -690,3 +690,121 @@ EOF")?
         assert got == "ok\n"
     }
 }
+
+test "t22_dev_compile_pages" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev-compile-pages", "node - $$bls <<'EOF'
+const { spawn } = require(\"node:child_process\");
+const fs = require(\"node:fs\");
+const readline = require(\"node:readline\");
+const assert = require(\"node:assert/strict\");
+
+const bls = process.argv[2];
+
+async function start(cwd) {
+  const child = spawn(bls, [\"dev-compile\"], { cwd, stdio: [\"pipe\", \"pipe\", \"pipe\"] });
+  const rl = readline.createInterface({ input: child.stdout });
+  const nextLine = () => new Promise((res) => rl.once(\"line\", res));
+  let id = 0;
+  return {
+    req: async (changed) => {
+      const mine = ++id;
+      child.stdin.write(JSON.stringify({ id: mine, changed }) + \"\\n\");
+      const r = JSON.parse(await nextLine());
+      assert.equal(r.id, mine);
+      return r;
+    },
+    close: async () => {
+      child.stdin.end();
+      const code = await new Promise((res) => child.once(\"close\", res));
+      assert.equal(code, 0);
+    },
+  };
+}
+
+(async () => {
+  // 1. Pages-only project (no app.blsx) with an island
+  fs.mkdirSync(\"po/pages\", { recursive: true });
+  fs.writeFileSync(\"po/counter.blsx\", \"export view Counter() { signal n = 0\\n <button on:click={fn() { n = n + 1 }}>{n}</button> }\\n\");
+  fs.writeFileSync(\"po/pages/index.blsx\", \"import { Counter } from \\\"../counter.blsx\\\"\\nexport view App() { <main><h1>v1</h1><Island><Counter/></Island></main> }\\n\");
+  let p = await start(\"po\");
+  let r = await p.req([]);
+  assert.equal(r.ok, true);
+  assert.equal(r.entry, \"\");
+  assert.deepEqual(r.pages, [\"pages/index.blsx\"]);
+  assert.ok(r.written.includes(\"server/modules/pages/index.js\"));
+  assert.ok(r.written.includes(\"server/modules/counter.js\"));
+  assert.ok(r.written.includes(\"server/runtime/html.js\"));
+  assert.ok(r.written.includes(\"modules/counter.js\"));
+  assert.ok(r.written.includes(\"modules/islands_start.js\"));
+  assert.ok(r.written.includes(\"runtime/hot.js\"));
+  assert.ok(fs.readFileSync(\"po/.bls/dev/out/modules/islands_start.js\", \"utf8\").includes(\"../modules/counter.js\"));
+
+  // 2. Edit only the island -> writes modules/counter.js and server/modules/counter.js, not islands_start.js or pages/index.js
+  fs.writeFileSync(\"po/counter.blsx\", \"export view Counter() { signal n = 0\\n <button on:click={fn() { n = n + 1 }}>count {n}</button> }\\n\");
+  r = await p.req([\"counter.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, [\"modules/counter.js\", \"server/modules/counter.js\"]);
+
+  // 3. E_STATIC error -> fails, output untouched
+  const prevPage = fs.readFileSync(\"po/.bls/dev/out/server/modules/pages/index.js\", \"utf8\");
+  fs.writeFileSync(\"po/pages/index.blsx\", \"export view App() { <button on:click={fn() { }}>bad</button> }\\n\");
+  r = await p.req([\"pages/index.blsx\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_STATIC\"));
+  assert.equal(fs.readFileSync(\"po/.bls/dev/out/server/modules/pages/index.js\", \"utf8\"), prevPage);
+
+  // Restore page and add + delete a second page
+  fs.writeFileSync(\"po/pages/index.blsx\", \"import { Counter } from \\\"../counter.blsx\\\"\\nexport view App() { <main><h1>v1</h1><Island><Counter/></Island></main> }\\n\");
+  r = await p.req([\"pages/index.blsx\"]);
+  assert.equal(r.ok, true);
+
+  fs.writeFileSync(\"po/pages/about.blsx\", \"export view App() { <h1>about</h1> }\\n\");
+  r = await p.req([\"pages/about.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.pages, [\"pages/about.blsx\", \"pages/index.blsx\"]);
+  assert.ok(r.written.includes(\"server/modules/pages/about.js\"));
+
+  fs.unlinkSync(\"po/pages/about.blsx\");
+  r = await p.req([\"pages/about.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.pages, [\"pages/index.blsx\"]);
+  assert.ok(r.removed.includes(\"server/modules/pages/about.js\"));
+  assert.ok(!fs.existsSync(\"po/.bls/dev/out/server/modules/pages/about.js\"));
+  await p.close();
+
+  // 4. Both app.blsx and pages/ + 200 pages incremental edit writes only 1 server module
+  fs.mkdirSync(\"both/pages\", { recursive: true });
+  fs.writeFileSync(\"both/app.blsx\", \"export view App() { <p>app</p> }\\n\");
+  for (let i = 1; i <= 200; i++) {
+    const name = \"p\" + String(i).padStart(3, \"0\");
+    fs.writeFileSync(\"both/pages/\" + name + \".blsx\", \"export view App() { <h1>\" + name + \" v1</h1> }\\n\");
+  }
+  p = await start(\"both\");
+  r = await p.req([]);
+  assert.equal(r.ok, true);
+  assert.equal(r.entry, \"modules/app.js\");
+  assert.equal(r.pages.length, 200);
+
+  fs.writeFileSync(\"both/pages/p001.blsx\", \"export view App() { <h1>p001 v2</h1> }\\n\");
+  r = await p.req([\"pages/p001.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, [\"server/modules/pages/p001.js\"]);
+  assert.deepEqual(r.removed, []);
+  await p.close();
+
+  console.log(\"ok\");
+})();
+EOF")?
+        assert got == "ok\n"
+    }
+}
+
+test "t23_dev_pages_browser" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev-pages-browser", "node $$root/fixtures/cli/dev_pages_browser.mjs $$bls")?
+        assert got.contains("suite1: ok\n")
+        assert got.contains("suite2: ok\n")
+        assert got.contains("suite3: ok (200 pages, rendered=1/200,")
+    }
+}

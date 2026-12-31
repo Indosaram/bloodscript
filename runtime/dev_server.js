@@ -6,7 +6,8 @@ import { watch } from "node:fs";
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname, extname, join, posix, relative, resolve, sep } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { createDevPages, injectDevClient } from "./dev_pages.js";
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -308,20 +309,26 @@ export function createModuleGraph() {
   }
 
   async function applyCompile(outDir, msg, isInitial) {
-    if (msg.entry) entry = toModuleUrl(msg.entry);
+    if (msg.entry !== undefined) entry = msg.entry ? toModuleUrl(msg.entry) : null;
     const writtenUrls = (msg.written || []).map(toModuleUrl);
     const removedUrls = (msg.removed || []).map(toModuleUrl);
 
+    const browserWritten = writtenUrls.filter((u) => u.startsWith("/modules/"));
+    const browserRemoved = removedUrls.filter((u) => u.startsWith("/modules/"));
+    const serverWritten = writtenUrls.filter((u) => u.startsWith("/server/"));
+    const serverRemoved = removedUrls.filter((u) => u.startsWith("/server/"));
+    const serverChanged = serverWritten.length > 0 || serverRemoved.length > 0;
+
     const affectedByRemoval = new Set();
     let fullReload = false;
-    for (const url of removedUrls) {
-      if (url === entry) fullReload = true;
+    for (const url of browserRemoved) {
+      if (url === entry || url === "/modules/islands_start.js") fullReload = true;
       const parents = importers.get(url);
       if (parents) for (const p of parents) affectedByRemoval.add(p);
       removeModule(url);
     }
 
-    const jsWritten = writtenUrls.filter((u) => u.endsWith(".js") || u.endsWith(".mjs"));
+    const jsWritten = browserWritten.filter((u) => u.endsWith(".js") || u.endsWith(".mjs"));
     await runPool(jsWritten, 32, async (url) => {
       try {
         const code = await readFile(join(outDir, url.slice(1)), "utf8");
@@ -334,12 +341,30 @@ export function createModuleGraph() {
       }
     });
 
-    if (isInitial) return { action: "initial" };
-    if (writtenUrls.length === 0 && removedUrls.length === 0) return { action: "ok" };
+    if (isInitial) return { action: "initial", serverChanged };
+    if (writtenUrls.length === 0 && removedUrls.length === 0) return { action: "ok", serverChanged: false };
 
-    // Non-JS outputs (e.g. wasm) or static page modules trigger reload.
+    const browserWrittenSet = new Set(browserWritten);
+    // Non-JS browser outputs (e.g. wasm) or islands_start.js changes trigger reload.
+    for (const url of browserWritten) {
+      if (url === "/modules/islands_start.js" || (!url.endsWith(".js") && !url.endsWith(".mjs"))) {
+        fullReload = true;
+      }
+    }
+    // Server page/component removals or server-only module changes trigger reload;
+    // server mirrors of hot-updatable island browser modules do not force reload on their own.
+    if (serverRemoved.length > 0) fullReload = true;
+    for (const url of serverWritten) {
+      if (url.startsWith("/server/runtime/")) continue;
+      if (url.startsWith("/server/modules/")) {
+        const browserMirror = "/modules/" + url.slice("/server/modules/".length);
+        if (!browserWrittenSet.has(browserMirror)) fullReload = true;
+      } else {
+        fullReload = true;
+      }
+    }
     for (const url of writtenUrls) {
-      if (!url.startsWith("/modules/") || (!url.endsWith(".js") && !url.endsWith(".mjs"))) {
+      if (!url.startsWith("/modules/") && !url.startsWith("/server/") && !url.startsWith("/runtime/")) {
         fullReload = true;
       }
     }
@@ -360,7 +385,7 @@ export function createModuleGraph() {
         boundaries.add(url);
         continue;
       }
-      if (url === entry) {
+      if (url === entry || url === "/modules/islands_start.js") {
         fullReload = true;
         continue;
       }
@@ -379,11 +404,11 @@ export function createModuleGraph() {
     }
 
     if (fullReload || boundaries.size === 0) {
-      return { action: "reload" };
+      return { action: "reload", serverChanged };
     }
 
     const updateModules = [...boundaries].map((u) => `${u}?v=${versions.get(u)}`);
-    return { action: "update", modules: updateModules };
+    return { action: "update", modules: updateModules, serverChanged };
   }
 
   return {
@@ -493,15 +518,6 @@ ${clientTag(build)}
 ${boot}`;
 }
 
-function injectClientScript(html, build) {
-  const tag = clientTag(build);
-  const scriptIdx = html.search(/<script\b/i);
-  if (scriptIdx >= 0) return html.slice(0, scriptIdx) + tag + "\n" + html.slice(scriptIdx);
-  const bodyIdx = html.search(/<\/body>/i);
-  if (bodyIdx >= 0) return html.slice(0, bodyIdx) + tag + "\n" + html.slice(bodyIdx);
-  return html + "\n" + tag + "\n";
-}
-
 function isIgnoredRelPath(rel, outRelPrefix) {
   if (!rel) return true;
   if (outRelPrefix && (rel === outRelPrefix || rel.startsWith(outRelPrefix + "/"))) return true;
@@ -575,9 +591,25 @@ export async function startDevServer(options = {}) {
   let restartTimer = null;
   let debounceTimer = null;
   let publicReloadTimer = null;
+  let staticReloadTimer = null;
   const pendingChanged = new Set();
   let pendingFull = false;
   const watchedSources = new Set();
+  let currentPages = [];
+  let devPages = null;
+
+  function ensureDevPages() {
+    if (!devPages) {
+      devPages = createDevPages({
+        serverDir: join(outDir, "server"),
+        cwd: realRoot,
+        pages: currentPages,
+        clientScript: null,
+        islandScript: "/islands/start.js",
+      });
+    }
+    return devPages;
+  }
 
   // Watcher state
   const watchers = new Map(); // dirPath -> FSWatcher
@@ -754,6 +786,17 @@ export async function startDevServer(options = {}) {
           const hadError = lastErrors !== null;
           lastErrors = null;
           const res = await graph.applyCompile(outDir, msg, isInitial);
+          const nextPages = Array.isArray(msg.pages) ? msg.pages : currentPages;
+          const pagesListChanged = nextPages.length !== currentPages.length || nextPages.some((p, i) => p !== currentPages[i]);
+          currentPages = nextPages;
+          if (currentPages.length > 0) {
+            if (devPages && (pagesListChanged || res.serverChanged)) {
+              await devPages.reload(currentPages);
+            }
+          } else if (devPages) {
+            await devPages.close();
+            devPages = null;
+          }
           hasCompletedInitial = true;
           if (isInitial) {
             build++;
@@ -761,7 +804,7 @@ export async function startDevServer(options = {}) {
           } else if (res.action === "update") {
             build++;
             broadcast({ type: "update", build, modules: res.modules });
-          } else if (res.action === "reload") {
+          } else if (res.action === "reload" || pagesListChanged) {
             build++;
             broadcast({ type: "reload", build });
           } else if (hadError) {
@@ -804,6 +847,20 @@ export async function startDevServer(options = {}) {
       broadcast({ type: "reload", build });
     }, debounceMs);
     publicReloadTimer.unref?.();
+  }
+
+  function scheduleStaticReload() {
+    if (closing || currentPages.length === 0) return;
+    if (staticReloadTimer) clearTimeout(staticReloadTimer);
+    staticReloadTimer = setTimeout(async () => {
+      staticReloadTimer = null;
+      if (closing || currentPages.length === 0) return;
+      if (devPages) await devPages.reload(currentPages);
+      if (closing) return;
+      build++;
+      broadcast({ type: "reload", build });
+    }, debounceMs);
+    staticReloadTimer.unref?.();
   }
 
   async function scanDirForSources(absDir, relDir) {
@@ -872,10 +929,16 @@ export async function startDevServer(options = {}) {
       if (st.isDirectory()) {
         if (!recursiveWatch) attachDirWatcher(abs);
         scanDirForSources(abs, rel);
+        if (currentPages.length > 0) scheduleStaticReload();
+      } else if (currentPages.length > 0) {
+        scheduleStaticReload();
       }
     }).catch(() => {
-      if (!closing && baseRel === "" && rel === rootBase) {
+      if (closing) return;
+      if (baseRel === "" && rel === rootBase) {
         scheduleCompile(null);
+      } else if (currentPages.length > 0) {
+        scheduleStaticReload();
       }
     });
   }
@@ -917,36 +980,14 @@ export async function startDevServer(options = {}) {
     }
   }
 
-  // Static page rendering helper (when pages/*.blsx server modules exist or renderPage hook is provided).
-  async function tryRenderStaticPage(req, res, pathname) {
-    if (typeof options.renderPage === "function") {
-      const html = await options.renderPage(pathname);
-      if (typeof html === "string") {
-        sendWithEtag(req, res, 200, MIME[".html"], injectClientScript(html, build));
-        return true;
-      }
-      return false;
-    }
-    // Check compiled server page module under <outDir>/server/pages/<route>.js
-    const clean = pathname.replace(/^\/+|\/+$/g, "");
-    const candidates = clean === "" ? ["index.js"] : [`${clean}.js`, `${clean}/index.js`];
-    for (const cand of candidates) {
-      const found = await resolveSafeFile(join(outDir, "server", "pages"), cand);
-      if (found.status === 200) {
-        try {
-          const mod = await import(`${pathToFileURL(found.path).href}?t=${build}`);
-          if (typeof mod.render === "function") {
-            const html = await mod.render();
-            sendWithEtag(req, res, 200, MIME[".html"], injectClientScript(html, build));
-            return true;
-          }
-        } catch (e) {
-          sendError(req, res, 500, `Page render error: ${e?.stack || e}`);
-          return true;
-        }
-      }
-    }
-    return false;
+  async function renderStaticPage(pathname) {
+    if (currentPages.length === 0) return null;
+    return await ensureDevPages().render(pathname);
+  }
+
+  function sendStaticPage(req, res, pageRes) {
+    const html = injectDevClient(pageRes.html, `/@bls/client.js?build=${build}`);
+    sendWithEtag(req, res, pageRes.status, MIME[".html"], html);
   }
 
   const server = createServer(async (req, res) => {
@@ -1001,6 +1042,19 @@ export async function startDevServer(options = {}) {
         return;
       }
 
+      // Island bootstrap script served at /islands/start.js from .bls/dev/out/modules/islands_start.js
+      if (pathname === "/islands/start.js") {
+        const found = await resolveSafeFile(join(outDir, "modules"), "islands_start.js");
+        if (found.status !== 200) {
+          sendError(req, res, found.status, found.status === 403 ? "forbidden" : "not found");
+          return;
+        }
+        const rawCode = await readFile(found.path, "utf8");
+        const rewritten = rewriteImports(rawCode, pathname, graph.versions);
+        sendWithEtag(req, res, 200, MIME[".js"], rewritten);
+        return;
+      }
+
       // Compiled modules from .bls/dev/out/modules
       if (pathname.startsWith("/modules/")) {
         const rel = pathname.slice("/modules/".length);
@@ -1038,11 +1092,34 @@ export async function startDevServer(options = {}) {
         return;
       }
 
-      // Root HTML page (or static page if present)
+      // Root HTML page (static page if matched, else app entry, else public/index.html)
       if (pathname === "/" || pathname === "/index.html") {
-        if (await tryRenderStaticPage(req, res, pathname)) return;
-        const html = buildAppHtml(graph.entry, build);
-        sendWithEtag(req, res, 200, MIME[".html"], html);
+        const pageRes = await renderStaticPage(pathname);
+        if (pageRes && pageRes.status !== 404) {
+          sendStaticPage(req, res, pageRes);
+          return;
+        }
+        if (graph.entry) {
+          const html = buildAppHtml(graph.entry, build);
+          sendWithEtag(req, res, 200, MIME[".html"], html);
+          return;
+        }
+        const pubIndex = await resolveSafeFile(join(realRoot, "public"), "index.html");
+        if (pubIndex.status === 200) {
+          const data = await readFile(pubIndex.path);
+          sendWithEtag(req, res, 200, MIME[".html"], data);
+          return;
+        }
+        if (pageRes) {
+          sendStaticPage(req, res, pageRes);
+          return;
+        }
+        if (lastErrors) {
+          const html = buildAppHtml(null, build);
+          sendWithEtag(req, res, 200, MIME[".html"], html);
+          return;
+        }
+        sendError(req, res, 404, "not found");
         return;
       }
 
@@ -1060,8 +1137,19 @@ export async function startDevServer(options = {}) {
         return;
       }
 
+      // App HTML entry when both app.blsx and pages/index.blsx exist
+      if (pathname === "/app.html" && graph.entry) {
+        const html = buildAppHtml(graph.entry, build);
+        sendWithEtag(req, res, 200, MIME[".html"], html);
+        return;
+      }
+
       // Static page route fallback
-      if (await tryRenderStaticPage(req, res, pathname)) return;
+      const pageRes = await renderStaticPage(pathname);
+      if (pageRes) {
+        sendStaticPage(req, res, pageRes);
+        return;
+      }
 
       sendError(req, res, 404, "not found");
     } catch (e) {
@@ -1089,6 +1177,13 @@ export async function startDevServer(options = {}) {
     if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
     if (publicReloadTimer) { clearTimeout(publicReloadTimer); publicReloadTimer = null; }
+    if (staticReloadTimer) { clearTimeout(staticReloadTimer); staticReloadTimer = null; }
+
+    if (devPages) {
+      const dp = devPages;
+      devPages = null;
+      await dp.close();
+    }
 
     for (const w of watchers.values()) {
       try { w.close(); } catch {}
