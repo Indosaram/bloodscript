@@ -48,6 +48,11 @@ fn into(env: types.Env, mut g: Gen, e: types.TExpr, dest: Dest) {
             g.line("}")
         }
         _ => {
+            if dest is .Return && e.kind is .Markup { node } && g.can_lift_arm() {
+                let arm = view_arm(env, mut g, node.view())
+                g.line("return $arm;")
+                return
+            }
             let v = expr(env, mut g, e)
             // The value of something that never finishes is only its effect.
             if e.ty == .Never { if !v.stable { g.line("${v.code};") }; return }
@@ -145,7 +150,12 @@ fn stmt(env: types.Env, mut g: Gen, s: types.TStmt) {
             if lift_start(env, mut g, s.span, "") is .Some(l) {
                 if l.stmt is .Some(inner) { stmt(env, mut g, inner) }
                 g.line("}")
-            } else { stmt_for(env, mut g, pattern, iter, body) }
+            } else {
+                // A loop may use one branch for many blocks.
+                let arms = std.mem.take(mut g.arms)
+                stmt_for(env, mut g, pattern, iter, body)
+                g.arms = move arms
+            }
         }
         .While { cond, body } => {
             g.open()
@@ -163,6 +173,7 @@ fn stmt(env: types.Env, mut g: Gen, s: types.TStmt) {
         }
         .Expr { value } => into(env, mut g, value, .Discard),
         .Reactive { local, value } => {
+            g.bind(local)
             let name = g.local(local)
             match g.locals[local].kind {
                 .Signal => { let v = expr(env, mut g, value); g.line("const $name = $$.signal(${v.code});") }
@@ -182,7 +193,7 @@ fn stmt(env: types.Env, mut g: Gen, s: types.TStmt) {
             }
         }
         .Effect { body } => {
-            if g.server { return }
+            if g.server { view_browser_only(mut g, s.span); return }
             g.open()
             block(env, mut g, body, .Discard)
             let text = g.close()
@@ -194,6 +205,7 @@ fn stmt(env: types.Env, mut g: Gen, s: types.TStmt) {
 
 priv fn stmt_let(env: types.Env, mut g: Gen, pattern: types.TPattern, value: types.TExpr, otherwise: Option<types.TBlock>) {
     if pattern.kind is .Bind { local } {
+        g.bind(local)
         let name = g.local(local)
         if expr_is_block(value) {
             g.line("let $name;")
