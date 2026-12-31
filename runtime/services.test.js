@@ -3,10 +3,11 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Trap, Fail, keyPrim } from "./core.js";
+import { Trap, Fail, keyPrim, setTaskErrorHandler } from "./core.js";
 import { BsMap, Map_get } from "./collections.js";
 import { browserServices } from "./services.js";
 import { serverServices } from "./server.js";
+import { renderToStream, resourceOut } from "./html.js";
 
 function withGlobals(overrides, fn) {
   const saved = new Map();
@@ -251,5 +252,87 @@ describe("serverServices", () => {
       () => failing.std$Db.execute("x", []),
       (err) => err instanceof Fail && err.value.tag === 0 && err.value._0 === "boom2",
     );
+  });
+});
+
+describe("renderToStream disconnect abort", () => {
+  it("aborts open GET requests without reporting errors, lets POST finish, and keeps public Http shape", async () => {
+    let getStarted, getAborted, postStarted, postFinished, resolvePost;
+    const getStartedP = new Promise((r) => { getStarted = r; });
+    const getAbortedP = new Promise((r) => { getAborted = r; });
+    const postStartedP = new Promise((r) => { postStarted = r; });
+    const postFinishedP = new Promise((r) => { postFinished = r; });
+    const postGate = new Promise((r) => { resolvePost = r; });
+
+    const ctx = serverServices({
+      fetch: (url, init = {}) => {
+        if (init.method === "POST") {
+          postStarted(init.signal);
+          return postGate.then(() => {
+            postFinished(init.signal.aborted);
+            return { status: 200, text: async () => "saved" };
+          });
+        }
+        return new Promise((_resolve, reject) => {
+          getStarted(url);
+          init.signal.addEventListener("abort", () => {
+            getAborted();
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+          });
+        });
+      },
+    });
+
+    assert.deepEqual(Object.keys(ctx.std$Http), ["get", "post"]);
+    assert.deepEqual(Object.getOwnPropertyNames(ctx.std$Http), ["get", "post"]);
+
+    const reported = [];
+    setTaskErrorHandler((e) => reported.push(e));
+    try {
+      const view = (c) => (out) => {
+        resourceOut(() => c.std$Http.get("https://example.test/data"));
+        resourceOut(() => c.std$Http.post("https://example.test/save", "body"));
+        out.push("shell");
+      };
+      const stream = renderToStream(view, ctx);
+      const reader = stream.getReader();
+      await reader.read();
+
+      await Promise.all([getStartedP, postStartedP]);
+      await reader.cancel();
+
+      await getAbortedP;
+      resolvePost();
+      const postWasAborted = await postFinishedP;
+      assert.equal(postWasAborted, false);
+
+      // Flush microtasks so resourceOut catch handlers run.
+      await new Promise((r) => setImmediate(r));
+      assert.deepEqual(reported, []);
+    } finally {
+      setTaskErrorHandler((e) => console.error(e));
+    }
+  });
+
+  it("leaves a host-supplied std$Http service unchanged", async () => {
+    let seenUrl = null;
+    const hostCtx = Object.freeze({
+      std$Clock: { now_ms: () => 0 },
+      std$Http: Object.freeze({
+        get: async (url) => { seenUrl = url; return { status: 200, body: "ok" }; },
+        post: async () => ({ status: 200, body: "ok" }),
+      }),
+    });
+    const view = (c) => (out) => {
+      assert.equal(c.std$Http, hostCtx.std$Http);
+      resourceOut(() => c.std$Http.get("https://host.test/item"));
+      out.push("shell");
+    };
+    const stream = renderToStream(view, hostCtx);
+    const reader = stream.getReader();
+    await reader.read();
+    await reader.cancel();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(seenUrl, "https://host.test/item");
   });
 });

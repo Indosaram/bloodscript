@@ -1,6 +1,7 @@
 // Views as HTML on the server, whole or in parts, and the data the browser needs to take over the page.
 import { BsMap, BsSet } from "./collections.js";
 import { None, onTaskError, trap } from "./core.js";
+import { aborted, abortSignal } from "./services.js";
 
 const codes = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "\r": "&#13;" };
 export const textOut = (v) => String(v).replace(/[&<>\r]/g, (c) => codes[c]);
@@ -93,6 +94,7 @@ export const resourceOut = (load) => logged((id) => {
       if (stream.isClosed()) return;
       r.value = None;
       r.state = 2;
+      if (e?.[aborted]) return;
       stream.chunk("r" + id, {});
       stream.failed(e);
     }
@@ -163,18 +165,21 @@ const reveal = "$bls=(a,k,r)=>{const e=document.getElementById(a);if(e.$arrive)r
 
 // The page at once with fallbacks, then each boundary when its data is there. A ReadableStream of UTF-8.
 export function renderToStream(view, ctx, props = {}, options = {}) {
-  const encoder = new TextEncoder();
+  const encoder = new TextEncoder(), ac = new AbortController();
+  const http = ctx.std$Http?.[abortSignal];
+  const reqCtx = http ? Object.freeze({ ...ctx, std$Http: http(ac.signal) }) : ctx;
   let open = 0, closed = false, control, made;
   const write = (text) => { if (!closed) control.enqueue(encoder.encode(text)); };
   const ran = (key, more) => "<script" + made.mark + ">$bls(" + JSON.stringify(made.id).replace(/</g, "\\u003c") + "," + JSON.stringify(key) + (more ? ",1" : "") + ")</script>";
   const release = (b) => { b.content = b.error = b.log = b.waiting = b.missing = null; };
+  const report = (e) => { if (!e?.[aborted]) onTaskError(e); };
   const stream = {
     isClosed: () => closed,
     // The stream stays open until every task has ended.
     task(f) {
       open++;
       // Later than the shell, which is still being made.
-      const work = Promise.resolve().then(() => (closed ? undefined : f())).catch(onTaskError);
+      const work = Promise.resolve().then(() => (closed ? undefined : f())).catch(report);
       work.then(() => { if (!--open && !closed) { closed = true; control.close(); } });
       return work;
     },
@@ -205,12 +210,13 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
   return new ReadableStream({
     start(c) {
       control = c;
-      made = shell(view, ctx, props, options, stream);
+      made = shell(view, reqCtx, props, options, stream);
       write(made.html);
       stream.task(() => follow(made.page.waiting));
     },
     cancel() {
       closed = true;
+      ac.abort();
       if (made?.page) made.page.waiting = made.page.log = null;
     },
   });
