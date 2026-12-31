@@ -286,7 +286,7 @@ test "t7_boundary_tests_pass" {
 
 test "t8_html_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 45\n")
-        assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 45 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 51\n")
+        assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 51 pass")
     }
 }
