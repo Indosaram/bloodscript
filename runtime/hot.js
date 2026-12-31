@@ -462,7 +462,8 @@ function restoreDom(start, end, snap) {
     }
   }
 
-  if (winScroll && typeof window !== "undefined" && typeof window.scrollTo === "function") {
+  // A page at the top stays there, and reading its position now would force a layout.
+  if (winScroll && (winScroll.x || winScroll.y) && typeof window !== "undefined" && typeof window.scrollTo === "function") {
     if (window.scrollX !== winScroll.x || window.scrollY !== winScroll.y) {
       window.scrollTo(winScroll.x, winScroll.y);
     }
