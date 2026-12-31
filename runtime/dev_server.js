@@ -329,7 +329,7 @@ export function createModuleGraph() {
     }
 
     const jsWritten = browserWritten.filter((u) => u.endsWith(".js") || u.endsWith(".mjs"));
-    await runPool(jsWritten, 32, async (url) => {
+    const learn = async (url) => {
       try {
         const code = await readFile(join(outDir, url.slice(1)), "utf8");
         const meta = parseModuleMeta(code, url);
@@ -339,7 +339,19 @@ export function createModuleGraph() {
       } catch {
         // File might have been deleted right after compile; ignore.
       }
-    });
+    };
+    await runPool(jsWritten, 32, learn);
+    // The compiler names only what it wrote; what an earlier run left on the disk is found from the entry.
+    let reached = [];
+    if (entry) reached.push(entry);
+    if (Array.isArray(msg.pages) && msg.pages.length > 0) reached.push("/modules/islands_start.js");
+    const seen = new Set(reached);
+    while (reached.length > 0) {
+      await runPool(reached.filter((u) => !modules.has(u)), 32, learn);
+      const next = [];
+      for (const u of reached) for (const d of modules.get(u)?.imports ?? []) if (!seen.has(d)) { seen.add(d); next.push(d); }
+      reached = next;
+    }
 
     if (isInitial) return { action: "initial", serverChanged };
     if (writtenUrls.length === 0 && removedUrls.length === 0) return { action: "ok", serverChanged: false };
@@ -547,7 +559,12 @@ async function listenWithPortFallback(server, host, port, strictPort) {
       });
       return server.address().port;
     } catch (e) {
-      if (e?.code === "EADDRINUSE" && !strictPort && port !== 0 && attempt + 1 < maxTries) continue;
+      if (e?.code === "EADDRINUSE") {
+        if (!strictPort && port !== 0 && attempt + 1 < maxTries) continue;
+        const err = new Error(`port ${tryPort} is already in use`);
+        err.code = "EADDRINUSE";
+        throw err;
+      }
       throw e;
     }
   }
@@ -699,6 +716,7 @@ export async function startDevServer(options = {}) {
       }
       needsFullCompile = true;
       consecutiveCrashes++;
+      if (consecutiveCrashes >= 5) return;
       const delay = Math.min(2000, restartDelayMs * Math.pow(2, Math.min(6, consecutiveCrashes - 1)));
       if (restartTimer) clearTimeout(restartTimer);
       restartTimer = setTimeout(() => {
@@ -924,20 +942,21 @@ export async function startDevServer(options = {}) {
 
     // Check if a new directory was created (and watch / scan it), or macOS libuv root-dir coalesced event.
     const abs = join(realRoot, rel);
+    const isHidden = posix.basename(rel).startsWith(".");
     stat(abs).then((st) => {
       if (closing) return;
       if (st.isDirectory()) {
         if (!recursiveWatch) attachDirWatcher(abs);
         scanDirForSources(abs, rel);
-        if (currentPages.length > 0) scheduleStaticReload();
-      } else if (currentPages.length > 0) {
+        if (currentPages.length > 0 && hasCompletedInitial && !isHidden) scheduleStaticReload();
+      } else if (currentPages.length > 0 && hasCompletedInitial && !isHidden) {
         scheduleStaticReload();
       }
     }).catch(() => {
       if (closing) return;
       if (baseRel === "" && rel === rootBase) {
         scheduleCompile(null);
-      } else if (currentPages.length > 0) {
+      } else if (currentPages.length > 0 && hasCompletedInitial && !isHidden) {
         scheduleStaticReload();
       }
     });
@@ -990,8 +1009,12 @@ export async function startDevServer(options = {}) {
     sendWithEtag(req, res, pageRes.status, MIME[".html"], html);
   }
 
+  // Requests wait for the first compile; a page from before it would have nothing to show and load twice.
+  let firstDone;
+  const first = new Promise((r) => { firstDone = r; });
   const server = createServer(async (req, res) => {
     try {
+      await first;
       if (req.method !== "GET" && req.method !== "HEAD") {
         sendError(req, res, 405, "method not allowed");
         return;
@@ -1167,12 +1190,15 @@ export async function startDevServer(options = {}) {
   const port = await listenWithPortFallback(server, host, requestedPort, strictPort);
 
   spawnCompiler();
-  await runCompileLoop();
+  // Watching comes first, so that a save during the first compile is not lost.
   await startWatcher();
+  await runCompileLoop();
+  firstDone();
 
   async function close() {
     if (closing) return;
     closing = true;
+    firstDone();
     clearInterval(keepaliveTimer);
     if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
@@ -1259,17 +1285,30 @@ function parseCliArgs(argv) {
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const opts = parseCliArgs(process.argv.slice(2));
-  const srv = await startDevServer(opts);
-  process.stdout.write(`BloodScript dev server listening on ${srv.url}\n`);
+  let srv = null;
+  let stopping = false;
   const shutdown = async () => {
-    await srv.close();
+    if (stopping) { process.exit(130); return; }
+    stopping = true;
+    try { if (srv) await srv.close(); } catch {}
     process.exit(0);
   };
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
-  process.once("SIGHUP", shutdown);
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  process.on("SIGHUP", shutdown);
   // No signal arrives when `bls dev` is killed at once.
   const parent = process.ppid;
-  setInterval(() => { if (process.ppid !== parent) shutdown(); }, 500).unref();
+  setInterval(() => {
+    if (process.ppid !== parent) { shutdown(); return; }
+    try { process.kill(parent, 0); } catch { shutdown(); }
+  }, 200).unref();
+
+  const opts = parseCliArgs(process.argv.slice(2));
+  try {
+    srv = await startDevServer(opts);
+  } catch (e) {
+    process.stderr.write(`bls dev: ${e?.message || e}\n`);
+    process.exit(2);
+  }
+  process.stdout.write(`BloodScript dev server listening on ${srv.url}\n`);
 }

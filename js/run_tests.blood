@@ -533,8 +533,8 @@ test "t10_hot_mode_codegen" {
         assert run_compile_mode("$c1/src", "before.blsx", "$c1/out", "../../rt/index.js", Mode.Browser, true, mut m1)? == ""
         let before_js = std.sys.Fs.read_text("$c1/out/before.js")?
         assert before_js.contains("import * as $$hot from \"./../../rt/hot.js\";")
-        assert before_js.contains("export const First = $$hot.view(\"before.blsx#First\", function First(__bls_ctx, $$props) {")
-        assert before_js.contains("export const Second = $$hot.view(\"before.blsx#Second\", function Second(__bls_ctx, $$props) {")
+        assert before_js.contains("export const First = $$hot.view(\"before.blsx#First\", function First$$$$hot(__bls_ctx, $$props) {")
+        assert before_js.contains("export const Second = $$hot.view(\"before.blsx#Second\", function Second$$$$hot(__bls_ctx, $$props) {")
         assert before_js.contains("$$hot.signal(\"count\", () => 0, \"i32\")")
         assert before_js.contains("$$hot.signal(\"count#2\", () => 1, \"i32\")")
         assert before_js.contains("$$hot.signal(\"label\", () => \"inner\", \"str\")")
@@ -687,15 +687,15 @@ test "t10_hot_mode_codegen" {
 
 test "t8_serve_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/serve.test.js"])?.contains("# pass 11\n")
-        assert run_program("bun", ["test", "runtime/serve.test.js"])?.contains(" 11 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/serve.test.js"])?.contains("# pass 15\n")
+        assert run_program("bun", ["test", "runtime/serve.test.js"])?.contains(" 15 pass")
     }
 }
 
 test "t8_dev_server_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_server.test.js"])?.contains("# pass 14\n")
-        assert run_program("bun", ["test", "runtime/dev_server.test.js"])?.contains(" 14 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_server.test.js"])?.contains("# pass 16\n")
+        assert run_program("bun", ["test", "runtime/dev_server.test.js"])?.contains(" 16 pass")
     }
 }
 
@@ -705,3 +705,362 @@ test "t8_hot_tests_pass" {
         assert run_program("bun", ["test", "runtime/hot.test.js"])?.contains(" 12 pass")
     }
 }
+priv fn hot_signal_type_of(js_code: str, sig_name: str) -> str {
+    let needle = "$$hot.signal(\"${sig_name}\","
+    let lines = js_code.split("\n")
+    for line in lines {
+        if !line.contains(needle) { continue }
+        let parts = line.split(", \"")
+        if parts.len() >= 2 {
+            let last = parts[parts.len() - 1]
+            let end = last.split("\")")[0]
+            return end.clone()
+        }
+    }
+    ""
+}
+
+priv fn hot_compile_type_case(root: str, name: str, models: str, app: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir = "$root/$name"
+    std.sys.Fs.make_dir_all("$dir/src")?
+    std.sys.Fs.make_dir_all("$dir/out")?
+    std.sys.Fs.write("$dir/src/models.bls", std.bytes.of_str(models))?
+    std.sys.Fs.write("$dir/src/app.blsx", std.bytes.of_str(app))?
+    let maps: Map<str, ModuleMap> = Map.new()
+    assert run_compile_mode("$dir/src", "app.blsx", "$dir/out", "../../../../runtime/index.js", Mode.Browser, true, mut maps)? == ""
+    std.sys.Fs.read_text("$dir/out/app.js")?
+}
+
+/// Signal type text changes when struct fields or enum variants change, including nested, generic, recursive,
+/// and cross-module types, while staying short and leaving primitives plain.
+test "t10_hot_signal_type_hash" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let root = "out/test-hot-types"
+        let base_models = std.text.join([
+            "export struct Tag { label: str }",
+            "export struct Item { id: i32, tag: Tag }",
+            "export enum Status { Idle, Busy(i32) }",
+            "",
+        ], "\n")
+        let base_app = std.text.join([
+            "import { Item, Tag, Status } from \"./models.bls\"",
+            "struct Node { val: i32, next: Option<Node> }",
+            "enum Tree { Leaf(i32), Branch(List<Tree>) }",
+            "struct Box<T> { inner: T }",
+            "export view V() {",
+            "    signal prim: i32 = 1",
+            "    signal prim_list: List<i32> = [1]",
+            "    signal one: Item = Item { id: 1, tag: Tag { label: \"a\" } }",
+            "    signal list_item: List<Item> = []",
+            "    signal opt_item: Option<Item> = None",
+            "    signal map_item: Map<str, Item> = Map.new()",
+            "    signal box_item: Box<Item> = Box { inner: Item { id: 1, tag: Tag { label: \"a\" } } }",
+            "    signal st: Status = Status.Idle",
+            "    signal rec_s: Node = Node { val: 1, next: None }",
+            "    signal rec_e: Tree = Tree.Leaf(1)",
+            "    <p>{prim}</p>",
+            "}",
+            "",
+        ], "\n")
+        let js0 = hot_compile_type_case(root, "v0", base_models, base_app)?
+        // Primitives and std generics over primitives stay plain without hash.
+        assert hot_signal_type_of(js0, "prim") == "i32"
+        assert hot_signal_type_of(js0, "prim_list") == "List<i32>"
+        let t_one_0 = hot_signal_type_of(js0, "one")
+        let t_list_0 = hot_signal_type_of(js0, "list_item")
+        let t_opt_0 = hot_signal_type_of(js0, "opt_item")
+        let t_map_0 = hot_signal_type_of(js0, "map_item")
+        let t_box_0 = hot_signal_type_of(js0, "box_item")
+        let t_st_0 = hot_signal_type_of(js0, "st")
+        let t_recs_0 = hot_signal_type_of(js0, "rec_s")
+        let t_rece_0 = hot_signal_type_of(js0, "rec_e")
+        assert t_one_0.starts_with("Item#") && t_one_0.len() == 17
+        assert t_list_0.starts_with("List<Item>#") && t_list_0.len() == 23
+        assert t_opt_0.starts_with("Option<Item>#") && t_opt_0.len() == 25
+        assert t_map_0.starts_with("Map<str, Item>#") && t_map_0.len() == 27
+        assert t_box_0.starts_with("Box<Item>#") && t_box_0.len() == 22
+        assert t_st_0.starts_with("Status#") && t_st_0.len() == 19
+        assert t_recs_0.starts_with("Node#") && t_recs_0.len() == 17
+        assert t_rece_0.starts_with("Tree#") && t_rece_0.len() == 17
+
+        // 1. Nested cross-module struct change (Tag gains a field) changes Item, List<Item>, Option<Item>, Map<str, Item>, Box<Item>,
+        //    but NOT Status, Node, or Tree.
+        let models_tag = base_models.replace("export struct Tag { label: str }", "export struct Tag { label: str, weight: i32 }")
+        let app_tag = base_app.replace("Tag { label: \"a\" }", "Tag { label: \"a\", weight: 1 }")
+        let js1 = hot_compile_type_case(root, "v1_nested", models_tag, app_tag)?
+        assert hot_signal_type_of(js1, "one") != t_one_0
+        assert hot_signal_type_of(js1, "list_item") != t_list_0
+        assert hot_signal_type_of(js1, "opt_item") != t_opt_0
+        assert hot_signal_type_of(js1, "map_item") != t_map_0
+        assert hot_signal_type_of(js1, "box_item") != t_box_0
+        assert hot_signal_type_of(js1, "st") == t_st_0
+        assert hot_signal_type_of(js1, "rec_s") == t_recs_0
+        assert hot_signal_type_of(js1, "rec_e") == t_rece_0
+
+        // 2. Cross-module enum variant reorder changes Status, leaves Item untouched.
+        let models_enum = base_models.replace("export enum Status { Idle, Busy(i32) }", "export enum Status { Busy(i32), Idle }")
+        let js2 = hot_compile_type_case(root, "v2_enum", models_enum, base_app)?
+        assert hot_signal_type_of(js2, "st") != t_st_0
+        assert hot_signal_type_of(js2, "one") == t_one_0
+
+        // 3. Recursive struct and enum changes change Node and Tree hashes.
+        let app_rec = base_app
+            .replace("struct Node { val: i32, next: Option<Node> }", "struct Node { val: str, next: Option<Node> }")
+            .replace("Node { val: 1, next: None }", "Node { val: \"x\", next: None }")
+            .replace("enum Tree { Leaf(i32), Branch(List<Tree>) }", "enum Tree { Leaf(i32), Empty, Branch(List<Tree>) }")
+        let js3 = hot_compile_type_case(root, "v3_rec", base_models, app_rec)?
+        assert hot_signal_type_of(js3, "rec_s") != t_recs_0
+        assert hot_signal_type_of(js3, "rec_e") != t_rece_0
+        assert hot_signal_type_of(js3, "one") == t_one_0
+    }
+}
+
+priv fn hot_check_only_views(root: str, name: str, src: str, want: bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir = "$root/$name"
+    std.sys.Fs.make_dir_all("$dir/src")?
+    std.sys.Fs.make_dir_all("$dir/out")?
+    std.sys.Fs.write("$dir/src/m.blsx", std.bytes.of_str(src))?
+    let maps: Map<str, ModuleMap> = Map.new()
+    assert run_compile_mode("$dir/src", "m.blsx", "$dir/out", "../../../../runtime/index.js", Mode.Browser, true, mut maps)? == ""
+    let code = std.sys.Fs.read_text("$dir/out/m.js")?
+    assert code.contains("$$hot.module(\"m.blsx\", { onlyViews: $want });")
+}
+
+/// `onlyViews` counts only runtime exports importers can call or read; type-only exports do not flip it to false.
+test "t10_hot_only_views" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let root = "out/test-hot-onlyviews"
+
+        // Type-only exports alongside a view -> onlyViews: true.
+        hot_check_only_views(root, "struct_view", "export struct Item { id: i32, name: str }\nexport view Card(x: Item) { <p>{x.name}</p> }\n", true)?
+        hot_check_only_views(root, "alias_view", "export type Id = i32\nexport view Card(x: Id) { <p>{x}</p> }\n", true)?
+        hot_check_only_views(root, "enum_payload_view", "export enum Action { Set(i32), Rename(str) }\nexport view Card() { <p>ok</p> }\n", true)?
+        hot_check_only_views(root, "service_view", "export trait Analytics { fn track(name: str) }\nexport view Card() { <p>ok</p> }\n", true)?
+        hot_check_only_views(root, "private_impl_view", "struct Helper { n: i32 }\nimpl Helper { fn inc(self: Helper) -> i32 { self.n + 1 } }\nexport view Card() { let h = Helper { n: 1 }\n <p>{h.inc()}</p> }\n", true)?
+        hot_check_only_views(root, "private_extern_view", "extern module \"global:Math\" { fn abs(x: f64) -> f64 }\nexport view Card() { <p>{abs(-1.0)}</p> }\n", true)?
+
+        // Runtime exports importers can call or read -> onlyViews: false.
+        hot_check_only_views(root, "enum_unit_view", "export enum Tab { Home, Settings }\nexport view Nav(t: Tab) { <p>ok</p> }\n", false)?
+        hot_check_only_views(root, "struct_method_view", "export struct Item { id: i32 }\nimpl Item { fn doubled(self: Item) -> i32 { self.id * 2 } }\nexport view Card(x: Item) { <p>{x.doubled()}</p> }\n", false)?
+        hot_check_only_views(root, "struct_trait_impl_view", "export struct Item { id: i32 }\nimpl Show for Item { fn show(self: Item) -> str { \"#\" } }\nexport view Card(x: Item) { <p>{x.id}</p> }\n", false)?
+        hot_check_only_views(root, "trait_dyn_view", "export trait Named { fn label(self: Self) -> str }\nexport view Card() { <p>ok</p> }\n", false)?
+        hot_check_only_views(root, "const_view", "export let LIMIT: i32 = 10\nexport view Card() { <p>{LIMIT}</p> }\n", false)?
+        hot_check_only_views(root, "layer_view", "export trait Clock2 { fn tick() -> i32 }\nexport provide LiveClock2 for Clock2 { fn tick() -> i32 { 1 } }\nexport view Card() { <p>ok</p> }\n", false)?
+        hot_check_only_views(root, "no_views", "export struct Item { id: i32 }\n", false)?
+    }
+}
+
+/// Real `runtime/hot.js` + compiled hot-mode BloodScript in Chromium and Node:
+/// recursive view, keyed `<For>` (`$hot.each`) with `$.select` + `$.partFn` + derived props after reorder/add/remove,
+/// windowed `<For row_height>` (`$win.eachWindow` + `$hot.withKey`), nested views in `{if}` and `{match}`,
+/// zero stale watcher runs after `apply()`, and bounded memory over 1,000 applies.
+test "t10_hot_runtime_dom" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let root = "out/test-hot-dom"
+        std.sys.Fs.make_dir_all("$root/src_v1")?
+        std.sys.Fs.make_dir_all("$root/src_v2")?
+        std.sys.Fs.make_dir_all("$root/v1")?
+        std.sys.Fs.make_dir_all("$root/v2")?
+
+        let probe_js = std.text.join([
+            "export const counts = (globalThis.__hotProbe ??= { v1: 0, v2: 0 });",
+            "export function tick(tag, v) {",
+            "  if (tag.startsWith(\"v1:\")) counts.v1++;",
+            "  else if (tag.startsWith(\"v2:\")) counts.v2++;",
+            "  return v;",
+            "}",
+            "export function resetCounts() { counts.v1 = 0; counts.v2 = 0; }",
+            "",
+        ], "\n")
+        std.sys.Fs.write("$root/probe.js", std.bytes.of_str(probe_js))?
+        std.sys.Fs.write("$root/src_v1/probe.js", std.bytes.of_str(probe_js))?
+        std.sys.Fs.write("$root/src_v2/probe.js", std.bytes.of_str(probe_js))?
+        std.sys.Fs.write("$root/v1/probe.js", std.bytes.of_str("export * from \"../probe.js\";\n"))?
+        std.sys.Fs.write("$root/v2/probe.js", std.bytes.of_str("export * from \"../probe.js\";\n"))?
+
+        let make_src = std.text.join([
+            "extern module \"./probe.js\" { fn tick(tag: str, v: i32) -> i32 }",
+            "export struct Row { id: i32, name: str, val: i32 }",
+            "export struct TreeNode { id: i32, child: Option<TreeNode> }",
+            "enum Tab { One(i32), Two(str) }",
+            "export view Tree(node: TreeNode) {",
+            "    signal hits = 0",
+            "    derived label = tick(\"VER:tree\", hits)",
+            "    <div class=\"tree-node\" data-tree={node.id}>",
+            "        <button class=\"tree-btn\" data-tree-btn={node.id} on:click={fn() { hits += 1 }}>VER:{node.id}:{label}</button>",
+            "        {match node.child { Some(c) => <Tree node={c}/>, None => <span/> }}",
+            "    </div>",
+            "}",
+            "export view RowItem(item: Row, selected: bool, doubled: i32) {",
+            "    signal clicks = 0",
+            "    derived shown = tick(\"VER:row\", clicks + doubled)",
+            "    <li class=\"row\" class:selected={selected} data-row={item.id}>",
+            "        <button class=\"row-btn\" data-row-btn={item.id} on:click={fn() { clicks += 1 }}>VER:{item.name}:{clicks}:{doubled}:{shown}</button>",
+            "    </li>",
+            "}",
+            "export view WRow(item: Row) {",
+            "    signal wclicks = 0",
+            "    <div class=\"wrow\" data-wrow={item.id}>",
+            "        <button class=\"wrow-btn\" data-wrow-btn={item.id} on:click={fn() { wclicks += 1 }}>VER:{item.id}:{wclicks}</button>",
+            "    </div>",
+            "}",
+            "export view BranchA(tag: str) {",
+            "    signal count = 0",
+            "    <button class=\"if-a\" on:click={fn() { count += 1 }}>VER:A:{tag}:{count}</button>",
+            "}",
+            "export view BranchB() {",
+            "    signal count = 0",
+            "    <button class=\"if-b\" on:click={fn() { count += 1 }}>VER:B:{count}</button>",
+            "}",
+            "export view TabOne(n: i32) {",
+            "    signal count = 0",
+            "    <button class=\"match-1\" on:click={fn() { count += 1 }}>VER:M1:{n}:{count}</button>",
+            "}",
+            "export view TabTwo(s: str) {",
+            "    signal count = 0",
+            "    <button class=\"match-2\" on:click={fn() { count += 1 }}>VER:M2:{s}:{count}</button>",
+            "}",
+            "export view App() {",
+            "    signal rows: List<Row> = [Row { id: 1, name: \"a\", val: 10 }, Row { id: 2, name: \"b\", val: 20 }, Row { id: 3, name: \"c\", val: 30 }]",
+            "    signal wrows: List<Row> = [Row { id: 10, name: \"w1\", val: 1 }, Row { id: 20, name: \"w2\", val: 2 }]",
+            "    signal selected: i32 = 2",
+            "    signal show_a: bool = true",
+            "    signal tab: Tab = Tab.One(7)",
+            "    signal bump: i32 = 0",
+            "    effect { let _ = tick(\"VER:eff\", bump) }",
+            "    <main>",
+            "        <button id=\"reorder\" on:click={fn() { rows = [Row { id: 3, name: \"c\", val: 30 }, Row { id: 1, name: \"a\", val: 10 }, Row { id: 2, name: \"b\", val: 20 }] }}>re</button>",
+            "        <button id=\"add\" on:click={fn() { rows = [Row { id: 3, name: \"c\", val: 30 }, Row { id: 1, name: \"a\", val: 10 }, Row { id: 2, name: \"b\", val: 20 }, Row { id: 4, name: \"d\", val: 40 }] }}>add</button>",
+            "        <button id=\"remove\" on:click={fn() { rows = [Row { id: 3, name: \"c\", val: 30 }, Row { id: 2, name: \"b\", val: 20 }, Row { id: 4, name: \"d\", val: 40 }] }}>rem</button>",
+            "        <button id=\"wreorder\" on:click={fn() { wrows = [Row { id: 20, name: \"w2\", val: 2 }, Row { id: 10, name: \"w1\", val: 1 }] }}>wre</button>",
+            "        <button id=\"sel4\" on:click={fn() { selected = 4 }}>s4</button>",
+            "        <button id=\"bump\" on:click={fn() { bump += 1 }}>b</button>",
+            "        <button id=\"flip-if\" on:click={fn() { show_a = !show_a }}>fi</button>",
+            "        <button id=\"flip-match\" on:click={fn() { tab = Tab.Two(\"hi\") }}>fm</button>",
+            "        <Tree node={TreeNode { id: 0, child: Some(TreeNode { id: 1, child: Some(TreeNode { id: 2, child: None }) }) }}/>",
+            "        <ul><For each={rows} key={fn(r: Row) -> i32 { r.id }}>{fn(r: Row) { <RowItem item={r} selected={selected == r.id} doubled={r.val * 2 + bump}/> }}</For></ul>",
+            "        <div class=\"win\" style=\"height:200px;overflow:auto\"><For each={wrows} key={fn(r: Row) -> i32 { r.id }} row_height={24}>{fn(r: Row) { <WRow item={r}/> }}</For></div>",
+            "        <div class=\"if-box\">{if show_a { <BranchA tag={\"t$${bump}\"}/> } else { <BranchB/> }}</div>",
+            "        <div class=\"match-box\">{match tab { Tab.One(x) => <TabOne n={x + bump}/>, Tab.Two(s) => <TabTwo s={s}/> }}</div>",
+            "    </main>",
+            "}",
+            "",
+        ], "\n")
+
+        std.sys.Fs.write("$root/src_v1/app.blsx", std.bytes.of_str(make_src.replace("VER", "v1")))?
+        std.sys.Fs.write("$root/src_v2/app.blsx", std.bytes.of_str(make_src.replace("VER", "v2")))?
+
+        let m1: Map<str, ModuleMap> = Map.new()
+        assert run_compile_mode("$root/src_v1", "app.blsx", "$root/v1", "../../../../runtime/index.js", Mode.Browser, true, mut m1)? == ""
+        let m2: Map<str, ModuleMap> = Map.new()
+        assert run_compile_mode("$root/src_v2", "app.blsx", "$root/v2", "../../../../runtime/index.js", Mode.Browser, true, mut m2)? == ""
+
+        let v1_js = std.sys.Fs.read_text("$root/v1/app.js")?
+        assert v1_js.contains("function Tree$$$$hot(")
+        assert v1_js.contains("$$hot.each(")
+        assert v1_js.contains("$$win.eachWindow(")
+        assert v1_js.contains("$$hot.withKey(")
+        assert v1_js.contains("$$.select(")
+        assert v1_js.contains("$$.partFn(")
+        assert v1_js.contains("$$.derived(")
+
+        let page_js = std.text.join([
+            "import * as $$ from \"../../runtime/index.js\";",
+            "import * as $$hot from \"../../runtime/hot.js\";",
+            "import * as $$win from \"../../runtime/window.js\";",
+            "import * as probe from \"./probe.js\";",
+            "import { App } from \"./v1/app.js\";",
+            "export default async function () {",
+            "  const click = (sel, times = 1) => {",
+            "    const el = document.querySelector(sel);",
+            "    if (!el) throw new Error(\"missing \" + sel);",
+            "    for (let i = 0; i < times; i++) el.click();",
+            "  };",
+            "  const text = (sel) => document.querySelector(sel)?.textContent ?? \"<missing>\";",
+            "  const stop = $$.renderTo(document.body, App, $$.browserServices(), {});",
+            "  // 1. Mutate recursive view at all 3 depths.",
+            "  click(\"[data-tree-btn='0']\", 1);",
+            "  click(\"[data-tree-btn='1']\", 2);",
+            "  click(\"[data-tree-btn='2']\", 3);",
+            "  // 2. Mutate keyed rows, reorder, add row 4, mutate row 4, remove row 1.",
+            "  click(\"[data-row-btn='1']\", 1);",
+            "  click(\"[data-row-btn='2']\", 2);",
+            "  click(\"[data-row-btn='3']\", 3);",
+            "  click(\"#reorder\");",
+            "  click(\"#add\");",
+            "  click(\"[data-row-btn='4']\", 4);",
+            "  click(\"#remove\");",
+            "  // 3. Mutate windowed rows and reorder.",
+            "  click(\"[data-wrow-btn='10']\", 2);",
+            "  click(\"[data-wrow-btn='20']\", 5);",
+            "  click(\"#wreorder\");",
+            "  // 4. Mutate nested views inside {if} and {match}.",
+            "  click(\".if-a\", 3);",
+            "  click(\".match-1\", 4);",
+            "  // Check selected row before apply().",
+            "  if (!document.querySelector(\"[data-row='2']\").classList.contains(\"selected\")) throw new Error(\"pre-sel\");",
+            "  if (document.querySelector(\"[data-row='3']\").classList.contains(\"selected\")) throw new Error(\"pre-sel-3\");",
+            "  // 5. Load v2 and apply().",
+            "  await import(\"./v2/app.js\");",
+            "  const res = $$hot.apply();",
+            "  if (!res.ok || res.applied < 1) throw new Error(\"apply=\" + JSON.stringify(res));",
+            "  // Verify all state preserved across apply().",
+            "  const checks = [",
+            "    [\"tree0\", text(\"[data-tree-btn='0']\"), \"v2:0:1\"],",
+            "    [\"tree1\", text(\"[data-tree-btn='1']\"), \"v2:1:2\"],",
+            "    [\"tree2\", text(\"[data-tree-btn='2']\"), \"v2:2:3\"],",
+            "    [\"row3\", text(\"[data-row-btn='3']\"), \"v2:c:3:60:63\"],",
+            "    [\"row2\", text(\"[data-row-btn='2']\"), \"v2:b:2:40:42\"],",
+            "    [\"row4\", text(\"[data-row-btn='4']\"), \"v2:d:4:80:84\"],",
+            "    [\"wrow20\", text(\"[data-wrow-btn='20']\"), \"v2:20:5\"],",
+            "    [\"wrow10\", text(\"[data-wrow-btn='10']\"), \"v2:10:2\"],",
+            "    [\"ifa\", text(\".if-a\"), \"v2:A:t0:3\"],",
+            "    [\"m1\", text(\".match-1\"), \"v2:M1:7:4\"],",
+            "  ];",
+            "  for (const [k, got, want] of checks) {",
+            "    if (got !== want) throw new Error(k + \" got=\" + got + \" want=\" + want);",
+            "  }",
+            "  if (!document.querySelector(\"[data-row='2']\").classList.contains(\"selected\")) throw new Error(\"post-sel-2\");",
+            "  if (document.querySelector(\"[data-row='4']\").classList.contains(\"selected\")) throw new Error(\"post-sel-4\");",
+            "  // 6. Verify ZERO old v1 watchers run after apply().",
+            "  probe.resetCounts();",
+            "  click(\"#bump\");",
+            "  click(\"#sel4\");",
+            "  click(\"[data-tree-btn='2']\");",
+            "  click(\"[data-row-btn='4']\");",
+            "  if (probe.counts.v1 !== 0) throw new Error(\"stale v1 watchers=\" + probe.counts.v1);",
+            "  if (probe.counts.v2 !== 6) throw new Error(\"v2 watchers=\" + probe.counts.v2);",
+            "  if (text(\"[data-tree-btn='2']\") !== \"v2:2:4\") throw new Error(\"tree2 after click=\" + text(\"[data-tree-btn='2']\"));",
+            "  if (text(\"[data-row-btn='4']\") !== \"v2:d:5:81:86\") throw new Error(\"row4 after bump+click=\" + text(\"[data-row-btn='4']\"));",
+            "  if (document.querySelector(\"[data-row='2']\").classList.contains(\"selected\")) throw new Error(\"desel-2\");",
+            "  if (!document.querySelector(\"[data-row='4']\").classList.contains(\"selected\")) throw new Error(\"sel-4\");",
+            "  if (text(\".if-a\") !== \"v2:A:t1:3\") throw new Error(\"ifa after bump=\" + text(\".if-a\"));",
+            "  if (text(\".match-1\") !== \"v2:M1:8:4\") throw new Error(\"m1 after bump=\" + text(\".match-1\"));",
+            "  // 7. 1,000 applies in Chromium: DOM node count and watcher count stay constant.",
+            "  const src = await (await fetch(\"/out/test-hot-dom/v2/app.js\")).text();",
+            "  const body = src.replace(/^import .*$/gm, \"\").replace(/^export /gm, \"\");",
+            "  const regV2 = new Function(\"$$\", \"$$hot\", \"$$win\", \"$$j0\", body);",
+            "  const nodesBefore = document.body.querySelectorAll(\"*\").length;",
+            "  for (let i = 0; i < 1000; i++) {",
+            "    regV2($$, $$hot, $$win, probe);",
+            "    const r = $$hot.apply();",
+            "    if (!r.ok || r.applied !== 1) throw new Error(\"loop \" + i + \" \" + JSON.stringify(r));",
+            "  }",
+            "  const nodesAfter = document.body.querySelectorAll(\"*\").length;",
+            "  if (nodesAfter !== nodesBefore) throw new Error(\"nodes \" + nodesBefore + \" -> \" + nodesAfter);",
+            "  probe.resetCounts();",
+            "  click(\"#bump\");",
+            "  if (probe.counts.v1 !== 0 || probe.counts.v2 !== 4) throw new Error(\"after 1000 applies v1=\" + probe.counts.v1 + \" v2=\" + probe.counts.v2);",
+            "  if (text(\"[data-tree-btn='2']\") !== \"v2:2:4\") throw new Error(\"tree2 after 1000\");",
+            "  if (text(\"[data-row-btn='4']\") !== \"v2:d:5:82:87\") throw new Error(\"row4 after 1000=\" + text(\"[data-row-btn='4']\"));",
+            "  stop();",
+            "  return [\"ok: hot_runtime_dom nodes=\" + nodesAfter];",
+            "}",
+            "",
+        ], "\n")
+        std.sys.Fs.write("$root/page.js", std.bytes.of_str(page_js))?
+        let out = run_browser("chromium", ["scripts/dom.mjs", "$root/page.js"])?
+        assert out.starts_with("ok: hot_runtime_dom nodes=")
+    }
+}
+
