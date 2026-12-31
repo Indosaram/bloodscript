@@ -89,6 +89,9 @@ pub fn check_all(
         }
     }
     // A failed save only costs a recheck next time.
-    if !fresh.is_empty() { let _ = store.put_all(fresh) }
+    if !fresh.is_empty() {
+        let _ = store.put_all(fresh)
+        store.trim(keys)
+    }
     out
 }

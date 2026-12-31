@@ -251,3 +251,33 @@ test "t3_store_get_all_chunked_with_old_and_duplicate_keys" {
         assert got[522] == got[519]
     }
 }
+
+test "t3_store_trims_old_entries" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/cache/trim.db")?
+        let keys: Vec<Key> = []
+        let items: Vec<(Key, Entry)> = []
+        for i in 0..2100 {
+            let key = store_test_base_key()
+            key.body_hash = "body$i"
+            keys.push(key.clone())
+            items.push((key, Entry { reads: [Read { kind: "sig", key: "a.bls#f", answer: "$i" }], value: "v$i" }))
+        }
+        // The oldest entry is in use, and 1000 others stay once there are more than twice that many.
+        let current: Vec<Key> = [keys[0].clone()]
+        assert s.put_all(items[0..2001].to_vec())
+        s.trim(current)
+        assert s.get(keys[1]).is_some()
+        assert s.put_all(items[2001..2100].to_vec())
+        s.trim(current)
+        assert s.warning.is_none()
+        assert s.get(keys[0]) == .Some(Entry { reads: [Read { kind: "sig", key: "a.bls#f", answer: "0" }], value: "v0" })
+        assert s.get(keys[1]).is_none()
+        assert s.get(keys[1099]).is_none()
+        assert s.get(keys[1100]).is_some()
+        assert s.get(keys[2099]).is_some()
+        // The file still takes new entries.
+        assert s.put(keys[1], items[1].1)
+        assert s.get(keys[1]).is_some()
+    }
+}

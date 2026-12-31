@@ -331,6 +331,57 @@ pub fn Store.put_all(mut s: Store, items: Vec<(Key, Entry)>) -> bool needs { std
     }
 }
 
+/// Delete the oldest entries once there are many more than `current`, the keys in use now. Those always stay, and so do the
+/// newest of the others: going back to another branch asks for them again. Failing only leaves the file as large as it was.
+pub fn Store.trim(mut s: Store, current: Vec<Key>) needs { std.sys.Fs } {
+    if s.memory.is_some() { return }
+    try {
+        let lock = std.sys.Fs.lock_path("${s.path}.lock")?
+        defer std.sys.Fs.Lock.release(move lock)
+        let problem = store_try_trim(s.path, current)
+        if problem.is_some() { s.warning = move problem }
+    } catch {
+        e => { s.warning = .Some("cache is locked: $e") }
+    }
+}
+
+priv fn store_try_trim(path: str, current: Vec<Key>) -> Option<str> needs { std.sys.Fs } {
+    try {
+        store_trim(path, current)?
+        .None
+    } catch {
+        e => .Some("cache cleanup failed: ${bsqlite.error_text(e)}")
+    }
+}
+
+priv fn store_trim(path: str, current: Vec<Key>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let count = db.query("SELECT COUNT(*) FROM entries")?
+    let .Some(cell) = count.cell(0, 0) else { return }
+    // Old entries make reading slower too, so not many stay: in a large project one for each in use. Waiting for twice
+    // that many keeps this work rare.
+    let spare = if current.len() > 1000 { current.len().to_i64() } else { 1000 }
+    if (cell.as_i64() ?? 0) <= current.len().to_i64() + spare * 2 { return }
+    let used: Set<str> = Set.new()
+    for k in current { let _ = used.insert(store_key_hash(k)) }
+    let rows = db.query("SELECT key_hash FROM entries ORDER BY rowid DESC")?
+    let others: i64 = 0
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    for i in 0..rows.len() {
+        let .Some(c) = rows.cell(i, 0) else { continue }
+        let .Some(kh) = c.as_str() else { continue }
+        if used.contains(kh) { continue }
+        others += 1
+        if others <= spare { continue }
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kh)]
+        let _ = db.exec_params("DELETE FROM entry_reads WHERE key_hash = ?", params.view_of())?
+        let _ = db.exec_params("DELETE FROM entries WHERE key_hash = ?", params.view_of())?
+    }
+    let _ = db.exec("COMMIT")?
+    let _ = db.exec("VACUUM")?
+}
+
 priv fn store_try_put(path: str, items: Vec<(Key, Entry)>) -> Option<str> needs { std.sys.Fs } {
     try {
         store_put_all(path, items)?
