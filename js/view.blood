@@ -240,9 +240,16 @@ fn view_block(env: types.Env, mut g: Gen, nodes: Vec<types.TMarkup>) -> str {
     let around = ""
     for i in items { if around.is_empty() && i is .Element { tag, .. } { around = html_outer(tag) } }
     let ns = if around.is_empty() { "" } else { ", \"$around\"" }
-    let name = "$$tpl${g.template_count}"
-    g.template_count += 1
-    g.templates.push("const $name = /*#__PURE__*/ $$.template(${gen_quote(v.html)}, $single$ns);\n")
+    let tpl_key = "$single|$around|${v.html}"
+    let name = if g.template_map.get_view(tpl_key) is .Some(existing) {
+        existing.to_owned()
+    } else {
+        let fresh = "$$tpl${g.template_count}"
+        g.template_count += 1
+        g.template_map.insert(tpl_key, fresh.clone())
+        g.templates.push("const $fresh = /*#__PURE__*/ $$.template(${gen_quote(v.html)}, $single$ns);\n")
+        fresh
+    }
     let steps = view_join(v.steps)
     "((parent, before) => {\nconst $root = $$.open($name);\n${v.walk}${steps}return $$.close($root, $last, parent, before);\n})"
 }
@@ -480,9 +487,11 @@ priv fn view_children(env: types.Env, mut g: Gen, mut v: View, items: Vec<types.
                 v.html.push("<!--[--><!--]-->")
                 at = view_find(mut g, mut v, at)
                 let start = at.clone()
-                let end = view_node(mut g)
-                v.walk.push("const $end = $$.end($start);\n")
-                at = end
+                if i + 1 < items.len() || parent.is_empty() {
+                    let end = view_node(mut g)
+                    v.walk.push("const $end = $$.end($start);\n")
+                    at = end
+                }
                 view_part(env, mut g, mut v, items[i], "null", start)
             }
         }
@@ -635,6 +644,14 @@ fn view_attr_text(mut g: Gen, code: str, ty: types.Ty, name: str) -> str {
     }
 }
 
+priv fn view_unwrap_thunk(code: str) -> str {
+    if code.starts_with("() => ") && !code.starts_with("() => {\n") {
+        "${code[6..code.len()]}"
+    } else {
+        "($code)()"
+    }
+}
+
 priv fn view_attr(env: types.Env, mut g: Gen, mut v: View, tag: str, a: types.TAttr, at: str) {
     match a.space {
         .On => {
@@ -644,7 +661,8 @@ priv fn view_attr(env: types.Env, mut g: Gen, mut v: View, tag: str, a: types.TA
             } else {
                 // A handler that may change is looked up when the event happens.
                 let t = view_thunk(env, mut g, a.value)
-                if t.deps.is_empty() { "(${t.code})()" } else { "(c, e) => (${t.code})()(c, e)" }
+                let inner = view_unwrap_thunk(t.code)
+                if t.deps.is_empty() { inner } else { "(c, e) => ($inner)(c, e)" }
             }
             g.line("$$.on($at, ${gen_quote(a.name)}, $h, ${g.ctx});")
             view_step(mut g, mut v, outer)
@@ -711,12 +729,12 @@ priv fn view_part(env: types.Env, mut g: Gen, mut v: View, n: types.TMarkup, el:
                 let node = view_node(mut g)
                 let _ = g.close()
                 let _ = view_collect(mut g, outer)
-                v.steps.push(ViewStep { deps: "", code: "const $node = $$.textAt($start);\n", shared: false })
+                v.walk.push("const $node = $$.textAt($start);\n")
                 view_text(env, mut g, mut v, [n.clone()], node)
                 return
             }
             let t = view_choice(env, mut g, value)
-            if t.deps.is_empty() { g.line("$$.mount($el, $start, (${t.code})());") } else { g.line("$$.insert($el, $start, ${t.code});") }
+            if t.deps.is_empty() { g.line("$$.mount($el, $start, ${view_unwrap_thunk(t.code)});") } else { g.line("$$.insert($el, $start, ${t.code});") }
         }
         .View { id, props, .. } => {
             let call = view_call(env, mut g, id, props)

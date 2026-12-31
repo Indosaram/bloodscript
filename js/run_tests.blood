@@ -1180,3 +1180,49 @@ export async fn main() {
         }
     }
 }
+
+test "t15_wasm_glue_and_view_codegen_stay_compact" {
+    provide { std.sys.SystemFs } {
+        let root = "out/test-compact-codegen"
+        std.sys.Fs.make_dir_all(root)?
+        let src = """
+@wasm
+export fn add(a: i32, b: i32) -> i32 { a + b }
+
+export view A() {
+    <div><p>same</p></div>
+}
+
+export view B() {
+    <div><p>same</p></div>
+}
+
+export view Card(x: str, on_go: Fn() -> ()) {
+    <section>
+        <span><b>a</b>{x}{x}</span>
+        <button on:click={on_go}>Go</button>
+    </section>
+}
+"""
+        std.sys.Fs.write("$root/main.blsx", std.bytes.of_str(src))?
+        let maps: Map<str, ModuleMap> = Map.new()
+        let problems = run_compile(root, "main.blsx", root, "../../runtime/index.js", false, mut maps)?
+        assert problems == ""
+        let glue = std.sys.Fs.read_text("$root/main.wasm.js")?
+        assert !glue.contains("...linearKit")
+        assert !glue.contains("...gcKit")
+        assert glue.contains("import {")
+        assert !glue.contains("choice")
+        assert !glue.contains("floats")
+        let view_js = std.sys.Fs.read_text("$root/main.js")?
+        let tpl = "$.template(\"<div><p>same</p></div>\", true)"
+        let first = view_js.find(tpl)?
+        assert !view_js[first + tpl.len()..view_js.len()].contains(tpl)
+        assert view_js.contains("(c, e) => ($$props.on_go)(c, e)")
+        let end_pos = view_js.find("$.end(")?
+        assert !view_js[end_pos + 6..view_js.len()].contains("$.end(")
+        let render_pos = view_js.find("$.render(")?
+        assert !view_js[render_pos + 9..view_js.len()].contains("$.render(")
+    }
+}
+

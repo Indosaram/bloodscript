@@ -617,4 +617,34 @@ describe("browser bundle tree-shaking", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("drops unused runtime initializers and unused wasm codecs from minified browser bundles", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bls-shake-rt-"));
+    try {
+      const idx = resolve("runtime/index.js");
+      const wasmMod = resolve("runtime/wasm.js");
+      const wasmGcMod = resolve("runtime/wasm_gc.js");
+      await writeFile(
+        join(dir, "min_view.js"),
+        `import { template, mount } from ${JSON.stringify(idx)};\nconst t = template("<p>hi</p>");\nglobalThis.__m = mount(document.body, () => t());\n`,
+      );
+      await writeFile(
+        join(dir, "min_wasm.js"),
+        `import { i32, load, wrap } from ${JSON.stringify(wasmMod)};\nimport { supported, load as gcLoad } from ${JSON.stringify(wasmGcMod)};\nglobalThis.__w = async (u) => { const io = supported() ? await gcLoad(u) : await load(u); return wrap(io, "add", [i32, i32], i32); };\n`,
+      );
+      execFileSync("bun", ["build", join(dir, "min_view.js"), "--outdir", join(dir, "out"), "--minify", "--target=browser"], { stdio: "pipe" });
+      execFileSync("bun", ["build", join(dir, "min_wasm.js"), "--outdir", join(dir, "out"), "--minify", "--target=browser"], { stdio: "pipe" });
+      const minView = await readFile(join(dir, "out/min_view.js"), "utf8");
+      const minWasm = await readFile(join(dir, "out/min_wasm.js"), "utf8");
+      assert.equal(minView.includes("bls.abortSignal"), false);
+      assert.equal(minView.includes("bls.aborted"), false);
+      assert.equal(minView.includes("Buffer"), false);
+      assert.equal(minView.includes("TextEncoder"), false);
+      assert.equal(minWasm.includes("BigInt.asIntN"), false);
+      assert.equal(minWasm.includes("F64Array"), false);
+      assert.equal(minWasm.includes("BsMap"), false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

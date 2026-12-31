@@ -74,13 +74,14 @@ const eqItems = (a, b) => {
   for (let i = 0; i < n; i++) if (a[i] !== b[i]) return false;
   return true;
 };
-const bufCompare = globalThis.Buffer?.compare;
+let bufCompare = null;
 const eqByteArrays = (a, b) => {
   if (a === b) return true;
   const n = a.length;
   if (n !== b.length) return false;
   if (n >= 64) {
     if (a[0] !== b[0]) return false;
+    if (bufCompare === null) bufCompare = globalThis.Buffer?.compare;
     if (bufCompare) return bufCompare(a, b) === 0;
     if (((a.byteOffset | b.byteOffset) & 7) === 0) {
       const n64 = n >>> 3;

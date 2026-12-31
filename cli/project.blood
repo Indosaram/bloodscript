@@ -440,6 +440,7 @@ const BUN_MISSING: str = "Bun is needed to build for the browser: https://bun.sh
 fn collect_stage_files(g: hir.Graph, made: driver.Emitted, mut out: Vec<driver.OutFile>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     for f in made.files { out.push(f.clone()) }
     for (path, text) in runtime_files() { out.push(driver.OutFile { path: "runtime/$path", text: text.clone() }) }
+    out.push(driver.OutFile { path: "runtime/package.json", text: "{ \"type\": \"module\", \"sideEffects\": false }\n" })
     out.push(driver.OutFile { path: "package.json", text: "{ \"type\": \"module\" }\n" })
     for x in extern_files(g)? { out.push(driver.OutFile { path: "modules/$x", text: std.sys.Fs.read_text(x)? }) }
 }

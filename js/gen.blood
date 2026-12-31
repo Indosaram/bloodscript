@@ -45,8 +45,8 @@ struct Gen {
     /// What the current definition reaches on the server.
     uses: ViewUse,
     views: Vec<ViewUse>,
-    /// HTML templates of this module.
-    templates: str, template_count: u64,
+    /// HTML templates of this module, deduplicated by (single, outer, html).
+    templates: str, template_count: u64, template_map: Map<str, str>,
     /// Automatic dictionaries this module needs, by type and trait, and their definitions.
     autos: Map<str, str>,
     /// Makers read nothing until they are used, so they go first; shared dictionaries only read what is above them.
@@ -62,7 +62,7 @@ fn Gen.new(module: str) -> Gen {
     Gen {
         module: module.clone(), imports: [], externs: [], bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", dicts: [], reads: Map.new(), arms: [], deps: [], row_id: .None, selectors: Map.new(), server: false, tests: .None, hot: false, signal_counts: Map.new(),
         uses: view_use(module, ""), views: [],
-        templates: "", template_count: 0,
+        templates: "", template_count: 0, template_map: Map.new(),
         autos: Map.new(), maker_code: "", shared_code: "", diags: [], wasm: .None, uses_wasm: false, uses_window: false, lifted: Set.new(),
         maker_uses: Map.new(),
     }
