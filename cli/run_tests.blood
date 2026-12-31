@@ -69,6 +69,14 @@ test "t16_affected_tests" {
     }
 }
 
+/// Views shown, clicked, and filled in by tests.
+test "t16_views" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("views", std.sys.Fs.read_text("fixtures/tests/views.sh")?)?
+        assert got == std.sys.Fs.read_text("fixtures/tests/views.out")?
+    }
+}
+
 test "t16_properties" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
         let got = cli_run("property", std.sys.Fs.read_text("fixtures/tests/property.sh")?)?

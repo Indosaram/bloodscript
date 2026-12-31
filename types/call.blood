@@ -5,6 +5,9 @@ pub fn check_path(env: Env, mut cx: Cx, segments: Vec<syntax.Name>, span: syntax
     if segments.len() == 0 {
         return TExpr.error(span)
     }
+    if call_const_owner(env, mut cx, segments) is .Some(owner) {
+        return check_field(env, mut cx, owner, segments[segments.len() - 1], span)
+    }
     if segments.len() == 1 {
         let name = segments[0].text.clone()
         let name_span = segments[0].span
@@ -22,7 +25,8 @@ pub fn check_path(env: Env, mut cx: Cx, segments: Vec<syntax.Name>, span: syntax
         if call_find_bare_variant(env, mut cx, name, expect) is .Some(found) {
             return call_unit_variant_expr(mut cx, found.0, found.1, found.2, span)
         }
-        cx.error("E_UNKNOWN_NAME", name_span, "unknown name `$name`")
+        let hint = call_variant_hint(env, mut cx, name)
+        cx.error("E_UNKNOWN_NAME", name_span, "unknown name `$name`$hint")
         return TExpr.error(span)
     }
     if segments.len() == 2 {
@@ -49,6 +53,10 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
         .Path { segments } => {
             if segments.len() == 0 {
                 return TExpr.error(span)
+            }
+            if call_const_owner(env, mut cx, segments) is .Some(owner) {
+                let field = syntax.Expr { kind: .Field { target: Box.new(owner), name: segments[segments.len() - 1].clone() }, span: callee.span }
+                return check_call(env, mut cx, field, type_args, args, span, expect)
             }
             if segments.len() == 1 {
                 let name = segments[0].text.clone()
@@ -79,9 +87,10 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                     }
                 }
                 if call_find_bare_variant(env, mut cx, name, expect) is .Some(found) {
-                    return call_invoke_variant(env, mut cx, found.0, found.1, found.2, type_args, args, span)
+                    return call_invoke_variant(env, mut cx, found.0, found.1, found.2, type_args, args, span, expect)
                 }
-                cx.error("E_UNKNOWN_NAME", name_span, "unknown name `$name`")
+                let hint = call_variant_hint(env, mut cx, name)
+                cx.error("E_UNKNOWN_NAME", name_span, "unknown name `$name`$hint")
                 return TExpr.error(span)
             }
             if segments.len() == 2 {
@@ -93,7 +102,7 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                     match meaning {
                         .Enum { info } => {
                             if call_find_variant(info.variants, rhs) is .Some(pair) {
-                                return call_invoke_variant(env, mut cx, info, pair.0, pair.1, type_args, args, span)
+                                return call_invoke_variant(env, mut cx, info, pair.0, pair.1, type_args, args, span, expect)
                             }
                             let self_ty = call_fresh_named(mut cx, info.id, info.generics)
                             if find_static(env, mut cx, self_ty, rhs) is .Some(m) {
@@ -161,6 +170,14 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
         }
         .Field { target, name } => {
             let recv = check_expr(env, mut cx, target.view().clone(), .None)
+            let open_ty = cx.infer.head(recv.ty)
+            // A number that nothing has given a type yet gets its usual one here, so that it has methods.
+            if open_ty is .Var { id } {
+                if id < cx.infer.lits.len() {
+                    if cx.infer.lits[id] == .Int { let _ = cx.infer.unify(open_ty, .I32) }
+                    if cx.infer.lits[id] == .Float { let _ = cx.infer.unify(open_ty, .F64) }
+                }
+            }
             let recv_ty = cx.infer.head(recv.ty)
             if recv_ty == .Error {
                 return TExpr { kind: .Field { target: Box.new(move recv), name: name.text.clone() }, ty: .Error, span }
@@ -209,7 +226,8 @@ pub fn check_struct(env: Env, mut cx: Cx, path: Vec<syntax.Name>, fields: Vec<sy
             cx.error("E_TYPE", name_span, "variant `${vinfo.name}` is not a record variant")
             return TExpr.error(span)
         }
-        cx.error("E_UNKNOWN_NAME", name_span, "unknown struct `$name`")
+        let hint = call_variant_hint(env, mut cx, name)
+        cx.error("E_UNKNOWN_NAME", name_span, "unknown struct `$name`$hint")
         return TExpr.error(span)
     }
     if path.len() == 2 {
@@ -326,6 +344,28 @@ priv fn call_meaning_value(mut cx: Cx, meaning: Meaning, span: syntax.Span) -> T
             TExpr.error(span)
         }
     }
+}
+
+/// The value that `CONST.name` or `CONST.field.name` looks into. Constants may start with an uppercase letter, so the
+/// parser reads these as paths.
+priv fn call_const_owner(env: Env, mut cx: Cx, segments: Vec<syntax.Name>) -> Option<syntax.Expr> {
+    if segments.len() < 2 { return .None }
+    let .Some(meaning) = env.lookup(mut cx, segments[0].text) else { return .None }
+    if !(meaning is .Const { .. }) { return .None }
+    let owner: Vec<syntax.Name> = []
+    for i in 0..segments.len() - 1 { owner.push(segments[i].clone()) }
+    let end = owner[owner.len() - 1].span.end
+    .Some(syntax.Expr { span: syntax.Span { start: owner[0].span.start, end }, kind: .Path { segments: owner } })
+}
+
+/// "; write `Enum.name`" when enums of this file have such a variant, or "".
+priv fn call_variant_hint(env: Env, mut cx: Cx, name: str) -> str {
+    let found: Vec<str> = []
+    for e in env.names_in(cx.module) {
+        let .Some(meaning) = env.lookup(mut cx, e) else { continue }
+        if meaning is .Enum { info } && call_find_variant(info.variants, name).is_some() { found.push("`$e.$name`") }
+    }
+    if found.is_empty() { "" } else { "; write ${std.text.join(found, " or ")}" }
 }
 
 priv fn call_find_variant(variants: Vec<VariantInfo>, name: str) -> Option<(u64, VariantInfo)> {
@@ -461,7 +501,7 @@ priv fn call_lookup_field_ty(env: Env, mut cx: Cx, ty: Ty, name: str) -> Option<
     }
 }
 
-priv fn call_invoke_variant(env: Env, mut cx: Cx, info: EnumInfo, idx: u64, vinfo: VariantInfo, type_args: Vec<syntax.Type>, args: Vec<syntax.Expr>, span: syntax.Span) -> TExpr {
+priv fn call_invoke_variant(env: Env, mut cx: Cx, info: EnumInfo, idx: u64, vinfo: VariantInfo, type_args: Vec<syntax.Type>, args: Vec<syntax.Expr>, span: syntax.Span, expect: Option<Ty>) -> TExpr {
     if vinfo.shape == .Record {
         cx.error("E_TYPE", span, "record variant `${vinfo.name}` must be constructed with `{ ... }`")
         return TExpr.error(span)
@@ -490,12 +530,17 @@ priv fn call_invoke_variant(env: Env, mut cx: Cx, info: EnumInfo, idx: u64, vinf
     if args.len() != vinfo.fields.len() {
         cx.error("E_ARG_COUNT", span, "expected ${vinfo.fields.len()} arguments for `${vinfo.name}`, got ${args.len()}")
     }
+    // What the values are expected to be, so that `Some(Red)` finds `Red`. Only a hint, like `expect` itself.
+    let hints = tmap.clone()
+    if expect is .Some(want) && cx.infer.head(want) is .Named { id, args: known } && id == info.id && type_args.is_empty() {
+        hints = zip_types(info.generics, known)
+    }
     let tfields: Vec<TField> = []
     let i: u64 = 0
     while i < vinfo.fields.len() {
         let fty = subst(vinfo.fields[i].ty.clone(), tmap, Map.new())
         let val = if i < args.len() {
-            let a = check_expr(env, mut cx, args[i].clone(), .Some(fty.clone()))
+            let a = check_expr(env, mut cx, args[i].clone(), .Some(subst(vinfo.fields[i].ty, hints, Map.new())))
             coerce(env, mut cx, move a, fty)
         } else {
             TExpr.error(span)

@@ -378,6 +378,7 @@ pub fn find_method(env: Env, mut cx: Cx, ty: Ty, name: str, span: syntax.Span) -
                             if traits_lookup_trait_method(env, mut cx, tr_id.clone(), name) is .Some((m, tr_gens)) {
                                 seen_traits.push(tr_id.clone())
                                 let types = zip_types(tr_gens, tr_args)
+                                types.insert("Self", rty.clone())
                                 matches.push(MethodMatch {
                                     callee: .Bound { owner: tr_id.clone(), name: name.clone(), self_ty: rty.clone(), type_args: tr_args.clone() },
                                     info: m.clone(),
@@ -444,11 +445,13 @@ pub fn find_method(env: Env, mut cx: Cx, ty: Ty, name: str, span: syntax.Span) -
             if traits_auto_implements(env, mut cx, rty, auto_tr, 0, mut auto_visited) {
                 if traits_lookup_trait_method(env, mut cx, auto_tr, name) is .Some((m, _)) {
                     let snap = cx.infer.snapshot()
+                    let types: Map<str, Ty> = Map.new()
+                    types.insert("Self", rty.clone())
                     candidates.push(MethodCandidate {
                         result: MethodMatch {
                             callee: .Bound { owner: auto_tr, name: name.clone(), self_ty: rty.clone(), type_args: [] },
                             info: m.clone(),
-                            types: Map.new(),
+                            types,
                         },
                         infer: snap,
                     })

@@ -9,10 +9,11 @@ namespace types
     pub owner: Option<hir.DefId>, pub id: hir.DefId, pub name: str, pub generics: Vec<str>, pub effects: Vec<str>, pub bounds: Vec<Bound>,
     pub params: Vec<ParamInfo>, pub sig: FnTy, pub has_self: bool, pub trusted: bool,
 }
-@derive(Eq, Show) pub struct FieldInfo { pub name: str, pub ty: Ty, pub default: Option<syntax.Expr> }
+/// `json` is the name given by `@json`.
+@derive(Eq, Show) pub struct FieldInfo { pub name: str, pub json: Option<str>, pub ty: Ty, pub default: Option<syntax.Expr> }
 @derive(Eq, Show) pub struct StructInfo { pub id: hir.DefId, pub generics: Vec<str>, pub fields: Vec<FieldInfo>, pub builtin: bool }
 @derive(Copy, Eq, Show) pub enum VariantShape { Unit, Tuple, Record }
-@derive(Eq, Show) pub struct VariantInfo { pub name: str, pub shape: VariantShape, pub fields: Vec<FieldInfo> }
+@derive(Eq, Show) pub struct VariantInfo { pub name: str, pub json: Option<str>, pub shape: VariantShape, pub fields: Vec<FieldInfo> }
 @derive(Eq, Show) pub struct EnumInfo { pub id: hir.DefId, pub generics: Vec<str>, pub variants: Vec<VariantInfo> }
 @derive(Eq, Show) pub struct TraitInfo { pub id: hir.DefId, pub generics: Vec<str>, pub methods: Vec<FnInfo>, pub is_service: bool }
 /// `trait_ty` is None for an inherent impl. Method generics do not repeat the impl's `generics`.
@@ -43,6 +44,8 @@ pub struct Cx {
     pub module: str, pub self_ty: Option<Ty>, pub generics: Vec<str>, pub effects: Vec<str>, pub bounds: Vec<Bound>,
     pub infer: Infer, pub locals: Vec<Local>, pub read: Vec<u64>, pub scopes: Vec<Vec<ScopeName>>, pub frames: Vec<Frame>, pub view: bool,
     pub diags: Vec<syntax.Diag>, pub asked: Vec<Question>, pub client: Needs,
+    /// Set while checking a test, where markup can be given to `Page.open`.
+    pub in_test: bool,
 }
 
 pub fn Infer.new() -> Infer { Infer { binds: [], lits: [], next_needs: 0, pending: [], uses: [], at: syntax.Span { start: 0, end: 0 } } }
@@ -55,7 +58,7 @@ pub fn Cx.new(module: str) -> Cx {
     Cx {
         module: module.clone(), self_ty: .None, generics: [], effects: [], bounds: [],
         infer: Infer.new(), locals: [], read: [], scopes: [[]], frames: [], view: false,
-        diags: [], asked: [], client: Needs.none(),
+        diags: [], asked: [], client: Needs.none(), in_test: false,
     }
 }
 

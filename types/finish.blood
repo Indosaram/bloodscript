@@ -1,7 +1,8 @@
 /// Settles every unknown type once a body has been checked.
 namespace types
 
-struct Finish { reported: Vec<u64> }
+/// `json` lists the types that the body reads from or writes as JSON.
+struct Finish { reported: Vec<u64>, json: Vec<(Ty, syntax.Span)> }
 
 /// Resolve every type in a finished body. Unknown number literals become i32 or f64; any other unknown is E_INFER once
 /// per local or expression. Integer literals outside their type report E_LITERAL_RANGE.
@@ -27,16 +28,19 @@ pub fn finish_body(env: Env, mut cx: Cx, move body: TBody) -> TBody {
             cx.error("E_PROMISE_DROPPED", l.span, "`${l.name}` is never awaited; use await or spawn")
         }
     }
-    let f = Finish { reported: [] }
+    let f = Finish { reported: [], json: [] }
     let locals: Vec<Local> = []
     for l in body.locals {
         let ty = finish_ty(mut cx, mut f, l.ty, l.span)
         locals.push(Local { name: l.name.clone(), ty, kind: l.kind, span: l.span })
     }
-    TBody {
-        name: body.name.clone(), params: body.params.clone(), sig: body.sig.clone(), locals,
-        body: finish_block(mut cx, mut f, body.body),
+    let done = finish_block(mut cx, mut f, body.body)
+    for (ty, span) in f.json {
+        let seen: Vec<Ty> = []
+        let why = json_problem(env, mut cx, ty, mut seen)
+        if !why.is_empty() { cx.error("E_JSON_TYPE", span, why) }
     }
+    TBody { name: body.name.clone(), params: body.params.clone(), sig: body.sig.clone(), locals, body: done }
 }
 
 priv fn finish_ty(mut cx: Cx, mut f: Finish, ty: Ty, span: syntax.Span) -> Ty {
@@ -219,7 +223,12 @@ priv fn finish_callee(mut cx: Cx, mut f: Finish, c: Callee, span: syntax.Span) -
     match c {
         .Fn { id, type_args } => .Fn { id: id.clone(), type_args: finish_tys(mut cx, mut f, type_args, span) },
         .Method { owner, name, type_args } => .Method { owner: owner.clone(), name: name.clone(), type_args: finish_tys(mut cx, mut f, type_args, span) },
-        .Builtin { ty, name, type_args } => .Builtin { ty: ty.clone(), name: name.clone(), type_args: finish_tys(mut cx, mut f, type_args, span) },
+        .Builtin { ty, name, type_args } => {
+            let args = finish_tys(mut cx, mut f, type_args, span)
+            if ty == "Page" && name == "open" && !cx.in_test { cx.error("E_PAGE", span, "`Page.open` can only be used directly in a test") }
+            if ty == "Json" { for a in args { f.json.push((a.clone(), span)) } }
+            .Builtin { ty: ty.clone(), name: name.clone(), type_args: args }
+        }
         .Bound { owner, name, self_ty, type_args } => {
             let me = finish_ty(mut cx, mut f, self_ty, span)
             .Bound { owner: owner.clone(), name: name.clone(), self_ty: me, type_args: finish_tys(mut cx, mut f, type_args, span) }

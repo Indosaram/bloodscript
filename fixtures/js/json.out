@@ -1,0 +1,27 @@
+[Order { id: 1, who: "Ann", status: Open, due: None, tags: [], change: -5, note: None }]
+[Order { id: 2, who: "Bo", status: Late { days: 3 }, due: Some("x"), tags: ["a"], change: -5, note: Some("n") }]
+not JSON
+not JSON
+JSON: expected an array, got object
+JSON[0]: expected Order, got number 1
+JSON[0]: expected Order, got an array
+JSON[0]: expected a field due, got object
+JSON[0].id: expected i32, got number 1.5
+JSON[0].who: expected str, got null
+JSON[0].status: expected Status, got string
+JSON[0].status: expected a field days, got object
+JSON[0].tags[1]: expected str, got number 2
+read
+{"id":4,"who":"D \"q\" é","status":{"tag":"Split","_0":0.5,"_1":"s"},"due":null,"tags":[],"change":-5,"note":null}
+true
+true
+{"__proto__":{"a":1,"b":[2,true]}}
+{"__proto__": Pair { a: 1, b: (2, true) }}
+-1.0 [1.0, 2.5] 7
+nested too deeply
+/find?q=a%26b%3Dc%20d%2F%C3%A9%3F
+[Row { created: 5.0, kind: "row", states: [Open, InProgress { days: 2 }, Done] }]
+[{"created-at":5,"type":"row","states":["open",{"tag":"in_progress","days-left":2},"Done"]}]
+JSON: expected State, got string
+JSON: expected a field created-at, got object
+trap: json

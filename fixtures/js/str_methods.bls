@@ -9,7 +9,7 @@ fn main() {
     let parts = "a,b,c".split(",")
     print("${parts} ${",".join(parts)}")
     print("${s.to_lower()} ${s.to_upper()}")
-    print("${s.replace("Blood_World", "Script")}")
+    print("${s.replace("Blood_World", "Script")} ${"a&b=c d/é🙂".encode_url()}")
     let n_ok = "42".parse_i32()
     let n_bad = "abc".parse_i32()
     let f_ok = "3.5".parse_f64()

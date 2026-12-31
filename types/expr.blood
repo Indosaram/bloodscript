@@ -62,8 +62,12 @@ pub fn check_operand(env: Env, mut cx: Cx, e: syntax.Expr, expect: Option<Ty>) -
             expr_new(.Block { block: b }, ty, span)
         }
         .Markup { element } => {
-            if !cx.view { cx.error("E_MARKUP_OUTSIDE_VIEW", span, "markup can only be written inside a view") }
+            if !cx.view && !cx.in_test { cx.error("E_MARKUP_OUTSIDE_VIEW", span, "markup can only be written inside a view, or in a test for `Page.open`") }
+            let client = cx.client.clone()
+            // A test shows the view with the services that it has itself.
+            if cx.in_test { cx.client = cx.frame_needs() }
             let node = check_markup(env, mut cx, element.view())
+            cx.client = move client
             expr_new(.Markup { node: Box.new(node) }, std_ty("ViewNode", []), span)
         }
         .Error => TExpr.error(span),

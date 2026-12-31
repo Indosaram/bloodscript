@@ -15,7 +15,7 @@ pub fn prelude_exports(source: str) -> Option<Vec<str>> {
 /// Names that need no import. Primitive type names are handled by the type resolver.
 pub fn prelude_names() -> Vec<str> {
     ["Option", "Result", "List", "Map", "Set", "Bytes", "F64Array", "Promise", "Signal", "Derived", "Resource", "ViewNode",
-     "Range", "Eq", "Ord", "Show", "Key", "print", "panic", "assert", "assert_eq", "spawn"]
+     "Json", "Page", "Range", "Eq", "Ord", "Show", "Key", "print", "panic", "assert", "assert_eq", "spawn"]
 }
 
 /// Structs marked @builtin have no literal and no fields. `Never` is the type of an expression that does not finish.
@@ -35,6 +35,8 @@ export enum Result<T, E> { Ok(T), Err(E) }
 @builtin export struct ViewNode {}
 @builtin export struct Range<T> {}
 @builtin export struct Event {}
+@builtin export struct Json {}
+@builtin export struct Page {}
 
 export trait Eq { fn eq(self: Self, other: Self) -> bool }
 export trait Ord { fn cmp(self: Self, other: Self) -> i32 }
@@ -110,6 +112,24 @@ impl str {
     fn replace(self: str, from: str, to: str) -> str
     fn parse_i32(self: str) -> Option<i32>
     fn parse_f64(self: str) -> Option<f64>
+    fn encode_url(self: str) -> str
+}
+impl Json {
+    fn parse<T>(text: str) -> T fails str
+    fn text<T>(value: T) -> str
+}
+impl Page {
+    fn open(content: ViewNode) -> Page
+    fn click(self: Page, target: str)
+    fn fill(self: Page, target: str, text: str)
+    fn press(self: Page, target: str, key: str)
+    fn text(self: Page, target: str) -> str
+    fn texts(self: Page, target: str) -> List<str>
+    fn value(self: Page, target: str) -> str
+    fn is_checked(self: Page, target: str) -> bool
+    fn is_disabled(self: Page, target: str) -> bool
+    fn attr(self: Page, target: str, name: str) -> Option<str>
+    async fn settle(self: Page)
 }
 impl<T> Option<T> {
     fn is_some(self: Option<T>) -> bool

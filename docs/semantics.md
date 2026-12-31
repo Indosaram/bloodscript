@@ -27,6 +27,14 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - `len()` and positions count UTF-16 code units, the native unit of both JavaScript strings and `wasm:js-string`. Slicing through a surrogate pair traps. Text entering from JavaScript is made well-formed.
 - `<` on text compares code units. Interpolation needs `Show`.
 
+- `encode_url()` writes text as one part of a URL, like `encodeURIComponent`: spaces, `&`, `/`, and all but letters, digits, and `-_.!~*'()` are escaped.
+
+## JSON
+- `Json.parse(text)` fails with a `str` that names the place, such as `JSON[0].cents: expected i32, got string`. The type wanted must be known, from the context or as `Json.parse<List<Todo>>(text)`. `Json.text(value)` writes.
+- A struct is an object, and a field may be missing only if it has a default. Other fields are ignored. `T?` is the value or `null`, `List` and tuples are arrays, and `Map<str, T>` is an object. A variant without fields is its name, any other `{ "tag": "Name", ... }` with tuple fields `_0`, `_1`.
+- `@json("created-at")` before a field or a variant gives its name in JSON: `enum Status { @json("in_progress") InProgress }`. Only that name is then read. It does not change imported JavaScript.
+- Numbers must fit their type. `i64` and `u64` are not allowed, because JSON numbers are not exact for them. Neither are an `Option` directly in an `Option`, sets, buffers, functions, traits, and type parameters (`E_JSON_TYPE`). Writing NaN or an infinity is a `json` trap.
+
 ## Binding and mutation
 - `let` cannot be reassigned; `var` can. A `signal` is assigned with the same syntax and read by name. `derived` and `resource` are read-only.
 - Struct, tuple, and enum fields never change; build a new value with `Name { x: 1, ..old }`. Collections change through methods and `xs[i] = v`. An out-of-range index traps.
@@ -88,12 +96,13 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 ## Tests
 - `test "title" { .. }` passes unless it traps, fails, or something it spawned does. `property "title"(n: i32) { .. }` is tried with 100 sets of random values; a failure is reduced to simpler values and printed with its seed.
 - A test replaces a service with `provide Fake { .. }`. One that lists services in `needs` gets the real ones and runs every time.
+- `Page.open(<App/>)` in a test shows a view without a browser, closing the page before it. `click`, `fill` (text fields and selects), and `press` do what a person would and send the same events; `text`, `texts`, `value`, `is_checked`, `is_disabled`, and `attr` read the page, and text comes without the spaces around it. They take a CSS selector, and all but `texts` need exactly one match (a `page` trap otherwise). `await page.settle()` waits for everything that does not wait for a clock or the network. Nothing has a size or a style, so a `<For row_height={..}>` list shows only its first rows. A resource that fails does not fail the test, because the view shows it; a trap in one does.
 - `bls test` skips a test that passed when nothing it can reach has changed: definitions, impls of the types and traits they use, all constants, the compiler, the engine, imported JavaScript files, and package lock files. What imported JavaScript reads while running is not seen; use `--all` for that.
 
 ## WebAssembly
 - `@wasm` compiles a function, and all it calls, to WebAssembly. Results, failures, traps, and output are those of the JavaScript version.
 - A program gets one module that uses the engine's garbage collector and one that keeps values in its own memory. Engines without WasmGC load the second instead. `@wasm(mode = "linear")` always uses the second, which is often faster for work that finishes quickly; the first frees memory while it runs.
-- It must be a plain function of a module: no type parameters (`E_WASM_GENERIC`), not async (`E_WASM_ASYNC`), no services (`E_WASM_SERVICE`), and nothing it reaches may call imported JavaScript (`E_WASM_EXTERN`). Inside, closures, generics, and traits work as usual.
+- It must be a plain function of a module: no type parameters (`E_WASM_GENERIC`), not async (`E_WASM_ASYNC`), no services (`E_WASM_SERVICE`), and nothing it reaches may call imported JavaScript or use `Json` (`E_WASM_EXTERN`). Inside, closures, generics, and traits work as usual.
 - Numbers, text, tuples, structs, enums, `List`, `Map`, `Set`, `Bytes`, and `F64Array` can be passed and returned. Functions and trait values cannot (`E_WASM_TYPE`).
 - Every call copies its arguments in and its result out, so many small calls with large values are slower than JavaScript. Collections that the function changes are copied back, also when it traps.
 - A loop in JavaScript that calls a `@wasm` function in every round runs inside the second module instead when it has 64 rounds or more, so that values cross once. This holds for `for`, and for `map`, `filter`, `fold`, and `sort_by` of a list. The result, and the round that traps, stay the same.
@@ -111,4 +120,4 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - Something thrown becomes the declared failure if it has that form; `fails str` takes any error's message. Everything else is a `js_error` trap. Constructors and properties need a small JavaScript helper.
 
 ## Names
-The prelude provides `Option Some None Result Ok Err List Map Set Eq Ord Show Key print assert spawn`. Service modules come from `std/web` and `std/server`. A local name may shadow an outer local but not a parameter of the same function, an item, or an import.
+The prelude provides `Option Some None Result Ok Err List Map Set Json Eq Ord Show Key print assert spawn`. A variant is written `Enum.Name`, or just `Name` where the type is already known: from a declared type, a parameter, or the value being matched. Service modules come from `std/web` and `std/server`. A local name may shadow an outer local but not a parameter of the same function, an item, or an import.

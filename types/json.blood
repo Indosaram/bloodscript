@@ -1,0 +1,85 @@
+/// Which types can be read from and written as JSON. See "JSON" in docs/semantics.md.
+namespace types
+
+/// Why values of the type cannot be read from or written as JSON, or "".
+pub fn json_problem(env: Env, mut cx: Cx, ty: Ty, mut seen: Vec<Ty>) -> str {
+    if seen.contains(ty) || ty == .Error { return "" }
+    if seen.len() > 200 { return "`${show_ty(ty)}` grows without end" }
+    seen.push(ty.clone())
+    let parts: Vec<Ty> = []
+    match ty {
+        .Bool | .I32 | .U32 | .F64 | .Str => {}
+        .I64 | .U64 => return "JSON numbers are not exact for `${show_ty(ty)}`; use `i32`, `f64`, or `str`",
+        .Param { .. } => return "the values of type `${show_ty(ty)}` are not known here; name the type",
+        .Tuple { items } => { for t in items { parts.push(t.clone()) } }
+        .Named { id, args } => {
+            let plain = id.module == "std"
+            if plain && id.name == "Option" && args[0] is .Named { id: inner, .. } && inner == std_id("Option") {
+                return "`${show_ty(ty)}` cannot be told apart in JSON, where None is null"
+            }
+            if plain && id.name == "Map" {
+                if args[0] != .Str { return "the keys of a JSON object are text; use `Map<str, ..>`" }
+                parts.push(args[1].clone())
+            } else if plain && id.name is "Option" | "List" {
+                parts.push(args[0].clone())
+            } else {
+                match env.get(mut cx, id) {
+                    .Some(.Struct { info }) if !info.builtin => {
+                        let map = zip_types(info.generics, args)
+                        for f in info.fields { parts.push(subst(f.ty, map, Map.new())) }
+                    }
+                    .Some(.Enum { info }) => {
+                        let map = zip_types(info.generics, args)
+                        for v in info.variants { for f in v.fields { parts.push(subst(f.ty, map, Map.new())) } }
+                    }
+                    _ => return "a `${id.name}` cannot be read from or written as JSON",
+                }
+            }
+        }
+        _ => return "`${show_ty(ty)}` cannot be read from or written as JSON",
+    }
+    for t in parts {
+        let why = json_problem(env, mut cx, t, mut seen)
+        if !why.is_empty() { return why }
+    }
+    ""
+}
+
+/// The name in `@json("name")`, if one is written.
+fn json_name(attrs: Vec<syntax.Attribute>) -> Option<str> {
+    for a in attrs {
+        if a.name.text != "json" || a.args.len() != 1 || a.args[0].name.is_some() { continue }
+        if a.args[0].value.kind is .Str { parts } {
+            if parts.is_empty() { return .Some("") }
+            if parts.len() == 1 && parts[0] is .Text { value } { return .Some(value.clone()) }
+        }
+    }
+    .None
+}
+
+/// Reports attributes that are not `@json("name")`, and names that JSON could not tell apart. Fields of a variant are
+/// `in_variant`, where they share an object with `tag`.
+fn json_check_names(mut cx: Cx, items: Vec<(syntax.Name, Vec<syntax.Attribute>)>, in_variant: bool) {
+    let taken: Set<str> = Set.new()
+    let renamed = false
+    for (_, attrs) in items { if !attrs.is_empty() { renamed = true } }
+    if !renamed { return }
+    for (name, attrs) in items { if json_name(attrs).is_none() { let _ = taken.insert(name.text.clone()) } }
+    for (_, attrs) in items {
+        for i in 0..attrs.len() {
+            let a = attrs[i].clone()
+            let one: Vec<syntax.Attribute> = [a.clone()]
+            let .Some(text) = json_name(one) else {
+                cx.error("E_ATTRIBUTE", a.span, "write `@json(\"name\")` to give the name in JSON")
+                continue
+            }
+            if i > 0 {
+                cx.error("E_ATTRIBUTE", a.span, "only one `@json` can be written here")
+            } else if in_variant && (text == "tag" || text == "__proto__") {
+                cx.error("E_ATTRIBUTE", a.span, "`$text` cannot be the name of a variant's field in JSON; `tag` holds the name of the variant")
+            } else if !taken.insert(text.clone()) {
+                cx.error("E_DUPLICATE", a.span, "`$text` is already a name in JSON here")
+            }
+        }
+    }
+}

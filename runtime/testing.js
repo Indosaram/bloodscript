@@ -100,7 +100,8 @@ const flush = () => new Promise((ok) => setImmediate(ok));
 export async function runTests(tests, services, { file, seed, cases = 100 }) {
   let lost;
   const onReject = (e) => { lost ??= { e }; };
-  setTaskErrorHandler(onReject);
+  // What a resource fails with is for the view to show, and the test reads it there.
+  setTaskErrorHandler((e, ofResource) => { if (!(ofResource && e instanceof Fail)) onReject(e); });
   process.on("unhandledRejection", onReject);
   const fd = openSync(file, "w");
   // Undefined when the test passes.

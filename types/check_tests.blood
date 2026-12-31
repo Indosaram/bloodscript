@@ -609,3 +609,65 @@ test "t4_promises_are_not_dropped_inside_other_values" {
     }
     assert check_test_codes("async fn g() -> i32 { 1 }\nasync fn f() { let all = [g(), g()]\n for p in all { let _ = await p } }\n") == ""
 }
+
+test "t4_constants_are_used_like_other_values" {
+    assert check_test_codes("""
+struct P { x: i32, names: List<str> }
+let ITEMS: List<i32> = [1]
+let ORIGIN: P = P { x: 1, names: [] }
+fn f() -> i32 { ITEMS.map(fn(i) { i + 1 }).len() + ITEMS.len() + ORIGIN.x + ORIGIN.names.len() }
+""") == ""
+    assert check_test_codes("let ITEMS: List<i32> = [1]\nfn f() { ITEMS.nope() }\n") == "E_UNKNOWN_NAME: no method or field `nope` on `List<i32>`"
+}
+
+test "t4_variants_are_found_inside_other_values" {
+    let head = "enum Code { Save, Free(i32), Off { by: i32 } }\nenum Other { Save }\n"
+    assert check_test_codes("""
+$head
+fn a() -> Code? { Some(Save) }
+fn b(n: i32) -> Result<Code, str> { if n > 0 { Ok(Free(n)) } else { Err("no") } }
+fn c() -> List<Code?> { [Some(Off { by: 1 }), None] }
+fn d() { let x: Code? = Some(Free(1))
+ assert_eq(x, a()) }
+""") == ""
+    assert check_test_codes("${head}fn f() { let c = Free(1) }\n") == "E_UNKNOWN_NAME: unknown name `Free`; write `Code.Free`"
+    assert check_test_codes("${head}fn f() { let c = Save }\n") == "E_UNKNOWN_NAME: unknown name `Save`; write `Code.Save` or `Other.Save`"
+    assert check_test_codes("${head}fn f() { let c = Off { by: 1 } }\n") == "E_UNKNOWN_NAME: unknown struct `Off`; write `Code.Off`"
+}
+
+test "t4_json_types" {
+    assert check_test_codes("struct A { x: i32?, m: Map<str, List<(f64, bool)>> }\nfn f(t: str) -> A fails str { Json.parse(t)? }\nfn g(a: A) -> str { Json.text(a) }\n") == ""
+    for bad in ["i64", "Set<i32>", "Map<i32, str>", "Bytes", "Option<i32?>", "Fn() -> ()", "Show", "Promise<i32>"] {
+        let found = check_test_diags("struct A { x: List<$bad> }\nfn f(t: str) -> A fails str { Json.parse(t)? }\n")
+        assert found.len() == 1 && found[0].code == "E_JSON_TYPE"
+    }
+    assert check_test_codes("fn f<T>(x: T) -> str { Json.text(x) }\n").starts_with("E_JSON_TYPE")
+    assert check_test_codes("fn f(t: str) { let x = Json.parse(t) ?? panic(\"no\") }\n").starts_with("E_INFER")
+    assert check_test_codes("struct Json { x: i32 }\nfn f() -> i32 { Json { x: 1 }.x }\n") == ""
+}
+
+test "t4_json_names" {
+    assert check_test_codes("enum S { @json(\"open\") Open, @json(\"late\") Late { @json(\"days-left\") days: i32 } }\nstruct A { @json(\"type\") kind: S, name: str }\n") == ""
+    for bad in ["@json x: i32", "@json(1) x: i32", "@json(name = \"y\") x: i32", "@json(\"a\", \"b\") x: i32", "@nope x: i32", "@json(\"a\") @json(\"b\") x: i32"] {
+        assert check_test_codes("struct A { $bad }\n").starts_with("E_ATTRIBUTE")
+    }
+    assert check_test_codes("enum S { V { @json(\"tag\") x: i32 } }\n").starts_with("E_ATTRIBUTE")
+    assert check_test_codes("struct A { @json(\"y\") x: i32, y: i32 }\n") == "E_DUPLICATE: `y` is already a name in JSON here"
+    assert check_test_codes("enum S { @json(\"a\") A, @json(\"a\") B }\n") == "E_DUPLICATE: `a` is already a name in JSON here"
+    assert check_test_codes("struct A { @json(\"y\") x: i32, @json(\"x\") y: i32 }\n") == ""
+}
+
+test "t4_cmp_on_simple_values" {
+    assert check_test_codes("fn f(a: str, b: str, c: i32) -> i32 { a.cmp(b) + c.cmp(2) + 1.cmp(c) + 1.5.cmp(2.0) }\nfn g<T: Ord>(a: T, b: T) -> i32 { a.cmp(b) }\nfn h(x: List<str>) -> List<str> { x.sort_by(fn(a, b) { a.cmp(b) }) }\n") == ""
+    assert check_test_codes("fn f(a: str) -> i32 { a.cmp(1) }\n").starts_with("E_TYPE: expected str")
+}
+
+test "t4_views_in_tests" {
+    let head = "import { Clock, Http, HttpError, Response } from \"std/shared\"\nview V() client needs { Clock } { <p>x</p> }\nprovide Fake for Clock { fn now_ms() -> f64 { 0.0 }\n async fn sleep_ms(ms: i32) { } }\n"
+    assert check_test_codes("${head}test \"a\" { provide Fake { Page.open(<V/>).click(\"p\") } }\n") == ""
+    assert !check_test_codes("${head}test \"a\" { Page.open(<V/>).click(\"p\") }\n").is_empty()
+    assert check_test_codes("${head}fn f(v: ViewNode) { Page.open(v).click(\"p\") }\n").starts_with("E_PAGE")
+    assert check_test_codes("${head}fn f() -> ViewNode { <p/> }\n").starts_with("E_MARKUP_OUTSIDE_VIEW")
+    assert check_test_codes("${head}test \"a\" { provide Clock { } }\n").contains("`Clock` is a service; write `provide Fake for Clock")
+    assert check_test_codes("fn f() { fn g(x: i32) -> i32 { x } }\n").starts_with("E_NESTED_FN")
+}

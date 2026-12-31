@@ -707,6 +707,10 @@ priv fn parse_expr_closure(mut p: Parser, is_async: bool) -> Expr {
         let _ = p.eat_word("async")
     }
     let _ = p.eat_word("fn")
+    if p.tok.kind is .Ident {
+        p.error("E_NESTED_FN", p.tok.span, "a function with a name can only be written outside other functions; here write `let name = fn(..) { .. }`, or for a fake service `provide Fake for Http { .. }` outside and `provide Fake { .. }` here")
+        p.bump()
+    }
     let _ = p.expect_punct("(")
     let params: Vec<ClosureParam> = []
     let guard: u64 = 0

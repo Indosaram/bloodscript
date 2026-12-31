@@ -8,6 +8,7 @@ console.log(blocks.length + " examples");
 for d in example*; do (cd $d && $bls check && $bls build >/dev/null && echo "$d builds"); done
 node example0/out/main.js
 (cd example2 && node out/main.js && $bls test)
+(cd example3 && $bls test)
 $bls guide std > std.txt
 grep -c 'fn sort_by<' std.txt
 $bls new made >/dev/null && grep -c 'bls guide' made/AGENTS.md
