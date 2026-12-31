@@ -1,5 +1,55 @@
 namespace hir
 
+/// Cached parsed module so unchanged files are not re-read, re-parsed, or re-hashed.
+pub struct CachedFile {
+    pub source: str,
+    pub source_hash: str,
+    pub file: syntax.File,
+    pub defs: Vec<Def>,
+    pub parse_diags: Vec<ModuleDiag>,
+}
+
+/// Cached file and extern state kept across incremental `load_cached` calls.
+pub struct GraphCache {
+    pub files: Map<str, CachedFile>,
+    pub extern_hashes: Map<str, str>,
+    pub extern_texts: Map<str, str>,
+}
+
+/// Result of `load_cached`: the loaded graph plus every watched path (including missing ones).
+pub struct LoadedGraph {
+    pub graph: Graph,
+    pub watched: Set<str>,
+}
+
+/// Create an empty `GraphCache`.
+pub fn new_cache() -> GraphCache {
+    GraphCache {
+        files: Map.new(),
+        extern_hashes: Map.new(),
+        extern_texts: Map.new(),
+    }
+}
+
+/// Parse one module and compute its source hash, definitions, and parse diagnostics.
+pub fn parse_cached(mod_path: str, source: str) -> CachedFile {
+    let source_hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(source).view_of()))
+    let is_blsx = mod_path.ends_with(".blsx")
+    let parsed = syntax.parse(source, is_blsx)
+    let parse_diags: Vec<ModuleDiag> = []
+    for d in parsed.diags {
+        parse_diags.push(ModuleDiag { module: mod_path.clone(), diag: d.clone() })
+    }
+    let defs = module_defs(mod_path, source, parsed.file, mut parse_diags)
+    CachedFile {
+        source: source.clone(),
+        source_hash,
+        file: parsed.file,
+        defs,
+        parse_diags,
+    }
+}
+
 priv enum GraphResolve {
     Ok { path: str },
     RootEscape,
@@ -9,6 +59,9 @@ priv enum GraphResolve {
 priv struct GraphState {
     root: str,
     open: Map<str, str>,
+    use_cache: bool,
+    full_scan: bool,
+    dirty: Set<str>,
     visited: Set<str>,
     visiting: Vec<str>,
     modules: Vec<Module>,
@@ -16,6 +69,7 @@ priv struct GraphState {
     externs: Vec<ExternFile>,
     seen_externs: Set<str>,
     diags: Vec<ModuleDiag>,
+    watched: Set<str>,
 }
 
 priv fn graph_full_path(root: str, rel: str) -> str {
@@ -104,29 +158,65 @@ priv fn graph_resolve_specifier(from_mod: str, spec: str) -> GraphResolve {
     }
 }
 
-priv fn graph_module_exists(state: GraphState, rel: str) -> bool needs { std.sys.Fs } {
-    state.open.get_view(rel).is_some() || graph_file_exists(graph_full_path(state.root, rel))
+priv fn graph_module_exists(state: GraphState, cache: GraphCache, rel: str) -> bool needs { std.sys.Fs } {
+    if state.open.get_view(rel).is_some() {
+        return true
+    }
+    if state.use_cache && !state.full_scan && !state.dirty.contains(rel) && cache.files.get_view(rel).is_some() {
+        return true
+    }
+    graph_file_exists(graph_full_path(state.root, rel))
 }
 
-priv fn graph_resolve_with_ext(state: GraphState, rel: str) -> Option<str> needs { std.sys.Fs } {
+priv fn graph_resolve_with_ext(state: GraphState, cache: GraphCache, rel: str) -> Option<str> needs { std.sys.Fs } {
     if rel.ends_with(".bls") || rel.ends_with(".blsx") {
-        if graph_module_exists(state, rel) {
+        if graph_module_exists(state, cache, rel) {
             return .Some(rel.clone())
         }
         return .None
     }
     let try_bls = "${rel}.bls"
-    if graph_module_exists(state, try_bls) {
+    if graph_module_exists(state, cache, try_bls) {
         return .Some(try_bls)
     }
     let try_blsx = "${rel}.blsx"
-    if graph_module_exists(state, try_blsx) {
+    if graph_module_exists(state, cache, try_blsx) {
         return .Some(try_blsx)
     }
-    if graph_module_exists(state, rel) {
+    if graph_module_exists(state, cache, rel) {
         return .Some(rel.clone())
     }
     .None
+}
+
+priv fn graph_watch_missing(mut watched: Set<str>, rel: str) {
+    if rel.ends_with(".bls") || rel.ends_with(".blsx") {
+        let _ = watched.insert(rel.clone())
+    } else {
+        let _ = watched.insert("${rel}.bls")
+        let _ = watched.insert("${rel}.blsx")
+    }
+}
+
+priv fn graph_load_cached(state: GraphState, mut cache: GraphCache, mod_path: str) -> Option<CachedFile> needs { std.sys.Fs } {
+    if !state.full_scan && !state.dirty.contains(mod_path) {
+        if cache.files.get_view(mod_path) is .Some(cached) {
+            return .Some(cached.to_owned())
+        }
+    }
+    let full = graph_full_path(state.root, mod_path)
+    let .Some(source) = graph_read_text_opt(full) else {
+        let _ = cache.files.remove(mod_path)
+        return .None
+    }
+    if cache.files.get_view(mod_path) is .Some(prev) {
+        if prev.source == source {
+            return .Some(prev.to_owned())
+        }
+    }
+    let cached = parse_cached(mod_path, source)
+    cache.files.insert(mod_path.clone(), cached.clone())
+    .Some(cached)
 }
 
 priv fn graph_find_in_stack(stack: Vec<str>, target: str) -> Option<u64> {
@@ -176,18 +266,38 @@ priv fn graph_record_extern(mut state: GraphState, specifier: str, path: str, ha
     })
 }
 
-priv fn graph_handle_externs(mut state: GraphState, mod_path: str, file: syntax.File) needs { std.sys.Fs } {
+priv fn graph_handle_externs(mut state: GraphState, mut cache: GraphCache, mod_path: str, file: syntax.File) needs { std.sys.Fs } {
     for item in file.items {
         if item.kind is .Extern { source, .. } {
             if source.starts_with("./") || source.starts_with("../") {
                 match graph_resolve_specifier(mod_path, source) {
                     .Ok { path } => {
-                        let full = graph_full_path(state.root, path)
-                        if graph_read_bytes_opt(full) is .Some(bytes) {
-                            let digest = std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+                        if state.use_cache {
+                            let _ = state.watched.insert(path.clone())
+                        }
+                        let cached_hash: Option<str> = if state.use_cache && !state.full_scan && !state.dirty.contains(path) {
+                            cache.extern_hashes.lookup(path)
+                        } else {
+                            .None
+                        }
+                        if cached_hash is .Some(digest) {
                             graph_record_extern(mut state, source, path, digest)
                         } else {
-                            graph_push_diag(mut state, mod_path, "E_EXTERN_MISSING", item.span, "missing extern module: ${source}")
+                            let full = graph_full_path(state.root, path)
+                            if graph_read_bytes_opt(full) is .Some(bytes) {
+                                let digest = std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+                                if state.use_cache {
+                                    cache.extern_hashes.insert(path.clone(), digest.clone())
+                                    cache.extern_texts.insert(path.clone(), std.text.from_utf8_lossy(bytes.view_of()))
+                                }
+                                graph_record_extern(mut state, source, path, digest)
+                            } else {
+                                if state.use_cache {
+                                    let _ = cache.extern_hashes.remove(path)
+                                    let _ = cache.extern_texts.remove(path)
+                                }
+                                graph_push_diag(mut state, mod_path, "E_EXTERN_MISSING", item.span, "missing extern module: ${source}")
+                            }
                         }
                     }
                     .RootEscape => {
@@ -215,30 +325,47 @@ priv fn graph_find_exported_def(state: GraphState, target_mod: str, name: str) -
     .None
 }
 
-priv fn graph_load_module(mut state: GraphState, mod_path: str) needs { std.sys.Fs } {
-    if state.visited.contains(mod_path) {
-        return
+priv fn graph_load_source(mut state: GraphState, mut cache: GraphCache, mod_path: str) -> Option<(str, syntax.File, Vec<Def>)> needs { std.sys.Fs } {
+    if state.use_cache {
+        let .Some(cached) = graph_load_cached(state, mut cache, mod_path) else {
+            return .None
+        }
+        for d in cached.parse_diags {
+            state.diags.push(d.clone())
+        }
+        return .Some((cached.source, cached.file, cached.defs))
     }
     let full = graph_full_path(state.root, mod_path)
     let found = if state.open.lookup(mod_path) is .Some(text) { Option.Some(text) } else { graph_read_text_opt(full) }
     let .Some(source) = found else {
-        graph_push_diag(mut state, mod_path, "E_IMPORT_MISSING", syntax.Span { start: 0, end: 0 }, "missing module: ${mod_path}")
-        return
+        return .None
     }
-
-    state.visiting.push(mod_path.clone())
-
     let is_blsx = mod_path.ends_with(".blsx")
     let parsed = syntax.parse(source, is_blsx)
     for d in parsed.diags {
         state.diags.push(ModuleDiag { module: mod_path.clone(), diag: d.clone() })
     }
-
     let defs = module_defs(mod_path, source, parsed.file, mut state.diags)
+    .Some((move source, parsed.file, move defs))
+}
+
+priv fn graph_load_module(mut state: GraphState, mut cache: GraphCache, mod_path: str) needs { std.sys.Fs } {
+    if state.visited.contains(mod_path) {
+        return
+    }
+    if state.use_cache {
+        let _ = state.watched.insert(mod_path.clone())
+    }
+    let .Some((source, file, defs)) = graph_load_source(mut state, mut cache, mod_path) else {
+        graph_push_diag(mut state, mod_path, "E_IMPORT_MISSING", syntax.Span { start: 0, end: 0 }, "missing module: ${mod_path}")
+        return
+    }
+
+    state.visiting.push(mod_path.clone())
     state.defs_by_mod.insert(mod_path.clone(), defs.clone())
 
     let resolved_imports: Vec<ResolvedImport> = []
-    for imp in parsed.file.imports {
+    for imp in file.imports {
         if imp.source.starts_with("std/") {
             continue
         }
@@ -250,12 +377,12 @@ priv fn graph_load_module(mut state: GraphState, mod_path: str) needs { std.sys.
                 graph_push_diag(mut state, mod_path, "E_IMPORT_MISSING", imp.span, "cannot resolve import: ${imp.source}")
             }
             .Ok { path } => {
-                if graph_resolve_with_ext(state, path) is .Some(target_path) {
+                if graph_resolve_with_ext(state, cache, path) is .Some(target_path) {
                     if graph_find_in_stack(state.visiting, target_path) is .Some(idx) {
                         let msg = graph_cycle_message(state.visiting, idx, target_path)
                         graph_push_diag(mut state, mod_path, "E_IMPORT_CYCLE", imp.span, msg)
                     } else if !state.visited.contains(target_path) {
-                        graph_load_module(mut state, target_path)
+                        graph_load_module(mut state, mut cache, target_path)
                     }
                     for name in imp.names {
                         if graph_find_exported_def(state, target_path, name.text) is .Some(def_id) {
@@ -265,23 +392,54 @@ priv fn graph_load_module(mut state: GraphState, mod_path: str) needs { std.sys.
                         }
                     }
                 } else {
+                    if state.use_cache {
+                        graph_watch_missing(mut state.watched, path)
+                    }
                     graph_push_diag(mut state, mod_path, "E_IMPORT_MISSING", imp.span, "missing module: ${imp.source}")
                 }
             }
         }
     }
 
-    graph_handle_externs(mut state, mod_path, parsed.file)
+    graph_handle_externs(mut state, mut cache, mod_path, file)
 
     let _ = state.visiting.pop() ?? ""
     let _ = state.visited.insert(mod_path.clone())
     state.modules.push(Module {
         path: mod_path.clone(),
         source: move source,
-        file: parsed.file,
+        file,
         imports: move resolved_imports,
         defs: move defs,
     })
+}
+
+priv fn graph_load_entry(mut state: GraphState, mut cache: GraphCache, entry: str) needs { std.sys.Fs } {
+    let base: Vec<str> = []
+    match graph_normalize_parts(move base, entry) {
+        .RootEscape => {
+            if state.use_cache {
+                let _ = state.watched.insert(entry.clone())
+            }
+            graph_push_diag(mut state, entry, "E_IMPORT_ROOT", syntax.Span { start: 0, end: 0 }, "entry leaves project root: ${entry}")
+        }
+        .Invalid => {
+            if state.use_cache {
+                let _ = state.watched.insert(entry.clone())
+            }
+            graph_push_diag(mut state, entry, "E_IMPORT_MISSING", syntax.Span { start: 0, end: 0 }, "invalid entry: ${entry}")
+        }
+        .Ok { path } => {
+            if graph_resolve_with_ext(state, cache, path) is .Some(entry_path) {
+                graph_load_module(mut state, mut cache, entry_path)
+            } else {
+                if state.use_cache {
+                    graph_watch_missing(mut state.watched, path)
+                }
+                graph_push_diag(mut state, entry, "E_IMPORT_MISSING", syntax.Span { start: 0, end: 0 }, "missing entry module: ${entry}")
+            }
+        }
+    }
 }
 
 /// Load `entry` and everything it imports. Paths are relative to `root`. Problems become diagnostics.
@@ -292,6 +450,9 @@ pub fn load_open(root: str, entry: str, open: Map<str, str>) -> Graph needs { st
     let state = GraphState {
         root: root.clone(),
         open: open.clone(),
+        use_cache: false,
+        full_scan: true,
+        dirty: Set.new(),
         visited: Set.new(),
         visiting: [],
         modules: [],
@@ -299,26 +460,63 @@ pub fn load_open(root: str, entry: str, open: Map<str, str>) -> Graph needs { st
         externs: [],
         seen_externs: Set.new(),
         diags: [],
+        watched: Set.new(),
     }
-    let base: Vec<str> = []
-    match graph_normalize_parts(move base, entry) {
-        .RootEscape => {
-            graph_push_diag(mut state, entry, "E_IMPORT_ROOT", syntax.Span { start: 0, end: 0 }, "entry leaves project root: ${entry}")
-        }
-        .Invalid => {
-            graph_push_diag(mut state, entry, "E_IMPORT_MISSING", syntax.Span { start: 0, end: 0 }, "invalid entry: ${entry}")
-        }
-        .Ok { path } => {
-            if graph_resolve_with_ext(state, path) is .Some(entry_path) {
-                graph_load_module(mut state, entry_path)
-            } else {
-                graph_push_diag(mut state, entry, "E_IMPORT_MISSING", syntax.Span { start: 0, end: 0 }, "missing entry module: ${entry}")
-            }
-        }
-    }
+    let cache = new_cache()
+    graph_load_entry(mut state, mut cache, entry)
     Graph {
         modules: state.modules,
         externs: state.externs,
         diags: state.diags,
+    }
+}
+
+/// Like `load`, reusing and updating `cache` for unchanged files and returning every watched path (including missing ones).
+pub fn load_cached(root: str, entry: str, mut cache: GraphCache, full_scan: bool, dirty: Set<str>) -> LoadedGraph needs { std.sys.Fs } {
+    let state = GraphState {
+        root: root.clone(),
+        open: Map.new(),
+        use_cache: true,
+        full_scan,
+        dirty: dirty.clone(),
+        visited: Set.new(),
+        visiting: [],
+        modules: [],
+        defs_by_mod: Map.new(),
+        externs: [],
+        seen_externs: Set.new(),
+        diags: [],
+        watched: Set.new(),
+    }
+    graph_load_entry(mut state, mut cache, entry)
+
+    // Drop cached files that are no longer watched so edits while unwatched are never missed.
+    let drop_files: Vec<str> = []
+    for k in cache.files.keys_view() {
+        if !state.watched.contains(k) {
+            drop_files.push(k.clone())
+        }
+    }
+    for k in drop_files {
+        let _ = cache.files.remove(k)
+    }
+    let drop_externs: Vec<str> = []
+    for k in cache.extern_hashes.keys_view() {
+        if !state.watched.contains(k) {
+            drop_externs.push(k.clone())
+        }
+    }
+    for k in drop_externs {
+        let _ = cache.extern_hashes.remove(k)
+        let _ = cache.extern_texts.remove(k)
+    }
+
+    LoadedGraph {
+        graph: Graph {
+            modules: state.modules,
+            externs: state.externs,
+            diags: state.diags,
+        },
+        watched: state.watched,
     }
 }
