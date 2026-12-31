@@ -99,7 +99,7 @@ fn build_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pr
     for i in 0..files.len() {
         let f = files[i]
         // What public/ holds is copied as it is.
-        if !f.data.is_empty() && (!f.path.starts_with("site/") || f.path.starts_with("site/islands/")) {
+        if !f.data.is_empty() && !f.path.starts_with("public/") && (!f.path.starts_with("site/") || f.path.starts_with("site/islands/")) {
             if wasm_stage.is_empty() {
                 let (pid, nonce) = std.sys.Fs.temp_seed("wasm")
                 wasm_stage = ".bls/wasm-$pid-$nonce"
@@ -246,13 +246,42 @@ priv fn write_shared(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys
 }
 
 /// "src/app.blsx" as "app".
-priv fn build_stem(path: str) -> str {
+fn build_stem(path: str) -> str {
     let parts = path.split("/")
     let name = parts[parts.len() - 1].clone()
     name.split(".")[0].clone()
 }
 
-priv fn build_is_page(path: str) -> bool { path.ends_with(".blsx") }
+fn build_is_page(path: str) -> bool { path.ends_with(".blsx") }
+
+/// Whether `entry`'s exported `main` function needs the `Server` service.
+fn main_needs_server(g: hir.Graph, env: types.Env, entry: str) -> bool {
+    if entry.is_empty() || build_is_page(entry) { return false }
+    for m in g.modules {
+        if m.path != entry { continue }
+        for d in m.defs {
+            if d.exported && d.kind == .Fn && d.id.name == "main" {
+                if env.meanings.get_view(types.def_key(d.id)) is .Some(meaning) {
+                    if meaning.to_owned() is .Fn { info } {
+                        return info.sig.needs.services.contains("std#Server")
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The files below a directory, relative to it and sorted.
+priv fn project_list_dir(dir: str, below: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<(str, bool)> = []
+    for e in std.sys.Fs.list("$dir/$below")? { names.push((e.name.clone(), e.kind is .Dir)) }
+    names.sort()
+    for (name, is_dir) in names {
+        if name == ".DS_Store" { continue }
+        if is_dir { project_list_dir(dir, "$below$name/", mut out)? } else { out.push("$below$name") }
+    }
+}
 
 /// A program starts at `main` and a page at the view `App`.
 priv fn build_find_start(g: hir.Graph, mut r: Report) {
@@ -271,6 +300,18 @@ priv fn build_find_start(g: hir.Graph, mut r: Report) {
 priv fn build_files(
     o: Options, checked: Vec<CheckedGraph>, mut files: Vec<driver.OutFile>,
 ) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let has_server = false
+    let server_entry = ""
+    for i in 0..checked.len() {
+        let g = checked[i].graph
+        let env = checked[i].env
+        let entry = g.modules[g.modules.len() - 1].path.clone()
+        if types.is_static_page(entry) { continue }
+        if entry_target(o, entry) == .Server && !build_is_page(entry) && build_stem(entry) == "main" && main_needs_server(g, env, entry) {
+            has_server = true
+            server_entry = entry
+        }
+    }
     for i in 0..checked.len() {
         let g = checked[i].graph
         let env = checked[i].env
@@ -278,7 +319,8 @@ priv fn build_files(
         if types.is_static_page(entry) { continue }
         if files.is_empty() {
             for (path, text) in runtime_files() { files.push(driver.OutFile { path: "runtime/$path", text: text.clone() }) }
-            files.push(driver.OutFile { path: "package.json", text: "{ \"type\": \"module\" }\n" })
+            let pkg = if has_server { "{ \"type\": \"module\", \"blsServer\": true }\n" } else { "{ \"type\": \"module\" }\n" }
+            files.push(driver.OutFile { path: "package.json", text: pkg })
         }
         let target = entry_target(o, entry)
         let page = build_is_page(entry)
@@ -296,6 +338,17 @@ priv fn build_files(
                 files.push(driver.OutFile { path: "$stem.server.js", text: build_page_server(module, stem) })
             } else {
                 files.push(driver.OutFile { path: "$stem.js", text: build_program(module) })
+            }
+        }
+    }
+    if has_server {
+        let parent = std.path.parent(server_entry) ?? ""
+        let public_dir = if parent.is_empty() || parent == "." { "public" } else { std.path.join(parent, "public") }
+        if std.sys.Fs.exists(public_dir)? {
+            let pub_files: Vec<str> = []
+            project_list_dir(public_dir, "", mut pub_files)?
+            for p in pub_files {
+                files.push(driver.OutFile { path: "public/$p", text: "", data: std.sys.Fs.read("$public_dir/$p")? })
             }
         }
     }
@@ -324,8 +377,15 @@ fn extern_files(g: hir.Graph) -> Vec<str> needs { std.sys.Fs } fails { std.sys.I
     out
 }
 
-priv fn build_program(module: str) -> str {
+fn build_program(module: str) -> str {
     "process.setSourceMapsEnabled?.(true);
+if (process.env.BLS_WATCH_STDIN === \"1\") {
+  let stopping = false;
+  const stop = () => { if (!stopping) { stopping = true; process.emit(\"SIGTERM\"); } };
+  process.stdin.resume();
+  process.stdin.once(\"end\", stop);
+  process.stdin.once(\"close\", stop);
+}
 const { main } = await import(\"./modules/$module\");
 const { serverServices, Fail } = await import(\"./runtime/server.js\");
 try {
@@ -337,7 +397,7 @@ try {
 "
 }
 
-priv fn build_page_server(module: str, stem: str) -> str {
+fn build_page_server(module: str, stem: str) -> str {
     "// render(props, { services, id, nonce, script }) returns the page's HTML, which $stem.js takes over in the browser.
 // stream(...) returns a ReadableStream of it, with what <Suspense> waits for at the end.
 import { App } from \"./modules/$module\";

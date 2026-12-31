@@ -6,7 +6,7 @@ pub fn prelude_exports(source: str) -> Option<Vec<str>> {
     let shared: Vec<str> = ["Clock", "Http", "HttpError", "Random", "Response"]
     match source {
         "std/web" => { shared.push("Dom"); shared.push("Event"); shared.push("UnsafeJs"); .Some(shared) }
-        "std/server" => { shared.push("Db"); shared.push("DbError"); shared.push("Fs"); shared.push("FsError"); shared.push("UnsafeJs"); .Some(shared) }
+        "std/server" => { shared.push("Db"); shared.push("DbError"); shared.push("Fs"); shared.push("FsError"); shared.push("Server"); shared.push("UnsafeJs"); .Some(shared) }
         "std/shared" => .Some(shared),
         _ => .None,
     }
@@ -239,6 +239,7 @@ export trait Fs {
     async fn write_text(path: str, text: str) fails FsError
 }
 export trait UnsafeJs { fn eval(code: str) -> str }
+export trait Server {}
 """
 }
 
