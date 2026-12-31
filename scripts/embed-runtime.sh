@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Writes cli/runtime_files.blood, which holds the runtime that `bs build` puts beside the compiled code.
+# Writes cli/runtime_files.blood, which holds the runtime that `bls build` puts beside the compiled code.
 set -euo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)"
 {

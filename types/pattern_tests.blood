@@ -2,7 +2,7 @@ namespace types
 
 test "t4_pattern_error_type_is_silent" {
     let env = Env.build(hir.Graph { modules: [], externs: [], diags: [] })
-    let cx = Cx.new("m.bs")
+    let cx = Cx.new("m.bls")
     let sp = syntax.Span { start: 10, end: 15 }
     let p = syntax.Pattern { kind: .Literal { value: Box.new(syntax.Expr { kind: .Bool { value: true }, span: sp }) }, span: sp }
     let tp = check_pattern(env, mut cx, p, .Error, false)
@@ -12,7 +12,7 @@ test "t4_pattern_error_type_is_silent" {
 
 test "t4_pattern_float_literal_rejected" {
     let env = Env.build(hir.Graph { modules: [], externs: [], diags: [] })
-    let cx = Cx.new("m.bs")
+    let cx = Cx.new("m.bls")
     let sp = syntax.Span { start: 2, end: 6 }
     let p = syntax.Pattern { kind: .Literal { value: Box.new(syntax.Expr { kind: .Float { text: "1.5", suffix: .None }, span: sp }) }, span: sp }
     let tp = check_pattern(env, mut cx, p, .F64, false)
@@ -24,7 +24,7 @@ test "t4_pattern_float_literal_rejected" {
 
 test "t4_pattern_literal_type_mismatch" {
     let env = Env.build(hir.Graph { modules: [], externs: [], diags: [] })
-    let cx = Cx.new("m.bs")
+    let cx = Cx.new("m.bls")
     let sp = syntax.Span { start: 0, end: 4 }
     let p = syntax.Pattern { kind: .Literal { value: Box.new(syntax.Expr { kind: .Bool { value: true }, span: sp }) }, span: sp }
     let _ = check_pattern(env, mut cx, p, .I32, false)
@@ -34,7 +34,7 @@ test "t4_pattern_literal_type_mismatch" {
 
 test "t4_pattern_mutable_declares_var" {
     let env = Env.build(hir.Graph { modules: [], externs: [], diags: [] })
-    let cx = Cx.new("m.bs")
+    let cx = Cx.new("m.bls")
     let sp = syntax.Span { start: 0, end: 1 }
     let p = syntax.Pattern { kind: .Bind { name: syntax.Name { text: "x", span: sp } }, span: sp }
     let tp = check_pattern(env, mut cx, p, .I64, true)
@@ -50,7 +50,7 @@ test "t4_pattern_mutable_declares_var" {
 
 test "t4_pattern_tuple_arity_mismatch" {
     let env = Env.build(hir.Graph { modules: [], externs: [], diags: [] })
-    let cx = Cx.new("m.bs")
+    let cx = Cx.new("m.bls")
     let sp = syntax.Span { start: 0, end: 6 }
     let p = syntax.Pattern { kind: .Tuple { items: [syntax.Pattern { kind: .Wild, span: sp }] }, span: sp }
     let _ = check_pattern(env, mut cx, p, .Tuple { items: [.I32, .Bool] }, false)
@@ -60,7 +60,7 @@ test "t4_pattern_tuple_arity_mismatch" {
 
 test "t4_pattern_or_binds_same_local_ids" {
     let env = Env.build(hir.Graph { modules: [], externs: [], diags: [] })
-    let cx = Cx.new("m.bs")
+    let cx = Cx.new("m.bls")
     let sp = syntax.Span { start: 0, end: 5 }
     let b1 = syntax.Pattern { kind: .Bind { name: syntax.Name { text: "v", span: sp } }, span: sp }
     let b2 = syntax.Pattern { kind: .Bind { name: syntax.Name { text: "v", span: sp } }, span: sp }
@@ -82,7 +82,7 @@ test "t4_pattern_or_binds_same_local_ids" {
 
 test "t4_pattern_or_mismatch_reports_error" {
     let env = Env.build(hir.Graph { modules: [], externs: [], diags: [] })
-    let cx = Cx.new("m.bs")
+    let cx = Cx.new("m.bls")
     let sp = syntax.Span { start: 0, end: 8 }
     let b1 = syntax.Pattern { kind: .Bind { name: syntax.Name { text: "a", span: sp } }, span: sp }
     let b2 = syntax.Pattern { kind: .Bind { name: syntax.Name { text: "b", span: sp } }, span: sp }
@@ -95,7 +95,7 @@ test "t4_pattern_or_mismatch_reports_error" {
 
 test "t4_pattern_coverage_guarded_arm_does_not_cover" {
     let env = Env.build(hir.Graph { modules: [], externs: [], diags: [] })
-    let cx = Cx.new("m.bs")
+    let cx = Cx.new("m.bls")
     let sp = syntax.Span { start: 0, end: 4 }
     let guard_expr = TExpr { kind: .Bool { value: true }, ty: .Bool, span: sp }
     let body_expr = TExpr { kind: .Unit, ty: .Unit, span: sp }
@@ -109,7 +109,7 @@ test "t4_pattern_coverage_guarded_arm_does_not_cover" {
 
 test "t4_pattern_coverage_unreachable_after_wild" {
     let env = Env.build(hir.Graph { modules: [], externs: [], diags: [] })
-    let cx = Cx.new("m.bs")
+    let cx = Cx.new("m.bls")
     let sp = syntax.Span { start: 0, end: 4 }
     let body_expr = TExpr { kind: .Unit, ty: .Unit, span: sp }
     let arms: Vec<TArm> = [
@@ -123,7 +123,7 @@ test "t4_pattern_coverage_unreachable_after_wild" {
 
 test "t4_pattern_irrefutable_bool_wild" {
     let env = Env.build(hir.Graph { modules: [], externs: [], diags: [] })
-    let cx = Cx.new("m.bs")
+    let cx = Cx.new("m.bls")
     let sp = syntax.Span { start: 0, end: 1 }
     let p_wild = TPattern { kind: .Wild, ty: .Bool, span: sp }
     let p_lit = TPattern { kind: .Literal { value: Box.new(TExpr { kind: .Bool { value: true }, ty: .Bool, span: sp }) }, ty: .Bool, span: sp }

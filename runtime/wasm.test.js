@@ -4,7 +4,7 @@ import { Fail, Trap } from "./core.js";
 import * as lin from "./wasm.js";
 import * as gc from "./wasm_gc.js";
 
-function makeIo(kind, exports = {}, sites = ["src/a.bs:12:5"]) {
+function makeIo(kind, exports = {}, sites = ["src/a.bls:12:5"]) {
   const io = kind === "gc" ? new gc.Io(sites) : new lin.Io(sites);
   io.start({
     heap: { value: 64 },
@@ -60,7 +60,7 @@ test("u32, u64, bool, and unit still convert on WasmGC and linear Io", () => {
 });
 
 test("traps on direct WasmGC calls keep message and site and leave module usable", () => {
-  const io = makeIo("gc", {}, ["src/calc.bs:7:3"]);
+  const io = makeIo("gc", {}, ["src/calc.bls:7:3"]);
   const imp = lin.imports(io, gc.str);
   io.x.boom = (n) => {
     if (n === 0) imp.trap(1, "div zero", 0);
@@ -70,7 +70,7 @@ test("traps on direct WasmGC calls keep message and site and leave module usable
   assert.equal(boom, io.x.boom);
   assert.throws(
     () => boom(0),
-    (e) => e instanceof Trap && e.code === "divide_by_zero" && e.message === "divide_by_zero: div zero" && e.site === "src/calc.bs:7:3" && e.stack.includes("src/calc.bs:7:3")
+    (e) => e instanceof Trap && e.code === "divide_by_zero" && e.message === "divide_by_zero: div zero" && e.site === "src/calc.bls:7:3" && e.stack.includes("src/calc.bls:7:3")
   );
   assert.equal(boom(4), 25);
 });

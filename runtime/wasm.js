@@ -292,6 +292,6 @@ export async function instantiate(url, given, options) {
 // `sites` are the source positions that the module's traps name by number.
 export async function load(url, sites) {
   const io = new Io(sites);
-  io.start(await instantiate(url, { bs: memoryImports(io) }));
+  io.start(await instantiate(url, { bls: memoryImports(io) }));
   return io;
 }
