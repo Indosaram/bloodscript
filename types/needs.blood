@@ -60,7 +60,7 @@ pub fn Target.services(t: Target) -> Vec<str> {
     let names: Vec<str> = ["Clock", "Http", "Random"]
     match t {
         .Browser => { names.push("Dom"); names.push("UnsafeJs") }
-        .Server => { names.push("Db"); names.push("Fs"); names.push("UnsafeJs") }
+        .Server => { names.push("Db"); names.push("Fs"); names.push("Server"); names.push("UnsafeJs") }
         .Shared => {}
     }
     let out: Vec<str> = []

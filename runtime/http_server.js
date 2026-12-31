@@ -1,0 +1,669 @@
+// HTTP server implementation for std$Server on Node 22+ and Bun 1.4+.
+import { randomBytes } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { createServer } from "node:http";
+import { extname, join, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { BsMap } from "./collections.js";
+import { Fail } from "./core.js";
+import { message } from "./services.js";
+
+const DEFAULT_HOST = "127.0.0.1";
+const DEFAULT_PORT = 3000;
+const DEFAULT_MAX_BODY = 65536; // 64 KiB
+const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
+const DEFAULT_HEADERS_TIMEOUT_MS = 10000;
+const DEFAULT_KEEP_ALIVE_MS = 5000;
+const DEFAULT_MAX_HEADERS = 100;
+const STREAM_FILE_THRESHOLD = 65536;
+const API_PREFIX = "/api/";
+
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9a-zA-Z]+$/;
+const UNSAFE_HEADER_VALUE_RE = /[\r\n\0\x01-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+const BUILT_CLIENT_ASSETS = new Set(["/app.js", "/app.js.map", "/app.wasm", "/app.gc.wasm"]);
+
+const DEFAULT_SECURITY_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+};
+
+const CONTENT_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".cjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".avif": "image/avif",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".eot": "application/vnd.ms-fontobject",
+  ".txt": "text/plain; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".pdf": "application/pdf",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mp3": "audio/mpeg",
+  ".ogg": "audio/ogg",
+  ".wav": "audio/wav",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
+};
+
+const utf8Fatal = new TextDecoder("utf-8", { fatal: true });
+
+function makeBsMap(entries) {
+  const m = new BsMap();
+  for (const [k, v] of entries) m.entries.set(k, [k, v]);
+  return m;
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function toDirPath(dir) {
+  if (!dir) return null;
+  if (dir instanceof URL) return fileURLToPath(dir);
+  const s = String(dir);
+  return s.startsWith("file:") ? fileURLToPath(s) : s;
+}
+
+// Inspects the raw request target before URL normalization so /../ and /%2e%2e/ are refused.
+export function decodeSafePath(rawUrl) {
+  const q = rawUrl.indexOf("?");
+  const h = rawUrl.indexOf("#");
+  const cut = q === -1 ? h : (h === -1 ? q : Math.min(q, h));
+  const raw = cut === -1 ? rawUrl : rawUrl.slice(0, cut);
+  if (/[\0\\]|%00|%5c/i.test(raw)) return { error: 403 };
+  let decoded;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return { error: 400 };
+  }
+  if (!decoded.startsWith("/") || decoded.includes("\0") || decoded.includes("\\")) return { error: 403 };
+  const parts = decoded.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    if (parts[i] === "." || parts[i] === "..") return { error: 403 };
+  }
+  return { path: decoded };
+}
+
+function hasDotSegment(decodedPath) {
+  return decodedPath.split("/").some((seg) => seg.startsWith(".") && seg.length > 0);
+}
+
+function isServerPath(decodedPath) {
+  const parts = decodedPath.split("/").filter(Boolean).map((p) => p.toLowerCase());
+  if (parts.length === 0) return false;
+  const last = parts[parts.length - 1];
+  if (
+    last.endsWith(".server.js") ||
+    last.endsWith(".server.js.map") ||
+    last.endsWith(".server.mjs") ||
+    last.endsWith(".server.mjs.map")
+  ) {
+    return true;
+  }
+  const first = parts[0];
+  return first === "modules" || first === "runtime" || first === "server" || first === "package.json" || first === "main.js";
+}
+
+export function parseCookies(header) {
+  const entries = [];
+  if (!header || typeof header !== "string") return makeBsMap(entries);
+  const seen = new Set();
+  for (const part of header.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const name = trimmed.slice(0, eq).trim().toWellFormed();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    let rawVal = trimmed.slice(eq + 1).trim();
+    if (rawVal.length >= 2 && rawVal.startsWith('"') && rawVal.endsWith('"')) {
+      rawVal = rawVal.slice(1, -1);
+    }
+    let val = rawVal;
+    try {
+      val = decodeURIComponent(rawVal);
+    } catch {
+      // Keep raw value if percent-encoding is malformed.
+    }
+    entries.push([name, val.toWellFormed()]);
+  }
+  return makeBsMap(entries);
+}
+
+export function parseQuery(search) {
+  const entries = [];
+  if (!search) return makeBsMap(entries);
+  const params = new URLSearchParams(search);
+  for (const [k, v] of params.entries()) {
+    entries.push([k.toWellFormed(), v.toWellFormed()]);
+  }
+  return makeBsMap(entries);
+}
+
+export function headersToBsMap(rawHeaders) {
+  const entries = [];
+  if (!rawHeaders) return makeBsMap(entries);
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    if (v === undefined) continue;
+    const low = k.toLowerCase();
+    const val = Array.isArray(v) ? v.join(low === "cookie" ? "; " : ", ") : String(v);
+    entries.push([low, val.toWellFormed()]);
+  }
+  return makeBsMap(entries);
+}
+
+function checkCsrf(method, reqHeaders) {
+  if (SAFE_METHODS.has(method)) return true;
+  const sfs = reqHeaders["sec-fetch-site"];
+  if (typeof sfs === "string" && sfs.length > 0) {
+    const v = sfs.trim().toLowerCase();
+    return v === "same-origin" || v === "none";
+  }
+  const origin = reqHeaders["origin"];
+  if (typeof origin === "string" && origin.length > 0) {
+    try {
+      const u = new URL(origin);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+      const host = reqHeaders["host"];
+      if (!host) return false;
+      return u.host.toLowerCase() === String(host).trim().toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function readBody(req, res, maxBytes) {
+  const cl = req.headers["content-length"];
+  if (cl !== undefined) {
+    const s = String(cl).trim();
+    if (!/^\d+$/.test(s)) return { error: 400 };
+    if (Number(s) > maxBytes) return { error: 413 };
+  }
+  const parts = [];
+  let size = 0;
+  try {
+    for await (const chunk of req) {
+      if (req.destroyed || res.destroyed) return { aborted: true };
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      size += buf.length;
+      if (size > maxBytes) {
+        req.resume();
+        return { error: 413 };
+      }
+      parts.push(buf);
+    }
+  } catch {
+    return { aborted: true };
+  }
+  if (req.aborted || req.complete === false) return { aborted: true };
+  if (size === 0) return { body: "" };
+  try {
+    return { body: utf8Fatal.decode(Buffer.concat(parts)) };
+  } catch {
+    return { error: 400 };
+  }
+}
+
+function matchesPageRoute(pathname, routes) {
+  for (const r of routes) {
+    if (r === "*" || r === pathname) return true;
+    if (r.endsWith("/*")) {
+      const prefix = r.slice(0, -1); // "/tasks/"
+      if (pathname.startsWith(prefix) || pathname === r.slice(0, -2)) return true;
+    }
+  }
+  return false;
+}
+
+function buildHtmlHead(opts, nonce) {
+  const lang = escapeHtml(opts.lang || "en");
+  const lines = [
+    "<!doctype html>",
+    `<html lang="${lang}">`,
+    "<head>",
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width">',
+  ];
+  if (opts.title) lines.push(`<title>${escapeHtml(opts.title)}</title>`);
+  if (opts.description) lines.push(`<meta name="description" content="${escapeHtml(opts.description)}">`);
+  if (opts.icon) lines.push(`<link rel="icon" href="${escapeHtml(opts.icon)}">`);
+  for (const href of opts.styles || []) {
+    lines.push(`<link rel="stylesheet" href="${escapeHtml(href)}">`);
+  }
+  lines.push(`<link rel="modulepreload" href="/app.js" nonce="${nonce}">`);
+  lines.push("</head>");
+  lines.push("<body>");
+  for (const id of opts.portals || []) {
+    lines.push(`<div id="${escapeHtml(id)}"></div>`);
+  }
+  return lines.join("\n") + "\n";
+}
+
+function buildResponseHeaders(rawPairs, status) {
+  const out = {};
+  const lowerSeen = new Set();
+  for (const pair of rawPairs || []) {
+    const name = String(pair[0]);
+    const value = String(pair[1]);
+    if (!HEADER_NAME_RE.test(name) || UNSAFE_HEADER_VALUE_RE.test(value)) {
+      throw new Error(`invalid response header: ${JSON.stringify(name)}`);
+    }
+    const low = name.toLowerCase();
+    lowerSeen.add(low);
+    if (Object.prototype.hasOwnProperty.call(out, low)) {
+      if (Array.isArray(out[low])) out[low].push(value);
+      else out[low] = [out[low], value];
+    } else {
+      out[low] = value;
+    }
+  }
+  for (const [k, v] of Object.entries(DEFAULT_SECURITY_HEADERS)) {
+    if (!lowerSeen.has(k)) out[k] = v;
+  }
+  if (status !== 204 && status !== 304 && !lowerSeen.has("content-type")) {
+    out["content-type"] = "text/plain; charset=utf-8";
+  }
+  return out;
+}
+
+function resolvePort(optPort) {
+  if (optPort && optPort.tag === 1) {
+    const p = optPort._0;
+    if (!Number.isInteger(p) || p < 0 || p > 65535) {
+      throw new Fail({ tag: 0, _0: `invalid port: ${p}` });
+    }
+    return p;
+  }
+  const envPort = process.env.PORT;
+  if (envPort !== undefined && envPort !== "") {
+    if (!/^\d+$/.test(envPort) || Number(envPort) > 65535) {
+      throw new Fail({ tag: 0, _0: `invalid PORT env var: ${envPort}` });
+    }
+    return Number(envPort);
+  }
+  return DEFAULT_PORT;
+}
+
+function normalizeOptions(raw) {
+  const o = raw && raw.tag === 1 ? raw._0 : (raw && raw.tag === 0 ? {} : (raw || {}));
+  return {
+    port: resolvePort(o.port),
+    host: o.host ?? DEFAULT_HOST,
+    max_body_bytes: o.max_body_bytes ?? DEFAULT_MAX_BODY,
+    request_timeout_ms: o.request_timeout_ms ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    page_routes: o.page_routes && o.page_routes.length > 0 ? o.page_routes : ["/"],
+    title: o.title ?? "",
+    description: o.description ?? "",
+    lang: o.lang ?? "en",
+    styles: o.styles ?? [],
+    icon: o.icon ?? "",
+    portals: o.portals ?? [],
+  };
+}
+
+async function resolveStaticFile(pathname, buildDirPath, publicRootReal) {
+  // Built client assets always take precedence over public/.
+  if (buildDirPath && BUILT_CLIENT_ASSETS.has(pathname)) {
+    const candidate = join(buildDirPath, pathname.slice(1));
+    try {
+      const st = await stat(candidate);
+      if (st.isFile()) return { path: candidate, size: st.size };
+    } catch {
+      return null;
+    }
+  }
+  if (publicRootReal) {
+    if (hasDotSegment(pathname) || isServerPath(pathname)) return { forbidden: true };
+    const rel = pathname.replace(/^\/+/, "");
+    if (!rel) return null;
+    try {
+      const real = await realpath(join(publicRootReal, rel));
+      if (real !== publicRootReal && !real.startsWith(publicRootReal + sep)) return { forbidden: true };
+      const st = await stat(real);
+      if (st.isFile()) return { path: real, size: st.size };
+    } catch (e) {
+      if (e?.code === "ENOENT" || e?.code === "ENOTDIR") return null;
+      return { forbidden: true };
+    }
+  }
+  return null;
+}
+
+function sendPlain(res, status, body, isHead = false) {
+  if (res.writableEnded || res.destroyed) return;
+  res.writeHead(status, { ...DEFAULT_SECURITY_HEADERS, "content-type": "text/plain; charset=utf-8" });
+  res.end(isHead || status === 204 || status === 304 ? undefined : body);
+}
+
+export function createServerService({
+  buildDir = null,
+  ssrStream: injectedSsrStream = null,
+  signal: externalSignal = null,
+  onListening = null,
+  quiet = false,
+} = {}) {
+  const buildDirPath = toDirPath(buildDir);
+
+  return {
+    async serve(ctx, handler, rawOptions) {
+      const opts = normalizeOptions(rawOptions);
+      if (!Number.isInteger(opts.max_body_bytes) || opts.max_body_bytes < 0) {
+        throw new Fail({ tag: 0, _0: `invalid max_body_bytes: ${opts.max_body_bytes}` });
+      }
+
+      let ssrStream = injectedSsrStream;
+      if (!ssrStream && buildDirPath) {
+        try {
+          const mod = await import(pathToFileURL(join(buildDirPath, "app.server.js")).href);
+          if (typeof mod.stream === "function") ssrStream = mod.stream;
+        } catch {
+          // No app.server.js (e.g. API-only server or `bls test`): SSR stays disabled.
+        }
+      }
+
+      let publicRootReal = null;
+      if (buildDirPath) {
+        try {
+          const real = await realpath(join(buildDirPath, "public"));
+          const st = await stat(real);
+          if (st.isDirectory()) publicRootReal = real;
+        } catch {
+          // No public/ directory beside the build output.
+        }
+      }
+
+      const activeCancels = new Set();
+      let closing = false;
+
+      const runHandler = async (method, path, search, reqHeaders, body) => {
+        const blsReq = {
+          method,
+          path,
+          query: parseQuery(search),
+          headers: headersToBsMap(reqHeaders),
+          cookies: parseCookies(reqHeaders["cookie"]),
+          body,
+        };
+        return await handler(ctx, blsReq);
+      };
+
+      const handleApi = async (req, res, method, pathname, search) => {
+        const isHead = method === "HEAD";
+        if (!checkCsrf(method, req.headers)) {
+          return sendPlain(res, 403, "", isHead);
+        }
+        let bodyText = "";
+        if (method !== "GET" && !isHead) {
+          const read = await readBody(req, res, opts.max_body_bytes);
+          if (read.aborted) return;
+          if (read.error) return sendPlain(res, read.error, "", isHead);
+          bodyText = read.body;
+        }
+        if (res.writableEnded || res.destroyed) return;
+        const r = await runHandler(isHead ? "GET" : method, pathname, search, req.headers, bodyText);
+        if (res.writableEnded || res.destroyed) return;
+        const status = Number.isInteger(r.status) ? r.status : 500;
+        const headers = buildResponseHeaders(r.headers, status);
+        res.writeHead(status, headers);
+        if (isHead || status === 204 || status === 304) {
+          res.end();
+        } else {
+          res.end(r.body ?? "");
+        }
+      };
+
+      const handlePage = async (req, res, method) => {
+        const nonce = randomBytes(16).toString("base64");
+        const csp = `default-src 'none'; script-src 'self' 'nonce-${nonce}' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`;
+        const pageHeaders = {
+          ...DEFAULT_SECURITY_HEADERS,
+          "content-type": "text/html; charset=utf-8",
+          "content-security-policy": csp,
+          "cache-control": "no-cache",
+        };
+        if (method === "HEAD") {
+          res.writeHead(200, pageHeaders);
+          res.end();
+          return;
+        }
+        const incomingCookie = req.headers["cookie"];
+        const inProcessFetch = async (url, init = {}) => {
+          const target = String(url);
+          const isRelative = target.startsWith("/") && !target.startsWith("//") && !target.startsWith("/\\");
+          if (!isRelative) return globalThis.fetch(url, init);
+          const u = new URL(target, "http://localhost");
+          if (u.origin !== "http://localhost" || !u.pathname.startsWith(API_PREFIX)) {
+            return globalThis.fetch(url, init);
+          }
+          const rawMethod = String(init.method ?? "GET").toUpperCase();
+          const isHead = rawMethod === "HEAD";
+          const fwdHeaders = {};
+          if (incomingCookie) fwdHeaders["cookie"] = incomingCookie;
+          if (init.headers) {
+            const h = new Headers(init.headers);
+            for (const [k, v] of h.entries()) fwdHeaders[k.toLowerCase()] = v;
+          }
+          const b = init.body === undefined || init.body === null ? "" : String(init.body);
+          const r = await runHandler(isHead ? "GET" : rawMethod, u.pathname, u.search, fwdHeaders, b);
+          const resHeaders = new Headers();
+          for (const [k, v] of r.headers || []) resHeaders.append(k, v);
+          const dropBody = isHead || r.status === 204 || r.status === 304;
+          return new Response(dropBody ? null : r.body, {
+            status: r.status,
+            statusText: r.status_text || "",
+            headers: resHeaders,
+          });
+        };
+
+        res.writeHead(200, pageHeaders);
+        res.write(buildHtmlHead(opts, nonce));
+        const readable = ssrStream({}, { services: { fetch: inProcessFetch }, nonce, script: "/app.js" });
+        const reader = readable.getReader();
+        const cancelStream = () => {
+          reader.cancel().catch(() => {});
+          if (!res.writableEnded && !res.destroyed) res.destroy();
+        };
+        const onClose = () => {
+          if (!res.writableEnded) reader.cancel().catch(() => {});
+        };
+        activeCancels.add(cancelStream);
+        res.on("close", onClose);
+        try {
+          for (;;) {
+            if (closing || res.writableEnded || res.destroyed) break;
+            const { done, value } = await reader.read();
+            if (done || closing || res.writableEnded || res.destroyed) break;
+            if (!res.write(value)) {
+              await new Promise((doneWait) => {
+                const finish = () => {
+                  res.off("drain", finish);
+                  res.off("close", finish);
+                  res.off("error", finish);
+                  doneWait();
+                };
+                res.on("drain", finish);
+                res.on("close", finish);
+                res.on("error", finish);
+              });
+            }
+          }
+          if (!closing && !res.writableEnded && !res.destroyed) res.end("</body>\n</html>\n");
+        } catch (e) {
+          if (!closing && !res.destroyed) {
+            console.error(e);
+            res.destroy();
+          }
+        } finally {
+          activeCancels.delete(cancelStream);
+          res.off("close", onClose);
+          try { reader.releaseLock(); } catch {}
+        }
+      };
+
+      const sendStaticFile = async (res, filePath, size, isHead) => {
+        const ct = CONTENT_TYPES[extname(filePath).toLowerCase()] || "application/octet-stream";
+        res.writeHead(200, { ...DEFAULT_SECURITY_HEADERS, "content-type": ct, "content-length": String(size) });
+        if (isHead || size === 0) {
+          res.end();
+          return;
+        }
+        if (size <= STREAM_FILE_THRESHOLD) {
+          const data = await readFile(filePath);
+          if (!res.writableEnded && !res.destroyed) res.end(data);
+          return;
+        }
+        await new Promise((done) => {
+          const rs = createReadStream(filePath);
+          const cleanup = () => {
+            res.off("close", onClose);
+            rs.off("error", onErr);
+            rs.off("end", done);
+          };
+          const onClose = () => {
+            if (!res.writableEnded) rs.destroy();
+            cleanup();
+            done();
+          };
+          const onErr = (err) => {
+            cleanup();
+            if (!res.destroyed) {
+              console.error(err);
+              res.destroy();
+            }
+            done();
+          };
+          res.on("close", onClose);
+          rs.on("error", onErr);
+          rs.on("end", () => { cleanup(); done(); });
+          rs.pipe(res);
+        });
+      };
+
+      const handle = async (req, res) => {
+        const method = String(req.method || "GET").toUpperCase();
+        const rawUrl = req.url || "/";
+        const qIdx = rawUrl.indexOf("?");
+        const search = qIdx === -1 ? "" : rawUrl.slice(qIdx);
+        const parsed = decodeSafePath(rawUrl);
+        if (parsed.error) {
+          return sendPlain(res, parsed.error, parsed.error === 403 ? "Forbidden" : "Bad Request", method === "HEAD");
+        }
+        const pathname = parsed.path;
+
+        if (pathname.startsWith(API_PREFIX)) {
+          return await handleApi(req, res, method, pathname, search);
+        }
+
+        const found = await resolveStaticFile(pathname, ssrStream ? buildDirPath : null, publicRootReal);
+        if (found?.forbidden) {
+          return sendPlain(res, 403, "Forbidden", method === "HEAD");
+        }
+        if (found?.path) {
+          if (method !== "GET" && method !== "HEAD") {
+            res.writeHead(405, { ...DEFAULT_SECURITY_HEADERS, allow: "GET, HEAD", "content-type": "text/plain; charset=utf-8" });
+            res.end();
+            return;
+          }
+          return await sendStaticFile(res, found.path, found.size, method === "HEAD");
+        }
+
+        if (ssrStream && matchesPageRoute(pathname, opts.page_routes)) {
+          if (method !== "GET" && method !== "HEAD") {
+            res.writeHead(405, { ...DEFAULT_SECURITY_HEADERS, allow: "GET, HEAD", "content-type": "text/plain; charset=utf-8" });
+            res.end();
+            return;
+          }
+          return await handlePage(req, res, method);
+        }
+
+        return sendPlain(res, 404, "There is nothing here.", method === "HEAD");
+      };
+
+      return await new Promise((stopped, failed) => {
+        const server = createServer((req, res) => {
+          req.on("error", () => {});
+          res.on("error", () => {});
+          handle(req, res).catch((e) => {
+            if (res.destroyed) return;
+            console.error(e);
+            if (!res.headersSent) {
+              res.writeHead(500, { ...DEFAULT_SECURITY_HEADERS, "content-type": "text/plain; charset=utf-8" });
+            }
+            if (!res.writableEnded && !res.destroyed) res.end();
+          });
+        });
+        server.headersTimeout = DEFAULT_HEADERS_TIMEOUT_MS;
+        server.requestTimeout = opts.request_timeout_ms;
+        server.keepAliveTimeout = DEFAULT_KEEP_ALIVE_MS;
+        server.maxHeadersCount = DEFAULT_MAX_HEADERS;
+
+        const stopServer = () => {
+          if (closing) return;
+          closing = true;
+          for (const cancel of Array.from(activeCancels)) cancel();
+          activeCancels.clear();
+          server.close();
+          server.closeAllConnections?.();
+        };
+
+        const cleanupSignals = () => {
+          process.off("SIGINT", stopServer);
+          process.off("SIGTERM", stopServer);
+          externalSignal?.removeEventListener("abort", stopServer);
+        };
+
+        server.on("error", (e) => {
+          cleanupSignals();
+          failed(new Fail({ tag: 0, _0: message(e) }));
+        });
+        server.on("close", () => {
+          cleanupSignals();
+          stopped();
+        });
+
+        process.once("SIGINT", stopServer);
+        process.once("SIGTERM", stopServer);
+        if (externalSignal) {
+          if (externalSignal.aborted) { stopServer(); return; }
+          externalSignal.addEventListener("abort", stopServer, { once: true });
+        }
+
+        server.listen(opts.port, opts.host, () => {
+          const addr = server.address();
+          const actualPort = typeof addr === "object" && addr ? addr.port : opts.port;
+          const displayHost = opts.host === "127.0.0.1" ? "localhost" : (opts.host.includes(":") ? `[${opts.host}]` : opts.host);
+          const url = `http://${displayHost}:${actualPort}/`;
+          if (!quiet) console.log(url);
+          onListening?.({ port: actualPort, host: opts.host, url, close: stopServer });
+        });
+      });
+    },
+  };
+}

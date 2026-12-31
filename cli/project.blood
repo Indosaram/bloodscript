@@ -99,7 +99,7 @@ fn build_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pr
     for i in 0..files.len() {
         let f = files[i]
         // What public/ holds is copied as it is.
-        if !f.data.is_empty() && (!f.path.starts_with("site/") || f.path.starts_with("site/islands/")) {
+        if !f.data.is_empty() && !f.path.starts_with("public/") && (!f.path.starts_with("site/") || f.path.starts_with("site/islands/")) {
             if wasm_stage.is_empty() {
                 let (pid, nonce) = std.sys.Fs.temp_seed("wasm")
                 wasm_stage = ".bls/wasm-$pid-$nonce"
@@ -290,6 +290,17 @@ priv fn build_files(
             let made = driver.emit_all_cached(g, env, "modules", "../runtime/index.js", js.Mode.Server, driver.EmitOpts { hot: false, need_maps: false }, SOURCE_HASH, ".bls/emit-server.bin")
             for f in made.files { files.push(f.clone()) }
             for x in extern_files(g)? { files.push(driver.OutFile { path: "modules/$x", text: std.sys.Fs.read_text(x)? }) }
+            if target == .Server {
+                let entry_dir = std.path.parent(entry) ?? ""
+                let pub_dir = if entry_dir.is_empty() || entry_dir == "." { "public" } else { "$entry_dir/public" }
+                if std.sys.Fs.exists(pub_dir)? {
+                    let pub_files: Vec<str> = []
+                    site_list(pub_dir, "", mut pub_files)?
+                    for p in pub_files {
+                        files.push(driver.OutFile { path: "public/$p", text: "", data: std.sys.Fs.read("$pub_dir/$p")? })
+                    }
+                }
+            }
             let stem = build_stem(entry)
             let module = js.output_path(entry)
             if page {
@@ -329,7 +340,7 @@ priv fn build_program(module: str) -> str {
 const { main } = await import(\"./modules/$module\");
 const { serverServices, Fail } = await import(\"./runtime/server.js\");
 try {
-  await (main.takesServices ? main(serverServices()) : main());
+  await (main.takesServices ? main(serverServices({ buildDir: new URL(\".\", import.meta.url) })) : main());
 } catch (e) {
   console.error(e instanceof Fail ? \"main failed:\" : \"main stopped:\", e instanceof Fail ? e.value : e?.site ? e.stack : e);
   process.exitCode = 1;

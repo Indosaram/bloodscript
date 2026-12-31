@@ -2,6 +2,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { BsMap } from "./collections.js";
 import { Fail } from "./core.js";
+import { createServerService } from "./http_server.js";
 import { message, sharedServices } from "./services.js";
 export { Fail, Trap } from "./core.js";
 
@@ -30,5 +31,6 @@ export function serverServices(options = {}) {
       query: (sql, args) => useDb(async (db) => (await db.query(sql, args)).map(toMap)),
       execute: (sql, args) => useDb((db) => db.execute(sql, args)),
     },
+    std$Server: createServerService(options),
   });
 }
