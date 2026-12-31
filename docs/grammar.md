@@ -1,6 +1,6 @@
 # BloodScript grammar
 
-This file is the contract for the lexer, parser, and printer. `.bs` and `.bsx` use the same grammar; `view` items and markup are accepted only in `.bsx`. BloodScript is garbage collected, so there is no ownership syntax.
+This file is the contract for the lexer, parser, and printer. `.bls` and `.blsx` use the same grammar; `view` items and markup are accepted only in `.blsx`. BloodScript is garbage collected, so there is no ownership syntax.
 
 ## Lexical rules
 - Source is UTF-8. Spans are byte offsets, `start` inclusive and `end` exclusive. Lines and columns are derived from spans and start at 1; columns count bytes.

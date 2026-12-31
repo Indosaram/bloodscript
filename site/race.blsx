@@ -1,0 +1,20 @@
+struct Lane { name: str, ms: str, class: str }
+
+export view Race() {
+    signal run = 0
+    let lanes = [
+        Lane { name: "BloodScript", ms: "10.8 ms", class: "bar blood" },
+        Lane { name: "Solid 1.9", ms: "9.6 ms", class: "bar solid" },
+        Lane { name: "React 19", ms: "114.8 ms", class: "bar react" },
+    ]
+    // The island is loaded when it is seen, and that starts the race.
+    effect { run = 1 }
+    <div class="race">
+        <For each={[run]} key={fn(n) { n }}>{fn(n) {
+            <dl class={if n == 0 { "waiting" } else { "running" }}><For each={lanes} key={fn(l) { l.name }}>{fn(l) {
+                <div><dt>{l.name}</dt><dd><span class={l.class}><i/></span><b>{l.ms}</b></dd></div>
+            }}</For></dl>
+        }}</For>
+        <p><span>Script time to render 10,000 rows. Shorter is faster. Played 30 times slower.</span> <button class="button" type="button" on:click={fn() { run = run + 1 }}>Race again</button></p>
+    </div>
+}
