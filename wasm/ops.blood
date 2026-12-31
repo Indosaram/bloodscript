@@ -28,12 +28,14 @@ fn helper(mut w: Gen, name: str) -> u64 {
     let key = "helper $name"
     if w.made.lookup(key) is .Some(at) { return at }
     if w.out.gc && name is "concat" | "text_eq" | "text_cmp" { return w.imported(match name { "text_eq" => "equals", "text_cmp" => "compare", _ => "concat" }) }
+    if w.out.gc && name is "from_text" | "to_text" {
+        ensure_bytes_exports(mut w)
+        return w.imported(name)
+    }
     let words = name.split(" ")
     let made = match words[0] {
         "conv" => helper_convert(w, words[1], words[2]),
         "arith" => helper_arith(w, words[1], words[2]),
-        "from_text" => object_from_text(mut w),
-        "to_text" => object_to_text(mut w),
         "push" if w.out.gc => object_push(mut w, helper_val(words[1])),
         "alloc" => helper_alloc(w),
         "reset" => helper_reset(w),
