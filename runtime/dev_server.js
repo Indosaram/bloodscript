@@ -515,16 +515,24 @@ function injectClientScript(html, build) {
 function isIgnoredRelPath(rel, outRelPrefix) {
   if (!rel) return true;
   if (outRelPrefix && (rel === outRelPrefix || rel.startsWith(outRelPrefix + "/"))) return true;
-  const first = rel.split("/")[0];
-  if (IGNORED_DIRS.has(first)) return true;
+  for (const part of rel.split("/")) {
+    if (IGNORED_DIRS.has(part)) return true;
+  }
   return false;
 }
 
 function isTempFilename(rel) {
   const base = posix.basename(rel);
-  return base.startsWith(".#") || base.endsWith("~") || base.endsWith(".swp") ||
-    base.endsWith(".swo") || base.endsWith(".swx") || base.endsWith(".tmp") ||
-    base.includes(".tmp.");
+  return base === "4913" || base.startsWith(".#") || base.startsWith(".~") ||
+    base.endsWith("~") || base.endsWith(".swp") || base.endsWith(".swo") ||
+    base.endsWith(".swx") || base.endsWith(".swn") || base.endsWith(".swm") ||
+    base.endsWith(".tmp") || base.includes(".tmp.") || base.endsWith(".part") ||
+    base.endsWith(".crdownload") || base.endsWith("___jb_tmp___") ||
+    base.endsWith("___jb_old___") || base.endsWith("___jb_bak___");
+}
+
+function hashBytes(buf) {
+  return createHash("sha256").update(buf).digest("hex");
 }
 
 async function listenWithPortFallback(server, host, port, strictPort) {
@@ -564,7 +572,9 @@ export async function startDevServer(options = {}) {
   const hasExplicitPort = options.port !== undefined && options.port !== null;
   const requestedPort = hasExplicitPort ? Number(options.port) : 5173;
   const strictPort = options.strictPort !== undefined ? Boolean(options.strictPort) : hasExplicitPort;
-  const debounceMs = options.debounceMs ?? 25;
+  const debounceMs = options.debounceMs ?? 8;
+  const emptyGraceMs = options.emptyGraceMs ?? 250;
+  const missingGraceMs = options.missingGraceMs ?? 25;
   const keepaliveMs = options.keepaliveMs ?? 15000;
   const restartDelayMs = options.restartDelayMs ?? 50;
   const compilerCmd = options.compilerCmd || process.env.BLS_BIN || "bls";
@@ -589,13 +599,17 @@ export async function startDevServer(options = {}) {
   let consecutiveCrashes = 0;
   let restartTimer = null;
   let debounceTimer = null;
+  let settleTimer = null;
   let publicReloadTimer = null;
   const pendingChanged = new Set();
   let pendingFull = false;
   const watchedSources = new Set();
+  const fileDigests = new Map(); // relPath -> { size, hash }
+  const deferredEmpty = new Map(); // relPath -> deadlineMs
+  const deferredMissing = new Map(); // relPath -> deadlineMs
 
   // Watcher state
-  const watchers = new Map(); // dirPath -> FSWatcher
+  const watchers = new Map(); // dirPath -> { watcher, ino, dev }
   let recursiveWatch = false;
 
   function broadcast(payload) {
@@ -731,6 +745,136 @@ export async function startDevServer(options = {}) {
         watchedSources.add(s.replace(/\\/g, "/").replace(/^\.\//, ""));
       }
     }
+    for (const k of [...fileDigests.keys()]) {
+      if (!watchedSources.has(k)) fileDigests.delete(k);
+    }
+  }
+
+  // With `since`, a file saved after that time gets no digest: the compiler may have read it before the save.
+  async function syncFileDigests(refreshAll = false, since = Infinity) {
+    const targets = [];
+    for (const rel of watchedSources) {
+      if (refreshAll || !fileDigests.has(rel)) targets.push(rel);
+    }
+    if (targets.length === 0) return;
+    await runPool(targets, 32, async (rel) => {
+      try {
+        const path = join(realRoot, rel);
+        const { ctimeMs } = await stat(path);
+        const buf = await readFile(path);
+        // The clock of the file system can be some milliseconds behind.
+        if (ctimeMs >= since - 20) fileDigests.delete(rel);
+        else fileDigests.set(rel, { size: buf.length, hash: hashBytes(buf), ctimeMs });
+      } catch {
+        fileDigests.delete(rel);
+      }
+    });
+  }
+
+  // A file saved between its digest and the end of the compile may have been read by the compiler in another state than
+  // the digest names. Without the digest, going back to the old text (git stash) is seen as the change that it is.
+  async function dropStaleDigests(files) {
+    await runPool(files, 32, async (rel) => {
+      const known = fileDigests.get(rel);
+      if (!known) return;
+      try { if ((await stat(join(realRoot, rel))).ctimeMs !== known.ctimeMs) fileDigests.delete(rel); }
+      catch { fileDigests.delete(rel); }
+    });
+  }
+
+  function scheduleSettleRecheck(delayMs) {
+    if (closing || settleTimer) return;
+    settleTimer = setTimeout(() => {
+      settleTimer = null;
+      if (closing) return;
+      for (const rel of deferredEmpty.keys()) pendingChanged.add(rel);
+      for (const rel of deferredMissing.keys()) pendingChanged.add(rel);
+      if (pendingChanged.size > 0 && !compiling) runCompileLoop();
+    }, Math.max(5, delayMs));
+    settleTimer.unref?.();
+  }
+
+  async function resolvePendingChanges(candidates) {
+    // Bulk bursts (e.g. git checkout / stash changing hundreds of files) can overflow OS watcher queues
+    // and silently drop individual file events; escalate to a full incremental scan so nothing is missed.
+    if (candidates.length >= 32) {
+      deferredEmpty.clear();
+      deferredMissing.clear();
+      return { mode: "full" };
+    }
+    const lowerWatched = new Map();
+    for (const s of watchedSources) lowerWatched.set(s.toLowerCase(), s);
+    const seenLower = new Map();
+    for (const rel of candidates) {
+      const low = rel.toLowerCase();
+      if ((seenLower.has(low) && seenLower.get(low) !== rel) ||
+          (!watchedSources.has(rel) && lowerWatched.has(low) && lowerWatched.get(low) !== rel)) {
+        deferredEmpty.clear();
+        deferredMissing.clear();
+        return { mode: "full" };
+      }
+      seenLower.set(low, rel);
+    }
+
+    const now = Date.now();
+    const effective = [];
+    let nextRecheck = Infinity;
+
+    await runPool(candidates, 32, async (rel) => {
+      try {
+        const path = join(realRoot, rel);
+        const { ctimeMs } = await stat(path);
+        const buf = await readFile(path);
+        deferredMissing.delete(rel);
+        const prev = fileDigests.get(rel);
+        if (buf.length === 0 && prev && prev.size > 0 && emptyGraceMs > 0) {
+          let deadline = deferredEmpty.get(rel);
+          if (deadline === undefined) {
+            deadline = now + emptyGraceMs;
+            deferredEmpty.set(rel, deadline);
+          }
+          if (now < deadline) {
+            nextRecheck = Math.min(nextRecheck, Math.min(30, deadline - now));
+            return;
+          }
+        }
+        deferredEmpty.delete(rel);
+        const hash = hashBytes(buf);
+        if (prev && prev.size === buf.length && prev.hash === hash) return;
+        fileDigests.set(rel, { size: buf.length, hash, ctimeMs });
+        effective.push(rel);
+      } catch (e) {
+        if (e?.code === "ENOENT" || e?.code === "ENOTDIR") {
+          const wasKnown = watchedSources.has(rel) || fileDigests.has(rel);
+          if (!wasKnown) {
+            deferredEmpty.delete(rel);
+            deferredMissing.delete(rel);
+            return;
+          }
+          if (missingGraceMs > 0) {
+            let deadline = deferredMissing.get(rel);
+            if (deadline === undefined) {
+              deadline = now + missingGraceMs;
+              deferredMissing.set(rel, deadline);
+            }
+            if (now < deadline) {
+              nextRecheck = Math.min(nextRecheck, deadline - now);
+              return;
+            }
+          }
+          deferredMissing.delete(rel);
+          deferredEmpty.delete(rel);
+          fileDigests.delete(rel);
+          effective.push(rel);
+        } else {
+          effective.push(rel);
+        }
+      }
+    });
+
+    if (nextRecheck < Infinity) scheduleSettleRecheck(nextRecheck);
+    if (effective.length === 0) return { mode: "skip" };
+    return { mode: "changed", changed: effective };
   }
 
   async function runCompileLoop() {
@@ -739,13 +883,36 @@ export async function startDevServer(options = {}) {
     try {
       while (!closing && (pendingFull || pendingChanged.size > 0 || !hasCompletedInitial)) {
         const isInitial = !hasCompletedInitial;
-        const useFull = isInitial || pendingFull || needsFullCompile;
-        const changed = useFull ? [] : [...pendingChanged];
+        let useFull = isInitial || pendingFull || needsFullCompile;
+        const rawCandidates = useFull ? [] : [...pendingChanged];
         pendingFull = false;
         pendingChanged.clear();
         needsFullCompile = false;
 
+        let changed = [];
+        if (!useFull) {
+          const resolved = await resolvePendingChanges(rawCandidates);
+          if (closing) break;
+          if (resolved.mode === "skip") continue;
+          if (resolved.mode === "full") {
+            useFull = true;
+            changed = [];
+          } else {
+            changed = resolved.changed;
+          }
+        } else {
+          deferredEmpty.clear();
+          deferredMissing.clear();
+          if (!isInitial) {
+            // Snapshot digests BEFORE sending a full compile so edits arriving during compile
+            // can never be overwritten as "already compiled".
+            await syncFileDigests(true);
+            if (closing) break;
+          }
+        }
+
         let msg;
+        const sentAt = Date.now();
         try {
           msg = await sendCompileRequest(changed);
         } catch (err) {
@@ -765,6 +932,8 @@ export async function startDevServer(options = {}) {
         if (closing) break;
         consecutiveCrashes = 0;
         updateWatchedSources(msg.sources);
+        if (!isInitial) await dropStaleDigests(useFull ? [...fileDigests.keys()] : changed);
+        await syncFileDigests(isInitial, sentAt);
 
         if (msg.ok) {
           const hadError = lastErrors !== null;
@@ -822,6 +991,16 @@ export async function startDevServer(options = {}) {
     publicReloadTimer.unref?.();
   }
 
+  function detachDirWatcherTree(absDir) {
+    const prefix = absDir + sep;
+    for (const [dirPath, entry] of watchers) {
+      if (dirPath === absDir || dirPath.startsWith(prefix)) {
+        try { entry.watcher.close(); } catch {}
+        watchers.delete(dirPath);
+      }
+    }
+  }
+
   async function scanDirForSources(absDir, relDir) {
     try {
       const entries = await readdir(absDir, { withFileTypes: true });
@@ -861,6 +1040,14 @@ export async function startDevServer(options = {}) {
 
     if (rel === "public" || rel.startsWith("public/")) {
       schedulePublicReload();
+      if (!recursiveWatch) {
+        const abs = join(realRoot, rel);
+        stat(abs).then((st) => {
+          if (!closing && st.isDirectory()) attachDirWatcher(abs);
+        }).catch(() => {
+          if (!closing) detachDirWatcherTree(abs);
+        });
+      }
       return;
     }
 
@@ -876,45 +1063,72 @@ export async function startDevServer(options = {}) {
       return;
     }
 
+    const abs = join(realRoot, rel);
     if (isAncestorOfWatched(rel)) {
       scheduleCompile(null);
+      if (!recursiveWatch) {
+        stat(abs).then((st) => {
+          if (!closing && st.isDirectory()) attachDirWatcher(abs);
+        }).catch(() => {
+          if (!closing) detachDirWatcherTree(abs);
+        });
+      }
       return;
     }
 
     // Check if a new directory was created (and watch / scan it), or macOS libuv root-dir coalesced event.
-    const abs = join(realRoot, rel);
-    stat(abs).then((st) => {
+    stat(abs).then(async (st) => {
       if (closing) return;
       if (st.isDirectory()) {
-        if (!recursiveWatch) attachDirWatcher(abs);
-        scanDirForSources(abs, rel);
+        if (!recursiveWatch) await attachDirWatcher(abs);
+        await scanDirForSources(abs, rel);
       }
     }).catch(() => {
-      if (!closing && baseRel === "" && rel === rootBase) {
+      if (closing) return;
+      if (!recursiveWatch) detachDirWatcherTree(abs);
+      if (baseRel === "" && rel === rootBase) {
         scheduleCompile(null);
       }
     });
   }
 
   async function attachDirWatcher(absDir) {
-    if (closing || watchers.has(absDir)) return;
+    if (closing) return;
     const relDir = relative(realRoot, absDir).split(sep).join("/");
     if (relDir && isIgnoredRelPath(relDir, outRelPrefix)) return;
+    let st;
+    try {
+      st = await stat(absDir);
+      if (!st.isDirectory()) return;
+    } catch {
+      detachDirWatcherTree(absDir);
+      return;
+    }
+    const existing = watchers.get(absDir);
+    if (existing) {
+      if (existing.ino === st.ino && existing.dev === st.dev) return;
+      detachDirWatcherTree(absDir);
+    }
     try {
       const w = watch(absDir, { recursive: false }, (_ev, fname) => handleFsEvent(relDir, fname));
       w.on("error", () => {
-        w.close();
-        watchers.delete(absDir);
+        const cur = watchers.get(absDir);
+        if (cur && cur.watcher === w) watchers.delete(absDir);
+        try { w.close(); } catch {}
       });
-      watchers.set(absDir, w);
+      watchers.set(absDir, { watcher: w, ino: st.ino, dev: st.dev });
       const entries = await readdir(absDir, { withFileTypes: true });
+      const subDirs = [];
       for (const ent of entries) {
         if (ent.isDirectory()) {
           const subRel = relDir ? `${relDir}/${ent.name}` : ent.name;
           if (!isIgnoredRelPath(subRel, outRelPrefix)) {
-            await attachDirWatcher(join(absDir, ent.name));
+            subDirs.push(join(absDir, ent.name));
           }
         }
+      }
+      if (subDirs.length > 0) {
+        await runPool(subDirs, 32, (sub) => attachDirWatcher(sub));
       }
     } catch {
       // Directory vanished before watching.
@@ -922,15 +1136,25 @@ export async function startDevServer(options = {}) {
   }
 
   async function startWatcher() {
-    try {
-      const w = watch(realRoot, { recursive: true }, (_ev, fname) => handleFsEvent("", fname));
-      w.on("error", () => {});
-      watchers.set(realRoot, w);
-      recursiveWatch = true;
-    } catch {
-      recursiveWatch = false;
-      await attachDirWatcher(realRoot);
+    // Only use recursive: true on macOS/Windows (OS-native FSEvents/ReadDirectoryChangesW).
+    // On Linux, recursive: true walks every subdirectory including node_modules (50k+ files).
+    const wantRecursive = options.recursiveWatch !== undefined
+      ? Boolean(options.recursiveWatch)
+      : (process.platform === "darwin" || process.platform === "win32");
+    if (wantRecursive) {
+      try {
+        const st = await stat(realRoot);
+        const w = watch(realRoot, { recursive: true }, (_ev, fname) => handleFsEvent("", fname));
+        w.on("error", () => {});
+        watchers.set(realRoot, { watcher: w, ino: st.ino, dev: st.dev });
+        recursiveWatch = true;
+        return;
+      } catch {
+        // Fall back to per-directory watching.
+      }
     }
+    recursiveWatch = false;
+    await attachDirWatcher(realRoot);
   }
 
   // Static page rendering helper (when pages/*.blsx server modules exist or renderPage hook is provided).
@@ -1110,11 +1334,12 @@ export async function startDevServer(options = {}) {
     firstDone();
     clearInterval(keepaliveTimer);
     if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+    if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
     if (publicReloadTimer) { clearTimeout(publicReloadTimer); publicReloadTimer = null; }
 
-    for (const w of watchers.values()) {
-      try { w.close(); } catch {}
+    for (const entry of watchers.values()) {
+      try { entry.watcher.close(); } catch {}
     }
     watchers.clear();
 
