@@ -38,7 +38,7 @@ priv fn main_failed(why: str) -> u8 needs { std.sys.Stdio } {
     2
 }
 
-priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if args.is_empty() { return main_failed("no command\n${USAGE}") }
     match args[0] {
         "--version" => { std.sys.Stdio.write_out(version_text())?; return 0 }
@@ -51,6 +51,7 @@ priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             return 0
         }
         "lsp" => { return lsp.serve(SOURCE_HASH)? }
+        "dev-compile" => { return dev_compile_command(args)? }
         "check" | "build" | "test" => {}
         other => { return main_failed("unknown command `$other`\n${USAGE}") }
     }

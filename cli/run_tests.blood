@@ -196,3 +196,273 @@ test "t10_embedded_runtime_is_current" {
         assert count == runtime_files().len()
     }
 }
+
+test "t22_dev_compile_incremental_and_errors" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev-compile-core", "node - $$bls <<'EOF'
+const { spawn } = require(\"node:child_process\");
+const fs = require(\"node:fs\");
+const readline = require(\"node:readline\");
+const assert = require(\"node:assert/strict\");
+
+const bls = process.argv[2];
+fs.mkdirSync(\"src\", { recursive: true });
+fs.writeFileSync(\"src/types.bls\", \"export enum Mode { A, B }\\nexport struct User { name: str }\\n\");
+fs.writeFileSync(\"src/user.blsx\", \"import { Mode, User } from \\\"./types.bls\\\"\\nexport view UserCard(m: Mode, u: User) { <div>{match m { Mode.A => u.name, Mode.B => \\\"b\\\" }}</div> }\\n\");
+fs.writeFileSync(\"src/leaf.blsx\", \"export view Leaf() { <p>v1</p> }\\n\");
+fs.writeFileSync(\"app.blsx\", \"import { Mode, User } from \\\"./src/types.bls\\\"\\nimport { UserCard } from \\\"./src/user.blsx\\\"\\nimport { Leaf } from \\\"./src/leaf.blsx\\\"\\nexport view App() { <main><UserCard m={Mode.A} u={User { name: \\\"ok\\\" }}/><Leaf/></main> }\\n\");
+
+(async () => {
+  const child = spawn(bls, [\"dev-compile\"], { stdio: [\"pipe\", \"pipe\", \"pipe\"] });
+  const rl = readline.createInterface({ input: child.stdout });
+  const nextLine = () => new Promise((res) => rl.once(\"line\", res));
+  let id = 0;
+  const req = async (changed) => {
+    const mine = ++id;
+    child.stdin.write(JSON.stringify({ id: mine, changed }) + \"\\n\");
+    const r = JSON.parse(await nextLine());
+    assert.equal(r.id, mine);
+    assert.equal(typeof r.ms, \"number\");
+    return r;
+  };
+
+  // 1. Initial full compile
+  let r = await req([]);
+  assert.equal(r.ok, true);
+  assert.equal(r.entry, \"modules/app.js\");
+  assert.deepEqual(r.removed, []);
+  assert.deepEqual(r.sources, [\"app.blsx\", \"src/leaf.blsx\", \"src/types.bls\", \"src/user.blsx\"]);
+  assert.ok(r.written.includes(\"modules/app.js\"));
+  assert.ok(r.written.includes(\"modules/src/leaf.js\"));
+  assert.ok(r.written.includes(\"runtime/index.js\"));
+  assert.ok(r.written.every((p) => !p.endsWith(\".map\")));
+  assert.ok(fs.existsSync(\".bls/dev/out/modules/src/leaf.js.map\"));
+
+  // 2. Leaf edit writes only leaf.js, leaving app.js untouched
+  const appBefore = fs.readFileSync(\".bls/dev/out/modules/app.js\", \"utf8\");
+  fs.writeFileSync(\"src/leaf.blsx\", \"export view Leaf() { <p>v2</p> }\\n\");
+  r = await req([\"src/leaf.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, [\"modules/src/leaf.js\"]);
+  assert.deepEqual(r.removed, []);
+  assert.ok(fs.readFileSync(\".bls/dev/out/modules/src/leaf.js\", \"utf8\").includes(\"v2\"));
+  assert.equal(fs.readFileSync(\".bls/dev/out/modules/app.js\", \"utf8\"), appBefore);
+
+  // 3. No-op edit writes nothing
+  r = await req([\"src/leaf.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, []);
+
+  // 4. Syntax error leaves output unchanged and reports sources + frame
+  const leafGood = fs.readFileSync(\".bls/dev/out/modules/src/leaf.js\", \"utf8\");
+  fs.writeFileSync(\"src/leaf.blsx\", \"export view Leaf( { <p>broken</p> }\\n\");
+  r = await req([\"src/leaf.blsx\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.length >= 1);
+  assert.equal(r.errors[0].file, \"src/leaf.blsx\");
+  assert.ok(r.errors[0].line >= 1 && r.errors[0].column >= 1);
+  assert.ok(r.errors[0].frame.includes(\"^\"));
+  assert.ok(r.sources.includes(\"src/leaf.blsx\"));
+  assert.equal(fs.readFileSync(\".bls/dev/out/modules/src/leaf.js\", \"utf8\"), leafGood);
+
+  // 5. Type error leaves output unchanged
+  fs.writeFileSync(\"src/leaf.blsx\", \"fn bad() -> i32 { \\\"nope\\\" }\\nexport view Leaf() { <p>{bad()}</p> }\\n\");
+  r = await req([\"src/leaf.blsx\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.file === \"src/leaf.blsx\" && e.code.startsWith(\"E_\") && e.frame.includes(\"^\")));
+  assert.equal(fs.readFileSync(\".bls/dev/out/modules/src/leaf.js\", \"utf8\"), leafGood);
+
+  // 6. Error fixed back to previous content writes nothing; fixed to new writes leaf.js
+  fs.writeFileSync(\"src/leaf.blsx\", \"export view Leaf() { <p>v2</p> }\\n\");
+  r = await req([\"src/leaf.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, []);
+  fs.writeFileSync(\"src/leaf.blsx\", \"export view Leaf() { <p>v3</p> }\\n\");
+  r = await req([\"src/leaf.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, [\"modules/src/leaf.js\"]);
+
+  // 7. Change of a type used by others re-emits dependents whose JS changes (enum tag reorder)
+  fs.writeFileSync(\"src/types.bls\", \"export enum Mode { B, A }\\nexport struct User { name: str }\\n\");
+  r = await req([\"src/types.bls\"]);
+  assert.equal(r.ok, true);
+  assert.ok(r.written.includes(\"modules/src/types.js\"));
+  assert.ok(r.written.includes(\"modules/src/user.js\"));
+  assert.ok(!r.written.includes(\"modules/src/leaf.js\"));
+
+  // Breaking type change reports error in dependent and leaves output untouched
+  const userBefore = fs.readFileSync(\".bls/dev/out/modules/src/user.js\", \"utf8\");
+  fs.writeFileSync(\"src/types.bls\", \"export enum Mode { B, A }\\nexport struct User { title: str }\\n\");
+  r = await req([\"src/types.bls\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.file === \"src/user.blsx\" || e.file === \"app.blsx\"));
+  assert.equal(fs.readFileSync(\".bls/dev/out/modules/src/user.js\", \"utf8\"), userBefore);
+  fs.writeFileSync(\"src/types.bls\", \"export enum Mode { B, A }\\nexport struct User { name: str }\\n\");
+  r = await req([\"src/types.bls\"]);
+  assert.equal(r.ok, true);
+
+  // 8. Missing import then the file appears (also tests module added)
+  fs.writeFileSync(\"app.blsx\", \"import { Mode, User } from \\\"./src/types.bls\\\"\\nimport { UserCard } from \\\"./src/user.blsx\\\"\\nimport { Leaf } from \\\"./src/leaf.blsx\\\"\\nimport { Extra } from \\\"./src/extra.blsx\\\"\\nexport view App() { <main><UserCard m={Mode.A} u={User { name: \\\"ok\\\" }}/><Leaf/><Extra/></main> }\\n\");
+  r = await req([\"app.blsx\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_IMPORT_MISSING\"));
+  assert.ok(r.sources.includes(\"src/extra.blsx\"));
+
+  fs.writeFileSync(\"src/extra.blsx\", \"export view Extra() { <span>extra</span> }\\n\");
+  r = await req([\"src/extra.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, [\"modules/app.js\", \"modules/src/extra.js\"]);
+  assert.ok(r.sources.includes(\"src/extra.blsx\"));
+
+  // 9. Deleted module: while still imported -> error, output untouched; once unimported -> removed
+  fs.unlinkSync(\"src/extra.blsx\");
+  r = await req([\"src/extra.blsx\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_IMPORT_MISSING\"));
+  assert.ok(r.sources.includes(\"src/extra.blsx\"));
+  assert.ok(fs.existsSync(\".bls/dev/out/modules/src/extra.js\"));
+
+  fs.writeFileSync(\"app.blsx\", \"import { Mode, User } from \\\"./src/types.bls\\\"\\nimport { UserCard } from \\\"./src/user.blsx\\\"\\nimport { Leaf } from \\\"./src/leaf.blsx\\\"\\nexport view App() { <main><UserCard m={Mode.A} u={User { name: \\\"ok\\\" }}/><Leaf/></main> }\\n\");
+  r = await req([\"app.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.removed, [\"modules/src/extra.js\"]);
+  assert.ok(!fs.existsSync(\".bls/dev/out/modules/src/extra.js\"));
+  assert.ok(!fs.existsSync(\".bls/dev/out/modules/src/extra.js.map\"));
+  assert.ok(!r.sources.includes(\"src/extra.blsx\"));
+
+  // 10. Import cycle -> error with both files watched, then recover
+  fs.writeFileSync(\"src/cyc_a.blsx\", \"import { CycB } from \\\"./cyc_b.blsx\\\"\\nexport view CycA() { <CycB/> }\\n\");
+  fs.writeFileSync(\"src/cyc_b.blsx\", \"import { CycA } from \\\"./cyc_a.blsx\\\"\\nexport view CycB() { <CycA/> }\\n\");
+  fs.writeFileSync(\"app.blsx\", \"import { CycA } from \\\"./src/cyc_a.blsx\\\"\\nexport view App() { <CycA/> }\\n\");
+  r = await req([\"app.blsx\", \"src/cyc_a.blsx\", \"src/cyc_b.blsx\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_IMPORT_CYCLE\"));
+  assert.ok(r.sources.includes(\"src/cyc_a.blsx\") && r.sources.includes(\"src/cyc_b.blsx\"));
+
+  fs.writeFileSync(\"src/cyc_b.blsx\", \"export view CycB() { <b>ok</b> }\\n\");
+  r = await req([\"src/cyc_b.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.ok(r.written.includes(\"modules/src/cyc_a.js\") && r.written.includes(\"modules/src/cyc_b.js\"));
+
+  // 11. Closing stdin ends child cleanly with code 0
+  child.stdin.end();
+  const code = await new Promise((res) => child.once(\"close\", res));
+  assert.equal(code, 0);
+  console.log(\"ok\");
+})();
+EOF")?
+        assert got == "ok\n"
+    }
+}
+
+test "t22_dev_compile_wasm_extern_and_no_app" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev-compile-extra", "node - $$bls <<'EOF'
+const { spawn } = require(\"node:child_process\");
+const fs = require(\"node:fs\");
+const readline = require(\"node:readline\");
+const assert = require(\"node:assert/strict\");
+
+const bls = process.argv[2];
+
+async function start(args, cwd) {
+  const child = spawn(bls, [\"dev-compile\", ...args], { cwd, stdio: [\"pipe\", \"pipe\", \"pipe\"] });
+  const rl = readline.createInterface({ input: child.stdout });
+  const nextLine = () => new Promise((res) => rl.once(\"line\", res));
+  let id = 0;
+  return {
+    req: async (changed) => {
+      const mine = ++id;
+      child.stdin.write(JSON.stringify({ id: mine, changed }) + \"\\n\");
+      const r = JSON.parse(await nextLine());
+      assert.equal(r.id, mine);
+      return r;
+    },
+    close: async () => {
+      child.stdin.end();
+      const code = await new Promise((res) => child.once(\"close\", res));
+      assert.equal(code, 0);
+    },
+  };
+}
+
+(async () => {
+  // 1. Project without app.blsx (no FILE arg) -> clean error, watches app.blsx, recovers when app.blsx appears
+  fs.mkdirSync(\"noapp\", { recursive: true });
+  let p = await start([], \"noapp\");
+  let r = await p.req([]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_IMPORT_MISSING\" && e.file === \"app.blsx\"));
+  assert.deepEqual(r.sources, [\"app.blsx\"]);
+  assert.ok(!fs.existsSync(\"noapp/.bls/dev/out\"));
+
+  fs.writeFileSync(\"noapp/app.blsx\", \"export view App() { <p>hello</p> }\\n\");
+  r = await p.req([\"app.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.equal(r.entry, \"modules/app.js\");
+  assert.ok(r.written.includes(\"modules/app.js\"));
+  await p.close();
+
+  // 2. Project without app.blsx with explicit FILE argument
+  fs.mkdirSync(\"custom\", { recursive: true });
+  fs.writeFileSync(\"custom/entry.blsx\", \"export view App() { <p>custom</p> }\\n\");
+  p = await start([\"entry.blsx\"], \"custom\");
+  r = await p.req([]);
+  assert.equal(r.ok, true);
+  assert.equal(r.entry, \"modules/entry.js\");
+  await p.close();
+
+  // 3. @wasm module and extern JS module
+  fs.mkdirSync(\"we\", { recursive: true });
+  fs.writeFileSync(\"we/helper.js\", \"export function greet(name) { return 'hi ' + name; }\\n\");
+  fs.writeFileSync(\"we/math.bls\", \"@wasm\\nexport fn add(a: i32, b: i32) -> i32 { a + b }\\n\");
+  fs.writeFileSync(\"we/app.blsx\", \"import { add } from \\\"./math.bls\\\"\\nextern module \\\"./helper.js\\\" { fn greet(name: str) -> str }\\nexport view App() { <p>{greet(\\\"dev\\\")} {add(1, 2)}</p> }\\n\");
+  p = await start([], \"we\");
+  r = await p.req([]);
+  assert.equal(r.ok, true);
+  assert.ok(r.sources.includes(\"helper.js\"));
+  assert.ok(r.sources.includes(\"math.bls\"));
+  assert.ok(r.written.includes(\"modules/helper.js\"));
+  assert.ok(r.written.includes(\"modules/app.wasm\"));
+  assert.ok(r.written.includes(\"modules/app.wasm.js\"));
+
+  // Edit extern JS -> only modules/helper.js written
+  fs.writeFileSync(\"we/helper.js\", \"export function greet(name) { return 'hey ' + name; }\\n\");
+  r = await p.req([\"helper.js\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, [\"modules/helper.js\"]);
+  assert.ok(fs.readFileSync(\"we/.bls/dev/out/modules/helper.js\", \"utf8\").includes(\"hey\"));
+
+  // Delete extern JS -> error, helper.js still in sources, output untouched; restore -> ok
+  fs.unlinkSync(\"we/helper.js\");
+  r = await p.req([\"helper.js\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_EXTERN_MISSING\"));
+  assert.ok(r.sources.includes(\"helper.js\"));
+  assert.ok(fs.existsSync(\"we/.bls/dev/out/modules/helper.js\"));
+  fs.writeFileSync(\"we/helper.js\", \"export function greet(name) { return 'hey ' + name; }\\n\");
+  r = await p.req([\"helper.js\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, []);
+
+  // Edit @wasm function -> app.wasm written
+  fs.writeFileSync(\"we/math.bls\", \"@wasm\\nexport fn add(a: i32, b: i32) -> i32 { a + b + 1 }\\n\");
+  r = await p.req([\"math.bls\"]);
+  assert.equal(r.ok, true);
+  assert.ok(r.written.includes(\"modules/app.wasm\"));
+
+  // Remove @wasm attribute -> wasm files removed
+  fs.writeFileSync(\"we/math.bls\", \"export fn add(a: i32, b: i32) -> i32 { a + b + 1 }\\n\");
+  r = await p.req([\"math.bls\"]);
+  assert.equal(r.ok, true);
+  assert.ok(r.removed.includes(\"modules/app.wasm\"));
+  assert.ok(r.removed.includes(\"modules/app.wasm.js\"));
+  assert.ok(!fs.existsSync(\"we/.bls/dev/out/modules/app.wasm\"));
+  await p.close();
+
+  console.log(\"ok\");
+})();
+EOF")?
+        assert got == "ok\n"
+    }
+}
