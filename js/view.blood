@@ -244,7 +244,9 @@ fn view_block(env: types.Env, mut g: Gen, nodes: Vec<types.TMarkup>) -> str {
     g.template_count += 1
     g.templates.push("const $name = /*#__PURE__*/ $$.template(${gen_quote(v.html)}, $single$ns);\n")
     let steps = view_join(v.steps)
-    "((parent, before) => {\nconst $root = $$.open($name);\n${v.walk}${steps}return $$.close($root, $last, parent, before);\n})"
+    let open_fn = if g.hot { "$$hot.open" } else { "$$.open" }
+    let close_fn = if g.hot { "$$hot.close" } else { "$$.close" }
+    "((parent, before) => {\nconst $root = $open_fn($name);\n${v.walk}${steps}return $close_fn($root, $last, parent, before);\n})"
 }
 
 /// Children in order without fragments; neighbouring text becomes one.
@@ -481,7 +483,8 @@ priv fn view_children(env: types.Env, mut g: Gen, mut v: View, items: Vec<types.
                 at = view_find(mut g, mut v, at)
                 let start = at.clone()
                 let end = view_node(mut g)
-                v.walk.push("const $end = $$.end($start);\n")
+                let end_fn = if g.hot { "$$hot.end" } else { "$$.end" }
+                v.walk.push("const $end = $end_fn($start);\n")
                 at = end
                 view_part(env, mut g, mut v, items[i], "null", start)
             }
@@ -711,32 +714,53 @@ priv fn view_part(env: types.Env, mut g: Gen, mut v: View, n: types.TMarkup, el:
                 let node = view_node(mut g)
                 let _ = g.close()
                 let _ = view_collect(mut g, outer)
-                v.steps.push(ViewStep { deps: "", code: "const $node = $$.textAt($start);\n", shared: false })
+                let text_at = if g.hot { "$$hot.textAt" } else { "$$.textAt" }
+                v.steps.push(ViewStep { deps: "", code: "const $node = $text_at($start);\n", shared: false })
                 view_text(env, mut g, mut v, [n.clone()], node)
                 return
             }
             let t = view_choice(env, mut g, value)
-            if t.deps.is_empty() { g.line("$$.mount($el, $start, (${t.code})());") } else { g.line("$$.insert($el, $start, ${t.code});") }
+            let mount_fn = if g.hot { "$$hot.mountVal" } else { "$$.mount" }
+            let insert_fn = if g.hot { "$$hot.insert" } else { "$$.insert" }
+            if t.deps.is_empty() { g.line("$mount_fn($el, $start, (${t.code})());") } else { g.line("$insert_fn($el, $start, ${t.code});") }
         }
         .View { id, props, .. } => {
-            let call = view_call(env, mut g, id, props)
-            g.line("$$.mount($el, $start, $.partFn(() => $call));")
+            if g.hot {
+                let key_js = match hot_view_prop_key(g, id, props) {
+                    .Some(k) => gen_quote(k),
+                    .None => "null",
+                }
+                g.open()
+                let call = view_call(env, mut g, id, props)
+                let setup = g.close()
+                if setup.is_empty() {
+                    g.line("$$hot.mount($el, $start, () => $.partFn(() => $call), $key_js);")
+                } else {
+                    g.line("$$hot.mount($el, $start, () => {\n${setup}return $.partFn(() => $call);\n}, $key_js);")
+                }
+            } else {
+                let call = view_call(env, mut g, id, props)
+                g.line("$$.mount($el, $start, $.partFn(() => $call));")
+            }
         }
         .Show { when, fallback, children } => {
             let cond = view_thunk(env, mut g, when)
             let yes = view_block(env, mut g, children)
             let no = if fallback is .Some(f) { ", ${view_choice(env, mut g, f).code}" } else { "" }
-            g.line("$$.show($el, $start, ${cond.code}, $yes$no);")
+            let show_fn = if g.hot { "$$hot.show" } else { "$$.show" }
+            g.line("$show_fn($el, $start, ${cond.code}, $yes$no);")
         }
         .For { each, key, body, row_height } => view_for(env, mut g, each, key, body, row_height, el, start),
         .Suspense { fallback, error, children } => {
             let content = view_block(env, mut g, children)
             let waiting = view_thunk(env, mut g, fallback).code
             let failed = if error is .Some(e) { ", ${view_thunk(env, mut g, e).code}" } else { "" }
+            if g.hot { g.line("$$hot.clearSlot($el, $start);") }
             g.line("$.suspense($el, $start, $content, $waiting$failed);")
         }
         .Portal { target, children } => {
             let to = view_thunk(env, mut g, target).code
+            if g.hot { g.line("$$hot.clearSlot($el, $start);") }
             g.line("$.portal($to, ${view_block(env, mut g, children)});")
         }
         _ => {}
@@ -802,6 +826,7 @@ priv fn view_for(env: types.Env, mut g: Gen, each: types.TExpr, key: types.TExpr
     let f = expr(env, mut g, body)
     let row_fn = g.keep(f)
     if g.hot && windowed {
+        g.line("$$hot.clearSlot($el, $start);")
         let kf = g.temp()
         let rk = g.temp()
         let rb = g.temp()
@@ -911,6 +936,59 @@ fn view_props(env: types.Env, mut g: Gen, props: Vec<types.TField>) -> str {
         }
     }
     "{ ${std.text.join(parts, ", ")} }"
+}
+
+/// Stable prop key for hot-mode child view reuse. Returns `.Some` only when every prop expression
+/// depends solely on literals, parent view params (`$props.*`), and pure operators, so the child's
+/// own prop scope stays 100% reactive across parent hot reloads without extra dev-only signals.
+priv fn hot_view_prop_key(g: Gen, id: hir.DefId, props: Vec<types.TField>) -> Option<str> {
+    let parts: Vec<str> = []
+    for p in props {
+        let .Some(sig) = hot_prop_expr_sig(g, p.value) else { return .None }
+        parts.push("${p.name}=$sig")
+    }
+    .Some("${id.module}#${id.name}|${std.text.join(parts, ",")}")
+}
+
+priv fn hot_prop_expr_sig(g: Gen, e: types.TExpr) -> Option<str> {
+    match e.kind {
+        .Bool { value } => .Some("b:$value"),
+        .Int { text } => .Some("i${gen_int_suffix(e.ty)}:$text"),
+        .Float { text } => .Some("f:$text"),
+        .Str { value } => .Some("s:${gen_quote(value)}"),
+        .Unit => .Some("u"),
+        .Local { id } => {
+            if g.locals[id].kind == .Param {
+                if g.reads.get_view(id) is .Some(code) && code.starts_with("$$props.") {
+                    return .Some("p:${g.locals[id].name}")
+                }
+            }
+            .None
+        }
+        .Field { target, name } => {
+            let .Some(t) = hot_prop_expr_sig(g, target.view()) else { return .None }
+            .Some("(. $t $name)")
+        }
+        .Not { inner } => {
+            let .Some(a) = hot_prop_expr_sig(g, inner.view()) else { return .None }
+            .Some("(! $a)")
+        }
+        .Neg { inner } => {
+            let .Some(a) = hot_prop_expr_sig(g, inner.view()) else { return .None }
+            .Some("(-${gen_int_suffix(e.ty)} $a)")
+        }
+        .Binary { op, left, right } => {
+            let .Some(l) = hot_prop_expr_sig(g, left.view()) else { return .None }
+            let .Some(r) = hot_prop_expr_sig(g, right.view()) else { return .None }
+            .Some("($op:${gen_int_suffix(e.ty)} $l $r)")
+        }
+        .Coalesce { left, right, .. } => {
+            let .Some(l) = hot_prop_expr_sig(g, left.view()) else { return .None }
+            let .Some(r) = hot_prop_expr_sig(g, right.view()) else { return .None }
+            .Some("(?? $l $r)")
+        }
+        _ => .None,
+    }
 }
 
 /// The function of a view: it runs once and returns the block to show.

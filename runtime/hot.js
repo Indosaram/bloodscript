@@ -1,5 +1,22 @@
-// Hot refresh runtime for `bls dev`: stable view wrappers, signal preservation, and in-place DOM replacement.
-import { adopt, batch, close, dispose, each as uiEach, nextNode, put, scope, signal as uiSignal, untrack } from "./ui.js";
+// Hot refresh runtime for `bls dev`: stable view wrappers, signal preservation, and in-place DOM patching.
+import {
+  adopt,
+  batch,
+  close as uiClose,
+  dispose,
+  each as uiEach,
+  insert as uiInsert,
+  mount as uiMount,
+  nextNode,
+  open as uiOpen,
+  place as uiPlace,
+  put,
+  scope,
+  show as uiShow,
+  signal as uiSignal,
+  textAt as uiTextAt,
+  untrack,
+} from "./ui.js";
 
 const views = new Map();
 const changed = new Set();
@@ -7,6 +24,8 @@ const orphans = new Set();
 let current = null;
 let keyStack = [];
 let reloadingDepth = 0;
+let targetedAncestors = null;
+let pendingMountHook = null;
 let composingEl = null;
 let deferredApply = false;
 const imeDocs = new WeakSet();
@@ -17,6 +36,7 @@ export function setErrorHandler(fn) { onError = fn; }
 const encodeKey = (k) => (typeof k)[0] + ":" + String(k);
 const isEl = (n) => n && n.nodeType === 1;
 const tagOf = (el) => (el.tagName || el.localName || "").toUpperCase();
+const UNSAFE_PATCH_TAGS = new Set(["script", "style", "iframe", "object", "embed", "canvas", "textarea"]);
 const lastChildOf = (p) => p.lastChild ?? (p.childNodes?.length ? p.childNodes[p.childNodes.length - 1] : null);
 const prevSiblingOf = (n) => {
   if ("previousSibling" in n) return n.previousSibling;
@@ -24,6 +44,15 @@ const prevSiblingOf = (n) => {
   const i = a ? a.indexOf(n) : -1;
   return i > 0 ? a[i - 1] : null;
 };
+
+// The matching `<!--]-->` comment for a `<!--[-->` start marker, skipping nested slots.
+export function end(start) {
+  let node = start.nextSibling;
+  for (let depth = 0; node && (depth || node.data !== "]" || node.nodeType !== 8); node = node.nextSibling) {
+    if (node.nodeType === 8) depth += (node.data === "[") - (node.data === "]");
+  }
+  return node;
+}
 
 function installImeListeners() {
   if (typeof document === "undefined" || typeof document.addEventListener !== "function") return;
@@ -103,19 +132,30 @@ function unmount(inst) {
     inst.scope = null;
     dispose(s);
   }
+  if (inst.propScope) {
+    const ps = inst.propScope;
+    inst.propScope = null;
+    dispose(ps);
+  }
   inst.children.clear();
   inst.signals.clear();
   if (inst.start) inst.start.$hotStart = null;
   if (inst.end) inst.end.$hotEnd = null;
   inst.ctx = null;
   inst.props = null;
+  inst.propKey = null;
 }
 
-function snapshotTree(inst) {
+function snapshotOwnSignals(inst) {
   const signals = new Map();
   for (const [name, rec] of inst.signals) {
     signals.set(name, { type: rec.type, value: untrack(() => rec.signal.get()) });
   }
+  return signals;
+}
+
+function snapshotTree(inst) {
+  const signals = snapshotOwnSignals(inst);
   const children = [];
   for (const ch of inst.children) children.push(snapshotTree(ch));
   return {
@@ -138,16 +178,36 @@ function buildRestoreMap(children) {
 }
 
 function clearRestore(inst) {
+  if (!inst.restore && !inst.restoreMap && !inst.getRestoreMap && !inst.slotRestore && !inst.patch && !inst.reusedRecords) {
+    return;
+  }
   inst.restore = null;
   inst.restoreMap = null;
+  inst.getRestoreMap = null;
+  inst.slotRestore = null;
+  inst.patch = null;
+  inst.reusedRecords = null;
   for (const ch of inst.children) clearRestore(ch);
 }
 
-function captureDom(start, end) {
-  const active = typeof document !== "undefined" ? document.activeElement : null;
-  const winScroll = typeof window !== "undefined" && typeof window.scrollX === "number"
+function captureWinScroll() {
+  return typeof window !== "undefined" && typeof window.scrollX === "number"
     ? { x: window.scrollX, y: window.scrollY }
     : null;
+}
+
+function restoreWinScroll(winScroll) {
+  // A page at the top stays there, and reading its position now would force a layout.
+  if (winScroll && (winScroll.x || winScroll.y) && typeof window !== "undefined" && typeof window.scrollTo === "function") {
+    if (window.scrollX !== winScroll.x || window.scrollY !== winScroll.y) {
+      window.scrollTo(winScroll.x, winScroll.y);
+    }
+  }
+}
+
+function captureDom(first, endNode, includeWinScroll = true) {
+  const active = typeof document !== "undefined" ? document.activeElement : null;
+  const winScroll = includeWinScroll ? captureWinScroll() : null;
   const inputs = new Map();
   const scrolls = new Map();
   const details = new Map();
@@ -193,22 +253,33 @@ function captureDom(start, end) {
     } catch {}
   }
 
-  const getId = (node) => (typeof node.id === "string" && node.id) ? node.id : (node.getAttribute?.("id") || "");
+  const getId = (node) => (typeof node.id === "string") ? node.id : (node.getAttribute?.("id") || "");
+  const fastTag = (node) => node.tagName || (node.localName ? node.localName.toUpperCase() : "");
 
   const walk = (node, prefix, idx) => {
-    const tag = tagOf(node);
-    const path = prefix ? prefix + "/" + idx + ":" + tag : idx + ":" + tag;
+    const tag = fastTag(node);
     const id = getId(node);
-    let key = path;
+    let path = null;
+    let key = null;
+    const ensureKey = () => {
+      if (key !== null) return key;
+      path = prefix ? prefix + "/" + idx + ":" + tag : idx + ":" + tag;
+      key = path;
+      if (id) {
+        const c = idCounts.get(id) ?? 0;
+        if (c === 1) key = "#" + id;
+      }
+      return key;
+    };
     if (id) {
       const c = (idCounts.get(id) ?? 0) + 1;
       idCounts.set(id, c);
-      if (c === 1) key = "#" + id;
     }
-    if (hasSelection) elToKey.set(node, key);
+    if (hasSelection) elToKey.set(node, ensureKey());
 
     if (node === active) {
-      focus = { key, path, sel: null };
+      const k = ensureKey();
+      focus = { key: k, path, sel: null };
       if (tag === "INPUT" || tag === "TEXTAREA") {
         try {
           if (typeof node.selectionStart === "number") {
@@ -226,26 +297,26 @@ function captureDom(start, end) {
       const type = (node.type || "").toLowerCase();
       if (type === "checkbox" || type === "radio") {
         if (node.checked !== (node.defaultChecked ?? false)) {
-          inputs.set(key, { kind: "check", checked: node.checked });
+          inputs.set(ensureKey(), { kind: "check", checked: node.checked });
         }
       } else if (typeof node.value === "string" && node.value !== (node.defaultValue ?? "")) {
-        inputs.set(key, { kind: "value", value: node.value });
+        inputs.set(ensureKey(), { kind: "value", value: node.value });
       }
     } else if (tag === "TEXTAREA") {
       if (typeof node.value === "string" && node.value !== (node.defaultValue ?? "")) {
-        inputs.set(key, { kind: "value", value: node.value });
+        inputs.set(ensureKey(), { kind: "value", value: node.value });
       }
     } else if (tag === "SELECT") {
       if (typeof node.value === "string" && node.value !== "") {
-        inputs.set(key, { kind: "select", value: node.value, selectedIndex: node.selectedIndex });
+        inputs.set(ensureKey(), { kind: "select", value: node.value, selectedIndex: node.selectedIndex });
       }
     } else if (tag === "DETAILS") {
       if (typeof node.open === "boolean") {
-        details.set(key, node.open);
+        details.set(ensureKey(), node.open);
       }
     } else if (tag === "VIDEO" || tag === "AUDIO") {
       if (typeof node.currentTime === "number") {
-        media.set(key, {
+        media.set(ensureKey(), {
           time: node.currentTime,
           paused: Boolean(node.paused),
           muted: Boolean(node.muted),
@@ -256,22 +327,26 @@ function captureDom(start, end) {
     }
 
     if (node.scrollTop || node.scrollLeft) {
-      scrolls.set(key, { top: node.scrollTop || 0, left: node.scrollLeft || 0 });
+      scrolls.set(ensureKey(), { top: node.scrollTop || 0, left: node.scrollLeft || 0 });
     }
 
     if (activeAnimsByEl) {
       const saved = activeAnimsByEl.get(node);
-      if (saved) anims.set(key, saved);
+      if (saved) anims.set(ensureKey(), saved);
     }
 
-    let ci = 0;
-    for (let c = node.firstChild; c; c = c.nextSibling) {
-      if (isEl(c)) walk(c, path, ci++);
+    let c = node.firstChild;
+    if (c) {
+      let ci = 0;
+      const myPrefix = path !== null ? path : (prefix ? prefix + "/" + idx + ":" + tag : idx + ":" + tag);
+      for (; c; c = c.nextSibling) {
+        if (isEl(c)) walk(c, myPrefix, ci++);
+      }
     }
   };
 
   let ri = 0;
-  for (let n = start.nextSibling; n && n !== end; n = n.nextSibling) {
+  for (let n = first; n && n !== endNode; n = n.nextSibling) {
     if (isEl(n)) walk(n, "", ri++);
   }
 
@@ -305,7 +380,7 @@ function captureDom(start, end) {
   return { inputs, scrolls, details, anims, media, focus, domSel, winScroll };
 }
 
-function restoreDom(start, end, snap) {
+function restoreDom(first, endNode, snap) {
   if (!snap) return;
   const { inputs, scrolls, details, anims, media, focus, domSel, winScroll } = snap;
   const hasDomWork = inputs.size || scrolls.size || details.size || anims.size || media.size || focus || domSel;
@@ -414,7 +489,7 @@ function restoreDom(start, end, snap) {
     };
 
     let ri = 0;
-    for (let n = start.nextSibling; n && n !== end; n = n.nextSibling) {
+    for (let n = first; n && n !== endNode; n = n.nextSibling) {
       if (isEl(n)) walk(n, "", ri++);
     }
 
@@ -462,12 +537,344 @@ function restoreDom(start, end, snap) {
     }
   }
 
-  // A page at the top stays there, and reading its position now would force a layout.
-  if (winScroll && (winScroll.x || winScroll.y) && typeof window !== "undefined" && typeof window.scrollTo === "function") {
-    if (window.scrollX !== winScroll.x || window.scrollY !== winScroll.y) {
-      window.scrollTo(winScroll.x, winScroll.y);
+  restoreWinScroll(winScroll);
+}
+
+function parseTemplate(t) {
+  if (t.node) return t.node;
+  if (typeof document === "undefined" || typeof document.createElement !== "function") return null;
+  const el = document.createElement("template");
+  const { content } = el;
+  el.innerHTML = (t.outer ? "<" + t.outer + ">" : "") + t.html;
+  if (t.outer) content.firstChild.replaceWith(...content.firstChild.childNodes);
+  return (t.node = t.single ? content.firstChild : content);
+}
+
+function canPatchTree(liveEl, tplEl, scrolls) {
+  if (!isEl(liveEl) || !isEl(tplEl)) return false;
+  const tag = (liveEl.localName || "").toLowerCase();
+  if (tag !== (tplEl.localName || "").toLowerCase()) return false;
+  if (liveEl.namespaceURI !== tplEl.namespaceURI) return false;
+  if (UNSAFE_PATCH_TAGS.has(tag)) return false;
+  if (tag === "input") {
+    const lt = (liveEl.getAttribute?.("type") || "text").toLowerCase();
+    const tt = (tplEl.getAttribute?.("type") || "text").toLowerCase();
+    if (lt !== tt) return false;
+  }
+  if (scrolls && (liveEl.scrollTop || liveEl.scrollLeft)) {
+    scrolls.push({ el: liveEl, top: liveEl.scrollTop || 0, left: liveEl.scrollLeft || 0 });
+  }
+  let tc = tplEl.firstChild;
+  if (!tc) return true;
+  let lc = liveEl.firstChild;
+  while (tc) {
+    if (tc.nodeType === 8 && tc.data === "[" && tc.nextSibling && tc.nextSibling.nodeType === 8 && tc.nextSibling.data === "]") {
+      if (!lc || lc.nodeType !== 8 || lc.data !== "[") return false;
+      const lcEnd = end(lc);
+      if (!lcEnd) return false;
+      tc = tc.nextSibling.nextSibling;
+      lc = lcEnd.nextSibling;
+    } else if (tc.nodeType === 1) {
+      if (!lc || lc.nodeType !== 1 || !canPatchTree(lc, tc, scrolls)) return false;
+      tc = tc.nextSibling;
+      lc = lc.nextSibling;
+    } else if (tc.nodeType === 3) {
+      if (!lc || lc.nodeType !== 3) return false;
+      tc = tc.nextSibling;
+      lc = lc.nextSibling;
+    } else {
+      return false;
     }
   }
+  return lc === null;
+}
+
+function stashSlot(parent, start, before, undo, slot, skipAutoRestore = false) {
+  const first = start ? start.nextSibling : parent.firstChild;
+  if (!first || first === before) return null;
+  const domSnap = captureDom(first, before, false);
+  const frag = document.createDocumentFragment();
+  let cur = first;
+  while (cur && cur !== before) {
+    const next = cur.nextSibling;
+    frag.appendChild(cur);
+    cur = next;
+  }
+  undo.stashed.push({
+    parent,
+    start,
+    before,
+    frag,
+    slot,
+    hadHotMount: Boolean(slot && slot.$hotMount),
+    domSnap,
+    skipAutoRestore,
+  });
+  return domSnap;
+}
+
+function patchTree(liveEl, tplEl, undo, preserved) {
+  const hadClick = Object.prototype.hasOwnProperty.call(liveEl, "$click");
+  undo.clicks.push({ el: liveEl, had: hadClick, fn: hadClick ? liveEl.$click : undefined });
+
+  const liveAttrs = liveEl.attributes;
+  const tplAttrs = tplEl.attributes;
+  if (liveAttrs && tplAttrs) {
+    const origAttrs = [];
+    for (let i = 0; i < liveAttrs.length; i++) {
+      origAttrs.push([liveAttrs[i].name, liveAttrs[i].value]);
+    }
+    undo.attrs.push({ el: liveEl, orig: origAttrs });
+
+    const isDetails = (liveEl.localName || "").toLowerCase() === "details";
+    for (let i = origAttrs.length - 1; i >= 0; i--) {
+      const name = origAttrs[i][0];
+      if (!tplEl.hasAttribute(name)) {
+        if (isDetails && name === "open") continue;
+        liveEl.removeAttribute(name);
+      }
+    }
+    for (let i = 0; i < tplAttrs.length; i++) {
+      const a = tplAttrs[i];
+      if (liveEl.getAttribute(a.name) !== a.value) {
+        liveEl.setAttribute(a.name, a.value);
+      }
+    }
+  }
+
+  let tc = tplEl.firstChild;
+  if (!tc) {
+    if (liveEl.$hotMount) {
+      if (liveEl.firstChild?.$hotStart) preserved.add(liveEl.firstChild.$hotStart);
+    } else if (liveEl.firstChild) {
+      stashSlot(liveEl, null, null, undo, liveEl);
+    }
+    return;
+  }
+
+  let lc = liveEl.firstChild;
+  while (tc) {
+    if (tc.nodeType === 8 && tc.data === "[" && tc.nextSibling && tc.nextSibling.nodeType === 8 && tc.nextSibling.data === "]") {
+      const lcEnd = end(lc);
+      if (lc.$hotMount) {
+        if (lc.nextSibling?.$hotStart) preserved.add(lc.nextSibling.$hotStart);
+      } else if (lc.nextSibling !== lcEnd) {
+        stashSlot(liveEl, lc, lcEnd, undo, lc);
+      }
+      tc = tc.nextSibling.nextSibling;
+      lc = lcEnd.nextSibling;
+    } else if (tc.nodeType === 1) {
+      patchTree(lc, tc, undo, preserved);
+      tc = tc.nextSibling;
+      lc = lc.nextSibling;
+    } else if (tc.nodeType === 3) {
+      undo.texts.push({ node: lc, oldData: lc.data });
+      if (lc.data !== tc.data) lc.data = tc.data;
+      tc = tc.nextSibling;
+      lc = lc.nextSibling;
+    }
+  }
+}
+
+function rollbackPatch(undo) {
+  for (let i = undo.stashed.length - 1; i >= 0; i--) {
+    const s = undo.stashed[i];
+    if (s.slot) s.slot.$hotMount = s.hadHotMount;
+    let cur = s.start ? s.start.nextSibling : s.parent.firstChild;
+    while (cur && cur !== s.before) {
+      const next = cur.nextSibling;
+      cur.remove();
+      cur = next;
+    }
+    s.parent.insertBefore(s.frag, s.before);
+    if (s.domSnap) {
+      const first = s.start ? s.start.nextSibling : s.parent.firstChild;
+      restoreDom(first, s.before, s.domSnap);
+    }
+  }
+  for (let i = undo.texts.length - 1; i >= 0; i--) {
+    const t = undo.texts[i];
+    t.node.data = t.oldData;
+  }
+  for (let i = undo.attrs.length - 1; i >= 0; i--) {
+    const rec = undo.attrs[i];
+    const el = rec.el;
+    const origMap = new Map(rec.orig);
+    if (el.attributes) {
+      for (let j = el.attributes.length - 1; j >= 0; j--) {
+        const name = el.attributes[j].name;
+        if (!origMap.has(name)) el.removeAttribute(name);
+      }
+    }
+    for (const [name, val] of rec.orig) {
+      if (el.getAttribute(name) !== val) el.setAttribute(name, val);
+    }
+  }
+  for (let i = undo.clicks.length - 1; i >= 0; i--) {
+    const c = undo.clicks[i];
+    if (c.had) c.el.$click = c.fn;
+    else delete c.el.$click;
+  }
+  for (let i = undo.mountFlags.length - 1; i >= 0; i--) {
+    const m = undo.mountFlags[i];
+    m.slot.$hotMount = m.val;
+  }
+}
+
+export function open(t) {
+  const patch = current?.patch;
+  if (patch && patch.ready && nextNode() === undefined) {
+    patch.ready = false;
+    if (t.single) {
+      const tplRoot = parseTemplate(t);
+      const scrolls = [];
+      if (tplRoot && canPatchTree(patch.oldRoot, tplRoot, scrolls)) {
+        patch.active = true;
+        patch.winScroll = captureWinScroll();
+        patch.undo.scrolls = scrolls;
+        patchTree(patch.oldRoot, tplRoot, patch.undo, patch.preserved);
+        return patch.oldRoot;
+      }
+    }
+  }
+  return uiOpen(t);
+}
+
+export function close(first, last, parent, before) {
+  const patch = current?.patch;
+  if (patch && patch.active && first === patch.oldRoot) {
+    return first;
+  }
+  return uiClose(first, last, parent, before);
+}
+
+export function clearSlot(el, start) {
+  const slot = start || el;
+  if (!slot || !slot.$hotMount) return;
+  const before = start ? end(start) : null;
+  const parent = before ? before.parentNode : el;
+  if (current?.patch?.active) {
+    const res = stashSlot(parent, start, before, current.patch.undo, slot);
+    if (!res) current.patch.undo.mountFlags.push({ slot, val: true });
+    slot.$hotMount = false;
+  } else {
+    slot.$hotMount = false;
+    let cur = start ? start.nextSibling : parent.firstChild;
+    while (cur && cur !== before) {
+      const next = cur.nextSibling;
+      cur.remove();
+      cur = next;
+    }
+  }
+}
+
+export function textAt(start) {
+  clearSlot(null, start);
+  return uiTextAt(start);
+}
+
+export function mountVal(el, start, v) {
+  clearSlot(el, start);
+  return uiMount(el, start, v);
+}
+
+export function insert(el, start, fn) {
+  clearSlot(el, start);
+  return uiInsert(el, start, fn);
+}
+
+export function show(el, start, when, yes, no) {
+  clearSlot(el, start);
+  return uiShow(el, start, when, yes, no);
+}
+
+function mountFresh(el, start, parent, before, slot, make, propKey) {
+  let propScope = null;
+  let mountedInst = null;
+  const hydrating = nextNode() !== undefined;
+  const at = hydrating ? uiPlace(el, start) : { parent, before };
+  const prevMountHook = pendingMountHook;
+  pendingMountHook = (inst) => {
+    mountedInst = inst;
+    pendingMountHook = null;
+  };
+  try {
+    scope((ps) => {
+      propScope = ps;
+      const block = make();
+      put(block, at);
+    }, true);
+  } catch (err) {
+    pendingMountHook = prevMountHook;
+    if (propScope) { try { dispose(propScope); } catch {} }
+    throw err;
+  }
+  pendingMountHook = prevMountHook;
+
+  if (mountedInst) {
+    mountedInst.propScope = propScope;
+    mountedInst.propKey = propKey;
+    slot.$hotMount = true;
+    const myGen = mountedInst.ownerGen;
+    adopt(() => { if (mountedInst.ownerGen === myGen) unmount(mountedInst); });
+  } else if (propScope) {
+    adopt(() => dispose(propScope));
+  }
+  return mountedInst;
+}
+
+export function mount(el, start, make, propKey) {
+  const slot = start || el;
+  const hydrating = nextNode() !== undefined;
+  if (hydrating) {
+    mountFresh(el, start, null, null, slot, make, propKey);
+    return;
+  }
+  const before = start ? end(start) : null;
+  const parent = before ? before.parentNode : el;
+
+  const first = start ? start.nextSibling : parent.firstChild;
+  if (
+    current?.patch?.active &&
+    slot.$hotMount &&
+    first && first.$hotStart &&
+    first.$hotStart.end.nextSibling === before
+  ) {
+    const oldInst = first.$hotStart;
+    if (
+      oldInst.alive &&
+      propKey != null &&
+      oldInst.propKey === propKey &&
+      oldInst.ctx === current.ctx &&
+      (!targetedAncestors || !targetedAncestors.has(oldInst))
+    ) {
+      const oldGen = oldInst.ownerGen;
+      oldInst.ownerGen = oldGen + 1;
+      oldInst.parent = current;
+      oldInst._wasReused = true;
+      current.children.add(oldInst);
+      current.reusedRecords.push({ inst: oldInst, oldGen });
+      const myGen = oldInst.ownerGen;
+      adopt(() => { if (oldInst.ownerGen === myGen) unmount(oldInst); });
+      return;
+    }
+    const childSnap = snapshotTree(oldInst);
+    const childDomSnap = stashSlot(parent, start, before, current.patch.undo, slot, true);
+    slot.$hotMount = false;
+    const prevSlotRestore = current.slotRestore;
+    current.slotRestore = childSnap;
+    let mounted = null;
+    try {
+      mounted = mountFresh(el, start, parent, before, slot, make, propKey);
+    } finally {
+      current.slotRestore = prevSlotRestore;
+    }
+    if (mounted && childDomSnap) restoreDom(mounted.start.nextSibling, mounted.end, childDomSnap);
+    return;
+  }
+
+  if (slot.$hotMount) clearSlot(el, start);
+  mountFresh(el, start, parent, before, slot, make, propKey);
 }
 
 function reloadInstance(inst) {
@@ -483,9 +890,37 @@ function reloadInstance(inst) {
   }
 
   adoptOrphans();
-  const snap = snapshotTree(inst);
-  const domSnap = captureDom(inst.start, inst.end);
+  const ownSignals = snapshotOwnSignals(inst);
+  const oldRoot = inst.start.nextSibling;
+  const canTryPatch = Boolean(oldRoot && isEl(oldRoot) && oldRoot.nextSibling === inst.end);
+  const patch = canTryPatch
+    ? {
+        oldRoot,
+        ready: false,
+        active: false,
+        winScroll: null,
+        preserved: new Set(),
+        undo: { stashed: [], texts: [], attrs: [], clicks: [], mountFlags: [], scrolls: [] },
+      }
+    : null;
+
+  let restoreMapCache = null;
+  const getRestoreMap = () => {
+    if (!restoreMapCache) {
+      const snaps = [];
+      for (const ch of inst.children) {
+        if (ch._wasReused || patch?.preserved.has(ch)) continue;
+        snaps.push(snapshotTree(ch));
+      }
+      restoreMapCache = buildRestoreMap(snaps);
+      nextInst.restoreMap = restoreMapCache;
+    }
+    return restoreMapCache;
+  };
+
+  let domSnap = null;
   const staging = document.createDocumentFragment();
+  const reusedRecords = [];
   const nextInst = {
     id: inst.id,
     ctx: inst.ctx,
@@ -494,12 +929,19 @@ function reloadInstance(inst) {
     children: new Set(),
     signals: new Map(),
     keyPath: inst.keyPath,
+    ownerGen: inst.ownerGen,
+    propScope: inst.propScope,
+    propKey: inst.propKey,
     start: inst.start,
     end: inst.end,
     scope: null,
     alive: true,
-    restore: snap,
-    restoreMap: buildRestoreMap(snap.children),
+    restore: { signals: ownSignals },
+    restoreMap: null,
+    getRestoreMap,
+    slotRestore: null,
+    patch,
+    reusedRecords,
   };
 
   let newScope = null;
@@ -519,32 +961,81 @@ function reloadInstance(inst) {
         scope((s) => {
           newScope = s;
           const res = entry.fn(inst.ctx, inst.props);
+          if (patch) patch.ready = true;
           put(res, { parent: staging, before: null });
         }, true);
       } finally {
+        if (patch) patch.ready = false;
         current = prevInst;
         keyStack = prevKeys;
       }
 
-      inst.scope = newScope;
-      inst.signals = nextInst.signals;
-      inst.children = nextInst.children;
-      inst.restore = nextInst.restore;
-      inst.restoreMap = nextInst.restoreMap;
-      for (const ch of inst.children) ch.parent = inst;
+      if (patch?.active) {
+        inst.scope = newScope;
+        inst.signals = nextInst.signals;
+        inst.children = nextInst.children;
+        inst.restore = nextInst.restore;
+        inst.restoreMap = nextInst.restoreMap;
+        inst.getRestoreMap = getRestoreMap;
+        for (const ch of inst.children) ch.parent = inst;
+        for (const s of patch.undo.stashed) {
+          if (s.domSnap && !s.skipAutoRestore) {
+            const first = s.start ? s.start.nextSibling : s.parent.firstChild;
+            restoreDom(first, s.before, s.domSnap);
+          }
+        }
+        for (const sc of patch.undo.scrolls) {
+          if (sc.el.scrollTop !== sc.top) sc.el.scrollTop = sc.top;
+          if (sc.el.scrollLeft !== sc.left) sc.el.scrollLeft = sc.left;
+        }
+        restoreWinScroll(patch.winScroll);
+        swapped = true;
+      } else {
+        domSnap = captureDom(inst.start.nextSibling, inst.end);
+        inst.scope = newScope;
+        inst.signals = nextInst.signals;
+        inst.children = nextInst.children;
+        inst.restore = nextInst.restore;
+        inst.restoreMap = nextInst.restoreMap;
+        inst.getRestoreMap = getRestoreMap;
+        for (const ch of inst.children) ch.parent = inst;
 
-      while (inst.start.nextSibling && inst.start.nextSibling !== inst.end) {
-        oldFrag.appendChild(inst.start.nextSibling);
-      }
-      while (staging.firstChild) {
-        parentNode.insertBefore(staging.firstChild, inst.end);
-      }
-      swapped = true;
+        while (inst.start.nextSibling && inst.start.nextSibling !== inst.end) {
+          oldFrag.appendChild(inst.start.nextSibling);
+        }
+        while (staging.firstChild) {
+          parentNode.insertBefore(staging.firstChild, inst.end);
+        }
+        swapped = true;
 
-      restoreDom(inst.start, inst.end, domSnap);
+        restoreDom(inst.start.nextSibling, inst.end, domSnap);
+      }
     });
   } catch (err) {
-    if (swapped) {
+    if (patch?.active) {
+      inst.scope = oldScope;
+      inst.signals = oldSignals;
+      inst.children = oldChildren;
+      for (let i = reusedRecords.length - 1; i >= 0; i--) {
+        const rec = reusedRecords[i];
+        rec.inst.parent = inst;
+        rec.inst.ownerGen = rec.oldGen;
+        rec.inst._wasReused = false;
+        oldChildren.add(rec.inst);
+      }
+      if (newScope) {
+        try { dispose(newScope); } catch {}
+      }
+      for (const ch of [...nextInst.children]) {
+        if (ch.alive && !oldChildren.has(ch)) unmount(ch);
+      }
+      rollbackPatch(patch.undo);
+      for (const sc of patch.undo.scrolls) {
+        if (sc.el.scrollTop !== sc.top) sc.el.scrollTop = sc.top;
+        if (sc.el.scrollLeft !== sc.left) sc.el.scrollLeft = sc.left;
+      }
+      restoreWinScroll(patch.winScroll);
+    } else if (swapped) {
       inst.scope = oldScope;
       inst.signals = oldSignals;
       inst.children = oldChildren;
@@ -560,7 +1051,7 @@ function reloadInstance(inst) {
       while (oldFrag.firstChild) {
         parentNode.insertBefore(oldFrag.firstChild, inst.end);
       }
-      restoreDom(inst.start, inst.end, domSnap);
+      restoreDom(inst.start.nextSibling, inst.end, domSnap);
     } else if (newScope) {
       try { dispose(newScope); } catch {}
     }
@@ -568,12 +1059,14 @@ function reloadInstance(inst) {
     return { ok: false, error: err };
   } finally {
     reloadingDepth--;
+    for (const rec of reusedRecords) rec.inst._wasReused = false;
     clearRestore(nextInst);
     clearRestore(inst);
     current = prevInst;
     keyStack = prevKeys;
   }
 
+  for (const rec of reusedRecords) oldChildren.delete(rec.inst);
   if (oldScope) dispose(oldScope);
   for (const ch of oldChildren) {
     if (ch.alive) unmount(ch);
@@ -596,13 +1089,19 @@ export function view(id, f) {
       const parentInst = current ?? findParentInst(parent, before);
       const kp = keyStack.length ? keyStack.join("\x1f") : "";
       let snap = null;
-      if (parentInst?.restoreMap) {
-        const list = parentInst.restoreMap.get(id + "\x1e" + kp);
-        if (list && list.length) snap = list.shift();
+      if (parentInst?.slotRestore && parentInst.slotRestore.id === id) {
+        snap = parentInst.slotRestore;
+        parentInst.slotRestore = null;
+      } else if (parentInst) {
+        const rmap = parentInst.restoreMap ?? parentInst.getRestoreMap?.();
+        if (rmap) {
+          const list = rmap.get(id + "\x1e" + kp);
+          if (list && list.length) snap = list.shift();
+        }
       }
 
       const start = document.createComment("");
-      const end = document.createComment("");
+      const endNode = document.createComment("");
       const inst = {
         id,
         ctx,
@@ -611,20 +1110,30 @@ export function view(id, f) {
         children: new Set(),
         signals: new Map(),
         keyPath: kp,
+        ownerGen: 0,
+        propScope: null,
+        propKey: null,
+        _wasReused: false,
         start,
-        end,
+        end: endNode,
         scope: null,
         alive: true,
         restore: snap,
         restoreMap: snap ? buildRestoreMap(snap.children) : null,
+        getRestoreMap: null,
+        slotRestore: null,
+        patch: null,
+        reusedRecords: null,
       };
       start.$hotStart = inst;
-      end.$hotEnd = inst;
+      endNode.$hotEnd = inst;
+      if (pendingMountHook) pendingMountHook(inst);
 
       entry.instances.add(inst);
       if (parentInst) parentInst.children.add(inst);
       else orphans.add(inst);
-      adopt(() => unmount(inst));
+      const mountGen = inst.ownerGen;
+      adopt(() => { if (inst.ownerGen === mountGen) unmount(inst); });
 
       const firstHydrating = nextNode();
       const hydrating = firstHydrating !== undefined;
@@ -658,7 +1167,7 @@ export function view(id, f) {
         while (start.nextSibling && start.nextSibling !== before) {
           start.nextSibling.remove();
         }
-        close(end, end, parent, before);
+        uiClose(endNode, endNode, parent, before);
         onError(err, id);
         if (typeof reportError === "function" && typeof window !== "undefined" && typeof window.addEventListener === "function") {
           reportError(err);
@@ -679,12 +1188,12 @@ export function view(id, f) {
           } else {
             host.insertBefore(start, after ?? before ?? null);
           }
-          host.insertBefore(end, after ?? null);
+          host.insertBefore(endNode, after ?? null);
         }
         return start;
       }
 
-      close(end, end, parent, before);
+      uiClose(endNode, endNode, parent, before);
       return start;
     };
   };
@@ -716,6 +1225,7 @@ export function withKey(k, f) {
 }
 
 export function each(el, start, list, key, body, live) {
+  clearSlot(el, start);
   return uiEach(el, start, list, key, (item) => {
     const k = key(live ? untrack(() => item.get()) : item);
     return withKey(k, () => {
@@ -753,28 +1263,38 @@ export function apply(ids) {
   for (const id of targets) changed.delete(id);
 
   const list = [];
+  const ancestors = new Set();
   for (const id of targets) {
     const entry = views.get(id);
     if (!entry) continue;
     for (const inst of entry.instances) {
-      if (inst.alive) list.push(inst);
+      if (inst.alive) {
+        list.push(inst);
+        for (let p = inst; p && !ancestors.has(p); p = p.parent) ancestors.add(p);
+      }
     }
   }
   list.sort((a, b) => depthOf(a) - depthOf(b));
 
   let applied = 0;
   const errors = [];
-  for (const inst of list) {
-    if (!inst.alive) continue;
-    let ancestorTargeted = false;
-    for (let p = inst.parent; p; p = p.parent) {
-      if (targets.has(p.id)) { ancestorTargeted = true; break; }
-    }
-    if (ancestorTargeted) continue;
+  const prevAncestors = targetedAncestors;
+  targetedAncestors = ancestors;
+  try {
+    for (const inst of list) {
+      if (!inst.alive) continue;
+      let ancestorTargeted = false;
+      for (let p = inst.parent; p; p = p.parent) {
+        if (targets.has(p.id)) { ancestorTargeted = true; break; }
+      }
+      if (ancestorTargeted) continue;
 
-    const res = reloadInstance(inst);
-    if (res?.ok && !res.deferred) applied++;
-    else if (res && !res.ok) errors.push({ id: inst.id, error: res.error });
+      const res = reloadInstance(inst);
+      if (res?.ok && !res.deferred) applied++;
+      else if (res && !res.ok) errors.push({ id: inst.id, error: res.error });
+    }
+  } finally {
+    targetedAncestors = prevAncestors;
   }
   return { ok: errors.length === 0, applied, errors };
 }

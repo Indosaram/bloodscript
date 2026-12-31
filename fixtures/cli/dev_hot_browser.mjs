@@ -460,14 +460,20 @@ export view App() client needs { Clock, Dom } {
     assert.equal(await page.evaluate(() => document.querySelector("#ime-inp")?.value), "한국");
     step("4. IME composition deferred until compositionend");
 
-    // Root view edit preserves window scroll, Card/Inner/BranchA/pings signals
-    await page.evaluate(() => { window.scrollTo(0, 450); });
+    // Root view edit preserves window scroll, root & child DOM identity, Card/Inner/BranchA/pings signals
+    await page.evaluate(() => {
+      window.scrollTo(0, 450);
+      window.__rootElBefore = document.querySelector("#app-root");
+      window.__childElBefore = document.querySelector("#child-ver")?.parentElement;
+    });
     const winYBefore = await page.evaluate(() => window.scrollY);
     await writeFile(join(workDir, "app.blsx"), appSrc("root-v2"));
     await until(page, () => document.querySelector("#root-ver")?.textContent === "root-v2");
     const afterRoot = await page.evaluate(() => ({
       y: window.scrollY,
       alive: window.__alive,
+      sameRootEl: document.querySelector("#app-root") === window.__rootElBefore,
+      sameChildEl: document.querySelector("#child-ver")?.parentElement === window.__childElBefore,
       rootN: document.querySelector("#root-n")?.textContent,
       cardN: document.querySelector("#card-n")?.textContent,
       innerN: document.querySelector("#inner-n")?.textContent,
@@ -475,6 +481,8 @@ export view App() client needs { Clock, Dom } {
       baN: document.querySelector("#if-host #ba-n")?.textContent,
     }));
     assert.equal(afterRoot.alive, 1);
+    assert.equal(afterRoot.sameRootEl, true, "root element must be patched in place");
+    assert.equal(afterRoot.sameChildEl, true, "unchanged child view must be reused in place");
     assert.ok(afterRoot.y >= winYBefore - 10, `window.scrollY dropped: ${winYBefore} -> ${afterRoot.y}`);
     assert.equal(afterRoot.rootN, "1");
     assert.equal(afterRoot.cardN, "1");
