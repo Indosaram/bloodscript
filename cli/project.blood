@@ -412,6 +412,16 @@ fn build_bundle(
     ""
 }
 
+/// The services that a view needs in the browser, None if there is no such view.
+fn view_services(env: types.Env, key: str) -> Option<Vec<str>> {
+    if env.meanings.get_view(key) is .Some(m) {
+        match m.to_owned() {
+            .View { info } => .Some(types.needs_union(info.render, info.client).services),
+            _ => .None,
+        }
+    } else { .None }
+}
+
 /// Named browser service imports and the frozen context expression for the given `std#<Name>` list.
 /// Falls back to `browserServices()` if the list is missing or any service name is unrecognized.
 fn browser_service_code(services: Option<Vec<str>>) -> (Vec<str>, str) {
@@ -451,12 +461,7 @@ priv fn build_app(
     let module = js.output_path(entry)
     let page = build_is_page(entry)
     let needs_opt: Option<Vec<str>> = if page {
-        if env.meanings.get_view("$entry#App") is .Some(m) {
-            match m.to_owned() {
-                .View { info } => .Some(types.needs_union(info.render, info.client).services),
-                _ => .None,
-            }
-        } else { .None }
+        view_services(env, "$entry#App")
     } else {
         if env.meanings.get_view("$entry#main") is .Some(m) {
             match m.to_owned() {

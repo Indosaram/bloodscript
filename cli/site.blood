@@ -3,7 +3,7 @@
 namespace cli
 
 /// What is known about the pages before any is made. `graph` has the modules of all of them.
-struct Site { graph: hir.Graph, server: driver.Emitted, pages: Vec<str>, islands: Vec<hir.DefId> }
+struct Site { graph: hir.Graph, server: driver.Emitted, pages: Vec<str>, islands: Vec<hir.DefId>, services: Option<Vec<str>> }
 
 /// Every page of the project, sorted.
 fn site_pages() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -36,7 +36,14 @@ fn site_plan(graphs: Vec<hir.Graph>, mut r: Report) -> Option<Site> {
     let views: Map<str, js.ViewUse> = Map.new()
     for v in server.views { views.insert(types.def_key(v.id), v.clone()) }
     let islands = site_collect_islands(pages, views, mut r.diags)
-    .Some(Site { graph, server, pages, islands })
+    // What the islands need in the browser, all of them together.
+    let needed: Vec<str> = []
+    let known = true
+    for id in islands {
+        if view_services(env, types.def_key(id)) is .Some(more) { for x in more { needed.push(x.clone()) } } else { known = false }
+    }
+    let services: Option<Vec<str>> = if known { .Some(needed) } else { .None }
+    .Some(Site { graph, server, pages, islands, services })
 }
 
 /// Check that every static page exports `App` (and `paths() -> List<str>` when dynamic).
@@ -149,11 +156,13 @@ process.exit(await writeSite(pages, ${json_text(site_out)}, \"/islands/start.js\
         browser_files.push(driver.OutFile { path: "islands/$i.js", text: "export { ${id.name} as view } from ${json_text("../modules/${js.output_path(id.module)}")};\n" })
         loads.push("  ${json_text(types.def_key(id))}: () => import(\"./islands/$i.js\").then((m) => m.view),\n")
     }
+    let (names, ctx) = browser_service_code(s.services.clone())
+    names.push("takeIslands")
     browser_files.push(driver.OutFile {
         path: "start.js"
-        text: "import { browserServices, takeIslands } from \"./runtime/index.js\";
+        text: "import { ${std.text.join(names, ", ")} } from \"./runtime/index.js\";
 takeIslands({
-${std.text.join(loads, "")}}, browserServices());
+${std.text.join(loads, "")}}, $ctx);
 "
     })
     let synced = sync_dir(browser_stage, browser_idx, browser_files, SyncMode { verify_disk: false, clean_if_no_index: true })?
