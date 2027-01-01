@@ -127,7 +127,29 @@ const wrapDbErr = (e, defaultTag = 4) => {
   return new Fail({ tag: defaultTag, _0: message(e) });
 };
 
+// Resolve a path against the per-test isolated directory when one is set.
+const inTestDir = (testDir, p) =>
+  testDir && typeof p === "string" && !path.isAbsolute(p) ? path.join(testDir, p) : p;
+
+// An Fs service whose relative paths live under the test's isolated directory.
+const scopedFs = (base, testDir) =>
+  Object.freeze({
+    ...base,
+    read_text: (p) => base.read_text(inTestDir(testDir, p)),
+    write_text: (p, t) => base.write_text(inTestDir(testDir, p), t),
+    read_bytes: (p) => base.read_bytes(inTestDir(testDir, p)),
+    write_bytes: (p, b) => base.write_bytes(inTestDir(testDir, p), b),
+    list_dir: (p) => base.list_dir(inTestDir(testDir, p)),
+    stat: (p) => base.stat(inTestDir(testDir, p)),
+    exists: (p) => base.exists(inTestDir(testDir, p)),
+    mkdir_all: (p) => base.mkdir_all(inTestDir(testDir, p)),
+    remove: (p) => base.remove(inTestDir(testDir, p)),
+    rename: (a, b) => base.rename(inTestDir(testDir, a), inTestDir(testDir, b)),
+    temp_dir: () => testDir,
+  });
+
 export const serverServices = (options = {}) => {
+  const testDir = options.testDir;
   let sqlite = options.sqlite ? openSqlite(options.sqlite) : null;
   sqlite?.catch(() => {}); // Reported by the first query.
   let sqliteLifecycle = Promise.resolve();
@@ -149,11 +171,11 @@ export const serverServices = (options = {}) => {
 
   const core = coreServerServices({
     ...options,
-    fs: options.fs ?? nodeFs,
+    fs: options.fs ?? (testDir ? scopedFs(nodeFs, testDir) : nodeFs),
     crypto: options.crypto ?? nodeCrypto,
     env: options.env ?? process.env,
     args: options.args ?? process.argv.slice(2),
-    cwd: options.cwd ?? process.cwd(),
+    cwd: options.cwd ?? testDir ?? process.cwd(),
   });
 
   const sqliteFallbackDb = Object.freeze({
@@ -168,7 +190,7 @@ export const serverServices = (options = {}) => {
     open(dbPath) {
       return serializeSqliteLifecycle(async () => {
         const prev = sqlite;
-        const next = await openSqlite(dbPath).catch((e) => { throw wrapDbErr(e, 3); });
+        const next = await openSqlite(inTestDir(testDir, dbPath)).catch((e) => { throw wrapDbErr(e, 3); });
         sqlite = Promise.resolve(next);
         if (prev) {
           try {
@@ -193,10 +215,17 @@ export const serverServices = (options = {}) => {
     },
   });
 
+  // `bls test` gives each test its own directory; relative Fs and Sqlite paths live under it.
+  const isolated = (dir) => {
+    const { testDir: _drop, fs: baseFs, ...rest } = options;
+    return serverServices({ ...rest, testDir: dir, fs: baseFs ? scopedFs(baseFs, dir) : undefined });
+  };
+
   return Object.freeze({
     ...core,
     std$Db: options.db ? core.std$Db : sqliteFallbackDb,
     std$Sqlite: stdSqlite,
     std$Server: createServerService(options),
+    __forTest: isolated,
   });
 };

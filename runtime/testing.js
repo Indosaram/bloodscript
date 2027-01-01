@@ -1,5 +1,7 @@
 // Runs tests for "bls test". A property is tried with random values; the same seed always makes the same values.
-import { closeSync, openSync, writeSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, rmSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Fail, None, setTaskErrorHandler, spawnCount } from "./core.js";
 import { BsMap, BsSet } from "./collections.js";
 
@@ -272,6 +274,11 @@ function explain(e) {
 
 const flush = () => new Promise((ok) => setImmediate(ok));
 
+// Each test gets an isolated working directory; `bls test` removes it when the test ends.
+// Relative Fs paths, relative Sqlite.open paths, Env.cwd, and Fs.temp_dir live under it,
+// so tests cannot leave files in the project or share state through /tmp.
+const TEST_DIR_BASE = () => mkdtempSync(join(tmpdir(), "bls-test-"));
+
 // tests: { index, name, types, run, seed }. seed is the one to try first. Results go to the file, one per line.
 export async function runTests(tests, services, { file, seed, cases = 100, filter, timeoutMs = 0, format = "text" } = {}) {
   let lost;
@@ -281,11 +288,19 @@ export async function runTests(tests, services, { file, seed, cases = 100, filte
   process.on("unhandledRejection", onReject);
   const fd = file ? openSync(file, "w") : null;
   const report = [];
+  // The services given to one test run: an isolated copy when the host can make one.
+  const isolate = typeof services?.__forTest === "function" ? services.__forTest : null;
   const attempt = async (t, args, needCopy, yieldAfter) => {
     const before = spawnCount;
     let timer;
+    let testDir = null;
+    let svc = services;
+    if (isolate) {
+      testDir = TEST_DIR_BASE();
+      svc = isolate(testDir);
+    }
     try {
-      const r = needCopy ? t.run(services, ...args.map(copy)) : t.run(services, ...args);
+      const r = needCopy ? t.run(svc, ...args.map(copy)) : t.run(svc, ...args);
       if (r && typeof r.then === "function") {
         if (timeoutMs > 0) {
           await Promise.race([
@@ -298,6 +313,13 @@ export async function runTests(tests, services, { file, seed, cases = 100, filte
       }
     } catch (e) { return { e }; } finally {
       if (timer) clearTimeout(timer);
+      if (testDir) {
+        // Close any Sqlite the test opened so its worker process exits before we remove the directory.
+        if (typeof svc?.std$Sqlite?.close === "function") {
+          try { await svc.std$Sqlite.close(); } catch {}
+        }
+        try { rmSync(testDir, { recursive: true, force: true }); } catch {}
+      }
     }
     // Let spawned work, or rejections from imported JS at the end of a test, fail now.
     if (yieldAfter || spawnCount !== before) await flush();

@@ -264,8 +264,12 @@ fn build_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pr
         }
     }
     if !wasm_stage.is_empty() && std.sys.Fs.exists(wasm_stage)? { std.sys.Fs.remove_tree(wasm_stage)? }
-    let out_key = hash_key(std.path.normalize(o.out))
-    let _ = sync_dir(o.out, ".bls/out-$out_key.idx", files, SyncMode { verify_disk: true, clean_if_no_index: false })?
+    // Keep the incremental index only for an out directory inside the project. An absolute path
+    // (a build test's mkdtemp) is used once, and indexing it would leave a stale .bls/out-*.idx per path.
+    let normalized = std.path.normalize(o.out)
+    let outside = normalized.starts_with("/") || normalized.contains(":")
+    let idx_path = if outside { "" } else { ".bls/out-${hash_key(normalized)}.idx" }
+    let _ = sync_dir(o.out, idx_path, files, SyncMode { verify_disk: true, clean_if_no_index: false })?
     if site.is_some() { site_clean(o.out, files)? }
     let written: Vec<str> = []
     for f in files { written.push("${o.out}/${f.path}") }
@@ -1305,7 +1309,7 @@ priv fn digest_file(f: driver.OutFile) -> Digest {
 }
 
 priv fn read_index(path: str) -> Option<BuildIndex> needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(path)? { return .None }
+    if path.is_empty() || !std.sys.Fs.exists(path)? { return .None }
     let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
     let lines = text.split("\n")
     if lines.is_empty() { return .None }
@@ -1332,6 +1336,7 @@ priv fn read_index(path: str) -> Option<BuildIndex> needs { std.sys.Fs } fails {
 }
 
 fn write_index(path: str, idx: BuildIndex) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { return }
     let parent = std.path.parent(path) ?? ""
     if !parent.is_empty() && parent != "." { std.sys.Fs.make_dir_all(parent)? }
     let buf = std.bytes.Bytes.new()
