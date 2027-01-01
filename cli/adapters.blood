@@ -144,6 +144,14 @@ pub fn adapter_emit_node(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
     if has_entry { lines.push("import * as userApp from $spec;") }
     if has_routes { lines.push("import { dispatchRoute } from \"./routes.server.js\";") }
     lines.push("")
+    lines.push("if (process.env.BLS_WATCH_STDIN === \"1\") {")
+    lines.push("  let stopping = false;")
+    lines.push("  const stop = () => { if (!stopping) { stopping = true; process.emit(\"SIGTERM\"); } };")
+    lines.push("  process.stdin.resume();")
+    lines.push("  process.stdin.once(\"end\", stop);")
+    lines.push("  process.stdin.once(\"close\", stop);")
+    lines.push("}")
+    lines.push("")
     lines.push("const rootDir = dirname(fileURLToPath(import.meta.url));")
     lines.push("const publicDir = join(rootDir, \"public\");")
     push_base_path_helper(mut lines, spec_in.base_path)
@@ -654,6 +662,7 @@ test "t10_adapters_parse_and_emit" {
     let nd = adapter_emit_node(AdapterSpec { entry_module: "modules/main.js", has_setup: true, has_shutdown: true, has_routes: false, public_dir: "static", project_name: "", has_db: true, db_url: "sqlite:./data.db" })
     assert nd.len() == 2 && nd[0].path == "server.js" && nd[0].text.contains("serveNode")
     assert nd[0].text.contains("BLS_DEV_NO_LISTEN") && nd[0].text.contains("export { fetchHandler, fetchHandler as fetch }")
+    assert nd[0].text.contains("process.env.BLS_WATCH_STDIN === \"1\"") && nd[0].text.contains("process.emit(\"SIGTERM\")")
     assert nd[0].text.contains("join(rootDir, \"public\")")
     assert nd[0].text.contains("openConfiguredDb") && nd[0].text.contains("serverServices({ db })")
     assert nd[0].text.contains("sqlite:./data.db") && nd[0].text.contains("await closeDb();")

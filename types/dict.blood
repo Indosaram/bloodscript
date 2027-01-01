@@ -6,11 +6,17 @@ namespace types
 @derive(Eq, Show) pub enum ImplRef { Auto, Param, Dyn, User { at: u64, type_args: Vec<Ty> } }
 
 pub fn find_impl(env: Env, ty: Ty, trait_id: hir.DefId) -> ImplRef {
+    find_impl_args(env, ty, trait_id, [])
+}
+
+pub fn find_impl_args(env: Env, ty: Ty, trait_id: hir.DefId, trait_args: Vec<Ty>) -> ImplRef {
     if ty is .Param { .. } { return .Param }
     if ty is .Named { id, .. } && id == trait_id { return .Dyn }
     for at in 0..env.impls.len() {
         let imp = env.impls[at]
-        if !(imp.trait_ty is .Some(.Named { id, .. }) && id == trait_id) { continue }
+        let .Some(.Named { id, args: imp_trait_args }) = imp.trait_ty else { continue }
+        if id != trait_id { continue }
+        if !trait_args.is_empty() && imp_trait_args.len() != trait_args.len() { continue }
         let cx = Cx.new("std")
         let types: Map<str, Ty> = Map.new()
         let args: Vec<Ty> = []
@@ -19,7 +25,13 @@ pub fn find_impl(env: Env, ty: Ty, trait_id: hir.DefId) -> ImplRef {
             types.insert(g.clone(), v.clone())
             args.push(v)
         }
-        if cx.infer.unify(subst(imp.self_ty, types, Map.new()), ty) {
+        if !cx.infer.unify(subst(imp.self_ty, types, Map.new()), ty) { continue }
+        let ok = for i in 0..trait_args.len() {
+            if !cx.infer.unify(subst(imp_trait_args[i], types, Map.new()), trait_args[i]) {
+                break false
+            }
+        } else { true }
+        if ok {
             let done: Vec<Ty> = []
             for a in args { done.push(cx.infer.resolve(a)) }
             return .User { at, type_args: done }

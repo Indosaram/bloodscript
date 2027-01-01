@@ -1469,3 +1469,198 @@ export fn main() {
         assert html.contains("9") && html.contains("-1") && html.contains("43") && html.contains("<span>")
     }
 }
+
+/// Generic trait objects (`Boxed<i32>`, `Boxed<f64>`, `Boxed<str>`, multiple impls on one struct, lists of trait
+/// objects, bounded generics, and coalesced failing calls) emit valid substituted Wasm signatures and dispatch cleanly
+/// in both WasmGC and linear Wasm modes on Node and Bun.
+test "t13_generic_trait_object_in_wasm" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = "out/test-wasm-generic-dyn"
+        std.sys.Fs.make_dir_all("$out/from")?
+        let src = """
+trait Boxed<T> {
+    fn get(self: Self) -> T
+    fn combine(self: Self, other: T) -> T
+}
+
+trait CheckedBox<T> {
+    fn checked(self: Self, other: T) -> T fails str
+}
+
+struct IntBox { n: i32 }
+struct FloatBox { x: f64 }
+struct StrBox { s: str }
+struct Dual { i: i32, f: f64 }
+struct Wrap<T> { v: T }
+
+impl Boxed<i32> for IntBox {
+    fn get(self: IntBox) -> i32 { self.n }
+    fn combine(self: IntBox, other: i32) -> i32 { self.n + other }
+}
+impl Boxed<f64> for FloatBox {
+    fn get(self: FloatBox) -> f64 { self.x }
+    fn combine(self: FloatBox, other: f64) -> f64 { self.x + other }
+}
+impl Boxed<str> for StrBox {
+    fn get(self: StrBox) -> str { self.s }
+    fn combine(self: StrBox, other: str) -> str { "$${self.s}:$${other}" }
+}
+impl Boxed<i32> for Dual {
+    fn get(self: Dual) -> i32 { self.i }
+    fn combine(self: Dual, other: i32) -> i32 { self.i * other }
+}
+impl Boxed<f64> for Dual {
+    fn get(self: Dual) -> f64 { self.f }
+    fn combine(self: Dual, other: f64) -> f64 { self.f * other }
+}
+impl<T> Boxed<T> for Wrap<T> {
+    fn get(self: Wrap<T>) -> T { self.v }
+    fn combine(self: Wrap<T>, other: T) -> T { other }
+}
+
+impl CheckedBox<i32> for Dual {
+    fn checked(self: Dual, other: i32) -> i32 fails str {
+        if other < 0 { fail "neg" }
+        self.i + other
+    }
+}
+impl CheckedBox<f64> for Dual {
+    fn checked(self: Dual, other: f64) -> f64 fails str {
+        if other < 0.0 { fail "neg" }
+        self.f + other
+    }
+}
+
+fn use_i32(b: Boxed<i32>, x: i32) -> i32 { b.get() + b.combine(x) }
+fn use_f64(b: Boxed<f64>, x: f64) -> f64 { b.get() + b.combine(x) }
+fn use_str(b: Boxed<str>, x: str) -> str { "$${b.get()}|$${b.combine(x)}" }
+
+fn sum_i32(xs: List<Boxed<i32>>, add: i32) -> i32 {
+    var acc = 0
+    for b in xs { acc += b.get() + b.combine(add) }
+    acc
+}
+fn sum_f64(xs: List<Boxed<f64>>, add: f64) -> f64 {
+    var acc = 0.0
+    for b in xs { acc += b.get() + b.combine(add) }
+    acc
+}
+fn join_str(xs: List<Boxed<str>>, sep: str) -> str {
+    var out = ""
+    for b in xs { out = "$${out}[$${b.get()}/$${b.combine(sep)}]" }
+    out
+}
+
+fn bound_i32<A: Boxed<i32>>(a: A, x: i32) -> i32 { a.combine(a.get() + x) }
+fn bound_f64<A: Boxed<f64>>(a: A, x: f64) -> f64 { a.combine(a.get() + x) }
+fn dyn_checked_f64(b: CheckedBox<f64>, x: f64) -> f64 { b.checked(x) ?? -1.5 }
+fn bound_checked_f64<A: CheckedBox<f64>>(a: A, x: f64) -> f64 { a.checked(x) ?? -2.5 }
+
+fn run_all() -> str {
+    let d = Dual { i: 4, f: 2.5 }
+    let bi1 = use_i32(IntBox { n: 10 }, 5)
+    let bi2 = use_i32(d, 5)
+    let bf1 = use_f64(FloatBox { x: 1.5 }, 2.0)
+    let bf2 = use_f64(d, 2.0)
+    let bs1 = use_str(StrBox { s: "hi" }, "ok")
+    let bs2 = use_str(Wrap { v: "w" }, "z")
+
+    let is: List<Boxed<i32>> = [IntBox { n: 3 }, d, Wrap { v: 7 }]
+    let li = sum_i32(is, 2)
+    let fs: List<Boxed<f64>> = [FloatBox { x: 1.5 }, d, Wrap { v: 4.0 }]
+    let lf = sum_f64(fs, 2.0)
+    let ss: List<Boxed<str>> = [StrBox { s: "a" }, Wrap { v: "b" }]
+    let ls = join_str(ss, "x")
+
+    let b_i = bound_i32(d, 1)
+    let b_f = bound_f64(d, 1.5)
+    let d_bi: Boxed<i32> = d
+    let d_bf: Boxed<f64> = d
+    let bd_i = bound_i32(d_bi, 1)
+    let bd_f = bound_f64(d_bf, 1.5)
+    let cf_ok = dyn_checked_f64(d, 1.0)
+    let cf_err = dyn_checked_f64(d, -1.0)
+    let bcf_ok = bound_checked_f64(d, 0.5)
+    let bcf_err = bound_checked_f64(d, -1.0)
+
+    "$${bi1},$${bi2}|$${bf1},$${bf2}|$${bs1},$${bs2}|$${li},$${lf},$${ls}|$${b_i},$${b_f},$${bd_i},$${bd_f}|$${cf_ok},$${cf_err},$${bcf_ok},$${bcf_err}"
+}
+
+@wasm
+export fn run_gc() -> str { run_all() }
+
+@wasm(mode = "linear")
+export fn run_linear() -> str { run_all() }
+"""
+        std.sys.Fs.write("$out/from/generic_dyn.bls", std.bytes.of_str(src))?
+        let maps: Map<str, ModuleMap> = Map.new()
+        let problems = run_compile("$out/from", "generic_dyn.bls", out, "../../runtime/index.js", false, mut maps)?
+        assert problems == ""
+        let runner = """
+import { readFileSync } from "node:fs";
+import * as made from "./generic_dyn.wasm.js";
+const linBytes = readFileSync(new URL("./generic_dyn.wasm", import.meta.url));
+const gcBytes = readFileSync(new URL("./generic_dyn.gc.wasm", import.meta.url));
+if (!WebAssembly.validate(linBytes)) throw new Error("linear wasm invalid");
+if (!WebAssembly.validate(gcBytes)) throw new Error("gc wasm invalid");
+const runGc = made.auto.wrap(made.auto.io, "generic_dyn.bls#run_gc", [], made.auto.str);
+const runLinear = made.linear.wrap(made.linear.io, "generic_dyn.bls#run_linear", [], made.linear.str);
+console.log("gc:" + runGc());
+console.log("linear:" + runLinear());
+console.log("modes:" + (!made.auto.io.x.memory ? "gc" : "linear") + ":" + (made.linear.io.x.memory ? "linear" : "gc"));
+"""
+        std.sys.Fs.write("$out/run.mjs", std.bytes.of_str(runner))?
+        let row = "25,24|5.0,7.5|hi|hi:ok,w|z|29,18.5,[a/a:x][b/x]|20,10.0,20,10.0|3.5,-1.5,3.0,-2.5"
+        let want = "gc:$row\nlinear:$row\nmodes:gc:linear\n"
+        for tool in ["node", "bun"] {
+            assert run_program(tool, ["$out/run.mjs"])? == want
+        }
+
+        // Also exercise the full JS wrapper + Wasm glue path (single impl per struct).
+        let single_src = """
+trait Boxed<T> {
+    fn get(self: Self) -> T
+    fn combine(self: Self, other: T) -> T
+}
+struct IntBox { n: i32 }
+struct FloatBox { x: f64 }
+struct StrBox { s: str }
+impl Boxed<i32> for IntBox {
+    fn get(self: IntBox) -> i32 { self.n }
+    fn combine(self: IntBox, other: i32) -> i32 { self.n + other }
+}
+impl Boxed<f64> for FloatBox {
+    fn get(self: FloatBox) -> f64 { self.x }
+    fn combine(self: FloatBox, other: f64) -> f64 { self.x + other }
+}
+impl Boxed<str> for StrBox {
+    fn get(self: StrBox) -> str { self.s }
+    fn combine(self: StrBox, other: str) -> str { "$${self.s}:$${other}" }
+}
+fn use_all() -> str {
+    let is: List<Boxed<i32>> = [IntBox { n: 2 }, IntBox { n: 5 }]
+    let fs: List<Boxed<f64>> = [FloatBox { x: 1.5 }, FloatBox { x: 2.5 }]
+    let ss: List<Boxed<str>> = [StrBox { s: "x" }, StrBox { s: "y" }]
+    var si = 0
+    for b in is { si += b.combine(b.get()) }
+    var sf = 0.0
+    for b in fs { sf += b.combine(b.get()) }
+    var st = ""
+    for b in ss { st = "$${st}$${b.combine(b.get())};" }
+    "$${si}|$${sf}|$${st}"
+}
+@wasm
+export fn run_gc() -> str { use_all() }
+@wasm(mode = "linear")
+export fn run_linear() -> str { use_all() }
+"""
+        std.sys.Fs.write("$out/from/single_dyn.bls", std.bytes.of_str(single_src))?
+        let smaps: Map<str, ModuleMap> = Map.new()
+        assert run_compile("$out/from", "single_dyn.bls", out, "../../runtime/index.js", false, mut smaps)? == ""
+        let srunner = "import { run_gc, run_linear } from \"./single_dyn.js\";\nconsole.log(run_gc() + \"==\" + run_linear());\n"
+        std.sys.Fs.write("$out/single.mjs", std.bytes.of_str(srunner))?
+        for tool in ["node", "bun"] {
+            assert run_program(tool, ["$out/single.mjs"])? == "14|8.0|x:x;y:y;==14|8.0|x:x;y:y;\n"
+        }
+    }
+}

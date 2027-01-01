@@ -752,6 +752,8 @@ export async function startDevServer(options = {}) {
     }
   }
 
+  const serverCrashFile = () => (lastServerEntry === "server/server.js" ? "" : "main.bls");
+
   const appServer = createAppServerManager({
     cwd: realRoot,
     runtimeCmd: serverRuntimeCmd,
@@ -762,7 +764,7 @@ export async function startDevServer(options = {}) {
     onCrash(errObj) {
       if (closing) return;
       build++;
-      lastErrors = [{ file: "main.bls", line: 0, column: 0, ...errObj }];
+      lastErrors = [{ file: serverCrashFile(), line: 0, column: 0, ...errObj }];
       broadcast({ type: "error", build, errors: lastErrors });
     },
   });
@@ -1164,7 +1166,7 @@ export async function startDevServer(options = {}) {
                 appServer.restart(scriptPath).then((st) => {
                   if (st.status === "crashed" && !closing && appServer.state === "crashed") {
                     build++;
-                    lastErrors = [{ file: "main.bls", line: 0, column: 0, ...st.error }];
+                    lastErrors = [{ file: serverCrashFile(), line: 0, column: 0, ...st.error }];
                     broadcast({ type: "error", build, errors: lastErrors });
                   }
                 });
@@ -1175,7 +1177,7 @@ export async function startDevServer(options = {}) {
                 hasCompletedInitial = true;
                 if (st.status === "crashed") {
                   build++;
-                  lastErrors = [{ file: "main.bls", line: 0, column: 0, ...st.error }];
+                  lastErrors = [{ file: serverCrashFile(), line: 0, column: 0, ...st.error }];
                   broadcast({ type: "error", build, errors: lastErrors });
                 } else if (st.status === "ready") {
                   build++;
@@ -1318,13 +1320,13 @@ export async function startDevServer(options = {}) {
 
     if (isTempFilename(rel)) return;
 
-    if (rel.endsWith(".bls") || rel.endsWith(".blsx")) {
+    if (rel.endsWith(".bls") || rel.endsWith(".blsx") || rel === "bls.toml") {
       scheduleCompile(rel);
       return;
     }
 
     const abs = join(realRoot, rel);
-    if (isAncestorOfWatched(rel)) {
+    if (isAncestorOfWatched(rel) || rel === "routes" || rel.startsWith("routes/")) {
       scheduleCompile(null);
       if (!recursiveWatch) {
         stat(abs).then((st) => {
@@ -1537,6 +1539,20 @@ export async function startDevServer(options = {}) {
         const ext = extname(found.path).toLowerCase();
         const data = await readFile(found.path);
         sendWithEtag(req, res, 200, MIME[ext] || "application/octet-stream", data);
+        return;
+      }
+
+      // Virtual browser entry shim for file-based routes (/routes.client.js or <basePath>/routes.client.js)
+      if (
+        lastServerEntry &&
+        graph.entry === "/modules/routes.client.js" &&
+        isReadMethod &&
+        (pathname === "/routes.client.js" || pathname.endsWith("/routes.client.js"))
+      ) {
+        const v = graph.versions.get("/modules/routes.client.js") || 0;
+        const spec = v > 0 ? `/modules/routes.client.js?v=${v}` : "/modules/routes.client.js";
+        const shim = `import "/@bls/client.js?build=${build}";\nimport ${JSON.stringify(spec)};\n`;
+        sendWithEtag(req, res, 200, MIME[".js"], shim);
         return;
       }
 

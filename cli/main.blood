@@ -107,7 +107,7 @@ priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.s
             if is_default {
                 std.sys.Stdio.write_out("created $dir\n\n  cd $dir\n  bls dev\n  bls build\n  node out/main.js\n")?
             } else if tmpl == "fullstack" || tmpl == "api" {
-                std.sys.Stdio.write_out("created $dir (template: $tmpl)\n\n  cd $dir\n  bls check\n  bls test\n  bls build\n  node out/server.js\n")?
+                std.sys.Stdio.write_out("created $dir (template: $tmpl)\n\n  cd $dir\n  bls dev\n  bls check && bls test\n  bls build && node out/server.js\n")?
             } else {
                 std.sys.Stdio.write_out("created $dir (template: $tmpl)\n\n  cd $dir\n  bls dev\n  bls build\n")?
             }

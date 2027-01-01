@@ -120,16 +120,21 @@ fn call_after_args(p: Program, mut w: Gen, mut f: Fn, callee: types.Callee, args
         }
         .Bound { owner, name, self_ty, type_args } => {
             for t in pre.temps { f.get(t) }
+            let trait_args: Vec<types.Ty> = []
             let own: Vec<types.Ty> = []
             if trait_method(p, owner, name) is .Some((_, m)) {
                 let tys = call_types(f, type_args)
-                for i in tys.len() - std.num.min(tys.len(), m.generics.len())..tys.len() { own.push(tys[i].clone()) }
+                let split = tys.len() - std.num.min(tys.len(), m.generics.len())
+                for i in 0..split { trait_args.push(tys[i].clone()) }
+                for i in split..tys.len() { own.push(tys[i].clone()) }
             }
-            method_of(p, mut w, mut f, f.ty(self_ty), owner, name, own, e.span)
+            method_of_args(p, mut w, mut f, f.ty(self_ty), owner, trait_args, name, own, e.span)
         }
         .Dyn { owner, name } => {
             for t in pre.temps { f.get(t) }
-            call_dyn(p, mut w, mut f, owner, name, e.span)
+            let recv_ty = if args.is_empty() { types.Ty.Unit } else { f.ty(args[0].ty) }
+            let trait_args = type_args(recv_ty)
+            call_dyn(p, mut w, mut f, owner, trait_args, name, e.span)
         }
         .Value { .. } => {
             let c = pre.fn_tmp ?? 0
@@ -180,16 +185,21 @@ fn call(p: Program, mut w: Gen, mut f: Fn, callee: types.Callee, args: Vec<types
         }
         .Bound { owner, name, self_ty, type_args } => {
             expr_all(p, mut w, mut f, args)
+            let trait_args: Vec<types.Ty> = []
             let own: Vec<types.Ty> = []
             if trait_method(p, owner, name) is .Some((_, m)) {
                 let tys = call_types(f, type_args)
-                for i in tys.len() - std.num.min(tys.len(), m.generics.len())..tys.len() { own.push(tys[i].clone()) }
+                let split = tys.len() - std.num.min(tys.len(), m.generics.len())
+                for i in 0..split { trait_args.push(tys[i].clone()) }
+                for i in split..tys.len() { own.push(tys[i].clone()) }
             }
-            method_of(p, mut w, mut f, f.ty(self_ty), owner, name, own, e.span)
+            method_of_args(p, mut w, mut f, f.ty(self_ty), owner, trait_args, name, own, e.span)
         }
         .Dyn { owner, name } => {
             expr_all(p, mut w, mut f, args)
-            call_dyn(p, mut w, mut f, owner, name, e.span)
+            let recv_ty = if args.is_empty() { types.Ty.Unit } else { f.ty(args[0].ty) }
+            let trait_args = type_args(recv_ty)
+            call_dyn(p, mut w, mut f, owner, trait_args, name, e.span)
         }
         .Service { .. } => { w.fail(f, "E_WASM_SERVICE", e.span, "WebAssembly code cannot use services"); f.op(0x00); return }
         .Extern { .. } => { w.fail(f, "E_WASM_EXTERN", e.span, "WebAssembly code cannot call imported JavaScript"); f.op(0x00); return }
@@ -411,13 +421,20 @@ fn trait_method(p: Program, trait_id: hir.DefId, name: str) -> Option<(u64, type
 
 /// The method of a trait for a known type. The arguments are on the stack.
 fn method_of(p: Program, mut w: Gen, mut f: Fn, ty: types.Ty, trait_id: hir.DefId, name: str, own: Vec<types.Ty>, span: syntax.Span) {
-    match types.find_impl(p.env, ty, trait_id) {
+    method_of_args(p, mut w, mut f, ty, trait_id, [], name, own, span)
+}
+
+fn method_of_args(p: Program, mut w: Gen, mut f: Fn, ty: types.Ty, trait_id: hir.DefId, trait_args: Vec<types.Ty>, name: str, own: Vec<types.Ty>, span: syntax.Span) {
+    match types.find_impl_args(p.env, ty, trait_id, trait_args) {
         .User { at, type_args } => {
             let tys = type_args.clone()
             for t in own { tys.push(t.clone()) }
             f.call(impl_instance(mut w, p.env.impls[at], name, tys))
         }
-        .Dyn => call_dyn(p, mut w, mut f, trait_id, name, span),
+        .Dyn => {
+            let dyn_args = if ty is .Named { args, .. } { args.clone() } else { trait_args.clone() }
+            call_dyn(p, mut w, mut f, trait_id, dyn_args, name, span)
+        }
         .Auto | .Param => {
             match name {
                 "eq" | "show" => derived(p, mut w, mut f, name, ty, span),
@@ -436,26 +453,28 @@ fn method_of(p: Program, mut w: Gen, mut f: Fn, ty: types.Ty, trait_id: hir.DefI
 }
 
 /// The function numbers of a trait's methods for one type, next to each other in the table.
-fn dyn_table(p: Program, mut w: Gen, f: Fn, ty: types.Ty, trait_id: hir.DefId, span: syntax.Span) -> u64 {
-    let key = "dyn ${types.def_key(trait_id)} $ty"
+fn dyn_table(p: Program, mut w: Gen, f: Fn, ty: types.Ty, trait_id: hir.DefId, trait_args: Vec<types.Ty>, span: syntax.Span) -> u64 {
+    let key = "dyn ${types.def_key(trait_id)}<$trait_args> $ty"
     if w.made.lookup(key) is .Some(at) { return at }
     let .Some(m) = p.env.meanings.get_view(types.def_key(trait_id)) else { return 0 }
-    let .Trait { info } = m.to_owned() else { return 0 }
+    let .Trait { info: trait_info } = m.to_owned() else { return 0 }
+    let tmap = types.zip_types(trait_info.generics, trait_args)
     let names: Vec<str> = []
-    for x in info.methods { names.push(x.name.clone()) }
+    for x in trait_info.methods { names.push(x.name.clone()) }
     // `Show` inside another value quotes text.
     if trait_id == types.std_id("Show") { names.push("nested") }
     let made: Vec<u64> = []
     for name in names {
-        let info = if trait_method(p, trait_id, if name == "nested" { "show" } else { name }) is .Some((_, x)) { x } else { return 0 }
-        if !info.generics.is_empty() { w.fail(f, "E_WASM_TYPE", span, "WebAssembly cannot call the generic method `$name` on a trait value") }
+        let m_info = if trait_method(p, trait_id, if name == "nested" { "show" } else { name }) is .Some((_, x)) { x } else { return 0 }
+        if !m_info.generics.is_empty() { w.fail(f, "E_WASM_TYPE", span, "WebAssembly cannot call the generic method `$name` on a trait value") }
         let params: Vec<Val> = [.Ref]
-        for i in 1..info.sig.params.len() { params.push(val_of(info.sig.params[i])) }
-        let t = Fn.new(w.out.gc, f.module, params, info.sig.ret)
+        for i in 1..m_info.sig.params.len() { params.push(val_of(types.subst(m_info.sig.params[i], tmap, Map.new()))) }
+        let ret_ty = types.subst(m_info.sig.ret, tmap, Map.new())
+        let t = Fn.new(w.out.gc, f.module, params, ret_ty)
         t.get(0); get_slot(mut w, mut t, held_shape([val_of(ty)]), 0)
         for i in 1..params.len() { t.get(i) }
-        if name == "nested" { derived(p, mut w, mut t, "nested", ty, span) } else { method_of(p, mut w, mut t, ty, trait_id, name, [], span) }
-        let at = w.reserve("${trait_id.name}.$name", info.sig.ret)
+        if name == "nested" { derived(p, mut w, mut t, "nested", ty, span) } else { method_of_args(p, mut w, mut t, ty, trait_id, trait_args, name, [], span) }
+        let at = w.reserve("${trait_id.name}.$name", ret_ty)
         w.finish(at, t)
         made.push(at)
     }
@@ -466,17 +485,21 @@ fn dyn_table(p: Program, mut w: Gen, f: Fn, ty: types.Ty, trait_id: hir.DefId, s
 }
 
 /// Call a method of a trait value. The arguments are on the stack.
-priv fn call_dyn(p: Program, mut w: Gen, mut f: Fn, trait_id: hir.DefId, name: str, span: syntax.Span) {
+priv fn call_dyn(p: Program, mut w: Gen, mut f: Fn, trait_id: hir.DefId, trait_args: Vec<types.Ty>, name: str, span: syntax.Span) {
+    let .Some(m) = p.env.meanings.get_view(types.def_key(trait_id)) else { f.op(0x00); return }
+    let .Trait { info: trait_info } = m.to_owned() else { f.op(0x00); return }
     let .Some((index, info)) = trait_method(p, trait_id, if name == "nested" { "show" } else { name }) else { f.op(0x00); return }
     if trait_id == types.std_id("Key") { w.fail(f, "E_WASM_TYPE", span, "a `Key` value cannot be used in WebAssembly; use its own type"); f.op(0x00); return }
+    let tmap = types.zip_types(trait_info.generics, trait_args)
     let at = if name == "nested" { index + 1 } else { index }
     let params: Vec<Val> = [.Ref]
-    for i in 1..info.sig.params.len() { params.push(val_of(info.sig.params[i])) }
+    for i in 1..info.sig.params.len() { params.push(val_of(types.subst(info.sig.params[i], tmap, Map.new()))) }
+    let ret_ty = types.subst(info.sig.ret, tmap, Map.new())
     let temps: Vec<u64> = []
     for i in 0..params.len() { temps.push(f.keep(params[params.len() - 1 - i])) }
     for i in 0..params.len() { f.get(temps[params.len() - 1 - i]) }
     f.get(temps[params.len() - 1]); get_tag(mut w, mut f); f.i32(at); f.op(0x6A)
-    call_table(mut w, mut f, params, val_of(info.sig.ret))
+    call_table(mut w, mut f, params, val_of(ret_ty))
 }
 
 /// A closure is its place in the table, then what it uses from outside: values, or the addresses of boxed locals.

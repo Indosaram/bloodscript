@@ -215,6 +215,56 @@ test "t10_embedded_runtime_is_current" {
     }
 }
 
+/// npm packaging metadata, docs bundle, README link rewriting, and release workflow stay aligned.
+test "t10_npm_packaging_metadata_and_readme_links" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("npm-pkg", "node - \"$$root\" <<'EOF'
+const fs = require(\"node:fs\");
+const path = require(\"node:path\");
+const assert = require(\"node:assert/strict\");
+
+const root = process.argv[2];
+const pkg = JSON.parse(fs.readFileSync(path.join(root, \"npm/package.json\"), \"utf8\"));
+assert.ok(Array.isArray(pkg.files), \"npm/package.json files must be an array\");
+assert.ok(pkg.files.includes(\"docs\"), \"npm/package.json files must include docs\");
+assert.ok(pkg.files.includes(\"bls.js\"), \"npm/package.json files must include bls.js\");
+assert.equal(pkg.bin && pkg.bin.bls, \"bls.js\");
+
+for (const doc of [\"docs/dev.md\", \"docs/grammar.md\", \"docs/js-abi.md\", \"docs/semantics.md\"]) {
+  assert.ok(fs.existsSync(path.join(root, doc)), \"missing \" + doc);
+}
+
+const rawBase = \"https://raw.githubusercontent.com/Indosaram/bloodscript/main/\";
+const blobBase = \"https://github.com/Indosaram/bloodscript/blob/main/\";
+const treeBase = \"https://github.com/Indosaram/bloodscript/tree/main/\";
+let readme = fs.readFileSync(path.join(root, \"README.md\"), \"utf8\");
+readme = readme.replace(/!\\[([^\\]]*)\\]\\((?:\\.\\/)?(docs\\/[^)\\s]+)\\)/g, (_, alt, p) => {
+  return \"![\" + alt + \"](\" + rawBase + p + \")\";
+});
+readme = readme.replace(/(?<!!)\\[([^\\]]+)\\]\\((?:\\.\\/)?((?:docs|examples|site)(?:\\/[^)\\s]*)?)\\)/g, (_, text, p) => {
+  const clean = p.split(/[?#]/)[0];
+  const isDir = clean.endsWith(\"/\") || !/\\.[a-z0-9]+$$/i.test(clean.split(\"/\").pop());
+  return \"[\" + text + \"](\" + (isDir ? treeBase : blobBase) + p + \")\";
+});
+const leftover = readme.match(/\\]\\((?:\\.\\/)?(?:docs|examples|site)(?:\\/[^)\\s]*)?\\)/g);
+assert.equal(leftover, null, \"relative links remained: \" + JSON.stringify(leftover));
+assert.match(readme, /!\\[[^\\]]*\\]\\(https:\\/\\/raw\\.githubusercontent\\.com\\/Indosaram\\/bloodscript\\/main\\/docs\\/media\\/hero\\.gif\\)/);
+assert.match(readme, /!\\[[^\\]]*\\]\\(https:\\/\\/raw\\.githubusercontent\\.com\\/Indosaram\\/bloodscript\\/main\\/docs\\/media\\/bugs\\.gif\\)/);
+assert.ok(readme.includes(\"[docs/dev.md](https://github.com/Indosaram/bloodscript/blob/main/docs/dev.md)\"));
+assert.ok(readme.includes(\"[examples/saas-starter](https://github.com/Indosaram/bloodscript/tree/main/examples/saas-starter)\"));
+
+const wf = fs.readFileSync(path.join(root, \".github/workflows/release.yml\"), \"utf8\");
+assert.ok(wf.includes(\"bloodscript-\"), \"release.yml must use unscoped bloodscript-\");
+assert.ok(!wf.includes(\"@bloodscript/\"), \"release.yml must never use @bloodscript/\");
+assert.ok(wf.includes(\"contents: read\"), \"release.yml must set contents: read\");
+assert.ok(wf.includes(\"docs/*.md\"), \"release.yml must bundle docs/*.md\");
+
+console.log(\"OK\");
+EOF")?
+        assert got == "OK\n"
+    }
+}
+
 /// `bls dev`: help, options, missing bun, embedded files, args, inherited stdio, exit code, Ctrl+C, no leaked child.
 test "t22_dev_command" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
@@ -1440,6 +1490,7 @@ $$bls check >/dev/null
 $$bls test --all
 $$bls db migrate
 $$bls build >/dev/null
+test -f routes/index.server.bls
 test -f routes/api/items.bls
 test -f out/server.js
 test -f out/routes.server.js
@@ -1507,6 +1558,7 @@ const req = (port, method, path, body) => new Promise((res, rej) => {
     assert.equal(homeRes.status, 200);
     assert.ok(homeRes.body.includes(\"<!doctype html>\"));
     assert.ok(homeRes.body.includes(\"Clicked 0\"));
+    assert.ok(homeRes.body.includes(\"Items in database: 1\"));
 
     child.kill(\"SIGINT\");
     const fin = await exitP;
@@ -1628,5 +1680,176 @@ EOF")?
         assert got.contains("1 passed, 0 failed")
         assert got.contains("applied 001_init.sql")
         assert got.ends_with("OK\n")
+    }
+}
+
+/// `bls dev-compile` compiles `routes/` incrementally, serves SSR + DB + API + CSS, handles syntax errors, and stops on stdin close.
+test "t25_dev_routes_hot_reload" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev-routes", "set -e
+$$bls new app --template fullstack >/dev/null
+cd app
+$$bls db migrate >/dev/null
+node - \"$$bls\" <<'EOF'
+const { spawn } = require(\"node:child_process\");
+const fs = require(\"node:fs\");
+const http = require(\"node:http\");
+const net = require(\"node:net\");
+const readline = require(\"node:readline\");
+const assert = require(\"node:assert/strict\");
+
+const bls = process.argv[2];
+
+const freePort = () => new Promise((res, rej) => {
+  const s = net.createServer();
+  s.once(\"error\", rej);
+  s.listen(0, \"127.0.0.1\", () => {
+    const p = s.address().port;
+    s.close(() => res(p));
+  });
+});
+
+const httpReq = (port, method, path, body) => new Promise((res, rej) => {
+  const headers = body ? { \"content-type\": \"application/json\", \"content-length\": String(Buffer.byteLength(body)) } : {};
+  const req = http.request({ host: \"127.0.0.1\", port, method, path, headers }, (m) => {
+    const bufs = [];
+    m.on(\"data\", (c) => bufs.push(c));
+    m.on(\"end\", () => res({ status: m.statusCode, body: Buffer.concat(bufs).toString() }));
+  });
+  req.on(\"error\", rej);
+  if (body) req.write(body);
+  req.end();
+});
+
+(async () => {
+  const child = spawn(bls, [\"dev-compile\"], { stdio: [\"pipe\", \"pipe\", \"pipe\"] });
+  let devErr = \"\";
+  child.stderr.on(\"data\", (d) => { devErr += d; });
+  let childClosed = false;
+  const childCloseP = new Promise((res) => child.once(\"close\", (code) => { childClosed = true; res(code); }));
+  const rl = readline.createInterface({ input: child.stdout });
+  const nextLine = () => new Promise((res, rej) => {
+    const onLine = (line) => { child.off(\"exit\", onExit); res(line); };
+    const onExit = (code) => { rl.off(\"line\", onLine); rej(new Error(\"dev-compile exited early (\" + code + \"): \" + devErr)); };
+    rl.once(\"line\", onLine);
+    child.once(\"exit\", onExit);
+  });
+  let id = 0;
+  const reqCompile = async (changed) => {
+    const mine = ++id;
+    child.stdin.write(JSON.stringify({ id: mine, changed }) + \"\\n\");
+    const r = JSON.parse(await nextLine());
+    assert.equal(r.id, mine);
+    assert.equal(typeof r.ms, \"number\");
+    return r;
+  };
+
+  try {
+    // 1. Initial compile
+    let r = await reqCompile([]);
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(r.entry, \"modules/routes.client.js\");
+    assert.equal(r.serverEntry, \"server/server.js\");
+    for (const p of [
+      \"modules/routes/index.js\",
+      \"modules/route_chunks/0.js\",
+      \"modules/routes.client.js\",
+      \"server/routes.server.js\",
+      \"server/server.js\",
+      \"server/public/assets/style.css\",
+    ]) {
+      assert.ok(r.written.includes(p), \"missing written \" + p + \" in \" + JSON.stringify(r.written));
+      assert.ok(fs.existsSync(\".bls/dev/out/\" + p), \"missing file \" + p);
+    }
+
+    // 2. View-only edit to routes/index.blsx
+    const origIndex = fs.readFileSync(\"routes/index.blsx\", \"utf8\");
+    assert.ok(origIndex.includes(\"Clicked\"));
+    const editedIndex = origIndex.replace(\"Clicked\", \"Pressed\");
+    fs.writeFileSync(\"routes/index.blsx\", editedIndex);
+    r = await reqCompile([\"routes/index.blsx\"]);
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.ok(r.written.includes(\"modules/routes/index.js\"), \"missing modules/routes/index.js\");
+    assert.ok(r.written.includes(\"server/modules/routes/index.js\"), \"missing server/modules/routes/index.js\");
+    assert.ok(!r.written.includes(\"server/routes.server.js\"), \"server/routes.server.js should not rewrite\");
+    assert.ok(!r.written.includes(\"server/server.js\"), \"server/server.js should not rewrite\");
+
+    // 3. API route edit to routes/api/health.bls
+    const origHealth = fs.readFileSync(\"routes/api/health.bls\", \"utf8\");
+    assert.ok(origHealth.includes('\"ok\"'));
+    fs.writeFileSync(\"routes/api/health.bls\", origHealth.replace('\"ok\"', '\"healthy\"'));
+    r = await reqCompile([\"routes/api/health.bls\"]);
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(r.serverChanged, true);
+    assert.ok(r.written.includes(\"server/modules/routes/api/health.js\"), \"missing server/modules/routes/api/health.js\");
+
+    // 4. Boot dev server and verify API, DB loader SSR, CSS, client script, and stdin-close exit
+    const port = await freePort();
+    const srv = spawn(process.execPath, [\".bls/dev/out/server/server.js\"], {
+      env: Object.assign({}, process.env, { PORT: String(port), HOST: \"127.0.0.1\", BLS_DEV: \"1\", BLS_WATCH_STDIN: \"1\" }),
+      stdio: [\"pipe\", \"pipe\", \"pipe\"],
+    });
+    srv.stdout.resume();
+    let srvErr = \"\";
+    srv.stderr.on(\"data\", (d) => { srvErr += d; });
+    let srvExited = false;
+    const srvExitP = new Promise((res) => srv.once(\"exit\", (code, sig) => { srvExited = true; res({ code, sig }); }));
+    try {
+      const deadline = Date.now() + 10000;
+      let health = null;
+      while (Date.now() < deadline) {
+        if (srvExited) throw new Error(\"dev server exited early: \" + srvErr);
+        try {
+          health = await httpReq(port, \"GET\", \"/api/health\");
+          break;
+        } catch {
+          await new Promise((res) => setTimeout(res, 25));
+        }
+      }
+      assert.ok(health, \"dev server did not become ready: \" + srvErr);
+      assert.equal(health.status, 200);
+      assert.equal(health.body, \"healthy\");
+
+      const postRes = await httpReq(port, \"POST\", \"/api/items\", JSON.stringify({ title: \"dev-item\" }));
+      assert.equal(postRes.status, 201);
+
+      const homeRes = await httpReq(port, \"GET\", \"/\");
+      assert.equal(homeRes.status, 200);
+      assert.ok(homeRes.body.includes(\"Pressed 0\"), \"missing Pressed 0 in: \" + homeRes.body);
+      assert.ok(homeRes.body.includes(\"Items in database: 1\"), \"missing Items in database: 1 in: \" + homeRes.body);
+      assert.ok(homeRes.body.includes(\"/assets/style.css\"), \"missing /assets/style.css in: \" + homeRes.body);
+      assert.ok(homeRes.body.includes(\"/routes.client.js\"), \"missing /routes.client.js in: \" + homeRes.body);
+
+      srv.stdin.end();
+      const fin = await srvExitP;
+      assert.equal(fin.code, 0, \"expected clean exit on stdin close: \" + JSON.stringify(fin) + \" stderr=\" + srvErr);
+    } finally {
+      if (!srvExited) srv.kill(\"SIGKILL\");
+    }
+
+    // 5. Syntax error in routes/index.blsx
+    fs.writeFileSync(\"routes/index.blsx\", \"export view App( { <p>broken</p> }\\n\");
+    r = await reqCompile([\"routes/index.blsx\"]);
+    assert.equal(r.ok, false);
+    assert.equal(r.serverEntry, \"server/server.js\");
+    assert.ok(Array.isArray(r.errors) && r.errors.length >= 1);
+
+    // 6. Fix routes/index.blsx
+    fs.writeFileSync(\"routes/index.blsx\", editedIndex);
+    r = await reqCompile([\"routes/index.blsx\"]);
+    assert.equal(r.ok, true, JSON.stringify(r));
+
+    // 7. Closing dev-compile stdin exits cleanly with code 0
+    child.stdin.end();
+    const code = await childCloseP;
+    assert.equal(code, 0);
+    console.log(\"OK\");
+  } finally {
+    rl.close();
+    if (!childClosed) child.kill(\"SIGKILL\");
+  }
+})().catch((e) => { console.error(e); process.exit(1); });
+EOF")?
+        assert got == "OK\n"
     }
 }

@@ -171,9 +171,11 @@ fn expr(p: Program, mut w: Gen, mut f: Fn, e: types.TExpr) {
         .Block { block: b } => block(p, mut w, mut f, b, f.ty(e.ty)),
         .ToDyn { inner, owner } => {
             let ty = f.ty(inner.view().ty)
+            let dyn_ty = f.ty(e.ty)
+            let trait_args = type_args(dyn_ty)
             expr(p, mut w, mut f, inner.view())
             let v = f.keep(val_of(ty))
-            let table = dyn_table(p, mut w, f, ty, owner, e.span)
+            let table = dyn_table(p, mut w, f, ty, owner, trait_args, e.span)
             // All its methods, which are next to each other.
             if p.env.meanings.get_view(types.def_key(owner)) is .Some(m) { if m.to_owned() is .Trait { info } { for i in 0..info.methods.len() + (if owner == types.std_id("Show") { 1 } else { 0 }) { f.calls.push(w.out.table[table + i]) } } }
             build_kept(mut w, mut f, held_shape([val_of(ty)]), [v], .Some(table))

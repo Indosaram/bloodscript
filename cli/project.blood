@@ -88,6 +88,23 @@ test "items get returns empty list" {
 }
 """
 
+priv const FULLSTACK_INDEX_SERVER: str = """
+import { Db, Request } from "std/server"
+
+export struct HomeData {
+    item_count: i32,
+}
+
+export async fn loader(req: Request, params: Map<str, str>) -> HomeData needs { Db } {
+    let rows = try {
+        await Db.query("SELECT id FROM items", [])?
+    } catch {
+        _ => []
+    }
+    HomeData { item_count: rows.len() }
+}
+"""
+
 /// Returns why the project cannot be created, or "".
 fn new_project(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists(dir)? && !std.sys.Fs.list(dir)?.is_empty() { return "`$dir` is not empty" }
@@ -156,7 +173,8 @@ fn new_project_template(dir: str, tmpl: str) -> str needs { std.sys.Fs } fails {
         write_shared("$root/bls.toml", "[project]\nname = ${json_text(proj_name)}\n\n[build]\nadapter = \"node\"\n\n[paths]\n\"@\" = \"src\"\n\n[assets]\ncss = [\"src/style.css\"]\n\n[db]\nmigrations = \"migrations\"\n")?
         write_shared("$root/src/style.css", "body { font-family: system-ui, sans-serif; margin: 2rem; }\n")?
         write_shared("$root/migrations/001_init.sql", "CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL);\n")?
-        write_shared("$root/routes/index.blsx", "export view App() {\n    signal count = 0\n    <main>\n        <h1>$safe_heading</h1>\n        <button on:click={fn() { count = count + 1 }}>Clicked {count}</button>\n    </main>\n}\n")?
+        write_shared("$root/routes/index.blsx", "export view App(item_count: i32 = 0) {\n    signal count = 0\n    <main>\n        <h1>$safe_heading</h1>\n        <p>Items in database: {item_count}</p>\n        <button on:click={fn() { count = count + 1 }}>Clicked {count}</button>\n    </main>\n}\n")?
+        write_shared("$root/routes/index.server.bls", FULLSTACK_INDEX_SERVER)?
         write_shared("$root/routes/api/health.bls", "import { Request, HttpResponse } from \"std/http\"\n\nexport fn get(req: Request) -> HttpResponse {\n    HttpResponse.text(200, \"ok\")\n}\n")?
         write_shared("$root/routes/api/items.bls", FULLSTACK_ITEMS)?
     }
@@ -1491,7 +1509,12 @@ test "t10_new_project_template_escaping_and_api_migrations" {
         assert perr1 == "" && cfg1.name == "my\"<b>{1}&app"
         let idx1 = std.sys.Fs.read_text("work/my\"<b>{1}&app/routes/index.blsx")?
         assert idx1.contains("<h1>my\"&lt;b&gt;&#123;1&#125;&amp;app</h1>")
+        assert idx1.contains("export view App(item_count: i32 = 0)")
+        assert idx1.contains("<p>Items in database: {item_count}</p>")
         assert syntax.parse(idx1, true).diags.is_empty()
+        let srv1 = std.sys.Fs.read_text("work/my\"<b>{1}&app/routes/index.server.bls")?
+        assert srv1.contains("export async fn loader")
+        assert syntax.parse(srv1, false).diags.is_empty()
 
         let err3 = new_project_template("myapi", "api")?
         assert err3 == ""

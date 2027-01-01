@@ -456,3 +456,184 @@ srv.listen(Number(process.env.PORT), process.env.HOST || "127.0.0.1");
     }
   });
 });
+
+test("managed routes server: /routes.client.js shim, SSR + /api proxy, view-only HMR update, and API reload", async () => {
+  await withProject({
+    "routes/index.blsx": "page v1",
+    "routes/api/health.bls": "ok v1",
+  }, async (dir) => {
+    const compiler = join(dir, ".routes-compiler.mjs");
+    await writeFile(compiler, `
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+
+const outDir = join(process.cwd(), ".bls/dev/out");
+const modDir = join(outDir, "modules");
+const chunkDir = join(modDir, "route_chunks");
+const modRoutesDir = join(modDir, "routes");
+const srvDir = join(outDir, "server");
+const srvRoutesDir = join(srvDir, "modules/routes");
+const srvApiDir = join(srvRoutesDir, "api");
+mkdirSync(chunkDir, { recursive: true });
+mkdirSync(modRoutesDir, { recursive: true });
+mkdirSync(srvApiDir, { recursive: true });
+writeFileSync(join(srvDir, "package.json"), '{ "type": "module" }\\n');
+
+let bootWritten = false;
+let lastPageSrc = null;
+let lastHealthSrc = null;
+
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, changed } = JSON.parse(line);
+  const pageSrc = readFileSync("routes/index.blsx", "utf8").trim();
+  const healthSrc = readFileSync("routes/api/health.bls", "utf8").trim();
+
+  const written = [];
+  const pageChanged = !bootWritten || pageSrc !== lastPageSrc;
+  const apiChanged = !bootWritten || healthSrc !== lastHealthSrc;
+  lastPageSrc = pageSrc;
+  lastHealthSrc = healthSrc;
+
+  if (pageChanged) {
+    writeFileSync(join(modRoutesDir, "index.js"),
+      'import * as $hot from "../../runtime/hot.js";\\n$hot.module("routes/index.blsx", { onlyViews: true });\\nexport const App = () => ' + JSON.stringify(pageSrc) + ';\\n'
+    );
+    writeFileSync(join(srvRoutesDir, "index.js"),
+      'export const pageLabel = ' + JSON.stringify(pageSrc) + ';\\n'
+    );
+    written.push("modules/routes/index.js", "server/modules/routes/index.js");
+  }
+
+  if (apiChanged) {
+    writeFileSync(join(srvApiDir, "health.js"),
+      'export const healthLabel = ' + JSON.stringify(healthSrc) + ';\\n'
+    );
+    written.push("server/modules/routes/api/health.js");
+  }
+
+  if (!bootWritten) {
+    bootWritten = true;
+    writeFileSync(join(chunkDir, "0.js"), [
+      'import * as viewMod from "../routes/index.js";',
+      'export const Page = viewMod.App;',
+      'export const Composed = Page;',
+      'export default Composed;',
+    ].join("\\n") + "\\n");
+    writeFileSync(join(modDir, "routes.client.js"), [
+      'import * as chunk_0 from "./route_chunks/0.js";',
+      'export const routeManifest = [{ id: "/", pattern: "/", load: () => Promise.resolve(chunk_0) }];',
+    ].join("\\n") + "\\n");
+    writeFileSync(join(srvDir, "server.js"), \`
+import { createServer } from "node:http";
+import { pageLabel } from "./modules/routes/index.js";
+import { healthLabel } from "./modules/routes/api/health.js";
+if (process.env.BLS_WATCH_STDIN === "1") {
+  let stopping = false;
+  const stop = () => { if (!stopping) { stopping = true; process.emit("SIGTERM"); } };
+  process.stdin.resume();
+  process.stdin.once("end", stop);
+  process.stdin.once("close", stop);
+}
+const srv = createServer((req, res) => {
+  if (req.url === "/api/health") {
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+    res.end(healthLabel);
+    return;
+  }
+  res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+  res.end('<!doctype html><div id="app">' + pageLabel + '</div><script type="module" src="/routes.client.js"></script>');
+});
+const shutdown = () => { srv.close(() => process.exit(0)); setTimeout(() => process.exit(0), 100).unref(); };
+process.on("SIGTERM", shutdown);
+srv.listen(Number(process.env.PORT), process.env.HOST || "127.0.0.1");
+\`);
+    written.push("modules/route_chunks/0.js", "modules/routes.client.js", "server/server.js");
+  }
+
+  console.log(JSON.stringify({
+    id,
+    ok: true,
+    entry: "modules/routes.client.js",
+    serverEntry: "server/server.js",
+    serverChanged: pageChanged || apiChanged,
+    written,
+    removed: [],
+    sources: ["routes/index.blsx", "routes/api/health.bls"],
+    ms: 1,
+  }));
+}).on("close", () => process.exit(0));
+`);
+
+    const srv = await startDevServer({
+      rootDir: dir,
+      port: 0,
+      compilerCmd: process.execPath,
+      compilerArgs: [compiler],
+      stdout: { write() {} },
+      stderr: { write() {} },
+    });
+
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      const { index: helloIdx } = await sse.nextEvent((e) => e.type === "hello");
+      let cursor = helloIdx + 1;
+
+      const shim = await fetch(srv.url + "/routes.client.js");
+      assert.equal(shim.status, 200);
+      const shimText = await shim.text();
+      assert.match(shimText, /import "\/@bls\/client\.js\?build=\d+";/);
+      assert.match(shimText, /import "\/modules\/routes\.client\.js(?:\?v=\d+)?";/);
+      assert.doesNotMatch(shimText, /\$entry\.App/);
+
+      const subShim = await fetch(srv.url + "/sub/routes.client.js");
+      assert.equal(subShim.status, 200);
+      assert.match(await subShim.text(), /import "\/modules\/routes\.client\.js(?:\?v=\d+)?";/);
+
+      const page1 = await fetch(srv.url + "/");
+      assert.equal(page1.status, 200);
+      assert.match(await page1.text(), /page v1/);
+
+      const api1 = await fetch(srv.url + "/api/health");
+      assert.equal(api1.status, 200);
+      assert.equal(await api1.text(), "ok v1");
+
+      await writeFile(join(dir, "routes/index.blsx"), "page v2");
+      const upd = await sse.nextEvent((e) => e.type === "update", { from: cursor });
+      cursor = upd.index + 1;
+      assert.ok(upd.event.modules.some((m) => m.startsWith("/modules/routes/index.js?v=")));
+
+      const chunkRes = await fetch(srv.url + "/modules/route_chunks/0.js");
+      assert.equal(chunkRes.status, 200);
+      assert.match(await chunkRes.text(), /\.\.\/routes\/index\.js\?v=[1-9]\d*/);
+
+      const ssrDeadline = Date.now() + 5000;
+      let sawV2 = false;
+      while (Date.now() < ssrDeadline) {
+        const html = await (await fetch(srv.url + "/")).text();
+        if (html.includes("page v2")) { sawV2 = true; break; }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(sawV2, true, "background server restart should serve updated SSR HTML");
+
+      await writeFile(join(dir, "routes/api/health.bls"), "ok v2");
+      const reloadEv = await sse.nextEvent((e) => e.type === "reload", { from: cursor });
+      cursor = reloadEv.index + 1;
+      const api2 = await fetch(srv.url + "/api/health");
+      assert.equal(api2.status, 200);
+      assert.equal(await api2.text(), "ok v2");
+
+      const finalPid = srv.serverPid;
+      assert.ok(finalPid);
+      sse.close();
+      await srv.close();
+      let alive = true;
+      try { process.kill(finalPid, 0); } catch { alive = false; }
+      assert.equal(alive, false, "routes server process must exit when dev server closes");
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});

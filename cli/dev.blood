@@ -49,6 +49,9 @@ struct DevState {
     server_has_app: bool,
     server_runtime_ready: bool,
     pages: Vec<str>,
+    routes: Vec<RouteEntry>,
+    routes_active: bool,
+    routes_css_files: Vec<str>,
     cfg: Config,
     cache: hir.GraphCache,
     store: cache.Store,
@@ -126,6 +129,9 @@ fn dev_compile_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio,
         server_has_app: false,
         server_runtime_ready: false,
         pages: [],
+        routes: [],
+        routes_active: false,
+        routes_css_files: [],
         cfg,
         cache: hir.new_cache(),
         store: cache.Store.in_memory(),
@@ -341,7 +347,7 @@ priv fn dev_update_unit(
     false
 }
 
-priv fn dev_sync_sources(mut s: DevState) {
+priv fn dev_sync_sources(mut s: DevState) needs { std.sys.Fs } {
     let keep_files: Set<str> = Set.new()
     for k in s.app.mod_index.keys_view() { let _ = keep_files.insert(k.clone()) }
     for k in s.page.mod_index.keys_view() { let _ = keep_files.insert(k.clone()) }
@@ -354,11 +360,54 @@ priv fn dev_sync_sources(mut s: DevState) {
 
     hir.prune_cache(mut s.cache, keep_files, all)
 
+    for css_raw in s.cfg.css {
+        let css_path = dev_norm_path(css_raw)
+        if !css_path.is_empty() { let _ = all.insert(css_path) }
+    }
+    if dev_file_exists("bls.toml") { let _ = all.insert("bls.toml") }
+
     let sources: Vec<str> = []
     for src in all.items_view() { sources.push(src.clone()) }
     sources.sort()
     s.sources_json = json_list(sources)
     s.pages_json = json_list(s.pages)
+}
+
+priv fn dev_needs_routes_rescan(mut s: DevState, full_scan: bool, changed: Vec<str>) -> bool {
+    if s.explicit_entry { return false }
+    if full_scan { return true }
+    for p in changed {
+        if p == "routes" || p.starts_with("routes/") || p == "bls.toml" { return true }
+    }
+    false
+}
+
+priv fn dev_push_unique(mut list: Vec<str>, mut seen: Set<str>, path: str) {
+    if !path.is_empty() && seen.insert(path.clone()) {
+        list.push(path.clone())
+    }
+}
+
+priv fn dev_route_entries(routes: Vec<RouteEntry>) -> (Vec<str>, Vec<str>) {
+    let browser: Vec<str> = []
+    let seen_b: Set<str> = Set.new()
+    let server: Vec<str> = []
+    let seen_s: Set<str> = Set.new()
+    for r in routes {
+        for f in r.layouts {
+            dev_push_unique(mut browser, mut seen_b, f)
+            dev_push_unique(mut server, mut seen_s, f)
+        }
+        for f in r.layout_servers {
+            dev_push_unique(mut server, mut seen_s, f)
+        }
+        dev_push_unique(mut browser, mut seen_b, r.error_view)
+        dev_push_unique(mut server, mut seen_s, r.error_view)
+        dev_push_unique(mut browser, mut seen_b, r.view_file)
+        dev_push_unique(mut server, mut seen_s, r.view_file)
+        dev_push_unique(mut server, mut seen_s, r.server_file)
+    }
+    (browser, server)
 }
 
 priv fn dev_needs_page_rescan(mut s: DevState, full_scan: bool, changed: Vec<str>) -> bool needs { std.sys.Fs } {
@@ -833,6 +882,7 @@ priv fn dev_commit_unit(
 
 priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let full_scan = changed.is_empty()
+    let cfg_changed = false
     let dirty_files: Set<str> = Set.new()
     for p in changed { let _ = dirty_files.insert(p.clone()) }
     if full_scan || dirty_files.contains("bls.toml") {
@@ -843,6 +893,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         if next_err.is_empty() {
             if next_cfg.raw_hash != s.cfg.raw_hash {
                 full_scan = true
+                cfg_changed = true
             }
             s.cfg = next_cfg
         }
@@ -860,7 +911,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         }
     }
 
-    // 0. Discover static pages (pages/**/*.blsx), main.bls, and whether an app entry is present.
+    // 0. Discover static pages (pages/**/*.blsx), main.bls, routes/, and whether an app entry is present.
     let pages = if dev_needs_page_rescan(mut s, full_scan, changed) { site_pages()? } else { s.pages.clone() }
     let pages_changed = pages != s.pages
     s.pages = pages.clone()
@@ -875,53 +926,118 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     let main_presence_changed = has_main != s.has_main
     s.has_main = has_main
 
+    let routes: Vec<RouteEntry> = if s.explicit_entry {
+        []
+    } else if dev_needs_routes_rescan(mut s, full_scan, changed) {
+        match discover_routes(".")? {
+            .Ok(rs) => rs,
+            .Err(err) => {
+                let ms = (std.perf.now_ns() - t0) / 1_000_000
+                let err_srv = if !has_main {
+                    "server/server.js"
+                } else if s.server_active {
+                    "server/main.js"
+                } else {
+                    ""
+                }
+                let errs = "[{\"file\":\"\",\"line\":1,\"column\":1,\"code\":\"E_ROUTES\",\"message\":${json_text(err)},\"frame\":\"\"}]"
+                return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"serverEntry\":${json_text(err_srv)},\"serverChanged\":false,\"ms\":$ms}"
+            }
+        }
+    } else {
+        s.routes.clone()
+    }
+    let routes_changed = routes != s.routes
+    s.routes = routes.clone()
+    let has_routes = !s.explicit_entry && !routes.is_empty()
+    let use_routes = has_routes && !has_main
+    let routes_mode_changed = use_routes != s.routes_active
+    let (route_browser_entries, route_server_entries): (Vec<str>, Vec<str>) = if use_routes {
+        dev_route_entries(routes)
+    } else {
+        let empty_b: Vec<str> = []
+        let empty_s: Vec<str> = []
+        (empty_b, empty_s)
+    }
+
     let entry_exists = if !full_scan && !dirty_files.contains(s.entry) && s.cache.files.get_view(s.entry).is_some() {
         true
     } else {
         dev_file_exists(s.entry)
     }
-    let has_entry = s.explicit_entry || entry_exists || (pages.is_empty() && !has_main)
+    let has_entry = s.explicit_entry || entry_exists || (pages.is_empty() && !has_main && !has_routes)
     let entry_presence_changed = has_entry != s.has_entry
     s.has_entry = has_entry
+
+    let css_set: Set<str> = Set.new()
+    for css_raw in s.cfg.css { let _ = css_set.insert(dev_norm_path(css_raw)) }
 
     // Partition changed paths for incremental fast paths (unknown non-page files go to active units so shadowing works).
     let app_changed: Vec<str> = []
     let page_changed: Vec<str> = []
     let server_changed_files: Vec<str> = []
     for p in changed {
-        let in_app = p == s.entry || s.app.mod_index.lookup(p).is_some() || s.app.sources.contains(p)
+        let in_app = if use_routes {
+            route_browser_entries.contains(p) || s.app.mod_index.lookup(p).is_some() || s.app.sources.contains(p)
+        } else {
+            p == s.entry || s.app.mod_index.lookup(p).is_some() || s.app.sources.contains(p)
+        }
         let in_page = p == "pages" || p.starts_with("pages/") || s.page.mod_index.lookup(p).is_some() || s.page.sources.contains(p)
-        let in_server = has_main && (p == "main.bls" || s.server.mod_index.lookup(p).is_some() || s.server.sources.contains(p))
+        let in_server = if use_routes {
+            p == "routes" || p.starts_with("routes/") || s.server.mod_index.lookup(p).is_some() || s.server.sources.contains(p)
+        } else {
+            has_main && (p == "main.bls" || s.server.mod_index.lookup(p).is_some() || s.server.sources.contains(p))
+        }
         if in_app { app_changed.push(p.clone()) }
         if in_page { page_changed.push(p.clone()) }
         if in_server { server_changed_files.push(p.clone()) }
-        if !in_app && !in_page && !in_server {
-            if has_entry { app_changed.push(p.clone()) }
+        if !in_app && !in_page && !in_server && p != "bls.toml" && !css_set.contains(p) {
+            if use_routes {
+                if !route_browser_entries.is_empty() { app_changed.push(p.clone()) }
+                server_changed_files.push(p.clone())
+            } else {
+                if has_entry { app_changed.push(p.clone()) }
+                if has_main { server_changed_files.push(p.clone()) }
+            }
             if !pages.is_empty() { page_changed.push(p.clone()) }
-            if has_main { server_changed_files.push(p.clone()) }
         }
     }
 
     // 1. Load / update app, page, and server graphs incrementally with the shared hir.GraphCache.
-    let want_server_app = has_main && s.server_active && has_entry && build_is_page(s.entry)
-    let server_entries: Vec<str> = if has_main {
+    let want_server_app = !use_routes && has_main && s.server_active && has_entry && build_is_page(s.entry)
+    let server_entries: Vec<str> = if use_routes {
+        route_server_entries.clone()
+    } else if has_main {
         if want_server_app { ["main.bls", s.entry.clone()] } else { ["main.bls"] }
     } else {
         []
     }
-    let server_entries_changed = main_presence_changed || (want_server_app != s.server_has_app)
+    let server_entries_changed = routes_mode_changed
+        || (use_routes && routes_changed)
+        || (!use_routes && (main_presence_changed || (want_server_app != s.server_has_app)))
     s.server_has_app = want_server_app
 
-    let app_entries: Vec<str> = if has_entry { [s.entry.clone()] } else { [] }
-    let fast_app = dev_update_unit(mut s.app, mut s.cache, app_entries, full_scan, dirty_files, app_changed, entry_presence_changed, s.cfg.paths)?
+    let app_entries: Vec<str> = if use_routes {
+        route_browser_entries.clone()
+    } else if has_entry {
+        [s.entry.clone()]
+    } else {
+        []
+    }
+    let app_entries_changed = routes_mode_changed
+        || (use_routes && routes_changed)
+        || (!use_routes && entry_presence_changed)
+
+    let fast_app = dev_update_unit(mut s.app, mut s.cache, app_entries, full_scan, dirty_files, app_changed, app_entries_changed, s.cfg.paths)?
     let fast_page = dev_update_unit(mut s.page, mut s.cache, pages, full_scan, dirty_files, page_changed, pages_changed, s.cfg.paths)?
-    let fast_server = if !has_main && !main_presence_changed && s.server.graph.is_none() {
+    let has_server_unit = has_main || use_routes
+    let fast_server = if !has_server_unit && !main_presence_changed && !routes_mode_changed && s.server.graph.is_none() {
         true
     } else {
         dev_update_unit(mut s.server, mut s.cache, server_entries, full_scan, dirty_files, server_changed_files, server_entries_changed, s.cfg.paths)?
     }
 
-    if !(fast_app && fast_page && fast_server && !pages_changed && !entry_presence_changed && !server_entries_changed) {
+    if !(fast_app && fast_page && fast_server && !pages_changed && !app_entries_changed && !server_entries_changed && !cfg_changed) {
         dev_sync_sources(mut s)
     }
     let t1 = std.perf.now_ns()
@@ -936,9 +1052,9 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     let load_diags: Vec<hir.ModuleDiag> = []
     if has_ag { for d in ag.diags { load_diags.push(d.clone()) } }
     if has_pg { for d in pg.diags { load_diags.push(d.clone()) } }
-    let load_server_hint = has_main && s.server_active
+    let load_server_hint = (has_main && s.server_active) || use_routes || s.routes_active
     if has_sg && !sg.diags.is_empty() {
-        let report_sg = s.server_active || if dev_read_text_opt("main.bls") is .Some(src) { src.contains("Server") } else { false }
+        let report_sg = use_routes || s.server_active || if dev_read_text_opt("main.bls") is .Some(src) { src.contains("Server") } else { false }
         if report_sg {
             load_server_hint = true
             for d in sg.diags { load_diags.push(d.clone()) }
@@ -954,7 +1070,13 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         if s.timing {
             std.sys.Stdio.eprintln("dev-compile id=$id err load_us=${(t1 - t0) / 1000} check_us=0 total_us=${(t1 - t0) / 1000}")
         }
-        let err_srv = if load_server_hint { "server/main.js" } else { "" }
+        let err_srv = if use_routes || s.routes_active {
+            "server/server.js"
+        } else if load_server_hint {
+            "server/main.js"
+        } else {
+            ""
+        }
         return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"serverEntry\":${json_text(err_srv)},\"serverChanged\":false,\"ms\":$ms}"
     }
 
@@ -965,18 +1087,34 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     let entry_path = ""
     let app_target = types.Target.Browser
     if has_ag {
-        entry_path = if ag.modules.is_empty() { s.entry.clone() } else { ag.modules[ag.modules.len() - 1].path.clone() }
-        app_target = types.target_of(entry_path)
-        let checked = driver.check_types_opts(ag, mut s.store, "", SOURCE_HASH, app_target, entry_path, s.cfg.raw_hash)
-        for d in checked.diags { diags.push(d.clone()) }
-        for def_id in checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
-        if checked.diags.is_empty() && !ag.modules.is_empty() {
-            let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
-            build_find_start(ag, mut r)
-            if r.diags.is_empty() { build_check_app_props(checked.env, ag, mut r) }
-            for d in r.diags { diags.push(d.clone()) }
+        if use_routes {
+            if !route_browser_entries.is_empty() && !ag.modules.is_empty() {
+                app_target = types.Target.Browser
+                let checked = driver.check_types_opts(ag, mut s.store, "", SOURCE_HASH, .Browser, route_browser_entries[0], s.cfg.raw_hash)
+                for d in checked.diags { diags.push(d.clone()) }
+                for def_id in checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
+                for i in 1..route_browser_entries.len() {
+                    if s.app.mod_index.lookup(route_browser_entries[i]) is .Some(idx) {
+                        let single = hir.Graph { modules: [ag.modules[idx].clone()], externs: [], diags: [] }
+                        for d in types.check_target(single, checked.env, .Browser, route_browser_entries[i]) { diags.push(d.clone()) }
+                    }
+                }
+                app_checked = .Some(checked)
+            }
+        } else {
+            entry_path = if ag.modules.is_empty() { s.entry.clone() } else { ag.modules[ag.modules.len() - 1].path.clone() }
+            app_target = types.target_of(entry_path)
+            let checked = driver.check_types_opts(ag, mut s.store, "", SOURCE_HASH, app_target, entry_path, s.cfg.raw_hash)
+            for d in checked.diags { diags.push(d.clone()) }
+            for def_id in checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
+            if checked.diags.is_empty() && !ag.modules.is_empty() {
+                let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
+                build_find_start(ag, mut r)
+                if r.diags.is_empty() { build_check_app_props(checked.env, ag, mut r) }
+                for d in r.diags { diags.push(d.clone()) }
+            }
+            app_checked = .Some(checked)
         }
-        app_checked = .Some(checked)
     }
 
     let page_checked: Option<driver.CheckResult> = .None
@@ -998,7 +1136,21 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
 
     let server_checked: Option<driver.CheckResult> = .None
     let next_server_active = false
-    if has_sg && !sg.modules.is_empty() && sg.diags.is_empty() {
+    if use_routes {
+        next_server_active = true
+        if has_sg && !route_server_entries.is_empty() && !sg.modules.is_empty() && sg.diags.is_empty() {
+            let checked = driver.check_types_opts(sg, mut s.store, "", SOURCE_HASH, .Server, route_server_entries[0], s.cfg.raw_hash)
+            for d in checked.diags { diags.push(d.clone()) }
+            for def_id in checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
+            for i in 1..route_server_entries.len() {
+                if s.server.mod_index.lookup(route_server_entries[i]) is .Some(idx) {
+                    let single = hir.Graph { modules: [sg.modules[idx].clone()], externs: [], diags: [] }
+                    for d in types.check_target(single, checked.env, .Server, route_server_entries[i]) { diags.push(d.clone()) }
+                }
+            }
+            server_checked = .Some(checked)
+        }
+    } else if has_sg && !sg.modules.is_empty() && sg.diags.is_empty() {
         let checked = driver.check_types_opts(sg, mut s.store, "", SOURCE_HASH, .Server, "main.bls", s.cfg.raw_hash)
         let needs_server = main_needs_server(sg, checked.env, "main.bls")
         next_server_active = needs_server
@@ -1034,7 +1186,13 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         if s.timing {
             std.sys.Stdio.eprintln("dev-compile id=$id err load_us=${(t1 - t0) / 1000} check_us=${(t2 - t1) / 1000} total_us=${(t2 - t0) / 1000}")
         }
-        let err_srv = if has_main && (next_server_active || s.server_active) { "server/main.js" } else { "" }
+        let err_srv = if use_routes || s.routes_active {
+            "server/server.js"
+        } else if has_main && (next_server_active || s.server_active) {
+            "server/main.js"
+        } else {
+            ""
+        }
         return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"serverEntry\":${json_text(err_srv)},\"serverChanged\":false,\"ms\":$ms}"
     }
 
@@ -1061,7 +1219,13 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         s.page.graph = if has_pg { .Some(move pg) } else { .None }
         s.server.graph = if has_sg { .Some(move sg) } else { .None }
         let ms = (std.perf.now_ns() - t0) / 1_000_000
-        let err_srv = if has_main && (next_server_active || s.server_active) { "server/main.js" } else { "" }
+        let err_srv = if use_routes || s.routes_active {
+            "server/server.js"
+        } else if has_main && (next_server_active || s.server_active) {
+            "server/main.js"
+        } else {
+            ""
+        }
         return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"serverEntry\":${json_text(err_srv)},\"serverChanged\":false,\"ms\":$ms}"
     }
 
@@ -1124,17 +1288,21 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     let had_islands = s.app.last_outputs.contains("modules/islands_start.js")
     let browser_fast = fast_app && !island_mods_present && islands.is_empty() && !had_islands
     if browser_has_mods {
-        let mode = if has_entry {
+        let mode = if use_routes {
+            js.Mode.Browser
+        } else if has_entry {
             if app_target == .Browser { js.Mode.Browser } else { js.Mode.Server }
         } else {
             js.Mode.Browser
         }
-        let wasm_stem = if has_entry {
+        let wasm_stem = if use_routes {
+            "routes"
+        } else if has_entry {
             entry_path.split(".")[0].replace("/", "_").replace("[", "").replace("]", "")
         } else {
             "islands"
         }
-        let benv = if !has_entry {
+        let benv = if !has_entry && !use_routes {
             if page_checked is .Some(pc) { pc.env } else { types.Env.build(merged_browser) }
         } else if !island_mods_present {
             if app_checked is .Some(ac) { ac.env } else { types.Env.build(ag) }
@@ -1174,7 +1342,13 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         s.page.graph = if has_pg { .Some(move pg) } else { .None }
         s.server.graph = if has_sg { .Some(move sg) } else { .None }
         let ms = (t3 - t0) / 1_000_000
-        let err_srv = if has_main && (next_server_active || s.server_active) { "server/main.js" } else { "" }
+        let err_srv = if use_routes || s.routes_active {
+            "server/server.js"
+        } else if has_main && (next_server_active || s.server_active) {
+            "server/main.js"
+        } else {
+            ""
+        }
         return "{\"id\":$id,\"ok\":false,\"errors\":$errs,\"pages\":${s.pages_json},\"sources\":${s.sources_json},\"serverEntry\":${json_text(err_srv)},\"serverChanged\":false,\"ms\":$ms}"
     }
 
@@ -1193,6 +1367,15 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     let server_changed = next_server_active && (written.len() > before_srv_rt_w || removed.len() > before_srv_rt_r)
 
     let extra_browser: Vec<(str, str)> = []
+    if use_routes && !route_browser_entries.is_empty() {
+        extra_browser.push(("modules/routes.client.js", emit_dev_browser_route_manifest(routes, s.cfg.base_path)))
+        let chunk_idx: u64 = 0
+        for r in routes {
+            if r.is_api || r.view_file.is_empty() { continue }
+            extra_browser.push(("modules/route_chunks/$chunk_idx.js", dev_route_chunk_source(r)))
+            chunk_idx += 1
+        }
+    }
     if !islands.is_empty() {
         extra_browser.push(("modules/islands_start.js", dev_islands_start_js(islands)))
     }
@@ -1230,14 +1413,63 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     }
 
     if next_server_active {
-        let extra_server: Vec<(str, str)> = [
-            ("server/package.json", "{ \"type\": \"module\" }\n"),
-            ("server/main.js", build_program(js.output_path("main.bls"))),
-        ]
-        if has_entry && build_is_page(entry_path) {
-            let stem = build_stem(entry_path)
-            let takes_url = if app_checked is .Some(ac) { app_has_url_prop(ac.env, entry_path) } else { false }
-            extra_server.push(("server/$stem.server.js", build_page_server(js.output_path(entry_path), stem, takes_url)))
+        let extra_server: Vec<(str, str)> = []
+        if use_routes {
+            let base_prefix = assets_normalize_base(s.cfg.base_path)
+            let dev_css_urls: Vec<str> = []
+            let next_css_files: Vec<str> = []
+            for css_raw in s.cfg.css {
+                let css_path = dev_norm_path(css_raw)
+                if dev_read_bytes_opt(css_path) is .Some(css_bytes) {
+                    let base_name = dev_file_name(css_path)
+                    let out_rel = "server/public/assets/$base_name"
+                    let url = "$base_prefix/assets/$base_name"
+                    if !dev_css_urls.contains(url) { dev_css_urls.push(url) }
+                    if !next_css_files.contains(out_rel) { next_css_files.push(out_rel.clone()) }
+                    if dev_write_data_if_changed(mut s, out_rel, css_bytes)? {
+                        written.push(out_rel)
+                    }
+                }
+            }
+            for old_css in s.routes_css_files {
+                if !next_css_files.contains(old_css) {
+                    dev_remove_output_file(mut s, old_css, mut removed)?
+                }
+            }
+            s.routes_css_files = next_css_files
+
+            let has_migrations = !s.cfg.migrations.is_empty() && dev_file_exists(s.cfg.migrations)
+            let node_files = adapter_emit_node(AdapterSpec {
+                entry_module: "",
+                has_setup: false,
+                has_shutdown: false,
+                has_routes: true,
+                public_dir: "public",
+                project_name: s.cfg.name.clone(),
+                has_db: !s.cfg.db_url.is_empty() || has_migrations || graph_uses_db(sg),
+                db_url: s.cfg.db_url.clone(),
+                base_path: s.cfg.base_path.clone(),
+            })
+            let server_js = if node_files.is_empty() { "" } else { node_files[0].text.clone() }
+            extra_server = [
+                ("server/package.json", "{ \"type\": \"module\" }\n"),
+                ("server/routes.server.js", emit_server_route_manifest(routes, s.cfg.base_path, dev_css_urls)),
+                ("server/server.js", server_js),
+            ]
+        } else {
+            for old_css in s.routes_css_files {
+                dev_remove_output_file(mut s, old_css, mut removed)?
+            }
+            s.routes_css_files = []
+            extra_server = [
+                ("server/package.json", "{ \"type\": \"module\" }\n"),
+                ("server/main.js", build_program(js.output_path("main.bls"))),
+            ]
+            if has_entry && build_is_page(entry_path) {
+                let stem = build_stem(entry_path)
+                let takes_url = if app_checked is .Some(ac) { app_has_url_prop(ac.env, entry_path) } else { false }
+                extra_server.push(("server/$stem.server.js", build_page_server(js.output_path(entry_path), stem, takes_url)))
+            }
         }
         let server_skip_cleanup = fast_server && !s.server.graph_dirty && s.server_active
         let server_ext_files = s.server.ext_files.clone()
@@ -1256,6 +1488,10 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         let server_prune = !fast_server || s.server.graph_dirty
         dev_commit_unit(mut s.server, server_plan, mut s.cache, mut sg, server_prune)
     } else if s.server_active {
+        for old_css in s.routes_css_files {
+            dev_remove_output_file(mut s, old_css, mut removed)?
+        }
+        s.routes_css_files = []
         for old in s.server.last_outputs.items_view() {
             if !s.page.last_outputs.contains(old) {
                 dev_remove_output_file(mut s, old, mut removed)?
@@ -1270,6 +1506,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         s.server.last_wasm_hash = ""
     }
     s.server_active = next_server_active
+    s.routes_active = use_routes
 
     let app_prune = !browser_fast || s.app.graph_dirty
     let page_prune = !fast_page || s.page.graph_dirty
@@ -1290,8 +1527,123 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     if s.timing {
         std.sys.Stdio.eprintln("dev-compile id=$id ok fast_app=$fast_app fast_page=$fast_page fast_server=$fast_server load_us=${(t1 - t0) / 1000} check_us=${(t2 - t1) / 1000} emit_us=${(t3 - t2) / 1000} write_us=${(t4 - t3) / 1000} total_us=${(t4 - t0) / 1000}")
     }
-    let entry_out = if has_entry { "modules/${js.output_path(entry_path)}" } else { "" }
-    let server_entry = if next_server_active { "server/main.js" } else { "" }
+    let entry_out = if use_routes {
+        if !route_browser_entries.is_empty() { "modules/routes.client.js" } else { "" }
+    } else if has_entry {
+        "modules/${js.output_path(entry_path)}"
+    } else {
+        ""
+    }
+    let server_entry = if next_server_active {
+        if use_routes { "server/server.js" } else { "server/main.js" }
+    } else {
+        ""
+    }
     let server_changed_str = if server_changed { "true" } else { "false" }
     "{\"id\":$id,\"ok\":true,\"entry\":${json_text(entry_out)},\"pages\":${s.pages_json},\"written\":${json_list(written)},\"removed\":${json_list(removed)},\"sources\":${s.sources_json},\"serverEntry\":${json_text(server_entry)},\"serverChanged\":$server_changed_str,\"ms\":$ms}"
+}
+
+priv fn dev_test_state() -> DevState {
+    DevState {
+        entry: "app.blsx",
+        explicit_entry: false,
+        has_entry: false,
+        has_main: false,
+        server_active: false,
+        server_has_app: false,
+        server_runtime_ready: false,
+        pages: [],
+        routes: [],
+        routes_active: false,
+        routes_css_files: [],
+        cfg: default_config(),
+        cache: hir.new_cache(),
+        store: cache.Store.in_memory(),
+        app: dev_unit_new(),
+        page: dev_unit_new(),
+        server: dev_unit_new(),
+        written_text: Map.new(),
+        written_data: Map.new(),
+        sources_json: "[]",
+        pages_json: "[]",
+        timing: false,
+    }
+}
+
+test "t10_dev_compile_routes_hot_reload" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("routes/api")?
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.write("bls.toml", std.bytes.of_str("[project]\nname = \"demo\"\n\n[paths]\n\"@\" = \"src\"\n\n[assets]\ncss = [\"src/style.css\"]\n"))?
+        std.sys.Fs.write("src/style.css", std.bytes.of_str("body { color: red; }\n"))?
+        std.sys.Fs.write("src/helper.bls", std.bytes.of_str("export fn label() -> str { \"hello\" }\n"))?
+        std.sys.Fs.write("routes/index.blsx", std.bytes.of_str("import { label } from \"@/helper.bls\"\nexport view App() { <main><h1>{label()}</h1></main> }\n"))?
+        std.sys.Fs.write("routes/api/health.bls", std.bytes.of_str("import { Request, HttpResponse } from \"std/http\"\nexport fn get(req: Request) -> HttpResponse { HttpResponse.text(200, \"ok\") }\n"))?
+
+        let st = dev_test_state()
+        let r1 = dev_handle_line(mut st, "{\"id\":1,\"changed\":[]}")?
+        assert r1.contains("\"ok\":true")
+        assert r1.contains("\"entry\":\"modules/routes.client.js\"")
+        assert r1.contains("\"serverEntry\":\"server/server.js\"")
+        assert r1.contains("\"serverChanged\":true")
+        assert r1.contains("\"bls.toml\"") && r1.contains("\"src/style.css\"")
+        assert r1.contains("\"routes/index.blsx\"") && r1.contains("\"routes/api/health.bls\"")
+
+        let client_js = std.sys.Fs.read_text(".bls/dev/out/modules/routes.client.js")?
+        assert client_js.contains("import * as chunk_0 from \"./route_chunks/0.js\";")
+        assert client_js.contains("from \"../runtime/router.js\"")
+        let chunk_js = std.sys.Fs.read_text(".bls/dev/out/modules/route_chunks/0.js")?
+        assert chunk_js.contains("import * as viewMod from \"../routes/index.js\";")
+        let srv_routes = std.sys.Fs.read_text(".bls/dev/out/server/routes.server.js")?
+        assert srv_routes.contains("/assets/style.css")
+        let srv_js = std.sys.Fs.read_text(".bls/dev/out/server/server.js")?
+        assert srv_js.contains("BLS_WATCH_STDIN") && srv_js.contains("dispatchRoute")
+        assert std.sys.Fs.read_text(".bls/dev/out/server/public/assets/style.css")? == "body { color: red; }\n"
+
+        // View-only edit rewrites ONLY the view module on browser + server (enabling instant HMR).
+        std.sys.Fs.write("routes/index.blsx", std.bytes.of_str("import { label } from \"@/helper.bls\"\nexport view App() { <main><h2>{label()}</h2></main> }\n"))?
+        let r2 = dev_handle_line(mut st, "{\"id\":2,\"changed\":[\"routes/index.blsx\"]}")?
+        assert r2.contains("\"ok\":true")
+        assert r2.contains("\"written\":[\"modules/routes/index.js\",\"server/modules/routes/index.js\"]")
+        assert r2.contains("\"serverChanged\":true")
+
+        // API-only edit rewrites ONLY the server API module.
+        std.sys.Fs.write("routes/api/health.bls", std.bytes.of_str("import { Request, HttpResponse } from \"std/http\"\nexport fn get(req: Request) -> HttpResponse { HttpResponse.text(200, \"healthy\") }\n"))?
+        let r3 = dev_handle_line(mut st, "{\"id\":3,\"changed\":[\"routes/api/health.bls\"]}")?
+        assert r3.contains("\"ok\":true")
+        assert r3.contains("\"written\":[\"server/modules/routes/api/health.js\"]")
+        assert r3.contains("\"serverChanged\":true")
+
+        // CSS-only edit updates server/public/assets/style.css without requiring server restart.
+        std.sys.Fs.write("src/style.css", std.bytes.of_str("body { color: blue; }\n"))?
+        let r4 = dev_handle_line(mut st, "{\"id\":4,\"changed\":[\"src/style.css\"]}")?
+        assert r4.contains("\"ok\":true")
+        assert r4.contains("\"written\":[\"server/public/assets/style.css\"]")
+        assert r4.contains("\"serverChanged\":false")
+        assert std.sys.Fs.read_text(".bls/dev/out/server/public/assets/style.css")? == "body { color: blue; }\n"
+
+        // Compile error reports serverEntry: "server/server.js" so dev_server shows 500/503 overlay.
+        std.sys.Fs.write("routes/index.blsx", std.bytes.of_str("export view App() { let x: i32 = \"bad\"\n <div/> }\n"))?
+        let r5 = dev_handle_line(mut st, "{\"id\":5,\"changed\":[\"routes/index.blsx\"]}")?
+        assert r5.contains("\"ok\":false") && r5.contains("\"serverEntry\":\"server/server.js\"")
+    }
+
+    // API-only routes project (--template api): empty browser entry, serverEntry = server/server.js.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("routes/api")?
+        std.sys.Fs.write("routes/api/health.bls", std.bytes.of_str("import { Request, HttpResponse } from \"std/http\"\nexport fn get(req: Request) -> HttpResponse { HttpResponse.text(200, \"ok\") }\n"))?
+        let st = dev_test_state()
+        let r1 = dev_handle_line(mut st, "{\"id\":1,\"changed\":[]}")?
+        assert r1.contains("\"ok\":true")
+        assert r1.contains("\"entry\":\"\"")
+        assert r1.contains("\"serverEntry\":\"server/server.js\"")
+        assert r1.contains("\"serverChanged\":true")
+
+        // Invalid route filename yields E_ROUTES error with serverEntry: "server/server.js".
+        std.sys.Fs.write("routes/api/[].bls", std.bytes.of_str(""))?
+        let r2 = dev_handle_line(mut st, "{\"id\":2,\"changed\":[\"routes/api/[].bls\"]}")?
+        assert r2.contains("\"ok\":false") && r2.contains("\"code\":\"E_ROUTES\"") && r2.contains("\"serverEntry\":\"server/server.js\"")
+    }
+    }
 }
