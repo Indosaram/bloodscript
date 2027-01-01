@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { BsMap } from "./collections.js";
 import { Fail, None } from "./core.js";
 import { Method_from_str } from "./http.js";
+import { WS_UPGRADE_SYM, acceptNodeWebSocket } from "./realtime.js";
 import { BsHeaders, message } from "./services.js";
 import { Url_parse } from "./url.js";
 
@@ -472,6 +473,7 @@ export function createServerService({
       }
 
       const activeCancels = new Set();
+      const activeWsSockets = new Set();
       let closing = false;
       let boundHostHeader = `${opts.host.includes(":") ? `[${opts.host}]` : opts.host}:${opts.port}`;
 
@@ -779,12 +781,86 @@ export function createServerService({
         server.keepAliveTimeout = DEFAULT_KEEP_ALIVE_MS;
         server.maxHeadersCount = DEFAULT_MAX_HEADERS;
 
+        server.on("upgrade", (req, socket, head) => {
+          socket.on("error", () => {});
+          if (closing) {
+            socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+            return;
+          }
+          if ((req.method || "").toUpperCase() !== "GET") {
+            socket.end("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nConnection: close\r\n\r\n");
+            return;
+          }
+          const hostHeader = req.headers.host || boundHostHeader;
+          const originHeader = req.headers.origin;
+          if (originHeader !== undefined) {
+            let sameOrigin = false;
+            try {
+              const u = new URL(String(originHeader));
+              sameOrigin = (u.protocol === "http:" || u.protocol === "https:") && u.host.toLowerCase() === String(hostHeader).toLowerCase();
+            } catch {}
+            if (!sameOrigin) {
+              socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+              return;
+            }
+          }
+          (async () => {
+            try {
+              const rawUrl = req.url || "/";
+              const qIdx = rawUrl.indexOf("?");
+              const search = qIdx === -1 ? "" : rawUrl.slice(qIdx);
+              const parsed = decodeSafePath(rawUrl);
+              if (parsed.error) {
+                const status = parsed.error === 403 ? 403 : 400;
+                const reason = status === 403 ? "Forbidden" : "Bad Request";
+                socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n\r\n`);
+                return;
+              }
+              const pathname = parsed.path;
+              const clientIp = normalizeIp(req.socket?.remoteAddress);
+              const r = await runHandler("GET", rawUrl, pathname, search, req.headers, BODY_EMPTY, hostHeader, clientIp);
+              if (socket.destroyed || !socket.writable) {
+                r?.body?._0?.cancel?.().catch?.(() => {});
+                return;
+              }
+              if (closing) {
+                r?.body?._0?.cancel?.().catch?.(() => {});
+                socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+                return;
+              }
+              if (r && r[WS_UPGRADE_SYM]) {
+                await acceptNodeWebSocket(req, socket, head, r[WS_UPGRADE_SYM], {
+                  activeSockets: activeWsSockets,
+                });
+                return;
+              }
+              r?.body?._0?.cancel?.().catch?.(() => {});
+              const status =
+                Number.isInteger(r?.status) && r.status >= 100 && r.status <= 599 ? r.status : 404;
+              const reason =
+                status === 404 ? "Not Found" : status === 403 ? "Forbidden" : status === 426 ? "Upgrade Required" : "Rejected";
+              if (!socket.destroyed && socket.writable) {
+                socket.end(
+                  `HTTP/1.1 ${status} ${reason}\r\n` +
+                    (status === 426 ? "Upgrade: websocket\r\n" : "") +
+                    "Content-Length: 0\r\n" +
+                    "Connection: close\r\n\r\n"
+                );
+              }
+            } catch {
+              if (!socket.destroyed) socket.destroy();
+            }
+          })();
+        });
+
         let stopTimer;
         const stopServer = () => {
           if (closing) return;
           closing = true;
           for (const cancel of Array.from(activeCancels)) cancel();
           activeCancels.clear();
+          for (const ws of [...activeWsSockets]) ws.close(1001, "Server shutting down");
+          activeWsSockets.clear();
           server.close();
           server.closeIdleConnections?.();
           stopTimer = setTimeout(() => server.closeAllConnections?.(), STOP_WAIT_MS);

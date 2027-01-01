@@ -1570,3 +1570,175 @@ test("migrateDb concurrent TOCTOU re-check, BIGINT versions, and direct-mode db.
     db.close();
   }
 });
+
+test("WAL multi-reader pool scales lazily and distributes concurrent reads across reader workers", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bs-sqlite-pool-"));
+  const dbPath = path.join(dir, "pool.sqlite");
+  const heavyReadSql = `
+    WITH RECURSIVE cnt(x) AS (
+      SELECT 1
+      UNION ALL
+      SELECT x + 1 FROM cnt WHERE x < 120000
+    )
+    SELECT SUM(x * x) AS total FROM cnt
+  `;
+
+  try {
+    const setupDb = await openSqlite(dbPath, { wal: true, readerPoolSize: 1 });
+    await setupDb.exec("CREATE TABLE IF NOT EXISTS seed (id INTEGER PRIMARY KEY)");
+    await setupDb.close();
+
+    const singleDb = await openSqlite(dbPath, { wal: true, readerPoolSize: 1, eagerReaders: false });
+    const singleRows = await Promise.all(Array.from({ length: 12 }, () => singleDb.query(heavyReadSql, [])));
+    const singleStats = singleDb.stats();
+    await singleDb.close();
+
+    assert.equal(singleStats.readers, 1);
+    assert.equal(singleStats.readerPoolSize, 1);
+    assert.equal(singleStats.misses, 1);
+    assert.equal(singleStats.hits, 11);
+    const expectedTotal = DbRow_i64(singleRows[0][0], "total")._0;
+
+    const poolDb = await openSqlite(dbPath, { wal: true, readerPoolSize: 4, eagerReaders: false });
+    assert.equal(poolDb.stats().readers, 1);
+    assert.equal(poolDb.stats().readerPoolSize, 4);
+
+    const poolRows = await Promise.all(Array.from({ length: 12 }, () => poolDb.query(heavyReadSql, [])));
+    const afterStats = poolDb.stats();
+    await poolDb.close();
+
+    for (const rows of poolRows) {
+      assert.equal(DbRow_i64(rows[0], "total")._0, expectedTotal);
+    }
+    assert.ok(
+      afterStats.readers >= 2 && afterStats.readers <= 4,
+      `expected readers to scale lazily into 2..4, got ${afterStats.readers}`
+    );
+    // Each reader worker owns its own prepared-statement LRU cache, so >=2 misses proves multi-worker execution.
+    assert.ok(
+      afterStats.misses >= 2,
+      `expected >=2 distinct reader caches to execute heavyReadSql, got misses=${afterStats.misses}`
+    );
+    assert.equal(afterStats.hits + afterStats.misses, 12);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("WAL multi-reader pool stays responsive under cross-process BEGIN IMMEDIATE lock", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bs-sqlite-xproc-"));
+  const dbPath = path.join(dir, "xproc.sqlite");
+
+  try {
+    const db = await openSqlite(dbPath, { wal: true, readerPoolSize: 4, eagerReaders: true });
+    await db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)");
+    await db.execute("INSERT INTO items (id, val) VALUES (?, ?)", [DbValue.Int(1n), DbValue.Text("hello")]);
+    assert.equal(db.stats().readers, 4);
+
+    const lockScript = `
+      const isBun = typeof globalThis.Bun !== "undefined";
+      const d = isBun
+        ? new (await import("bun:sqlite")).Database(${JSON.stringify(dbPath)})
+        : new (await import("node:sqlite")).DatabaseSync(${JSON.stringify(dbPath)});
+      d.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+      d.exec("BEGIN IMMEDIATE");
+      d.prepare("INSERT INTO items (id, val) VALUES (2, 'locked')").run();
+      process.stdout.write("LOCKED\\n");
+      setTimeout(() => { d.exec("COMMIT"); d.close(); }, 400);
+    `;
+    const args = typeof globalThis.Bun !== "undefined"
+      ? ["-e", lockScript]
+      : ["--no-warnings", "--input-type=module", "-e", lockScript];
+    const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+    await waitForChildReady(child, "LOCKED");
+
+    const t0 = performance.now();
+    const results = await Promise.all(
+      Array.from({ length: 4 }, () => db.query("SELECT val FROM items WHERE id = ?", [DbValue.Int(1n)]))
+    );
+    const readMs = performance.now() - t0;
+
+    assert.equal(results.length, 4);
+    assert.equal(DbRow_str(results[0][0], "val")._0, "hello");
+    assert.ok(readMs < 350, `expected 4 concurrent reads to bypass 400ms write lock, took ${readMs.toFixed(1)}ms`);
+
+    assert.equal(await waitForChildExit(child), 0);
+    await db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("idle unref() with multi-reader eagerReaders allows child process to exit without db.close()", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bs-sqlite-unref-pool-"));
+  const dbPath = path.join(dir, "unref.sqlite");
+  const modUrl = new URL("./db_sqlite.js", import.meta.url).href;
+
+  try {
+    const script = `
+      import { openSqlite } from ${JSON.stringify(modUrl)};
+      const db = await openSqlite(${JSON.stringify(dbPath)}, {
+        wal: true,
+        readerPoolSize: 3,
+        eagerReaders: true,
+      });
+      await db.exec("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)");
+      await db.query("SELECT 1 AS ok", []);
+    `;
+    const args = typeof globalThis.Bun !== "undefined"
+      ? ["-e", script]
+      : ["--no-warnings", "--input-type=module", "-e", script];
+    const child = spawn(process.execPath, args, { stdio: "ignore" });
+    const exitCode = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error("child hung instead of exiting on idle unref()"));
+      }, 5000);
+      child.once("exit", (code) => { clearTimeout(timer); resolve(code); });
+      child.once("error", (err) => { clearTimeout(timer); reject(err); });
+    });
+    assert.equal(exitCode, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("db.close() mid-burst while lazy readers are spawning closes cleanly with 0 unhandled rejections", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bs-sqlite-close-burst-"));
+  const dbPath = path.join(dir, "burst.sqlite");
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+
+  try {
+    const db = await openSqlite(dbPath, { wal: true, readerPoolSize: 4, eagerReaders: false });
+    await db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    const heavyReadSql = `
+      WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 80000)
+      SELECT SUM(x) AS s FROM cnt
+    `;
+    const burst = Promise.allSettled(Array.from({ length: 12 }, () => db.query(heavyReadSql, [])));
+    await db.close();
+    const settled = await burst;
+    await new Promise((r) => setImmediate(r));
+
+    await assert.rejects(() => db.query("SELECT 1", []));
+    assert.equal(unhandled.length, 0, `expected 0 unhandled rejections, got ${unhandled.length}`);
+    assert.equal(settled.length, 12);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("DbRow_bytes decodes Cloudflare workerd D1 number[] BLOB arrays cleanly", () => {
+  const row = { bin: [0, 1, 127, 128, 255], opt: [9, 8, 7], bad: [256] };
+  const got = DbRow_bytes(row, "bin");
+  assert.equal(got.tag, 0);
+  assert.deepEqual(Array.from(got._0), [0, 1, 127, 128, 255]);
+  const opt = DbRow_opt_bytes(row, "opt");
+  assert.equal(opt.tag, 0);
+  assert.equal(opt._0.tag, 1);
+  assert.deepEqual(Array.from(opt._0._0), [9, 8, 7]);
+  assert.equal(DbRow_bytes(row, "bad").tag, 1);
+});

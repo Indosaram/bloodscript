@@ -184,6 +184,9 @@ function raw_bytes(row, col) {
   if (v instanceof Uint8Array) return v;
   if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
   if (v instanceof ArrayBuffer) return new Uint8Array(v);
+  if (Array.isArray(v) && v.every((b) => Number.isInteger(b) && b >= 0 && b <= 255)) {
+    return Uint8Array.from(v);
+  }
   failDecode(col, "bytes", v);
 }
 
@@ -193,6 +196,9 @@ function raw_opt_bytes(row, col) {
   if (v instanceof Uint8Array) return Some(v);
   if (ArrayBuffer.isView(v)) return Some(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
   if (v instanceof ArrayBuffer) return Some(new Uint8Array(v));
+  if (Array.isArray(v) && v.every((b) => Number.isInteger(b) && b >= 0 && b <= 255)) {
+    return Some(Uint8Array.from(v));
+  }
   failDecode(col, "bytes?", v);
 }
 
@@ -530,14 +536,21 @@ function splitSqlStatements(sql) {
 
 export async function migrateDb(db, migrations) {
   const target = db?.std$Db ?? db;
-  await target.execute(
-    `CREATE TABLE IF NOT EXISTS _bls_migrations (
-      version BIGINT PRIMARY KEY,
-      name TEXT NOT NULL,
-      applied_at TEXT NOT NULL
-    )`,
-    []
-  );
+  try {
+    await target.execute(
+      `CREATE TABLE IF NOT EXISTS _bls_migrations (
+        version BIGINT PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at TEXT NOT NULL
+      )`,
+      []
+    );
+  } catch (err) {
+    // PostgreSQL can raise 23505 on pg_type_typname_nsp_index if two callers race CREATE TABLE IF NOT EXISTS.
+    if (!(err instanceof Fail && err.value?.tag === 0)) {
+      throw err;
+    }
+  }
 
   const existingRows = await target.query(
     "SELECT version FROM _bls_migrations",
@@ -1024,6 +1037,12 @@ function createWorkerClient(WorkerCtor, config) {
     const client = {
       request,
       close,
+      get inFlight() {
+        return inFlight;
+      },
+      get isClosed() {
+        return closed || closing;
+      },
       get stats() {
         return stats;
       },
@@ -1031,17 +1050,46 @@ function createWorkerClient(WorkerCtor, config) {
   });
 }
 
+function resolveReaderPoolSize(wal, path, readerPoolSize, osMod) {
+  if (!wal || path === ":memory:" || path === "") return 0;
+  if (readerPoolSize === undefined) {
+    const parallelism =
+      typeof osMod?.availableParallelism === "function"
+        ? osMod.availableParallelism()
+        : (osMod?.cpus?.()?.length ?? 2);
+    return Math.min(4, Math.max(2, Math.floor(parallelism / 2)));
+  }
+  const n = Number(readerPoolSize);
+  if (!Number.isFinite(n)) {
+    throw new Fail(
+      DbError.Query(
+        `openSqlite: readerPoolSize must be a finite integer between 0 and 16 (got ${String(readerPoolSize)})`
+      )
+    );
+  }
+  return Math.min(16, Math.max(0, Math.trunc(n)));
+}
+
 async function openSqliteWorker(
   path,
-  { wal, busyTimeoutMs, cacheSize, beginSql }
+  { wal, busyTimeoutMs, cacheSize, beginSql, readerPoolSize, eagerReaders = false }
 ) {
-  const { Worker } = await import(nodeMod("worker_threads"));
+  const [{ Worker }, osMod] = await Promise.all([
+    import(nodeMod("worker_threads")),
+    import(nodeMod("os")),
+  ]);
   const timeout = Number.isFinite(busyTimeoutMs)
     ? Math.max(0, Math.trunc(busyTimeoutMs))
     : 5000;
   const capacity = Number.isFinite(cacheSize)
     ? Math.max(0, Math.trunc(cacheSize))
     : 256;
+  const targetReaderPoolSize = resolveReaderPoolSize(
+    wal,
+    path,
+    readerPoolSize,
+    osMod
+  );
 
   const writer = await createWorkerClient(Worker, {
     path,
@@ -1051,18 +1099,119 @@ async function openSqliteWorker(
     readOnly: false,
   });
 
-  let reader = null;
-  if (wal && path !== ":memory:" && path !== "") {
+  const readerConfig = {
+    path,
+    wal: true,
+    busyTimeoutMs: timeout,
+    cacheSize: capacity,
+    readOnly: true,
+  };
+
+  const readers = [];
+  const spawningReaders = new Set();
+  let rrCursor = 0;
+  let closing = false;
+
+  function pruneClosedReaders() {
+    for (let i = readers.length - 1; i >= 0; i--) {
+      if (readers[i].isClosed) readers.splice(i, 1);
+    }
+  }
+
+  function selectBestReader() {
+    const n = readers.length;
+    const startIdx = rrCursor % n;
+    let bestIdx = startIdx;
+    let bestLoad = readers[startIdx].inFlight;
+    for (let offset = 1; offset < n; offset++) {
+      const idx = (startIdx + offset) % n;
+      const load = readers[idx].inFlight;
+      if (load < bestLoad) {
+        bestLoad = load;
+        bestIdx = idx;
+      }
+    }
+    rrCursor = (rrCursor + 1) >>> 0;
+    return { best: readers[bestIdx], bestLoad };
+  }
+
+  function spawnReaderWorker() {
+    const spawnPromise = (async () => {
+      let client;
+      try {
+        client = await createWorkerClient(Worker, readerConfig);
+      } catch (err) {
+        if (closing) return null;
+        throw err;
+      }
+      if (closing) {
+        await client.close().catch(() => {});
+        return null;
+      }
+      readers.push(client);
+      return client;
+    })();
+    spawningReaders.add(spawnPromise);
+    spawnPromise.catch(() => {});
+    spawnPromise.finally(() => {
+      spawningReaders.delete(spawnPromise);
+    });
+    return spawnPromise;
+  }
+
+  function pickOrSpawnReader() {
+    if (closing) return Promise.reject(new Fail(DbError.Connection("database is closed")));
+    pruneClosedReaders();
+
+    if (readers.length > 0) {
+      const { best, bestLoad } = selectBestReader();
+      if (bestLoad === 0) {
+        return best;
+      }
+      if (readers.length + spawningReaders.size < targetReaderPoolSize && !closing) {
+        const p = spawnReaderWorker();
+        return (async () => {
+          try {
+            const newReader = await p;
+            if (closing) throw new Fail(DbError.Connection("database is closed"));
+            if (newReader && !newReader.isClosed) return newReader;
+          } catch {
+            if (closing) throw new Fail(DbError.Connection("database is closed"));
+          }
+          pruneClosedReaders();
+          if (readers.length > 0) return selectBestReader().best;
+          throw new Fail(DbError.Connection("no healthy reader workers available"));
+        })();
+      }
+      return best;
+    }
+
+    return (async () => {
+      if (spawningReaders.size < targetReaderPoolSize) {
+        const newReader = await spawnReaderWorker();
+        if (closing) throw new Fail(DbError.Connection("database is closed"));
+        if (newReader && !newReader.isClosed) return newReader;
+      } else if (spawningReaders.size > 0) {
+        await Promise.allSettled([...spawningReaders]);
+      }
+      if (closing) throw new Fail(DbError.Connection("database is closed"));
+      pruneClosedReaders();
+      if (readers.length > 0) return selectBestReader().best;
+      throw new Fail(DbError.Connection("no healthy reader workers available"));
+    })();
+  }
+
+  if (targetReaderPoolSize > 0) {
+    const initialCount = eagerReaders ? targetReaderPoolSize : 1;
     try {
-      reader = await createWorkerClient(Worker, {
-        path,
-        wal: true,
-        busyTimeoutMs: timeout,
-        cacheSize: capacity,
-        readOnly: true,
-      });
+      await Promise.all(
+        Array.from({ length: initialCount }, () => spawnReaderWorker())
+      );
     } catch (err) {
-      await writer.close();
+      closing = true;
+      await Promise.allSettled([...spawningReaders]);
+      await Promise.allSettled(readers.map((r) => r.close()));
+      await writer.close().catch(() => {});
       throw err;
     }
   }
@@ -1204,20 +1353,32 @@ async function openSqliteWorker(
     typed: true,
     isBloodScriptDb: true,
 
-    async query(sql, args = []) {
-      const encoded = encodeArgs(args);
-      if (reader && isReadOnlyQuery(sql)) {
-        return await runWorkerQuery(reader, sql, encoded);
+    query(sql, args = []) {
+      let encoded;
+      try {
+        encoded = encodeArgs(args);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+      if (targetReaderPoolSize > 0 && isReadOnlyQuery(sql)) {
+        const picked = pickOrSpawnReader();
+        if (picked && typeof picked.request === "function") {
+          // Dispatch synchronously so inFlight increments before sibling Promise.all calls inspect load.
+          return runWorkerQuery(picked, sql, encoded);
+        }
+        return picked.then((reader) => runWorkerQuery(reader, sql, encoded));
       }
       if (!txLocked) {
-        return await runWorkerQuery(writer, sql, encoded);
+        return runWorkerQuery(writer, sql, encoded);
       }
-      await acquireTxLock();
-      try {
-        return await runWorkerQuery(writer, sql, encoded);
-      } finally {
-        releaseTxLock();
-      }
+      return (async () => {
+        await acquireTxLock();
+        try {
+          return await runWorkerQuery(writer, sql, encoded);
+        } finally {
+          releaseTxLock();
+        }
+      })();
     },
 
     async execute(sql, args = []) {
@@ -1283,11 +1444,13 @@ async function openSqliteWorker(
 
     close() {
       if (dbClosePromise) return dbClosePromise;
+      closing = true;
       dbClosePromise = (async () => {
-        // Close reader first so writer can cleanly checkpoint WAL on last close.
-        if (reader) {
-          await reader.close();
-        }
+        // Wait for any in-flight lazy reader spawns (each closes itself when closing === true).
+        await Promise.allSettled([...spawningReaders]);
+        // Close all readers first so writer can cleanly checkpoint WAL on last close.
+        await Promise.allSettled(readers.map((r) => r.close()));
+        readers.length = 0;
         await writer.close();
       })();
       return dbClosePromise;
@@ -1307,14 +1470,29 @@ async function openSqliteWorker(
     },
 
     stats() {
+      pruneClosedReaders();
       const ws = writer.stats;
-      const rs = reader ? reader.stats : { hits: 0, misses: 0, size: 0 };
+      let hits = ws.hits;
+      let misses = ws.misses;
+      let size = ws.size;
+      let readerInFlight = 0;
+      for (let i = 0; i < readers.length; i++) {
+        const rs = readers[i].stats;
+        hits += rs.hits;
+        misses += rs.misses;
+        size += rs.size;
+        readerInFlight += readers[i].inFlight;
+      }
       return {
-        hits: ws.hits + rs.hits,
-        misses: ws.misses + rs.misses,
-        size: ws.size + rs.size,
+        hits,
+        misses,
+        size,
         capacity,
         txDepth,
+        readers: readers.length,
+        readerPoolSize: targetReaderPoolSize,
+        writerInFlight: writer.inFlight,
+        readerInFlight,
       };
     },
   };
@@ -1346,11 +1524,20 @@ export async function openSqlite(
     cacheSize = 256,
     txMode = "immediate",
     worker = path !== ":memory:",
+    readerPoolSize = undefined,
+    eagerReaders = false,
   } = {}
 ) {
   const beginSql = resolveBeginSql(txMode);
   if (worker) {
-    return openSqliteWorker(path, { wal, busyTimeoutMs, cacheSize, beginSql });
+    return openSqliteWorker(path, {
+      wal,
+      busyTimeoutMs,
+      cacheSize,
+      beginSql,
+      readerPoolSize,
+      eagerReaders,
+    });
   }
 
   const { DatabaseSync } = loadSqlite() ?? await import(nodeMod("sqlite"));

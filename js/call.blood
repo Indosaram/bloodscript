@@ -158,7 +158,7 @@ priv fn call_builtin_prefix(mut g: Gen, ty: str, name: str) -> str {
         "Headers" | "Method" | "Request" | "Cookie" | "SetCookie" | "Csrf" | "Cors" | "Csp" => "${g.aux_http()}.${ty}_$name",
         "HttpResponse" => "${g.aux_http()}.Response_$name",
         "DbRow" => "${g.aux_sql()}.DbRow_$name",
-        "Sse" | "WebSocket" => "${g.aux_rt()}.${ty}_$name",
+        "Sse" | "WebSocket" | "WsSocket" => "${g.aux_rt()}.${ty}_$name",
         _ => "$$.${ty}_$name",
     }
 }

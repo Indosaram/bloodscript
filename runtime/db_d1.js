@@ -37,8 +37,12 @@ function encodeD1Value(v) {
         return Number(v._0);
       case 4:
         return String(v._0);
-      case 5:
-        return v._0 instanceof Uint8Array ? v._0 : new Uint8Array(v._0);
+      case 5: {
+        const u8 = v._0 instanceof Uint8Array ? v._0 : new Uint8Array(v._0);
+        return u8.byteOffset !== 0 || u8.byteLength !== u8.buffer.byteLength
+          ? u8.slice()
+          : u8;
+      }
       default:
         throw new Fail(DbError.Query(`unknown DbValue tag: ${v.tag}`));
     }
@@ -58,8 +62,10 @@ function encodeArgs(args) {
 }
 
 function mapD1Error(err) {
-  const msg = err?.message ? String(err.message) : String(err);
-  if (/SQLITE_CONSTRAINT|UNIQUE constraint|FOREIGN KEY constraint|CHECK constraint|NOT NULL constraint/i.test(msg)) {
+  const msg = [err?.message, err?.cause?.message]
+    .filter((s) => s !== undefined && s !== null && String(s).length > 0)
+    .join(" ") || String(err);
+  if (/SQLITE_CONSTRAINT|UNIQUE constraint|FOREIGN KEY constraint|CHECK constraint|NOT NULL constraint|constraint failed/i.test(msg)) {
     return DbError.Constraint(msg);
   }
   if (/SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(msg)) {

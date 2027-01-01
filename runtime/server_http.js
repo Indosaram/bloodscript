@@ -16,6 +16,12 @@ import {
   headersToWeb,
 } from "./http.js";
 import { Path_resolve_within, Url_parse, createLogService } from "./stdlib.js";
+import {
+  WS_UPGRADE_SYM,
+  acceptNodeWebSocket,
+  acceptWebSocketPair,
+  createBunWsHandlers,
+} from "./realtime.js";
 
 const Some = (v) => ({ tag: 1, _0: v });
 const BODY_EMPTY = Object.freeze({ tag: 0 });
@@ -744,6 +750,18 @@ export function createFetchHandler(options = {}) {
       if (isFail(result) || isTrap(result)) {
         throw result;
       }
+      if (result && result[WS_UPGRADE_SYM]) {
+        if (typeof execCtx?.onWsUpgrade === "function") {
+          return execCtx.onWsUpgrade(result[WS_UPGRADE_SYM]);
+        }
+        if (typeof globalThis.WebSocketPair === "function") {
+          return acceptWebSocketPair(result[WS_UPGRADE_SYM]);
+        }
+        return new globalThis.Response("Upgrade Required", {
+          status: 426,
+          headers: { upgrade: "websocket" },
+        });
+      }
       return bsResponseToWebResponse(result);
     } catch (err) {
       if (isPayloadTooLarge(err)) {
@@ -818,6 +836,26 @@ export async function serveBun(options = {}) {
   const inFlight = new Set();
   const activeRequestControllers = new Set();
   const activeStreamControllers = new Set();
+  const activeWsSockets = new Set();
+  const defaultWsHandlers = createBunWsHandlers({ activeSockets: activeWsSockets });
+  const mergedWebsocket = websocket
+    ? {
+        ...defaultWsHandlers,
+        ...websocket,
+        open(ws) {
+          if (ws.data?.upgradeDesc) defaultWsHandlers.open(ws);
+          else websocket.open?.(ws);
+        },
+        message(ws, msg) {
+          if (ws.data?.upgradeDesc) defaultWsHandlers.message(ws, msg);
+          else websocket.message?.(ws, msg);
+        },
+        close(ws, code, reason) {
+          if (ws.data?.upgradeDesc) defaultWsHandlers.close(ws, code, reason);
+          else websocket.close?.(ws, code, reason);
+        },
+      }
+    : defaultWsHandlers;
   let closing = false;
   let closePromise = null;
 
@@ -826,7 +864,7 @@ export async function serveBun(options = {}) {
     port,
     hostname,
     maxRequestBodySize: maxBodyBytes,
-    ...(websocket ? { websocket } : {}),
+    websocket: mergedWebsocket,
     fetch(webReq, bunServer) {
       if (closing) {
         return new globalThis.Response("Service Unavailable", {
@@ -844,12 +882,23 @@ export async function serveBun(options = {}) {
         remoteAddress: peer?.address ?? null,
         signal,
         waitUntil: (p) => tracker.track(p),
+        onWsUpgrade(upgradeDesc) {
+          const ok = bunServer.upgrade(webReq, { data: { upgradeDesc, wsHandle: null } });
+          if (!ok) {
+            return new globalThis.Response("Upgrade Required", {
+              status: 426,
+              headers: { upgrade: "websocket" },
+            });
+          }
+          return undefined;
+        },
       };
 
       let handoffToStream = false;
 
       const p = Promise.resolve(fetchHandler(webReq, globalThis.process?.env ?? {}, execCtx))
         .then((res) => {
+          if (res === undefined) return undefined;
           if (res && res[STREAMING_RES] && res.body && typeof res.body.getReader === "function") {
             handoffToStream = true;
             activeRequestControllers.delete(reqAc);
@@ -949,6 +998,10 @@ export async function serveBun(options = {}) {
       for (const ac of activeStreamControllers) {
         if (!ac.signal.aborted) ac.abort(new Error("Server shutting down"));
       }
+      for (const ws of [...activeWsSockets]) {
+        ws.close(1001, "Server shutting down");
+      }
+      activeWsSockets.clear();
 
       // Drain in-flight requests and background tasks up to drainTimeoutMs
       let timer = null;
@@ -1196,6 +1249,7 @@ export async function serveNode(options = {}) {
   const inFlight = new Set();
   const activeRequestControllers = new Set();
   const activeStreamControllers = new Set();
+  const activeWsSockets = new Set();
   let closing = false;
   let closePromise = null;
 
@@ -1391,6 +1445,117 @@ export async function serveNode(options = {}) {
     inFlight.add(handleTask);
   });
 
+  server.on("upgrade", (nodeReq, socket, head) => {
+    socket.on("error", () => {});
+    const upgradeTask = (async () => {
+      if (closing) {
+        socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+        return;
+      }
+      if ((nodeReq.method || "").toUpperCase() !== "GET") {
+        socket.end("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nConnection: close\r\n\r\n");
+        return;
+      }
+      const ac = new AbortController();
+      const onPreClose = () => ac.abort(new Error("Client disconnected"));
+      socket.once("close", onPreClose);
+      try {
+        const rawHostHeader = nodeReq.headers.host;
+        if (rawHostHeader !== undefined && !isValidHostHeader(rawHostHeader)) {
+          socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+          return;
+        }
+        const hostHeader = rawHostHeader || `${hostname}:${actualPort}`;
+        const reqPath = nodeReq.url || "/";
+        if (reqPath !== "*" && !reqPath.startsWith("/")) {
+          socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+          return;
+        }
+        let webHeaders;
+        try {
+          webHeaders = nodeRawHeadersToWebHeaders(nodeReq.rawHeaders);
+        } catch {
+          socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+          return;
+        }
+        const rawUrl = `http://${hostHeader}${reqPath === "*" ? "/" : reqPath}`;
+        const bsHeaders = Headers_from_native(webHeaders);
+        const peerIp = nodeReq.socket?.remoteAddress ?? null;
+        const { url: resolvedUrl, client_ip } = applyProxyHeaders(
+          rawUrl,
+          bsHeaders,
+          trustProxy,
+          peerIp,
+          trustedHops,
+        );
+        const req = {
+          method: Method_from_str("GET"),
+          url: toUrlStruct(resolvedUrl),
+          headers: bsHeaders,
+          body: BODY_EMPTY,
+          client_ip,
+        };
+        const state = await setupCache.ensureState(globalThis.process?.env ?? {}, log);
+        const ctx = {
+          state,
+          env: globalThis.process?.env ?? {},
+          services: { log, ...services },
+          log,
+          signal: ac.signal,
+          [abortSignal]: ac.signal,
+          waitUntil: (p) => tracker.track(p),
+          spawn: (fnOrP) => {
+            const p = typeof fnOrP === "function" ? Promise.resolve().then(fnOrP) : fnOrP;
+            tracker.track(p);
+            return p;
+          },
+        };
+        const result = await userFetch(req, ctx);
+        socket.off("close", onPreClose);
+        if (socket.destroyed || !socket.writable) {
+          result?.body?._0?.cancel?.().catch?.(() => {});
+          result?.body?.cancel?.().catch?.(() => {});
+          return;
+        }
+        if (closing) {
+          result?.body?._0?.cancel?.().catch?.(() => {});
+          result?.body?.cancel?.().catch?.(() => {});
+          socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+          return;
+        }
+        if (result && result[WS_UPGRADE_SYM]) {
+          await acceptNodeWebSocket(nodeReq, socket, head, result[WS_UPGRADE_SYM], {
+            activeSockets: activeWsSockets,
+          });
+          return;
+        }
+        result?.body?._0?.cancel?.().catch?.(() => {});
+        result?.body?.cancel?.().catch?.(() => {});
+        const status =
+          Number.isInteger(result?.status) && result.status >= 100 && result.status <= 599
+            ? result.status
+            : 404;
+        const reason =
+          status === 404 ? "Not Found" : status === 403 ? "Forbidden" : status === 426 ? "Upgrade Required" : "Rejected";
+        if (!socket.destroyed && socket.writable) {
+          socket.end(
+            `HTTP/1.1 ${status} ${reason}\r\n` +
+              (status === 426 ? "Upgrade: websocket\r\n" : "") +
+              "Content-Length: 0\r\n" +
+              "Connection: close\r\n\r\n"
+          );
+        }
+      } catch {
+        if (!socket.destroyed) socket.destroy();
+      } finally {
+        socket.off("close", onPreClose);
+      }
+    })().finally(() => {
+      inFlight.delete(upgradeTask);
+    });
+    inFlight.add(upgradeTask);
+  });
+
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, hostname, () => {
@@ -1433,6 +1598,10 @@ export async function serveNode(options = {}) {
           ac.abort(new Error("Server shutting down"));
         }
       }
+      for (const ws of [...activeWsSockets]) {
+        ws.close(1001, "Server shutting down");
+      }
+      activeWsSockets.clear();
 
       // Drain in-flight requests and tracked background tasks up to drainTimeoutMs
       let timer = null;

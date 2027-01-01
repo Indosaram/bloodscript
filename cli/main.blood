@@ -10,6 +10,7 @@ priv const USAGE: str = "usage:
   bls new DIR [--template default|fullstack|site|api]   start a project
   bls check [FILE] [options]       report mistakes
   bls build [FILE] [options]       check, then write JavaScript
+  bls run [FILE] [options]         compile and run a BloodScript file
   bls dev [FILE] [options]         run the development server
   bls serve [DIR] [options]        serve a finished build (default: out)
   bls preview [options]            serve production build locally
@@ -111,6 +112,7 @@ priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.s
             return 0
         }
         "dev" => { return dev_command(args)? }
+        "run" => { return run_command(args)? }
         "guide" => {
             if args.len() > 2 { return main_failed("bls guide takes one topic") }
             let topic = if args.len() == 2 { args[1].clone() } else { "" }

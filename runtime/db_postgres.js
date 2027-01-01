@@ -389,7 +389,28 @@ export async function connectPostgres(poolOrUrl, opts = {}) {
   ) {
     return wrapPostgresPool(poolOrUrl);
   }
-  const pg = await import("pg");
+  let pg;
+  try {
+    pg = await import("pg");
+  } catch (err) {
+    try {
+      const [{ createRequire }, { join }] = await Promise.all([
+        import(["node", "module"].join(":")),
+        import(["node", "path"].join(":")),
+      ]);
+      try {
+        pg = createRequire(join(process.cwd(), "package.json"))("pg");
+      } catch {
+        pg = createRequire(import.meta.url)("pg");
+      }
+    } catch {
+      throw new Fail(
+        DbError.Connection(
+          `pg driver could not be loaded: ${err?.message ?? String(err)}`
+        )
+      );
+    }
+  }
   const Pool = pg.Pool ?? pg.default?.Pool;
   if (!Pool) {
     throw new Fail(DbError.Connection("pg module did not export Pool"));

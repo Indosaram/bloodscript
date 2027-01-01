@@ -1,0 +1,493 @@
+// Production WebSocket server tests across serveNode, createServerService, serveBun, and WebSocketPair.
+//   node --test runtime/ws_server.test.js
+//   bun test runtime/ws_server.test.js
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import net from "node:net";
+import test from "node:test";
+
+import { Response_text } from "./http.js";
+import { createServerService } from "./http_server.js";
+import {
+  WS_UPGRADE_SYM,
+  WebSocket_upgrade,
+  WsSocket_close,
+  WsSocket_is_open,
+  WsSocket_on_bytes,
+  WsSocket_on_close,
+  WsSocket_on_message,
+  WsSocket_send,
+  WsSocket_send_bytes,
+  acceptNodeWebSocket,
+  acceptWebSocketPair,
+  createBunWsHandlers,
+} from "./realtime.js";
+import { createFetchHandler, serveBun, serveNode } from "./server_http.js";
+
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+function makeClientKey() {
+  return crypto.randomBytes(16).toString("base64");
+}
+
+function expectedAccept(key) {
+  return crypto.createHash("sha1").update(key + WS_GUID).digest("base64");
+}
+
+function encodeClientFrame(opcode, payload, { fin = true, masked = true, rsv = 0 } = {}) {
+  const data = payload instanceof Uint8Array ? payload : Buffer.from(payload || "");
+  const len = data.length;
+  let headerLen = 2;
+  if (len >= 126 && len <= 0xffff) headerLen = 4;
+  else if (len > 0xffff) headerLen = 10;
+
+  const maskKey = masked ? crypto.randomBytes(4) : null;
+  const out = Buffer.alloc(headerLen + (masked ? 4 : 0) + len);
+  out[0] = (fin ? 0x80 : 0) | (rsv & 0x70) | (opcode & 0x0f);
+
+  const maskBit = masked ? 0x80 : 0;
+  if (len < 126) {
+    out[1] = maskBit | len;
+  } else if (len <= 0xffff) {
+    out[1] = maskBit | 126;
+    out.writeUInt16BE(len, 2);
+  } else {
+    out[1] = maskBit | 127;
+    out.writeBigUInt64BE(BigInt(len), 2);
+  }
+
+  let pos = headerLen;
+  if (masked) {
+    maskKey.copy(out, pos);
+    pos += 4;
+    for (let i = 0; i < len; i++) {
+      out[pos + i] = data[i] ^ maskKey[i & 3];
+    }
+  } else {
+    data.copy(out, pos);
+  }
+  return out;
+}
+
+class RawWsClient {
+  constructor(socket, initialBuf = Buffer.alloc(0)) {
+    this.socket = socket;
+    this.buf = initialBuf;
+    this.frames = [];
+    this.waiters = [];
+    this.closed = false;
+
+    socket.on("data", (chunk) => {
+      this.buf = Buffer.concat([this.buf, chunk]);
+      this._drain();
+    });
+    socket.on("close", () => {
+      this.closed = true;
+      this._flushWaiters();
+    });
+    socket.on("error", () => {
+      this.closed = true;
+      this._flushWaiters();
+    });
+    this._drain();
+  }
+
+  _drain() {
+    while (this.buf.length >= 2) {
+      const b0 = this.buf[0];
+      const b1 = this.buf[1];
+      const fin = (b0 & 0x80) !== 0;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let len = b1 & 0x7f;
+      let off = 2;
+
+      if (len === 126) {
+        if (this.buf.length < off + 2) return;
+        len = this.buf.readUInt16BE(off);
+        off += 2;
+      } else if (len === 127) {
+        if (this.buf.length < off + 8) return;
+        len = Number(this.buf.readBigUInt64BE(off));
+        off += 8;
+      }
+
+      if (masked) off += 4;
+      if (this.buf.length < off + len) return;
+
+      const payload = Buffer.from(this.buf.subarray(off, off + len));
+      this.buf = this.buf.subarray(off + len);
+      this.frames.push({ fin, opcode, payload });
+    }
+    this._flushWaiters();
+  }
+
+  _flushWaiters() {
+    while (this.waiters.length > 0 && (this.frames.length > 0 || this.closed)) {
+      const { resolve, reject } = this.waiters.shift();
+      if (this.frames.length > 0) resolve(this.frames.shift());
+      else reject(new Error("Socket closed before frame arrived"));
+    }
+  }
+
+  nextFrame(timeoutMs = 3000) {
+    if (this.frames.length > 0) return Promise.resolve(this.frames.shift());
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.waiters.indexOf(entry);
+        if (idx >= 0) this.waiters.splice(idx, 1);
+        reject(new Error(`Timed out waiting for WS frame after ${timeoutMs}ms`));
+      }, timeoutMs);
+      const entry = {
+        resolve: (f) => { clearTimeout(timer); resolve(f); },
+        reject: (err) => { clearTimeout(timer); reject(err); },
+      };
+      this.waiters.push(entry);
+    });
+  }
+
+  sendFrame(opcode, payload, opts) { this.socket.write(encodeClientFrame(opcode, payload, opts)); }
+  sendText(text) { this.sendFrame(0x1, Buffer.from(text, "utf8")); }
+  sendBinary(bytes) { this.sendFrame(0x2, bytes); }
+  sendPing(payload = Buffer.from("ping")) { this.sendFrame(0x9, payload); }
+  sendClose(code = 1000, reason = "") {
+    const r = Buffer.from(reason, "utf8");
+    const p = Buffer.alloc(2 + r.length);
+    p.writeUInt16BE(code, 0);
+    r.copy(p, 2);
+    this.sendFrame(0x8, p);
+  }
+  destroy() { this.socket.destroy(); }
+}
+
+async function rawUpgrade(port, path = "/ws", extraHeaders = {}) {
+  const key = makeClientKey();
+  const socket = net.createConnection({ host: "127.0.0.1", port });
+  await new Promise((resolve, reject) => {
+    socket.once("connect", resolve);
+    socket.once("error", reject);
+  });
+
+  const lines = [
+    `GET ${path} HTTP/1.1`,
+    `Host: 127.0.0.1:${port}`,
+    "Upgrade: websocket",
+    "Connection: Upgrade",
+    `Sec-WebSocket-Key: ${key}`,
+    "Sec-WebSocket-Version: 13",
+    ...Object.entries(extraHeaders).map(([k, v]) => `${k}: ${v}`),
+    "",
+    "",
+  ];
+  socket.write(lines.join("\r\n"));
+
+  let raw = Buffer.alloc(0);
+  const headerEnd = await new Promise((resolve, reject) => {
+    const onData = (chunk) => {
+      raw = Buffer.concat([raw, chunk]);
+      const idx = raw.indexOf("\r\n\r\n");
+      if (idx >= 0) {
+        socket.off("data", onData);
+        socket.off("error", reject);
+        resolve(idx);
+      }
+    };
+    socket.on("data", onData);
+    socket.once("error", reject);
+  });
+
+  const headText = raw.subarray(0, headerEnd).toString("latin1");
+  const rest = raw.subarray(headerEnd + 4);
+  const status = Number(headText.split("\r\n")[0].split(" ")[1]);
+  const headers = {};
+  for (const line of headText.split("\r\n").slice(1)) {
+    const sep = line.indexOf(":");
+    if (sep > 0) headers[line.slice(0, sep).trim().toLowerCase()] = line.slice(sep + 1).trim();
+  }
+
+  return { status, headers, expectedAccept: expectedAccept(key), client: new RawWsClient(socket, rest) };
+}
+
+function parseClosePayload(payload) {
+  if (payload.length < 2) return { code: 1005, reason: "" };
+  return { code: payload.readUInt16BE(0), reason: payload.subarray(2).toString("utf8") };
+}
+
+function makeEchoHandler() {
+  return (req, ctx) => {
+    const pathname = req.url?.pathname ?? "/";
+    if (pathname === "/ws") {
+      return WebSocket_upgrade(ctx, req, async (c, ws) => {
+        WsSocket_on_message(c, ws, (_ctx, text) => {
+          if (text === "close-me") {
+            WsSocket_close(ws, 1000, "bye");
+            return;
+          }
+          WsSocket_send(ws, `echo:${text}`);
+        });
+        WsSocket_on_bytes(c, ws, (_ctx, u8) => WsSocket_send_bytes(ws, u8));
+        WsSocket_on_close(c, ws, () => {});
+      });
+    }
+    return Response_text(404, "Not Found");
+  };
+}
+
+test("serveNode: text echo, binary echo, >65 KiB payload, fragmented msg + interleaved ping, close", async () => {
+  const server = await serveNode({ fetch: makeEchoHandler(), port: 0, hostname: "127.0.0.1", signals: false });
+  try {
+    const res = await rawUpgrade(server.port, "/ws");
+    assert.equal(res.status, 101);
+    assert.equal(res.headers["sec-websocket-accept"], res.expectedAccept);
+
+    const c = res.client;
+    c.sendText("hello world");
+    const f1 = await c.nextFrame();
+    assert.equal(f1.opcode, 0x1);
+    assert.equal(f1.payload.toString("utf8"), "echo:hello world");
+
+    const bin = crypto.randomBytes(256);
+    c.sendBinary(bin);
+    const f2 = await c.nextFrame();
+    assert.equal(f2.opcode, 0x2);
+    assert.deepEqual(f2.payload, bin);
+
+    const big = crypto.randomBytes(70 * 1024);
+    c.sendBinary(big);
+    const f3 = await c.nextFrame();
+    assert.equal(f3.opcode, 0x2);
+    assert.equal(f3.payload.length, big.length);
+    assert.deepEqual(f3.payload, big);
+
+    c.sendFrame(0x1, Buffer.from("part1-"), { fin: false });
+    c.sendPing(Buffer.from("mid-frag"));
+    const pong = await c.nextFrame();
+    assert.equal(pong.opcode, 0xa);
+    assert.equal(pong.payload.toString("utf8"), "mid-frag");
+
+    c.sendFrame(0x0, Buffer.from("part2-"), { fin: false });
+    c.sendFrame(0x0, Buffer.from("part3"), { fin: true });
+    const f4 = await c.nextFrame();
+    assert.equal(f4.opcode, 0x1);
+    assert.equal(f4.payload.toString("utf8"), "echo:part1-part2-part3");
+
+    c.sendText("close-me");
+    const closeFrame = await c.nextFrame();
+    assert.equal(closeFrame.opcode, 0x8);
+    assert.deepEqual(parseClosePayload(closeFrame.payload), { code: 1000, reason: "bye" });
+
+    c.destroy();
+  } finally {
+    await server.close();
+  }
+});
+
+test("serveNode: rejects unmasked (1002), oversized (1009), invalid UTF-8 (1007)", async () => {
+  const server = await serveNode({ fetch: makeEchoHandler(), port: 0, hostname: "127.0.0.1", signals: false });
+  try {
+    {
+      const { status, client } = await rawUpgrade(server.port, "/ws");
+      assert.equal(status, 101);
+      client.sendFrame(0x1, Buffer.from("oops"), { masked: false });
+      const f = await client.nextFrame();
+      assert.equal(f.opcode, 0x8);
+      assert.equal(parseClosePayload(f.payload).code, 1002);
+      client.destroy();
+    }
+    {
+      const { status, client } = await rawUpgrade(server.port, "/ws");
+      assert.equal(status, 101);
+      client.sendBinary(Buffer.alloc(1024 * 1024 + 16));
+      const f = await client.nextFrame();
+      assert.equal(f.opcode, 0x8);
+      assert.equal(parseClosePayload(f.payload).code, 1009);
+      client.destroy();
+    }
+    {
+      const { status, client } = await rawUpgrade(server.port, "/ws");
+      assert.equal(status, 101);
+      client.sendFrame(0x1, Buffer.from([0xc3, 0x28]));
+      const f = await client.nextFrame();
+      assert.equal(f.opcode, 0x8);
+      assert.equal(parseClosePayload(f.payload).code, 1007);
+      client.destroy();
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test("serveNode: HTTP GET to WS route returns 426, upgrade to non-WS returns 404, shutdown sends 1001", async () => {
+  const server = await serveNode({ fetch: makeEchoHandler(), port: 0, hostname: "127.0.0.1", signals: false });
+
+  const httpRes = await fetch(`http://127.0.0.1:${server.port}/ws`);
+  assert.equal(httpRes.status, 426);
+  assert.equal(httpRes.headers.get("upgrade"), "websocket");
+
+  const badUpgrade = await rawUpgrade(server.port, "/does-not-exist");
+  assert.equal(badUpgrade.status, 404);
+  badUpgrade.client.destroy();
+
+  const goodUpgrade = await rawUpgrade(server.port, "/ws");
+  assert.equal(goodUpgrade.status, 101);
+  const closePromise = goodUpgrade.client.nextFrame();
+  await server.close();
+  const shutdownFrame = await closePromise;
+  assert.equal(shutdownFrame.opcode, 0x8);
+  assert.equal(parseClosePayload(shutdownFrame.payload).code, 1001);
+  goodUpgrade.client.destroy();
+});
+
+test("createServerService: /api/ws bidirectional text + binary", async () => {
+  let info;
+  let resolveReady;
+  const ready = new Promise((r) => { resolveReady = r; });
+  const srv = createServerService({
+    quiet: true,
+    onListening: (i) => { info = i; resolveReady(); },
+  });
+  const done = srv.serve(
+    {},
+    async (ctx, req) => {
+      if (req.url?.pathname === "/api/ws") {
+        return WebSocket_upgrade(ctx, req, (c, ws) => {
+          assert.equal(WsSocket_is_open(ws), true);
+          WsSocket_on_message(c, ws, (_ctx, text) => WsSocket_send(ws, `api:${text}`));
+          WsSocket_on_bytes(c, ws, (_ctx, u8) => WsSocket_send_bytes(ws, u8));
+        });
+      }
+      return Response_text(404, "Not Found");
+    },
+    { tag: 1, _0: { port: { tag: 1, _0: 0 }, host: "127.0.0.1" } }
+  );
+  await ready;
+
+  try {
+    // Cross-site browser Origin must be rejected (CSWSH protection)
+    const crossOrigin = await rawUpgrade(info.port, "/api/ws", { Origin: "https://evil.example" });
+    assert.equal(crossOrigin.status, 403);
+    crossOrigin.client.destroy();
+
+    // Same-origin browser Origin must succeed
+    const { status, client } = await rawUpgrade(info.port, "/api/ws", { Origin: `http://127.0.0.1:${info.port}` });
+    assert.equal(status, 101);
+
+    client.sendText("ping-api");
+    const f1 = await client.nextFrame();
+    assert.equal(f1.opcode, 0x1);
+    assert.equal(f1.payload.toString("utf8"), "api:ping-api");
+
+    const payload = Buffer.from([1, 2, 3, 4, 5]);
+    client.sendBinary(payload);
+    const f2 = await client.nextFrame();
+    assert.equal(f2.opcode, 0x2);
+    assert.deepEqual(f2.payload, payload);
+
+    client.sendClose(1000, "done");
+    const cf = await client.nextFrame();
+    assert.equal(cf.opcode, 0x8);
+    assert.equal(parseClosePayload(cf.payload).code, 1000);
+    client.destroy();
+  } finally {
+    info.close();
+    await done;
+  }
+});
+
+if (typeof Bun !== "undefined") {
+  test("serveBun: bidirectional text & binary using globalThis.WebSocket", async () => {
+    const server = await serveBun({ fetch: makeEchoHandler(), port: 0, hostname: "127.0.0.1", signals: false });
+    try {
+      const ws = new globalThis.WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+      ws.binaryType = "arraybuffer";
+
+      await new Promise((resolve, reject) => {
+        ws.onopen = resolve;
+        ws.onerror = reject;
+      });
+
+      const textReply = new Promise((resolve) => {
+        ws.onmessage = (evt) => resolve(evt.data);
+      });
+      ws.send("bun-hello");
+      assert.equal(await textReply, "echo:bun-hello");
+
+      const bin = new Uint8Array([9, 8, 7, 6]);
+      const binReply = new Promise((resolve) => {
+        ws.onmessage = (evt) => resolve(new Uint8Array(evt.data));
+      });
+      ws.send(bin);
+      assert.deepEqual(await binReply, bin);
+
+      ws.close(1000, "done");
+    } finally {
+      await server.close();
+    }
+  });
+}
+
+test("createFetchHandler: mock WebSocketPair upgrade path (Cloudflare Workers)", async () => {
+  const origPair = globalThis.WebSocketPair;
+
+  class MockEndpoint extends EventTarget {
+    constructor() { super(); this.accepted = false; this.closed = false; this.peer = null; }
+    accept() { this.accepted = true; }
+    send(data) {
+      if (this.closed) throw new Error("closed");
+      this.peer.dispatchEvent(new MessageEvent("message", { data }));
+    }
+    close(code = 1000, reason = "") {
+      if (this.closed) return;
+      this.closed = true;
+      this.peer.closed = true;
+      this.peer.dispatchEvent(Object.assign(new Event("close"), { code, reason }));
+    }
+  }
+
+  let lastClient = null;
+  globalThis.WebSocketPair = class MockWebSocketPair {
+    constructor() {
+      const client = new MockEndpoint();
+      const server = new MockEndpoint();
+      client.peer = server;
+      server.peer = client;
+      this[0] = client;
+      this[1] = server;
+      lastClient = client;
+    }
+  };
+
+  try {
+    const fetchHandler = createFetchHandler({
+      fetch: (req, ctx) =>
+        WebSocket_upgrade(ctx, req, (c, ws) => {
+          WsSocket_on_message(c, ws, (_ctx, text) => WsSocket_send(ws, `edge:${text}`));
+        }),
+    });
+
+    const req = new Request("https://example.com/ws", {
+      headers: { Upgrade: "websocket" },
+    });
+    const res = await fetchHandler(req);
+    assert.equal(res.status, 101);
+    assert.ok(lastClient);
+    assert.equal(lastClient.peer.accepted, true);
+
+    const received = [];
+    lastClient.addEventListener("message", (evt) => received.push(evt.data));
+    lastClient.send("hi-cf");
+    assert.deepEqual(received, ["edge:hi-cf"]);
+
+    lastClient.close(1000, "ok");
+  } finally {
+    if (origPair === undefined) delete globalThis.WebSocketPair;
+    else globalThis.WebSocketPair = origPair;
+  }
+});
+
+test("realtime WS exports sanity check", () => {
+  assert.equal(typeof WS_UPGRADE_SYM, "symbol");
+  assert.equal(typeof acceptNodeWebSocket, "function");
+  assert.equal(typeof acceptWebSocketPair, "function");
+  assert.equal(typeof createBunWsHandlers, "function");
+});

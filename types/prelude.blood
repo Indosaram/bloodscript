@@ -13,7 +13,7 @@ pub fn prelude_exports(source: str) -> Option<Vec<str>> {
             .Some(shared)
         }
         "std/server" => {
-            for n in ["Crypto", "CryptoError", "Db", "DbError", "DbRow", "DbValue", "ExecResult", "FromRow", "Fs", "FsError", "FsStat", "Path", "Env", "EnvError", "Request", "HttpResponse", "ServeOptions", "Server", "ServerError", "Sqlite", "Sse", "Ssr", "WebSocket", "UnsafeJs"] {
+            for n in ["Crypto", "CryptoError", "Db", "DbError", "DbRow", "DbValue", "ExecResult", "FromRow", "Fs", "FsError", "FsStat", "Path", "Env", "EnvError", "Request", "HttpResponse", "ServeOptions", "Server", "ServerError", "Sqlite", "Sse", "Ssr", "WebSocket", "WsSocket", "UnsafeJs"] {
                 shared.push(n.clone())
             }
             .Some(shared)
@@ -23,7 +23,7 @@ pub fn prelude_exports(source: str) -> Option<Vec<str>> {
         "std/crypto" => .Some(["Crypto", "CryptoError", "timing_safe_eq"]),
         "std/time" => .Some(["Clock", "DateTime"]),
         "std/regex" => .Some(["Regex", "RegexMatch"]),
-        "std/http" => .Some(["Method", "Body", "BodyError", "ByteStream", "Headers", "Request", "HttpRequest", "HttpResponse", "Response", "Http", "HttpError", "Cookie", "SetCookie", "SameSite", "MultipartPart", "Csrf", "Cors", "Csp"]),
+        "std/http" => .Some(["Method", "Body", "BodyError", "ByteStream", "Headers", "Request", "HttpRequest", "HttpResponse", "Response", "Http", "HttpError", "Cookie", "SetCookie", "SameSite", "MultipartPart", "Csrf", "Cors", "Csp", "WebSocket", "WsSocket"]),
         "std/sql" => .Some(["Db", "DbRow", "DbValue", "ExecResult", "DbError", "FromRow"]),
         _ => .None,
     }
@@ -84,6 +84,7 @@ export enum Result<T, E> { Ok(T), Err(E) }
 @builtin export struct Sse {}
 @builtin export struct Ssr {}
 @builtin export struct WebSocket {}
+@builtin export struct WsSocket {}
 @builtin export struct Router {}
 
 export struct JsonError { path: str, message: str }
@@ -543,8 +544,22 @@ impl DbRow {
 impl Sse {
     fn stream<effect e>(handler: async Fn(Fn(str) -> ()) -> () needs e) -> HttpResponse needs e
 }
+impl WsSocket {
+    fn send(self: WsSocket, text: str) -> bool
+    fn send_bytes(self: WsSocket, data: Bytes) -> bool
+    fn close(self: WsSocket, code: i32 = 1000, reason: str = "")
+    fn is_open(self: WsSocket) -> bool
+    fn on_message<effect e>(self: WsSocket, handler: Fn(str) -> () needs e)
+    fn on_bytes<effect e>(self: WsSocket, handler: Fn(Bytes) -> () needs e)
+    fn on_close<effect e>(self: WsSocket, handler: Fn(i32, str) -> () needs e)
+}
 impl WebSocket {
     fn connect(url: str, protocols: List<str> = []) -> WebSocket
+    fn upgrade<effect e>(req: Request, on_open: async Fn(WsSocket) -> () needs e) -> HttpResponse needs e
+    fn send(self: WebSocket, text: str) -> bool
+    fn close(self: WebSocket, code: i32 = 1000, reason: str = "")
+    fn on_message<effect e>(self: WebSocket, handler: Fn(str) -> () needs e)
+    fn on_close<effect e>(self: WebSocket, handler: Fn(i32, str) -> () needs e)
 }
 
 export trait Clock {
