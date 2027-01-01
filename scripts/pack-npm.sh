@@ -45,10 +45,30 @@ for platform in "${platforms[@]}"; do
   built_platforms+=("$platform")
 done
 cp npm/bls.js README.md LICENSE "$modules/bloodscript/"
+mkdir -p "$modules/bloodscript/docs"
+cp docs/*.md "$modules/bloodscript/docs/"
 node - "$modules" "${built_platforms[@]}" <<'JS'
-const { writeFileSync } = require("node:fs");
+const { readFileSync, writeFileSync } = require("node:fs");
 const [modules, ...platforms] = process.argv.slice(2), main = require("./npm/package.json");
 if (platforms.length === 0) throw new Error("No platform packages were built");
+const readmePath = `${modules}/bloodscript/README.md`;
+const rawBase = "https://raw.githubusercontent.com/Indosaram/bloodscript/main/";
+const blobBase = "https://github.com/Indosaram/bloodscript/blob/main/";
+const treeBase = "https://github.com/Indosaram/bloodscript/tree/main/";
+let readme = readFileSync(readmePath, "utf8");
+readme = readme.replace(/!\[([^\]]*)\]\((?:\.\/)?(docs\/[^)\s]+)\)/g, (_, alt, path) => {
+  return `![${alt}](${rawBase}${path})`;
+});
+readme = readme.replace(/(?<!!)\[([^\]]+)\]\((?:\.\/)?((?:docs|examples|site)(?:\/[^)\s]*)?)\)/g, (_, text, path) => {
+  const clean = path.split(/[?#]/)[0];
+  const isDir = clean.endsWith("/") || !/\.[a-z0-9]+$/i.test(clean.split("/").pop());
+  return `[${text}](${isDir ? treeBase : blobBase}${path})`;
+});
+const leftover = readme.match(/\]\((?:\.\/)?(?:docs|examples|site)(?:\/[^)\s]*)?\)/g);
+if (leftover) {
+  throw new Error(`Relative links remain in packaged README.md: ${leftover.join(", ")}`);
+}
+writeFileSync(readmePath, readme);
 const write = (p) => writeFileSync(`${modules}/${p.name}/package.json`, JSON.stringify(p, null, 2) + "\n");
 const { version, license, homepage, repository, bugs } = main;
 const builtPkgs = new Set();

@@ -206,9 +206,121 @@ is a server that cannot be reached.
 ## Files
 - `main.bls` exports `main` and runs on Node and Bun. `app.blsx` exports a view `App`. Each `pages/*.blsx` exports a view `App` and becomes
   an HTML file without JavaScript, except for views inside `<Island>`.
+- `routes/` holds file-based pages (`.blsx`), paired server loaders/actions (`.server.bls`), and API routes (`routes/api/*.bls`). `migrations/` holds numbered `.sql` schema files run by `bls db migrate`.
 - Import with the extension: `import { total } from "./cart.bls"`, or rename with `as`: `import { Page as TaskPage } from "./model.bls"`. There are no default exports and no `import *`.
 - `extern module "./tools.js" { fn size(x: str) -> i32 }` imports JavaScript, or an npm package by name. Values coming in are checked.
 - `@wasm` before a function compiles it to WebAssembly. Use it for long calculations with numbers, not for searching or filtering lists.
+
+## Sessions, Auth, and Database
+BloodScript does not hide auth in magic middleware. Combine `Db`, `Crypto` (`hash_password`, `verify_password`, `random_token`, `sha256_hex`), `Cookie.parse_header`, and `HttpResponse.with_cookie(SetCookie { ... })`. Store only `Crypto.sha256_hex(token)` in the database so a DB dump cannot forge sessions.
+
+```bls
+import { Crypto, Db, DbError, DbValue, HttpResponse, Request, Server, ServerError, WebSocket, WsSocket } from "std/server"
+import { Cookie, Method, SameSite, SetCookie } from "std/http"
+
+fn session_cookie(token: str) -> SetCookie {
+    SetCookie { name: "sid", value: token, http_only: true, secure: true, same_site: SameSite.Lax, path: "/", max_age: Some(2592000) }
+}
+
+fn read_session_token(req: Request) -> str? {
+    match req.headers.get("cookie") {
+        Some(raw) => Cookie.parse_header(raw).get("sid")
+        None => None
+    }
+}
+
+async fn create_session(user_id: i64) -> str needs { Crypto, Db } fails DbError {
+    let token = Crypto.random_token(32)
+    let hash = Crypto.sha256_hex(token)
+    let _ = await Db.execute("INSERT INTO sessions (token_hash, user_id) VALUES (?, ?)", [DbValue.Text(hash), DbValue.Int(user_id)])?
+    token
+}
+
+async fn current_user_id(req: Request) -> i64? needs { Crypto, Db } fails DbError {
+    let Some(token) = read_session_token(req) else { return None }
+    let rows = await Db.query("SELECT user_id FROM sessions WHERE token_hash = ? LIMIT 1", [DbValue.Text(Crypto.sha256_hex(token))])?
+    for row in rows {
+        return match row.i64("user_id") {
+            Ok(id) => Some(id)
+            Err(_) => None
+        }
+    }
+    None
+}
+
+async fn handle(req: Request) -> HttpResponse needs { Crypto, Db } {
+    if req.method == Method.Post && req.url.pathname == "/api/login" {
+        let email = req.headers.get("x-email") ?? ""
+        let password = try { await req.text()? } catch { _ => { return HttpResponse.text(400, "bad body") } }
+        let rows = try {
+            await Db.query("SELECT id, password_hash FROM users WHERE email = ? LIMIT 1", [DbValue.Text(email)])?
+        } catch { _ => { return HttpResponse.text(500, "db error") } }
+        for row in rows {
+            let Ok(uid) = row.i64("id") else { return HttpResponse.text(500, "db error") }
+            let Ok(stored) = row.str("password_hash") else { return HttpResponse.text(500, "db error") }
+            let ok = try { await Crypto.verify_password(password, stored)? } catch { _ => false }
+            if ok {
+                let tok = try { await create_session(uid)? } catch { _ => { return HttpResponse.text(500, "session error") } }
+                return HttpResponse.text(200, "ok").with_cookie(session_cookie(tok))
+            }
+        }
+        return HttpResponse.text(401, "unauthorized")
+    }
+    if req.method == Method.Get && req.url.pathname == "/api/me" {
+        let found = try { await current_user_id(req)? } catch { _ => { return HttpResponse.text(500, "db error") } }
+        return match found {
+            Some(uid) => HttpResponse.text(200, "user:$${uid}")
+            None => HttpResponse.text(401, "unauthorized")
+        }
+    }
+    if req.method == Method.Get && req.url.pathname == "/api/ws" {
+        return WebSocket.upgrade(req, async fn(ws: WsSocket) {
+            ws.on_message(fn(msg: str) { let _ = ws.send("echo:$${msg}") })
+        })
+    }
+    HttpResponse.text(404, "not found")
+}
+
+export async fn main() needs { Crypto, Db, Server } fails ServerError {
+    await Server.serve(handle)?
+}
+
+test "session cookie formats and parses" {
+    let header = session_cookie("tok_123").format()
+    assert(header.contains("HttpOnly"))
+    let cookies = Cookie.parse_header("sid=tok_123; theme=dark")
+    assert_eq(cookies.get("sid") ?? "", "tok_123")
+}
+```
+
+## File-based routing (routes/)
+Run `bls new app --template fullstack` to scaffold `routes/`, `migrations/`, `src/`, and `bls.toml`.
+
+| File | Route / Behavior |
+| --- | --- |
+| `routes/index.blsx` | `/` (`export view App(...)`) |
+| `routes/posts/[id].blsx` | `/posts/:id` (dynamic param passed to `loader`, `action`, and `App` props) |
+| `routes/docs/[...path].blsx` | `/docs/*path` (catch-all) |
+| `routes/_layout.blsx` & `routes/_layout.server.bls` | Nested layout wrapper and layout `loader` |
+| `routes/_error.blsx` | Error boundary view for the directory subtree |
+| `routes/<name>.server.bls` | Paired server module exporting `loader(req, params)` (props struct or `HttpResponse` redirect/error) and `action(req, params)` (`POST` mutations) |
+| `routes/api/<name>.bls` | API route exporting `get`, `post`, `put`, `patch`, `delete`, `head`, `options` (or fallback `fetch`/`handle`), receiving `(req: Request, params: Map<str, str>) -> HttpResponse` (may be `async` and declare `needs { Db, Crypto, ... }`) |
+
+## Deployment and operations
+Set `[build] adapter = "..."` in `bls.toml` to target a runtime:
+
+| Adapter | Emitted output | Runtime notes |
+| --- | --- | --- |
+| `node` | `out/server.js`, `out/Dockerfile` | Run with `node out/server.js` |
+| `bun` | `out/server.js` | Run with `bun out/server.js` (native `Bun.serve`) |
+| `cloudflare` | `out/worker.js`, `out/wrangler.toml` | Static Wasm + Cloudflare D1 binding `DB` + `WebSocketPair` |
+| `vercel` | `out/api/index.js`, `out/vercel.json` | Serverless Function entry |
+| `deno` | `out/server.js` | Uses `Deno.serve` |
+| `static` | `out/site/` | Static HTML + `<Island>` JS bundles only |
+
+- **Database auto-wiring**: Built adapters automatically open `DATABASE_URL` (`postgres://...` or SQLite path), `SQLITE_PATH`, `[db] url` in `bls.toml`, or default `app.db` (SQLite WAL + multi-reader `worker_threads` + `BEGIN IMMEDIATE`).
+- **Migrations**: Place numbered `.sql` files in `migrations/` (`001_init.sql`, ...) and run `bls db migrate` / `bls db status` in CI or release startup (`--db <path-or-postgres-url>` or `DATABASE_URL`).
+- **Commands**: `bls run [FILE] [--engine node|bun] [-- <args...>]` runs a `.bls` script directly; `bls dev` runs hot refresh; `bls serve [DIR] [--ssr]` serves a built `out/`.
 
 ## Common mistakes
 | Code | What to do |

@@ -22,6 +22,72 @@ priv const NEW_AGENTS: str = "This is a BloodScript project. `.bls` files hold c
 - After each change run `bls check`, then `bls test`. `bls build` writes to `out/`, which is never edited by hand.
 "
 
+priv const FULLSTACK_ITEMS: str = """
+import { Db, DbError, DbRow, DbValue, ExecResult, HttpResponse, Request } from "std/server"
+import { Body, Headers, Method } from "std/http"
+
+struct Item {
+    id: i32,
+    title: str,
+}
+
+struct NewItem {
+    title: str,
+}
+
+struct Created {
+    title: str,
+}
+
+export async fn get(req: Request, params: Map<str, str>) -> HttpResponse needs { Db } {
+    let rows = try {
+        await Db.query("SELECT id, title FROM items ORDER BY id DESC", [])?
+    } catch {
+        _ => { return HttpResponse.text(500, "database error") }
+    }
+    let items: List<Item> = []
+    for row in rows {
+        let Ok(id) = row.i32("id") else { continue }
+        let Ok(title) = row.str("title") else { continue }
+        items.push(Item { id, title })
+    }
+    HttpResponse.json(200, items)
+}
+
+export async fn post(req: Request, params: Map<str, str>) -> HttpResponse needs { Db } {
+    let payload = try {
+        await req.json<NewItem>()?
+    } catch {
+        _ => { return HttpResponse.text(400, "invalid json") }
+    }
+    let title = payload.title.trim()
+    if title == "" {
+        return HttpResponse.text(400, "title is required")
+    }
+    try {
+        let _ = await Db.execute("INSERT INTO items (title) VALUES (?)", [DbValue.Text(title)])?
+    } catch {
+        _ => { return HttpResponse.text(500, "database error") }
+    }
+    HttpResponse.json(201, Created { title })
+}
+
+provide EmptyDb for Db {
+    async fn query(sql: str, args: List<DbValue>) -> List<DbRow> fails DbError { [] }
+    async fn execute(sql: str, args: List<DbValue>) -> ExecResult fails DbError { ExecResult { rows_affected: 1i64, last_insert_id: Some(1i64) } }
+    async fn transaction<T, effect e>(body: async Fn() -> T needs e fails DbError) -> T needs e fails DbError { await body()? }
+}
+
+test "items get returns empty list" {
+    provide EmptyDb {
+        let Ok(url) = Url.parse("http://localhost/api/items") else { panic("bad url") }
+        let req = Request { method: Method.Get, url, headers: Headers.new(), body: Body.Empty, client_ip: None }
+        let res = await get(req, Map.new())
+        assert_eq(res.status, 200)
+    }
+}
+"""
+
 /// Returns why the project cannot be created, or "".
 fn new_project(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists(dir)? && !std.sys.Fs.list(dir)?.is_empty() { return "`$dir` is not empty" }
@@ -48,6 +114,7 @@ fn new_project_template(dir: str, tmpl: str) -> str needs { std.sys.Fs } fails {
         std.sys.Fs.make_dir_all("$dir/routes/api")?
         write_shared("$dir/bls.toml", "[project]\nname = \"$dir\"\n\n[build]\nadapter = \"node\"\n")?
         write_shared("$dir/routes/api/health.bls", "import { Request, HttpResponse } from \"std/http\"\n\nexport fn get(req: Request) -> HttpResponse {\n    HttpResponse.text(200, \"ok\")\n}\n")?
+        write_shared("$dir/routes/api/items.bls", FULLSTACK_ITEMS)?
     } else {
         std.sys.Fs.make_dir_all("$dir/routes/api")?
         std.sys.Fs.make_dir_all("$dir/src")?
@@ -58,6 +125,7 @@ fn new_project_template(dir: str, tmpl: str) -> str needs { std.sys.Fs } fails {
         write_shared("$dir/migrations/001_init.sql", "CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL);\n")?
         write_shared("$dir/routes/index.blsx", "export view App() {\n    signal count = 0\n    <main>\n        <h1>$dir</h1>\n        <button on:click={fn() { count = count + 1 }}>Clicked {count}</button>\n    </main>\n}\n")?
         write_shared("$dir/routes/api/health.bls", "import { Request, HttpResponse } from \"std/http\"\n\nexport fn get(req: Request) -> HttpResponse {\n    HttpResponse.text(200, \"ok\")\n}\n")?
+        write_shared("$dir/routes/api/items.bls", FULLSTACK_ITEMS)?
     }
     ""
 }

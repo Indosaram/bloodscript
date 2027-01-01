@@ -1429,3 +1429,22 @@ test "t22_dev_compile_site_differential_fuzz" {
         assert got.starts_with("ok seeds=4 steps=104 ")
     }
 }
+
+/// The fullstack template ships a Db-backed API route with inline tests and builds end-to-end.
+test "t25_fullstack_template_checks_tests_and_builds" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("fullstack-tmpl", "set -e
+$$bls new app --template fullstack >/dev/null
+cd app
+$$bls check >/dev/null
+$$bls test --all
+$$bls build >/dev/null
+test -f routes/api/items.bls
+test -f out/server.js
+test -f out/routes.server.js
+echo OK")?
+        assert got.contains("items get returns empty list")
+        assert got.contains("1 passed, 0 failed")
+        assert got.ends_with("OK\n")
+    }
+}

@@ -72,6 +72,16 @@ bls build
 node out/main.js
 ```
 
+Or scaffold a full-stack, API, or static site project, run a script directly, and apply migrations:
+
+```
+bls new app --template fullstack|api|site
+bls run main.bls          # compile and run directly
+bls db migrate            # apply SQL migrations
+```
+
+Deployment targets are configured in `bls.toml` using 6 built-in adapters: `node`, `bun`, `cloudflare`, `vercel`, `deno`, and `static`.
+
 `.bls` files hold code and `.blsx` files hold pages. Building a page needs [Bun](https://bun.sh).
 
 `bls guide` explains the language in one page, and `bls guide std` lists everything built in. A new project has an `AGENTS.md` that sends coding agents there first.
@@ -84,6 +94,7 @@ To build `bls` itself, use Blood 0.0.28: `blood build cli.main --release -o out/
 
 - [examples/web-app](examples/web-app) is a whole application: a streamed page, a form, a dialog, arithmetic in WebAssembly, and a server for Node and Bun. Run it with `bls build && node out/main.js` in that directory.
 - [examples/board](examples/board) is a task board for a team: accounts, sessions, SQLite, 10,000 tasks in a list, and every page from the server, with no JavaScript of its own. `bls dev` in that directory runs all of it.
+- [examples/saas-starter](examples/saas-starter) is a full-stack starter with `routes/`, SQLite/PostgreSQL migrations, `bls.toml`, auth, and Wasm analytics.
 - [examples/site](examples/site) is a static site: `bls build` turns every file below `pages/` into HTML, one page per recipe, and only the parts inside `<Island>` get JavaScript. Put `out/site` on any static host.
 - [site](site) is the landing page, made the same way. Its demos are islands.
 
