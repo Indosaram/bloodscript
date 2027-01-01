@@ -302,8 +302,116 @@ const toHeaders = (h) => {
   return out;
 };
 
-const makeHttpBase = (fetchImpl, ms, outer) => {
+const DEFAULT_MAX_RESPONSE_BYTES = 50 * 1024 * 1024;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
+
+function isAllowedOutboundUrl(url) {
+  const raw = String(url ?? "");
+  if (CONTROL_CHAR_RE.test(raw)) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("/\\")) return false;
+  const m = SCHEME_RE.exec(trimmed);
+  if (!m) return true;
+  const proto = m[1].toLowerCase();
+  if (proto !== "http" && proto !== "https") return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function checkContentLengthLimit(r, maxBytes) {
+  const clRaw = typeof r?.headers?.get === "function" ? r.headers.get("content-length") : null;
+  if (clRaw !== null && clRaw !== undefined) {
+    const cl = Number(String(clRaw).trim());
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      r?.body?.cancel?.().catch?.(() => {});
+      throw new Fail({ tag: 0, _0: "response too large" });
+    }
+  }
+}
+
+async function readStreamBytesLimited(stream, maxBytes) {
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  let te = null;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value === undefined || value === null) continue;
+      const chunk =
+        value instanceof Uint8Array
+          ? value
+          : value instanceof ArrayBuffer
+            ? new Uint8Array(value)
+            : ArrayBuffer.isView(value)
+              ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+              : (te ??= new TextEncoder()).encode(String(value));
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {}
+        throw new Fail({ tag: 0, _0: "response too large" });
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+  if (chunks.length === 0) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    out.set(chunks[i], off);
+    off += chunks[i].byteLength;
+  }
+  return out;
+}
+
+async function readResponseBytesLimited(r, maxBytes) {
+  checkContentLengthLimit(r, maxBytes);
+  if (r?.body && typeof r.body.getReader === "function") {
+    return await readStreamBytesLimited(r.body, maxBytes);
+  }
+  let bytes;
+  if (typeof r.arrayBuffer === "function") {
+    bytes = new Uint8Array(await r.arrayBuffer());
+  } else {
+    bytes = new TextEncoder().encode((await r.text()).toWellFormed());
+  }
+  if (bytes.byteLength > maxBytes) {
+    throw new Fail({ tag: 0, _0: "response too large" });
+  }
+  return bytes;
+}
+
+async function readResponseTextLimited(r, maxBytes) {
+  checkContentLengthLimit(r, maxBytes);
+  if (r?.body && typeof r.body.getReader === "function") {
+    const bytes = await readStreamBytesLimited(r.body, maxBytes);
+    return new TextDecoder().decode(bytes).toWellFormed();
+  }
+  const text = (await r.text()).toWellFormed();
+  if (text.length > maxBytes || (text.length * 3 > maxBytes && new TextEncoder().encode(text).byteLength > maxBytes)) {
+    throw new Fail({ tag: 0, _0: "response too large" });
+  }
+  return text;
+}
+
+const makeHttpBase = (fetchImpl, ms, outer, maxBytes = DEFAULT_MAX_RESPONSE_BYTES) => {
   const run = async (url, init, timeoutMs = ms, read, sig) => {
+    if (!isAllowedOutboundUrl(url)) {
+      throw new Fail({ tag: 0, _0: "unsupported url protocol" });
+    }
     const to = timeoutMs > 0 && Number.isFinite(timeoutMs) ? AbortSignal.timeout(timeoutMs) : undefined;
     const signal = sig && to ? AbortSignal.any([sig, to]) : (sig ?? to);
     let res, off;
@@ -315,6 +423,7 @@ const makeHttpBase = (fetchImpl, ms, outer) => {
       return await Promise.race([w, new Promise((_, rej) => { off = () => rej(signal.reason); signal.addEventListener("abort", off, { once: true }); })]);
     } catch (e) {
       if (signal?.aborted) res?.body?.cancel?.().catch?.(() => {});
+      if (e instanceof Fail) throw e;
       const err = new Fail(to?.aborted ? { tag: 1 } : { tag: 0, _0: message(e) });
       if (sig?.aborted && !to?.aborted) err[aborted] = true;
       throw err;
@@ -322,7 +431,7 @@ const makeHttpBase = (fetchImpl, ms, outer) => {
       if (off) signal.removeEventListener("abort", off);
     }
   };
-  const readResp = async (r) => ({ status: r.status, body: (await r.text()).toWellFormed(), headers: readHeaders(r.headers), status_text: String(r.statusText ?? "").toWellFormed() });
+  const readResp = async (r) => ({ status: r.status, body: await readResponseTextLimited(r, maxBytes), headers: readHeaders(r.headers), status_text: String(r.statusText ?? "").toWellFormed() });
   const req = (m, url, headers, body, sig) => {
     m = String(m || "GET").toUpperCase();
     const init = { method: m };
@@ -334,8 +443,8 @@ const makeHttpBase = (fetchImpl, ms, outer) => {
   return { run, svc: { [abortSignal]: mk, ...mk(outer) } };
 };
 
-const makeHttp = (fetchImpl, ms, outer) => {
-  const { run, svc } = makeHttpBase(fetchImpl, ms, outer);
+const makeHttp = (fetchImpl, ms, outer, defaultMaxBytes = DEFAULT_MAX_RESPONSE_BYTES) => {
+  const { run, svc } = makeHttpBase(fetchImpl, ms, outer, defaultMaxBytes);
   const send = async (req) => {
     const m = toMethodStr(req?.method);
     const init = { method: m };
@@ -353,25 +462,29 @@ const makeHttp = (fetchImpl, ms, outer) => {
         if (duplex) init.duplex = "half";
       }
     }
+    const reqRedirect = unwrapOpt(req?.redirect);
+    if (reqRedirect !== undefined && reqRedirect !== null) init.redirect = String(reqRedirect);
+    const reqCredentials = unwrapOpt(req?.credentials);
+    if (reqCredentials !== undefined && reqCredentials !== null) init.credentials = String(reqCredentials);
+    const reqSignal = unwrapOpt(req?.signal);
+    const combinedSig = reqSignal && outer ? AbortSignal.any([outer, reqSignal]) : (reqSignal ?? outer);
     const reqTimeout = unwrapOpt(req?.timeout_ms);
     const timeoutMs = typeof reqTimeout === "number" ? reqTimeout : ms;
+    const rawMax = unwrapOpt(req?.max_bytes ?? req?.max_response_bytes);
+    const parsedMax = typeof rawMax === "bigint" ? Number(rawMax) : rawMax;
+    const limit = typeof parsedMax === "number" && Number.isFinite(parsedMax) && parsedMax >= 0 ? parsedMax : defaultMaxBytes;
     return await run(String(req?.url ?? ""), init, timeoutMs, async (r) => {
-      let bytes;
-      if (typeof r.arrayBuffer === "function") {
-        bytes = new Uint8Array(await r.arrayBuffer());
-      } else {
-        bytes = new TextEncoder().encode((await r.text()).toWellFormed());
-      }
+      const bytes = await readResponseBytesLimited(r, limit);
       return {
         status: r.status,
         headers: new BsHeaders(r.headers ?? null),
         body: { tag: 2, _0: bytes },
       };
-    }, outer);
+    }, combinedSig);
   };
   return {
     [abortSignal]: (next) => {
-      const s = makeHttp(fetchImpl, ms, next);
+      const s = makeHttp(fetchImpl, ms, next, defaultMaxBytes);
       return { get: s.get, post: svc.post, request: s.request, send: s.send };
     },
     get: svc.get,
@@ -382,8 +495,8 @@ const makeHttp = (fetchImpl, ms, outer) => {
 };
 
 // A server gives its own "fetch" to answer requests to itself, which have no host, without the network.
-export const stdHttp = ({ httpTimeoutMs = 30000, fetch = (...a) => globalThis.fetch(...a) } = {}) =>
-  makeHttpBase(fetch, httpTimeoutMs).svc;
+export const stdHttp = ({ httpTimeoutMs = 30000, maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES, fetch = (...a) => globalThis.fetch(...a) } = {}) =>
+  makeHttpBase(fetch, httpTimeoutMs, undefined, maxResponseBytes).svc;
 
 const makeBrowserCrypto = () => {
   const cryptoFail = (msg) => new Fail({ tag: 0, _0: String(msg) });
@@ -435,10 +548,62 @@ const makeBrowserCrypto = () => {
     );
     return new Uint8Array(bits);
   };
+  const random_token = (bytes) => {
+    if (!Number.isInteger(bytes) || bytes < 1) trap("panic", "random_token expects bytes >= 1");
+    return b64NoPad(random_bytes(bytes)).replace(/\+/g, "-").replace(/\//g, "_");
+  };
+  const sha256_hex = (text) => {
+    const K = [
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    const msg = new TextEncoder().encode(String(text));
+    const len = msg.length;
+    const paddedLen = (len + 9 + 63) & ~63;
+    const buf = new Uint8Array(paddedLen);
+    buf.set(msg);
+    buf[len] = 0x80;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(paddedLen - 8, Math.floor(len / 0x20000000), false);
+    dv.setUint32(paddedLen - 4, (len << 3) >>> 0, false);
+    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    const w = new Uint32Array(64);
+    for (let off = 0; off < paddedLen; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const x = w[i - 15], y = w[i - 2];
+        const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+        const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+    }
+    return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
+  };
   return Object.freeze({
     random_bytes,
+    random_token,
     uuid_v4: () => globalThis.crypto.randomUUID(),
     sha256: async (b) => new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", b)),
+    sha256_hex,
     sha512: async (b) => new Uint8Array(await globalThis.crypto.subtle.digest("SHA-512", b)),
     hmac_sha256: async (key, data) => {
       const k = await globalThis.crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -560,11 +725,11 @@ const defaultLog = /*#__PURE__*/ Object.freeze({
   error: /*#__PURE__*/ logFn("error", "error"),
 });
 
-export const sharedServices = ({ httpTimeoutMs = 30000, fetch = (...a) => globalThis.fetch(...a), unsafeJs = false, log, crypto, waitUntil } = {}) => {
+export const sharedServices = ({ httpTimeoutMs = 30000, maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES, fetch = (...a) => globalThis.fetch(...a), unsafeJs = false, log, crypto, waitUntil } = {}) => {
   const ctx = {
     std$Clock: stdClock(),
     std$Random: stdRandom(),
-    std$Http: makeHttp(fetch, httpTimeoutMs),
+    std$Http: makeHttp(fetch, httpTimeoutMs, undefined, maxResponseBytes),
     std$Log: log ?? defaultLog,
   };
   if (crypto !== undefined) ctx.std$Crypto = crypto;
@@ -578,9 +743,9 @@ export const browserServices = (options = {}) =>
     std$Dom: stdDom(),
   });
 
-export const browserCoreServices = ({ httpTimeoutMs = 30000, fetch = (...a) => globalThis.fetch(...a) } = {}) => Object.freeze({
+export const browserCoreServices = ({ httpTimeoutMs = 30000, maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES, fetch = (...a) => globalThis.fetch(...a) } = {}) => Object.freeze({
   std$Clock: stdClock(),
   std$Random: stdRandom(),
-  std$Http: makeHttpBase(fetch, httpTimeoutMs).svc,
+  std$Http: makeHttpBase(fetch, httpTimeoutMs, undefined, maxResponseBytes).svc,
   std$Dom: stdDom(),
 });

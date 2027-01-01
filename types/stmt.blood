@@ -265,8 +265,9 @@ priv fn stmt_check_assign(env: Env, mut cx: Cx, target: syntax.Expr, op: syntax.
     let t_val = if stmt_is_error(cx, target_ty) {
         check_expr(env, mut cx, value, .None)
     } else {
+        let tv = check_as(env, mut cx, value, target_ty)
         stmt_check_assign_op(env, mut cx, op, target_ty, span)
-        check_as(env, mut cx, value, target_ty)
+        tv
     }
     let diverges = stmt_is_never(cx, t_target.ty) || stmt_is_never(cx, t_val.ty)
     (TStmt { kind: .Assign { target: t_target, op, value: t_val }, span }, diverges)
@@ -358,9 +359,14 @@ priv fn stmt_check_return(env: Env, mut cx: Cx, value: Option<syntax.Expr>, span
 }
 
 priv fn stmt_check_fail(env: Env, mut cx: Cx, value: syntax.Expr, span: syntax.Span) -> (TStmt, bool) {
-    match stmt_fail_target(cx) {
+    match stmt_fail_target(mut cx) {
         .Some(target_ty) => {
             let tv = check_as(env, mut cx, value, target_ty)
+            if cx.infer.head(tv.ty) == .Error {
+                if target_ty is .Var { id } && id < cx.infer.binds.len() && cx.infer.binds[id].is_none() {
+                    cx.infer.binds[id] = .Some(.Error)
+                }
+            }
             (TStmt { kind: .Fail { value: tv }, span }, true)
         },
         .None => {
@@ -498,13 +504,15 @@ priv fn stmt_check_shadow_pat(mut cx: Cx, p: syntax.Pattern) {
     }
 }
 
-priv fn stmt_fail_target(cx: Cx) -> Option<Ty> {
+priv fn stmt_fail_target(mut cx: Cx) -> Option<Ty> {
     if cx.frames.len() == 0 { return .None }
-    let frame = cx.frames[cx.frames.len() - 1]
-    if frame.tries.len() > 0 {
-        return .Some(frame.tries[frame.tries.len() - 1].clone())
+    let fi = cx.frames.len() - 1
+    if cx.frames[fi].tries.len() > 0 {
+        let ti = cx.frames[fi].tries.len() - 1
+        cx.frames[fi].tries[ti].raised = true
+        return .Some(cx.frames[fi].tries[ti].err.clone())
     }
-    frame.fails.clone()
+    cx.frames[fi].fails.clone()
 }
 
 priv fn stmt_in_loop(cx: Cx) -> bool {
@@ -542,11 +550,7 @@ priv fn stmt_is_numeric(cx: Cx, ty: Ty) -> bool {
     match cx.infer.head(ty) {
         .I32 | .U32 | .I64 | .U64 | .F64 => true,
         .Var { id } => {
-            if id < cx.infer.lits.len() {
-                cx.infer.lits[id] == .Int || cx.infer.lits[id] == .Float || cx.infer.lits[id] == .Any
-            } else {
-                true
-            }
+            id < cx.infer.lits.len() && (cx.infer.lits[id] == .Int || cx.infer.lits[id] == .Float)
         },
         _ => false,
     }

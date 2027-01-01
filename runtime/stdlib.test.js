@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { Fail, None, Trap } from "./core.js";
 import * as std from "./stdlib.js";
 import * as col from "./collections.js";
@@ -117,6 +118,41 @@ test("Crypto: timing_safe_eq, random, hash, HMAC, AES-GCM (fails ABI), scrypt + 
   assert.equal(await std.Crypto_verify_password("x", `$scrypt$ln=14,r=8,p=1$${bigSalt}$${okHash}`), false);
   assert.equal(await std.Crypto_verify_password("x", `$pbkdf2-sha256$i=2000001$${okSalt}$${okHash}`), false);
   assert.equal(await std.Crypto_verify_password("x", `$pbkdf2-sha256$i=1000$${bigSalt}$${okHash}`), false);
+
+  // Scrypt maxmem handles small N with higher p (where 128*r*(N+p+2) > 128*N*r*2)
+  const smallNScrypt = await std.Crypto_hash_password("pw-small-n", { ln: 1, r: 8, p: 4 });
+  assert.ok(smallNScrypt.startsWith("$scrypt$ln=1,r=8,p=4$"));
+  assert.equal(await std.Crypto_verify_password("pw-small-n", smallNScrypt), true);
+  assert.equal(await std.Crypto_verify_password("wrong", smallNScrypt), false);
+
+  // Synchronous random_token & pure-JS sha256_hex on createCryptoService()
+  const svc = std.createCryptoService();
+  const tok1 = svc.random_token(32);
+  const tok2 = svc.random_token(32);
+  assert.match(tok1, /^[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(tok1, tok2);
+  assert.throws(() => svc.random_token(0), (e) => e instanceof Trap && e.code === "panic");
+  assert.throws(() => svc.random_token(-5), (e) => e instanceof Trap && e.code === "panic");
+
+  for (const input of ["", "abc", "hello", "a".repeat(55), "a".repeat(56), "a".repeat(63), "a".repeat(64), "a".repeat(65), "x".repeat(200), "한국어 🚀 café"]) {
+    const expected = createHash("sha256").update(input, "utf8").digest("hex");
+    assert.equal(svc.sha256_hex(input), expected, `sha256_hex mismatch for length ${input.length}`);
+  }
+
+  // Cloudflare Workers default PBKDF2 cap (100,000 iterations when !hasNodeRuntime() + WebSocketPair)
+  const procDesc = Object.getOwnPropertyDescriptor(globalThis, "process");
+  const wsPairDesc = Object.getOwnPropertyDescriptor(globalThis, "WebSocketPair");
+  try {
+    Object.defineProperty(globalThis, "process", { value: undefined, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "WebSocketPair", { value: function MockPair() {}, configurable: true, writable: true });
+    const cfHash = await std.Crypto_hash_password("cf-pw");
+    assert.ok(cfHash.startsWith("$pbkdf2-sha256$i=100000$"), `expected 100k PBKDF2 cap on CF Workers, got: ${cfHash}`);
+    assert.equal(await std.Crypto_verify_password("cf-pw", cfHash), true);
+  } finally {
+    if (procDesc) Object.defineProperty(globalThis, "process", procDesc);
+    if (wsPairDesc) Object.defineProperty(globalThis, "WebSocketPair", wsPairDesc);
+    else delete globalThis.WebSocketPair;
+  }
 });
 
 test("DateTime and Regex helpers", () => {

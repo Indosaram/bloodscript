@@ -339,7 +339,10 @@ export function eachWindow(el, start, list, key, body, live, rowHeight, fb) {
   function reconcile(s, e, pin, forceUpdate) {
     const n = items.length;
     // A row that is not live is made again for a new item, also when it has the focus.
-    if (forceUpdate && !live && pin >= 0 && mounted.get(keys[pin]).item !== items[pin]) pin = -1;
+    if (forceUpdate && !live && pin >= 0) {
+      const cur = mounted.get(keys[pin]);
+      if (!cur || cur.item !== items[pin]) pin = -1;
+    }
     const pinAbove = pin >= 0 && pin < s;
     const pinBelow = pin >= e && pin < n;
     const pinInside = pin >= s && pin < e;
@@ -447,12 +450,13 @@ export function eachWindow(el, start, list, key, body, live, rowHeight, fb) {
   function sync(forceUpdate) {
     if (disposed || !topSpacer) return;
     let [s, e, relTop] = computeRange();
-    const pin = findPinnedIdx();
+    let pin = findPinnedIdx();
 
     // If list shrank while scrolled past its new end, shrink spacers first so the browser clamps scrollTop, then re-measure.
     if (forceUpdate && items.length > 0 && s === items.length && e === items.length && relTop >= items.length * h) {
       batch(() => reconcile(0, 0, pin, forceUpdate));
       [s, e] = computeRange();
+      pin = findPinnedIdx();
     }
 
     if (!forceUpdate && s === startIdx && e === endIdx && pin === pinnedIdx) return;

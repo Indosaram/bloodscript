@@ -319,7 +319,7 @@ Set `[build] adapter = "..."` in `bls.toml` to target a runtime:
 | `static` | `out/site/` | Static HTML + `<Island>` JS bundles only |
 
 - **Database auto-wiring**: Built adapters automatically open `DATABASE_URL` (`postgres://...` or SQLite path), `SQLITE_PATH`, `[db] url` in `bls.toml`, or default `app.db` (SQLite WAL + multi-reader `worker_threads` + `BEGIN IMMEDIATE`).
-- **Migrations**: Place numbered `.sql` files in `migrations/` (`001_init.sql`, ...) and run `bls db migrate` / `bls db status` in CI or release startup (`--db <path-or-postgres-url>` or `DATABASE_URL`).
+- **Migrations**: Place numbered `.sql` files in `migrations/` (`001_init.sql`, ...) and run `bls db migrate` / `bls db status` in CI or release startup (`--url <path-or-postgres-url>` or `DATABASE_URL`).
 - **Commands**: `bls run [FILE] [--engine node|bun] [-- <args...>]` runs a `.bls` script directly; `bls dev` runs hot refresh; `bls serve [DIR] [--ssr]` serves a built `out/`.
 
 ## Common mistakes

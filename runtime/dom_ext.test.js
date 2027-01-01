@@ -654,3 +654,25 @@ test("DATA_IMAGE_RE allows data:image/gif;base64 on <img src> while still reject
   assert.equal(checkUrlAllowImage("img", "src", "data:image/gif;base64,"), false);
   assert.equal(checkUrlAllowImage("img", "src", "data:image/svg+xml;base64,PHN2Zz4="), false);
 });
+
+test("spreadAttrs tracks names lowercased so case-switched attrs do not remove newly set attr", () => {
+  // Simulate HTML DOM case-insensitive attribute storage
+  const attrs = new Map();
+  const div = {
+    tagName: "DIV",
+    localName: "div",
+    setAttribute(k, v) { attrs.set(k.toLowerCase(), v); },
+    removeAttribute(k) { attrs.delete(k.toLowerCase()); },
+  };
+
+  spreadAttrs(div, makeBsMap([["DATA-X", "1"]]));
+  assert.equal(attrs.get("data-x"), "1");
+
+  // Switching case from DATA-X to data-x must keep the newly set value
+  spreadAttrs(div, makeBsMap([["data-x", "2"]]));
+  assert.equal(attrs.get("data-x"), "2");
+
+  // Omitting it removes it cleanly
+  spreadAttrs(div, makeBsMap([]));
+  assert.equal(attrs.has("data-x"), false);
+});

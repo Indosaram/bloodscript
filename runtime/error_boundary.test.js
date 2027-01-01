@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { Trap, Fail } from "./core.js";
 import { document, install } from "./dom.js";
 import { errorBoundary, errorBoundaryOut } from "./error_boundary.js";
-import { adopt, render, signal, scope, dispose, show, withCursor, nextNode } from "./ui.js";
+import { adopt, close, dispose, nextNode, open, render, scope, show, signal, template, withCursor } from "./ui.js";
 
 install();
 
@@ -104,7 +104,7 @@ test("errorBoundaryOut catches SSR trap and renders fallback, while rethrowing F
     },
     (info) => (o) => o.push(`<div class="err">${info.code}</div>`),
   );
-  assert.equal(out.join(""), '<div class="err">divide_by_zero</div>');
+  assert.equal(out.join(""), '<!--eb:err--><div class="err">divide_by_zero</div>');
 
   assert.throws(
     () => errorBoundaryOut([], () => { throw new Fail("expected"); }, () => () => {}),
@@ -261,4 +261,119 @@ test("errorBoundary rethrowing Fail in flush() does not freeze reactivity", () =
   other.set(42);
   assert.deepEqual(seen, [0, 42]);
   dispose(root);
+});
+
+test("errorBoundary hydrates SSR fallback marker cleanly without fake hydration mismatch", () => {
+  const tpl = template("<span>client-ok</span>", true);
+  const out = [];
+  errorBoundaryOut(
+    out,
+    () => { throw new Trap("ssr_only", "server failed"); },
+    (info) => (o) => o.push(`<p class="err">${info.code}</p>`),
+  );
+  const ssrHtml = out.join("");
+  assert.equal(ssrHtml, '<!--eb:err--><p class="err">ssr_only</p>');
+
+  // 1. Client succeeds: consumes <!--eb:err--> + fallback DOM and mounts content non-hydrating
+  const el1 = makeEl();
+  el1.innerHTML = ssrHtml;
+  let afterCursor1 = "unset";
+  const root1 = scope(() => {
+    withCursor(el1.firstChild, () => {
+      errorBoundary(
+        el1,
+        null,
+        (p, b) => {
+          const span = open(tpl);
+          return close(span, span, p, b);
+        },
+        (info) => (p, b) => {
+          const div = document.createElement("div");
+          div.textContent = "fb:" + info.message;
+          p.insertBefore(div, b);
+          return div;
+        },
+      );
+      afterCursor1 = nextNode();
+    });
+  });
+  assert.equal(el1.textContent, "client-ok");
+  assert.equal(afterCursor1, null);
+  dispose(root1);
+
+  // 2. Client also throws: catches REAL client error instead of ui.open() mismatch
+  const el2 = makeEl();
+  el2.innerHTML = ssrHtml;
+  let captured = null;
+  const root2 = scope(() => {
+    withCursor(el2.firstChild, () => {
+      errorBoundary(
+        el2,
+        null,
+        (p, b) => {
+          const span = open(tpl);
+          render(() => { throw new Trap("client_real", "real-boom"); });
+          return close(span, span, p, b);
+        },
+        (info) => {
+          captured = info;
+          return (p, b) => {
+            const div = document.createElement("div");
+            div.textContent = `fb:${info.code}:${info.message}`;
+            p.insertBefore(div, b);
+            return div;
+          };
+        },
+      );
+    });
+  });
+  assert.equal(captured?.code, "client_real");
+  assert.match(captured?.message, /real-boom/);
+  assert.ok(!captured?.message.includes("expected <span"));
+  assert.equal(el2.textContent, `fb:client_real:${captured.message}`);
+  dispose(root2);
+
+  // 3. Comment-bounded slot with siblings advances cursor to closing <!--]-->
+  const el3 = makeEl();
+  el3.innerHTML = `<!--[-->${ssrHtml}<!--]--><p>sibling</p>`;
+  const startComment = el3.firstChild;
+  let afterCursor3 = null;
+  const root3 = scope(() => {
+    withCursor(startComment, () => {
+      errorBoundary(
+        null,
+        startComment,
+        (p, b) => {
+          const span = open(tpl);
+          return close(span, span, p, b);
+        },
+        () => () => {},
+      );
+      afterCursor3 = nextNode();
+    });
+  });
+  assert.equal(afterCursor3?.nodeType, 8);
+  assert.equal(afterCursor3?.data, "]");
+  assert.equal(el3.textContent, "client-oksibling");
+  dispose(root3);
+
+  // 4. Genuine hydration mismatch without <!--eb:err--> propagates instead of being swallowed
+  const el4 = makeEl();
+  el4.innerHTML = "<div>wrong-tag</div>";
+  assert.throws(() => {
+    const r = scope(() => {
+      withCursor(el4.firstChild, () => {
+        errorBoundary(
+          el4,
+          null,
+          (p, b) => {
+            const span = open(tpl);
+            return close(span, span, p, b);
+          },
+          () => () => {},
+        );
+      });
+    });
+    dispose(r);
+  }, /expected <span>/);
 });

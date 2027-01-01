@@ -136,11 +136,29 @@ priv fn expr_ternary(env: types.Env, mut g: Gen, cond: types.TCond, then: types.
     let .Expr { value } = cond else { return .None }
     let .Some(right) = otherwise else { return .None }
     let .Some(left) = then.tail else { return .None }
-    if !then.stmts.is_empty() || !expr_is_small(left.view()) || !expr_is_small(right.view()) { return .None }
+    let left_e = left.view()
+    let right_e = expr_unwrap(right.view())
+    if !then.stmts.is_empty() || !expr_is_small(left_e) || !expr_is_small(right_e) { return .None }
     let c = expr_one(env, mut g, value)
-    let a = expr_one(env, mut g, left.view())
-    let b = expr_one(env, mut g, expr_unwrap(right.view()))
-    .Some(gen_val("($c ? $a : $b)"))
+    g.open()
+    let a = expr(env, mut g, left_e)
+    let a_before = g.close()
+    g.open()
+    let b = expr(env, mut g, right_e)
+    let b_before = g.close()
+    if a_before.is_empty() && b_before.is_empty() {
+        return .Some(gen_val("($c ? ${a.code} : ${b.code})"))
+    }
+    let t = g.temp()
+    g.line("let $t;")
+    g.line("if ($c) {")
+    g.put(a_before)
+    if left_e.ty != .Never { g.line("$t = ${a.code};") } else if !a.stable { g.line("${a.code};") }
+    g.line("} else {")
+    g.put(b_before)
+    if right_e.ty != .Never { g.line("$t = ${b.code};") } else if !b.stable { g.line("${b.code};") }
+    g.line("}")
+    .Some(gen_stable(t))
 }
 
 /// `else { x }` is a block around `x`.
@@ -401,15 +419,73 @@ priv fn expr_binary(env: types.Env, mut g: Gen, op: syntax.BinOp, left: types.TE
     }
 }
 
+@derive(Copy, Eq) priv enum CoalesceCallKind { Sync, Await }
+
+priv struct PreCall {
+    callee: types.Callee,
+    fn_code: Option<str>,
+    kept: Vec<Val>,
+    span: syntax.Span,
+    kind: CoalesceCallKind,
+}
+
+priv fn expr_eval_call_parts(env: types.Env, mut g: Gen, callee: types.Callee, args: Vec<types.TExpr>) -> (Option<str>, Vec<Val>) {
+    if callee is .Value { callee: f } {
+        let all: Vec<types.TExpr> = [f.view().to_owned()]
+        for a in args { all.push(a.clone()) }
+        let vals = operands(env, mut g, all)
+        let fn_code = g.keep(vals[0])
+        let kept: Vec<Val> = []
+        for i in 1..vals.len() { kept.push(gen_stable(g.keep(vals[i]))) }
+        return (Option.Some(fn_code), kept)
+    }
+    let vals = operands(env, mut g, args)
+    let kept: Vec<Val> = []
+    for v in vals { kept.push(gen_stable(g.keep(v))) }
+    (Option<str>.None, kept)
+}
+
+priv fn expr_call_kept(env: types.Env, mut g: Gen, callee: types.Callee, fn_code: Option<str>, kept: Vec<Val>, span: syntax.Span) -> str {
+    if fn_code is .Some(f) {
+        let list: Vec<str> = [g.ctx.clone()]
+        for v in kept { list.push(v.code.clone()) }
+        return "${gen_mark(span)}$f(${std.text.join(list, ", ")})"
+    }
+    "${gen_mark(span)}${call_code(env, mut g, callee, kept, span)}"
+}
+
 priv fn expr_coalesce(env: types.Env, mut g: Gen, left: types.TExpr, right: types.TExpr, leave: types.Leave) -> Val {
     if leave == .Fails {
+        let pre_call: Option<PreCall> = match left.kind {
+            .Call { callee, args, .. } => {
+                let (fn_code, kept) = expr_eval_call_parts(env, mut g, callee, args)
+                Option.Some(PreCall { callee: callee.clone(), fn_code, kept, span: left.span, kind: .Sync })
+            }
+            .Await { inner } => match inner.view().kind {
+                .Call { callee, args, .. } => {
+                    use_dynamic(mut g)
+                    let (fn_code, kept) = expr_eval_call_parts(env, mut g, callee, args)
+                    Option.Some(PreCall { callee: callee.clone(), fn_code, kept, span: inner.view().span, kind: .Await })
+                }
+                _ => Option<PreCall>.None,
+            }
+            _ => Option<PreCall>.None,
+        }
         let t = g.temp()
         g.temps += 1
         let caught = "$$e${g.temps}"
         g.line("let $t;")
         g.line("try {")
-        let v = expr(env, mut g, left)
-        g.line("$t = ${v.code};")
+        if pre_call is .Some(pc) {
+            let code = expr_call_kept(env, mut g, pc.callee, pc.fn_code, pc.kept, pc.span)
+            match pc.kind {
+                .Await => g.line("$t = (await $code);"),
+                .Sync => g.line("$t = $code;"),
+            }
+        } else {
+            let v = expr(env, mut g, left)
+            g.line("$t = ${v.code};")
+        }
         g.line("} catch ($caught) {")
         g.line("$$.failValue($caught);")
         into(env, mut g, right, .Set { name: t.clone() })

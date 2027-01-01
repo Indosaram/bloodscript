@@ -30,7 +30,7 @@ import {
   Response_with_cookie,
   Response_with_header,
 } from "./http.js";
-import { createServerService } from "./http_server.js";
+import { checkCsrf, createServerService } from "./http_server.js";
 
 const mapGet = (m, k) => {
   const r = Map_get(keyPrim, m, k);
@@ -589,7 +589,7 @@ test("9. 200 concurrent connections at once", async () => {
         try {
           return await rawHttp({ port: s.port, path: `/api/echo?q=${i}` });
         } catch (e) {
-          if (e?.code !== "ECONNRESET" || attempt === 4) throw e;
+          if ((e?.code !== "ECONNRESET" && e?.code !== "EPIPE") || attempt === 4) throw e;
           await new Promise((r) => setTimeout(r, 10 * (attempt + 1)));
         }
       }
@@ -771,6 +771,95 @@ test("13. Request_* helpers (bytes, json, form, multipart) and HttpResponse vari
       if (plainRes.rawHeaders[i].toLowerCase() === "set-cookie") plainCookies.push(plainRes.rawHeaders[i + 1]);
     }
     assert.deepEqual(plainCookies, ["p=1; Path=/", "q=2; Path=/"]);
+  } finally {
+    await s.close();
+  }
+});
+
+test("14. Host header validation (400), hardened checkCsrf, and 413 Connection: close teardown", async () => {
+  const s = await startFixtureServer({ maxBodyBytes: 64 });
+  try {
+    // Malformed Host headers rejected with 400 Bad Request
+    for (const badHost of ["example.com/admin?", "user@example.com", "bad host", "example.com:99999"]) {
+      const raw = await sendRawSocket(
+        s.port,
+        `GET /api/echo HTTP/1.1\r\nHost: ${badHost}\r\nConnection: close\r\n\r\n`,
+        0,
+      );
+      assert.ok(raw.startsWith("HTTP/1.1 400 "), `expected 400 for Host ${badHost}, got: ${raw.slice(0, 60)}`);
+    }
+
+    // Hardened CSRF: Origin is ALWAYS validated even when Sec-Fetch-Site is same-origin
+    const bothEvil = await rawHttp({
+      port: s.port,
+      method: "POST",
+      path: "/api/echo",
+      headers: {
+        "sec-fetch-site": "same-origin",
+        origin: "https://evil.example",
+      },
+      body: "hi",
+    });
+    assert.equal(bothEvil.status, 403);
+
+    // Referer fallback validated when neither Sec-Fetch-Site nor Origin is present
+    const badRef = await rawHttp({
+      port: s.port,
+      method: "POST",
+      path: "/api/echo",
+      headers: { referer: "https://evil.example/form" },
+      body: "hi",
+    });
+    assert.equal(badRef.status, 403);
+
+    const goodRef = await rawHttp({
+      port: s.port,
+      method: "POST",
+      path: "/api/echo",
+      headers: { referer: `http://127.0.0.1:${s.port}/form` },
+      body: "hi",
+    });
+    assert.equal(goodRef.status, 200);
+
+    // Direct unit checks on checkCsrf(method, reqHeaders, isEncrypted) including HTTPS downgrade protection
+    assert.equal(
+      checkCsrf("POST", { host: "app.example.com", "sec-fetch-site": "same-origin", origin: "http://app.example.com" }, true),
+      false,
+    );
+    assert.equal(
+      checkCsrf("POST", { host: "app.example.com", "sec-fetch-site": "same-origin", origin: "https://app.example.com" }, true),
+      true,
+    );
+    assert.equal(
+      checkCsrf("POST", { host: "app.example.com", referer: "http://app.example.com/p" }, true),
+      false,
+    );
+    assert.equal(
+      checkCsrf("POST", { host: "app.example.com", referer: "https://app.example.com/p" }, true),
+      true,
+    );
+    assert.equal(
+      checkCsrf("POST", { host: "app.example.com" }, true),
+      true,
+    );
+
+    // 413 oversized body sends Connection: close and terminates the TCP socket
+    const oversizedRaw = await new Promise((resolve, reject) => {
+      const sock = netConnect({ host: "127.0.0.1", port: s.port });
+      let data = "";
+      sock.on("data", (c) => { data += c.toString("utf8"); });
+      sock.on("close", () => resolve(data));
+      sock.on("error", () => resolve(data));
+      sock.write(
+        "POST /api/echo HTTP/1.1\r\n" +
+        `Host: 127.0.0.1:${s.port}\r\n` +
+        "Connection: keep-alive\r\n" +
+        "Content-Length: 1000\r\n\r\n" +
+        "a".repeat(200),
+      );
+    });
+    assert.ok(oversizedRaw.startsWith("HTTP/1.1 413 "), `expected 413, got: ${oversizedRaw.slice(0, 60)}`);
+    assert.match(oversizedRaw, /connection:\s*close/i);
   } finally {
     await s.close();
   }

@@ -872,7 +872,7 @@ export function spreadAttrs(el, map) {
   const prev = spreadPrev.get(el);
   if (map == null) {
     if (prev) {
-      for (const k of prev) el.removeAttribute?.(k);
+      for (const origKey of prev.values()) el.removeAttribute?.(origKey);
       spreadPrev.delete(el);
     }
     return;
@@ -890,7 +890,7 @@ export function spreadAttrs(el, map) {
   }
 
   const tagName = String(el.localName ?? el.tagName ?? "").toLowerCase();
-  const next = new Set();
+  const next = new Map();
 
   for (const [rawKey, rawVal] of entries) {
     const key = String(rawKey);
@@ -909,12 +909,13 @@ export function spreadAttrs(el, map) {
     const unwrapped = unwrapOption(rawVal);
     if (unwrapped === null || unwrapped === undefined || unwrapped === false) {
       el.removeAttribute?.(key);
+      next.delete(lower);
       continue;
     }
 
     if (unwrapped === true) {
       el.setAttribute?.(key, "");
-      next.add(key);
+      next.set(lower, key);
       continue;
     }
 
@@ -926,12 +927,12 @@ export function spreadAttrs(el, map) {
     }
 
     el.setAttribute?.(key, strVal);
-    next.add(key);
+    next.set(lower, key);
   }
 
   if (prev) {
-    for (const k of prev) {
-      if (!next.has(k)) el.removeAttribute?.(k);
+    for (const [lower, origKey] of prev) {
+      if (!next.has(lower)) el.removeAttribute?.(origKey);
     }
   }
   spreadPrev.set(el, next);

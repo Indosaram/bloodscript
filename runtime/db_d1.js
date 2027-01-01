@@ -71,7 +71,7 @@ function mapD1Error(err) {
   if (/SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(msg)) {
     return DbError.Timeout;
   }
-  if (/D1_ERROR.*network|connection/i.test(msg)) {
+  if (/D1_ERROR.*(?:network|connection)/i.test(msg)) {
     return DbError.Connection(msg);
   }
   return DbError.Query(msg);

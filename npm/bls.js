@@ -4,8 +4,8 @@ import { createRequire } from "node:module";
 import { constants } from "node:os";
 
 const target = `${process.platform}-${process.arch}`;
-if (!["darwin-arm64", "linux-arm64", "linux-x64", "win32-x64"].includes(target)) {
-  console.error(`bls: unsupported platform ${target} (supported: macOS arm64, Linux x64, Linux arm64, Windows x64)`);
+if (!["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"].includes(target)) {
+  console.error(`bls: unsupported platform ${target} (supported: macOS arm64, macOS x64, Linux x64, Linux arm64, Windows x64)`);
   process.exit(1);
 }
 // npm installs only the package with this machine's program.
@@ -18,8 +18,13 @@ try {
 }
 const child = spawn(program, process.argv.slice(2), { stdio: "inherit" });
 const win32 = process.platform === "win32";
-const signals = win32 ? ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"] : ["SIGINT", "SIGTERM", "SIGHUP"];
-for (const signal of signals) process.on(signal, () => child.kill(win32 ? undefined : signal));
+if (win32) {
+  // Console Ctrl+C is already delivered to the child process group; let child exit propagate its code.
+  process.on("SIGINT", () => {});
+  for (const signal of ["SIGTERM", "SIGHUP", "SIGBREAK"]) process.on(signal, () => child.kill());
+} else {
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => child.kill(signal));
+}
 child.on("error", (e) => {
   console.error(`bls: cannot start ${program}: ${e.message}`);
   process.exitCode = 1;

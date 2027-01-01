@@ -4,7 +4,7 @@ import * as $ from "./html.js";
 import { setTaskErrorHandler, Trap } from "./core.js";
 import { stateOut, stateIn, renderToStream, resourceOut, suspenseOut, textOut, partOut, eachOut, islandOut, renderToStatic, renderToString } from "./html.js";
 import { BsMap, BsSet } from "./collections.js";
-import { withPart, partFn, resource, suspense } from "./async.js";
+import { withPart, partFn, resource, suspense, portal } from "./async.js";
 import * as html from "./html.js";
 import { clientOnly, hydrate, hydrateIn, renderTo, takeIslands } from "./hydrate.js";
 import * as runtimeIndex from "./index.js";
@@ -2794,7 +2794,7 @@ test("nested ErrorBoundary catches inner fallback throws (sync & reactive) and e
       o.push("<p>fallback</p>");
     },
   );
-  assert.equal(outFail.join(""), "<p>fallback</p>");
+  assert.equal(outFail.join(""), "<!--eb:err--><p>fallback</p>");
   const failHeadHtml = renderHead(collectorFail);
   assert.ok(failHeadHtml.includes("<title>Base Title</title>"));
   assert.ok(!failHeadHtml.includes("Leaked Title"));
@@ -2900,5 +2900,144 @@ test("Page_redirect calls location.replace in browser mode", () => {
   } finally {
     if (prevLoc === undefined) delete globalThis.location;
     else globalThis.location = prevLoc;
+  }
+});
+
+test("renderToStringAsync invokes onHead with status/redirect after awaiting async work", async () => {
+  const Async404 = () => (out) => {
+    const r = resourceOut(async () => "missing");
+    const v = r.get();
+    if (v.tag) {
+      html.Page_not_found();
+      out.push("<p>" + v._0 + "</p>");
+    }
+  };
+  let head404 = null;
+  const html404 = await html.renderToStringAsync(Async404, ctx, {}, {
+    onHead: (h) => { head404 = h; },
+  });
+  assert.equal(head404?.status, 404);
+  assert.equal(head404?.location, null);
+  assert.equal(head404?.redirect, null);
+  assert.ok(html404.includes("<p>missing</p>"));
+
+  const AsyncRedirect = () => (out) => {
+    const r = resourceOut(async () => "/login");
+    const v = r.get();
+    if (v.tag) {
+      html.Page_redirect(v._0);
+      out.push("<p>secret</p>");
+    }
+  };
+  let headRedir = null;
+  const htmlRedir = await html.renderToStringAsync(AsyncRedirect, ctx, {}, {
+    onHead: (h) => { headRedir = h; return false; },
+  });
+  assert.equal(headRedir?.status, 302);
+  assert.equal(headRedir?.location, "/login");
+  assert.equal(headRedir?.redirect, "/login");
+  assert.equal(htmlRedir, "");
+});
+
+test("renderToStatic with islands and no options.script does not crash", async () => {
+  const view = (c) => (out) => {
+    islandOut(out, "Widget", "load", () => (o) => o.push("<button>hi</button>"), c, { n: 1 });
+  };
+  const out = await renderToStatic(view, ctx);
+  assert.ok(out.includes("<button>hi</button>"));
+  assert.ok(out.includes('id="bls-islands"'));
+  assert.ok(!out.includes('<script type="module"'));
+});
+
+test("portal registers cleanup before mounting content so throwing content does not leak comment markers", () => {
+  installDom();
+  const target = fakeDoc.createElement("div");
+  target.setAttribute("id", "portal-host");
+  fakeDoc.body.textContent = "";
+  fakeDoc.body.append(target);
+
+  let root;
+  assert.throws(() => {
+    scope((s) => {
+      root = s;
+      portal(() => "#portal-host", (p, b) => {
+        const span = fakeDoc.createElement("span");
+        span.textContent = "partial";
+        p.insertBefore(span, b);
+        throw new Error("portal-boom");
+      });
+    }, true);
+  }, /portal-boom/);
+
+  dispose(root);
+  assert.equal(target.childNodes.length, 0);
+});
+
+test("Suspense retry staying in error state disposes made scope immediately without leaking", async () => {
+  installDom();
+  const host = fakeDoc.createElement("div");
+  fakeDoc.body.textContent = "";
+  fakeDoc.body.append(host);
+
+  setTaskErrorHandler(() => {});
+  try {
+    let madeCreated = 0;
+    let madeDisposals = 0;
+    let retryFn = null;
+    let errMsg = null;
+
+    let res;
+    const resOwner = scope(() => {
+      res = resource(async () => { throw new Error("still-broken"); });
+    }, true);
+
+    const root = scope(() => {
+      suspense(
+        host,
+        null,
+        (p, b) => {
+          madeCreated++;
+          adopt(() => { madeDisposals++; });
+          const el = fakeDoc.createElement("div");
+          render(() => {
+            const v = res.get();
+            el.textContent = v.tag ? v._0 : "";
+          });
+          p.insertBefore(el, b);
+          return el;
+        },
+        () => (p, b) => {
+          const el = fakeDoc.createElement("i");
+          el.textContent = "loading";
+          p.insertBefore(el, b);
+          return el;
+        },
+        (err, retry) => {
+          errMsg = err.message;
+          retryFn = retry;
+          return (p, b) => {
+            const el = fakeDoc.createElement("b");
+            el.textContent = err.message;
+            p.insertBefore(el, b);
+            return el;
+          };
+        },
+      );
+    }, true);
+
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(errMsg, "still-broken");
+    assert.equal(madeCreated, 1);
+    assert.equal(madeDisposals, 1);
+
+    // Dispose the resource's owner so retry() hits !n -> settle() staying in state 2.
+    dispose(resOwner);
+    retryFn();
+    assert.equal(madeCreated, 2);
+    assert.equal(madeDisposals, 2);
+
+    dispose(root);
+  } finally {
+    setTaskErrorHandler((e) => { console.error(e); });
   }
 });

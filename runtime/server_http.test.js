@@ -7,7 +7,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { promisify } from "node:util";
 
-import { None } from "./core.js";
+import { Fail, None } from "./core.js";
 import { Headers_from_native, Request_bytes, Response_text } from "./http.js";
 import { abortSignal } from "./services.js";
 import { Url_format } from "./stdlib.js";
@@ -338,8 +338,13 @@ describe("runtime/server_http + runtime/realtime", () => {
     await fsp.writeFile(path.join(tmpBase, "secret.txt"), "TOP_SECRET");
     await fsp.writeFile(path.join(rootDir, "hello.txt"), "Hello, BloodScript!");
     await fsp.writeFile(path.join(rootDir, "sub", "index.html"), "<h1>Sub Index</h1>");
-    await fsp.writeFile(path.join(rootDir, "app.deadbeef.js"), "console.log('fast');");
-    await fsp.writeFile(path.join(rootDir, "app.deadbeef.js.gz"), await gzip("console.log('fast');"));
+    await fsp.writeFile(path.join(rootDir, "app.deadbeef01.js"), "console.log('fast');");
+    await fsp.writeFile(path.join(rootDir, "app.deadbeef01.js.gz"), await gzip("console.log('fast');"));
+    await fsp.writeFile(path.join(rootDir, "page.12345678.html"), "<h1>not immutable</h1>");
+    await fsp.writeFile(path.join(rootDir, "app.decaffed.js"), "console.log('word');");
+    await fsp.writeFile(path.join(rootDir, ".env"), "SECRET=1");
+    await fsp.mkdir(path.join(rootDir, ".git"), { recursive: true });
+    await fsp.writeFile(path.join(rootDir, ".git", "config"), "[core]");
     await fsp.symlink(path.join(tmpBase, "secret.txt"), path.join(rootDir, "escape-link.txt"));
     await fsp.writeFile(path.join(rootDir, "precomp.txt"), "plain");
     await fsp.symlink(path.join(tmpBase, "secret.txt"), path.join(rootDir, "precomp.txt.gz"));
@@ -358,11 +363,12 @@ describe("runtime/server_http + runtime/realtime", () => {
     });
 
     try {
-      // 1. Standard GET + ETag
+      // 1. Standard GET + ETag + Vary: Accept-Encoding (even when uncompressed and precompressed=true)
       const res1 = await fetch(`http://127.0.0.1:${srv.port}/hello.txt`);
       assert.equal(res1.status, 200);
       assert.equal(res1.headers.get("content-type"), "text/plain; charset=utf-8");
       assert.equal(res1.headers.get("accept-ranges"), "bytes");
+      assert.equal(res1.headers.get("vary"), "Accept-Encoding");
       const etag = res1.headers.get("etag");
       assert.ok(etag, "ETag header should be present");
       assert.equal(await res1.text(), "Hello, BloodScript!");
@@ -383,24 +389,38 @@ describe("runtime/server_http + runtime/realtime", () => {
       assert.equal(await res206.text(), "Hello");
 
       // 4. Fingerprinted immutable cache + precompressed gzip
-      const resImm = await fetch(`http://127.0.0.1:${srv.port}/app.deadbeef.js`, {
+      const resImm = await fetch(`http://127.0.0.1:${srv.port}/app.deadbeef01.js`, {
         headers: { "accept-encoding": "gzip" },
       });
       assert.equal(resImm.status, 200);
       assert.equal(resImm.headers.get("cache-control"), "public, max-age=31536000, immutable");
       assert.equal(await resImm.text(), "console.log('fast');");
 
-      // 4b. Accept-Encoding: gzip;q=0 must NOT serve precompressed .gz
+      // 4a. .html files and letter-only words are NOT marked immutable
+      const resHtmlHash = await fetch(`http://127.0.0.1:${srv.port}/page.12345678.html`);
+      assert.equal(resHtmlHash.status, 200);
+      assert.equal(resHtmlHash.headers.get("cache-control"), "public, max-age=0, must-revalidate");
+      const resWordHash = await fetch(`http://127.0.0.1:${srv.port}/app.decaffed.js`);
+      assert.equal(resWordHash.status, 200);
+      assert.equal(resWordHash.headers.get("cache-control"), "public, max-age=0, must-revalidate");
+
+      // 4b. Accept-Encoding: gzip;q=0 must NOT serve precompressed .gz, still emits Vary: Accept-Encoding
       const resQ0 = await serveStatic(
         {
           method: "GET",
-          url: "http://127.0.0.1/app.deadbeef.js",
+          url: "http://127.0.0.1/app.deadbeef01.js",
           headers: Headers_from_native(new Headers({ "accept-encoding": "gzip;q=0, br;q=0" })),
         },
         { rootDir },
       );
       assert.equal(resQ0.status, 200);
       assert.deepEqual(resQ0.headers.get("content-encoding"), None);
+      assert.deepEqual(resQ0.headers.get("vary"), { tag: 1, _0: "Accept-Encoding" });
+
+      // 4d. Dot-segments (/.env, /.git/config, /%2eenv) are rejected with 403
+      assert.equal((await fetch(`http://127.0.0.1:${srv.port}/.env`)).status, 403);
+      assert.equal((await fetch(`http://127.0.0.1:${srv.port}/.git/config`)).status, 403);
+      assert.equal((await fetch(`http://127.0.0.1:${srv.port}/%2eenv`)).status, 403);
 
       // 4c. Directory index.html MIME type is text/html (not application/octet-stream)
       const resDir = await fetch(`http://127.0.0.1:${srv.port}/sub`);
@@ -600,5 +620,91 @@ describe("runtime/server_http + runtime/realtime", () => {
     });
     await fhNoSetup.shutdown();
     assert.equal(fhShutdownNoSetup, 1);
+  });
+
+  it("handles native non-2xx Response, user Fail({tag:0,_0:bigint}), rightmost X-Forwarded-Host/Proto, throwing onError, and serveNode timeouts", async () => {
+    // 1. Native non-2xx Web Response is NOT misclassified as Fail (isFail)
+    const fhNative = createFetchHandler({
+      fetch: async () => new Response("Not Found Here", { status: 404 }),
+    });
+    const r404 = await fhNative(new Request("http://example.test/missing"));
+    assert.equal(r404.status, 404);
+    assert.equal(await r404.text(), "Not Found Here");
+
+    // 2. Arbitrary user Fail({ tag: 0, _0: bigint }) is NOT misclassified as 413 Payload Too Large
+    let sawUserErr = null;
+    const fhUserErr = createFetchHandler({
+      fetch: async () => {
+        throw new Fail({ tag: 0, _0: 42n });
+      },
+      onError: (err) => {
+        sawUserErr = err;
+        return Response_text(404, "user not found");
+      },
+    });
+    const rUserErr = await fhUserErr(new Request("http://example.test/item/42"));
+    assert.equal(rUserErr.status, 404);
+    assert.ok(sawUserErr instanceof Fail && sawUserErr.value._0 === 42n);
+
+    // 3. createFetchHandler catches throwing onError and returns plain 500
+    const fhThrowingOnError = createFetchHandler({
+      fetch: async () => {
+        throw new Error("boom");
+      },
+      onError: async () => {
+        throw new Error("onError exploded");
+      },
+    });
+    const r500 = await fhThrowingOnError(new Request("http://example.test/boom"));
+    assert.equal(r500.status, 500);
+    assert.equal(await r500.text(), "Internal Server Error");
+
+    // 4. applyProxyHeaders selects rightmost X-Forwarded-Host and X-Forwarded-Proto by trustedHops
+    const fhProxy1 = createFetchHandler({
+      trustProxy: "all",
+      trustedHops: 1,
+      fetch: async (req) => makeJsonResponse(200, { url: Url_format(req.url) }),
+    });
+    const fhProxy2 = createFetchHandler({
+      trustProxy: "all",
+      trustedHops: 2,
+      fetch: async (req) => makeJsonResponse(200, { url: Url_format(req.url) }),
+    });
+    const spoofedHeaders = {
+      "x-forwarded-proto": "http, https, http",
+      "x-forwarded-host": "evil.example, edge.bloodscript.dev, internal.proxy",
+    };
+    const p1 = await (await fhProxy1(new Request("http://127.0.0.1/check", { headers: spoofedHeaders }))).json();
+    assert.equal(p1.url, "http://internal.proxy/check");
+    const p2 = await (await fhProxy2(new Request("http://127.0.0.1/check", { headers: spoofedHeaders }))).json();
+    assert.equal(p2.url, "https://edge.bloodscript.dev/check");
+
+    // 5. serveNode sets default headersTimeout & requestTimeout, respects custom values, and passes native 404 Response
+    const srvDefault = await serveNode({
+      port: 0,
+      hostname: "127.0.0.1",
+      signals: false,
+      fetch: async () => new Response("custom 404", { status: 404 }),
+    });
+    const srvCustom = await serveNode({
+      port: 0,
+      hostname: "127.0.0.1",
+      signals: false,
+      headersTimeout: 15_000,
+      requestTimeout: 45_000,
+      fetch: async () => Response_text(200, "ok"),
+    });
+    try {
+      assert.equal(srvDefault.server.headersTimeout, 60_000);
+      assert.equal(srvDefault.server.requestTimeout, 300_000);
+      assert.equal(srvCustom.server.headersTimeout, 15_000);
+      assert.equal(srvCustom.server.requestTimeout, 45_000);
+
+      const node404 = await fetch(`http://127.0.0.1:${srvDefault.port}/missing`);
+      assert.equal(node404.status, 404);
+      assert.equal(await node404.text(), "custom 404");
+    } finally {
+      await Promise.all([srvDefault.close(), srvCustom.close()]);
+    }
   });
 });

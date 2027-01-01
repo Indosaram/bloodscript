@@ -120,6 +120,10 @@ fn run_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
         }
     }
 
+    if std.path.normalize(o.file).starts_with("routes/") {
+        return main_failed("routes are built together; run `bls build && node out/server.js`")
+    }
+
     if !std.sys.Fs.exists(o.file)? {
         return main_failed("cannot find `${o.file}`")
     }
@@ -135,6 +139,7 @@ fn run_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
 
     let bo = default_options()
     bo.cfg = cfg
+    bo.cfg.adapter = if o.engine == "bun" { "bun" } else { "node" }
     bo.files = [o.file.clone()]
     if o.target is .Some(t) {
         bo.target = .Some(t)

@@ -36,8 +36,10 @@ namespace types
 /// Unification state. `binds[i]` is what Var i stands for; `lits[i]` restricts an unbound one to number types.
 pub struct Infer { pub binds: Vec<Option<Ty>>, pub lits: Vec<LitKind>, pub next_needs: u64, pub pending: Vec<Pending>, pub uses: Vec<EffectUse>, pub at: syntax.Span }
 
-/// One enclosing function or closure. `tries` collects the error type of each enclosing try body, innermost last.
-pub struct Frame { pub ret: Ty, pub fails: Option<Ty>, pub is_async: bool, pub needs: Needs, pub loops: u64, pub tries: Vec<Ty> }
+/// One enclosing try body, tracking its error type and whether anything raised into it.
+pub struct TryFrame { pub err: Ty, pub raised: bool }
+/// One enclosing function or closure. `tries` collects each enclosing try body, innermost last.
+pub struct Frame { pub ret: Ty, pub fails: Option<Ty>, pub is_async: bool, pub needs: Needs, pub loops: u64, pub tries: Vec<TryFrame> }
 pub struct ScopeName { pub name: str, pub local: u64 }
 
 /// `read` lists the locals used so far. `client` is what a view may use in the browser only. `view` is set while checking a view body; only there are signals, resources, effects, and markup allowed.

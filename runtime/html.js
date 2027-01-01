@@ -372,6 +372,13 @@ export async function renderToStringAsync(view, ctx, props = {}, options = {}) {
     loader.cancel();
     ac.abort();
   }
+  stream.meta.sent = true;
+  if (options.onHead) {
+    const status = stream.meta.redirect !== null ? 302 : stream.meta.status;
+    if (options.onHead({ status, location: stream.meta.redirect, redirect: stream.meta.redirect }) === false) {
+      return "";
+    }
+  }
   const mark = nonce === undefined ? "" : attrOut("nonce", nonce);
   const htmlBody = "<div" + attrOut("id", id) + ">" + body + "</div>";
   if (view.static && script === undefined) return htmlBody;
@@ -792,7 +799,8 @@ export async function renderToStatic(view, ctx, props = {}, { title = "", script
     const state = [];
     for (const [, id] of html.matchAll(/<!--island:([\d.]+)-->/g)) if (islands.has(id)) state.push({ id, ...islands.get(id) });
     const end = html.lastIndexOf("</body>"), at = end < 0 ? html.length : end;
-    html = html.slice(0, at) + '<script type="application/json" id="bls-islands">' + stateOut({ now, islands: state }) + '</script><script type="module"' + attrOut("src", script) + "></script>" + html.slice(at);
+    html = html.slice(0, at) + '<script type="application/json" id="bls-islands">' + stateOut({ now, islands: state }) + "</script>" +
+      (script === undefined ? "" : '<script type="module"' + attrOut("src", script) + "></script>") + html.slice(at);
   }
   return "<!doctype html>\n" + html + "\n";
 }

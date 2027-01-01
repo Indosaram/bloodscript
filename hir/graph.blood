@@ -368,7 +368,7 @@ priv fn graph_std_exports(source: str) -> Option<Vec<str>> {
             .Some(shared)
         }
         "std/server" => {
-            for n in ["Crypto", "CryptoError", "Db", "DbError", "DbRow", "DbValue", "ExecResult", "FromRow", "Fs", "FsError", "FsStat", "Path", "Env", "EnvError", "Request", "HttpResponse", "ServeOptions", "Server", "ServerError", "Sqlite", "Sse", "Ssr", "WebSocket", "UnsafeJs"] {
+            for n in ["Crypto", "CryptoError", "Db", "DbError", "DbRow", "DbValue", "ExecResult", "FromRow", "Fs", "FsError", "FsStat", "Path", "Env", "EnvError", "Request", "HttpResponse", "ServeOptions", "Server", "ServerError", "Sqlite", "Sse", "Ssr", "WebSocket", "WsSocket", "UnsafeJs"] {
                 shared.push(n.clone())
             }
             .Some(shared)
@@ -378,7 +378,7 @@ priv fn graph_std_exports(source: str) -> Option<Vec<str>> {
         "std/crypto" => .Some(["Crypto", "CryptoError", "timing_safe_eq"]),
         "std/time" => .Some(["Clock", "DateTime"]),
         "std/regex" => .Some(["Regex", "RegexMatch"]),
-        "std/http" => .Some(["Method", "Body", "BodyError", "ByteStream", "Headers", "Request", "HttpRequest", "HttpResponse", "Response", "Http", "HttpError", "Cookie", "SetCookie", "SameSite", "MultipartPart", "Csrf", "Cors", "Csp"]),
+        "std/http" => .Some(["Method", "Body", "BodyError", "ByteStream", "Headers", "Request", "HttpRequest", "HttpResponse", "Response", "Http", "HttpError", "Cookie", "SetCookie", "SameSite", "MultipartPart", "Csrf", "Cors", "Csp", "WebSocket", "WsSocket"]),
         "std/sql" => .Some(["Db", "DbRow", "DbValue", "ExecResult", "DbError", "FromRow"]),
         _ => .None,
     }
@@ -605,10 +605,15 @@ pub fn prune_cache(mut cache: GraphCache, keep_files: Set<str>, keep_watched: Se
 /// Like `load_cached`, but loads several `entries` into one graph sharing `cache`.
 /// Pass `prune = false` when multiple graphs share the same `cache`, then call `prune_cache` with their union.
 pub fn load_cached_many(root: str, entries: Vec<str>, mut cache: GraphCache, full_scan: bool, dirty: Set<str>, prune: bool) -> LoadedGraph needs { std.sys.Fs } {
+    load_cached_many_with_paths(root, entries, mut cache, full_scan, dirty, prune, Map.new())
+}
+
+/// Like `load_cached_many`, with optional `[paths]` alias mappings from `bls.toml`.
+pub fn load_cached_many_with_paths(root: str, entries: Vec<str>, mut cache: GraphCache, full_scan: bool, dirty: Set<str>, prune: bool, paths: Map<str, str>) -> LoadedGraph needs { std.sys.Fs } {
     let state = GraphState {
         root: slash_path(root),
         open: Map.new(),
-        paths: Map.new(),
+        paths: paths.clone(),
         use_cache: true,
         full_scan,
         dirty: dirty.clone(),

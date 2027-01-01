@@ -12,7 +12,12 @@ fn html_is_text_only(tag: str) -> bool { tag is "textarea" | "title" }
 fn html_is_raw(tag: str) -> bool { tag is "script" | "style" }
 /// The parser drops a newline directly after these.
 fn html_drops_newline(tag: str) -> bool { tag is "pre" | "textarea" | "listing" }
-fn html_is_url(name: str) -> bool { name is "href" | "xlink:href" | "src" | "action" | "formaction" | "data" }
+fn html_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(std.text.ascii_lower(s.byte(i))) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+fn html_is_url(name: str) -> bool { html_ascii_lower(name) is "href" | "xlink:href" | "src" | "action" | "formaction" | "data" }
 /// Attributes that spell out both answers.
 fn html_is_true_false(name: str) -> bool { name.starts_with("aria-") || name is "contenteditable" | "draggable" | "spellcheck" }
 /// State that lives in a property; the attribute is only its first value.

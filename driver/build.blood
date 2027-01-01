@@ -210,8 +210,8 @@ pub fn emit_all_cached_opts(
     for i in 0..n {
         let m = g.modules[i]
         let out_path = js.output_path(m.path)
-        let slot = emit_slot_key(out_path, runtime, hot)
-        let bk = emit_base_key_hash(compiler, mode, hot, runtime, m, dep_sigs[i], wasm_h)
+        let slot = emit_slot_key(out_path, mode, runtime, hot, need_maps)
+        let bk = emit_base_key_hash(compiler, mode, hot, need_maps, runtime, m, dep_sigs[i], wasm_h)
         let hit_base = if cache.entries.get_view(slot) is .Some(e) { e.base_key == bk } else { false }
         if !hit_base { base_misses.push(i) }
         slots.push(slot)

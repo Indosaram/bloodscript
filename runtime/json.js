@@ -3,6 +3,7 @@ import { BsMap, BsSet } from "./collections.js";
 
 const BAD = /*#__PURE__*/ Symbol("bad");
 const hasOwn = Object.prototype.hasOwnProperty;
+const MAX_JSON_DEPTH = 256;
 
 const I32_MIN = -2147483648;
 const I32_MAX = 2147483647;
@@ -33,20 +34,38 @@ function writeWith(d, v, buf) {
 }
 
 function readWith(d, raw, path, err) {
-  if (typeof d.read === "function") {
-    return d.read(raw, path, err);
+  const depth = (err.depth ?? 0) + 1;
+  if (depth > MAX_JSON_DEPTH) {
+    return fail(err, path, "nesting depth exceeded");
   }
-  const res = d.json_read(raw, path);
-  if (res && res.tag === 0) return res._0;
-  const e = res && res._0;
-  return fail(err, e?.path ?? path, e?.message ?? "invalid JSON value");
+  err.depth = depth;
+  try {
+    if (typeof d.read === "function") {
+      return d.read(raw, path, err);
+    }
+    const res = d.json_read(raw, path);
+    if (res && res.tag === 0) return res._0;
+    const e = res && res._0;
+    return fail(err, e?.path ?? path, e?.message ?? "invalid JSON value");
+  } finally {
+    err.depth = depth - 1;
+  }
 }
 
 function codec(c) {
   c.json_write = c.write;
   c.json_read = function (raw, path) {
-    const err = { path: "", message: "" };
-    const val = c.read(raw, path ?? "$", err);
+    const err = { path: "", message: "", depth: 0 };
+    const startPath = path ?? "$";
+    let val;
+    try {
+      val = c.read(raw, startPath, err);
+    } catch (e) {
+      if (e instanceof RangeError || e?.name === "InternalError") {
+        return { tag: 1, _0: { path: err.path || startPath, message: "nesting depth exceeded" } };
+      }
+      throw e;
+    }
     if (val === BAD) return { tag: 1, _0: { path: err.path, message: err.message } };
     return { tag: 0, _0: val };
   };
@@ -620,25 +639,43 @@ export const jsonValue = /*#__PURE__*/ codec({
       return { tag: 3, _0: wellFormed(raw) };
     }
     if (Array.isArray(raw)) {
-      const out = new Array(raw.length);
-      for (let i = 0; i < raw.length; i++) {
-        const val = jsonValue.read(raw[i], path + "[" + i + "]", err);
-        if (val === BAD) return BAD;
-        out[i] = val;
+      const nextDepth = (err.depth ?? 0) + 1;
+      if (nextDepth > MAX_JSON_DEPTH) {
+        return fail(err, path, "nesting depth exceeded");
       }
-      return { tag: 4, _0: out };
+      err.depth = nextDepth;
+      try {
+        const out = new Array(raw.length);
+        for (let i = 0; i < raw.length; i++) {
+          const val = jsonValue.read(raw[i], path + "[" + i + "]", err);
+          if (val === BAD) return BAD;
+          out[i] = val;
+        }
+        return { tag: 4, _0: out };
+      } finally {
+        err.depth = nextDepth - 1;
+      }
     }
     if (t === "object") {
-      const m = new BsMap();
-      const keys = Object.keys(raw);
-      for (let i = 0; i < keys.length; i++) {
-        const rawK = keys[i];
-        const k = wellFormed(rawK);
-        const val = jsonValue.read(raw[rawK], path + "." + k, err);
-        if (val === BAD) return BAD;
-        m.entries.set(k, [k, val]);
+      const nextDepth = (err.depth ?? 0) + 1;
+      if (nextDepth > MAX_JSON_DEPTH) {
+        return fail(err, path, "nesting depth exceeded");
       }
-      return { tag: 5, _0: m };
+      err.depth = nextDepth;
+      try {
+        const m = new BsMap();
+        const keys = Object.keys(raw);
+        for (let i = 0; i < keys.length; i++) {
+          const rawK = keys[i];
+          const k = wellFormed(rawK);
+          const val = jsonValue.read(raw[rawK], path + "." + k, err);
+          if (val === BAD) return BAD;
+          m.entries.set(k, [k, val]);
+        }
+        return { tag: 5, _0: m };
+      } finally {
+        err.depth = nextDepth - 1;
+      }
     }
     return fail(err, path, "unsupported JSON value");
   },
@@ -671,13 +708,30 @@ export function Json_decode(dJson, text) {
   try {
     raw = parseJson(text);
   } catch (e) {
+    if (e instanceof RangeError || e?.name === "InternalError") {
+      return {
+        tag: 1,
+        _0: { path: "$", message: "nesting depth exceeded" },
+      };
+    }
     return {
       tag: 1,
       _0: { path: "$", message: e && e.message ? e.message : "invalid JSON syntax" },
     };
   }
-  const err = { path: "", message: "" };
-  const val = readWith(dJson, raw, "$", err);
+  const err = { path: "", message: "", depth: 0 };
+  let val;
+  try {
+    val = readWith(dJson, raw, "$", err);
+  } catch (e) {
+    if (e instanceof RangeError || e?.name === "InternalError") {
+      return {
+        tag: 1,
+        _0: { path: err.path || "$", message: "nesting depth exceeded" },
+      };
+    }
+    throw e;
+  }
   if (val === BAD) {
     return { tag: 1, _0: { path: err.path, message: err.message } };
   }

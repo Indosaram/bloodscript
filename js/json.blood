@@ -51,54 +51,8 @@ priv fn json_fields(env: types.Env, mut g: Gen, id: hir.DefId, generics: Vec<str
     "[${std.text.join(out, ", ")}]"
 }
 
-/// The code of a literal default expression, used by `@derive(Json)` dictionaries in `dicts.blood`.
-fn json_default(env: types.Env, e: syntax.Expr, ty: types.Ty) -> str {
-    match e.kind {
-        .Bool { value } => "$value",
-        .Int { text, .. } => if ty is .I64 | .U64 { "${types.int_digits(text)}n" } else { types.int_digits(text) },
-        .Float { text, .. } => types.float_digits(text),
-        .Str { parts } => {
-            let all = ""
-            for p in parts { if p is .Text { value } { all.push(value) } }
-            gen_quote(all)
-        }
-        .Unit => "undefined",
-        .List { .. } => "[]",
-        .Path { segments } => {
-            if !segments.is_empty() {
-                let last = segments[segments.len() - 1].text
-                if ty is .Named { id, .. } {
-                    if id == types.std_id("Option") && last == "None" { return "$$.None" }
-                    if env.meanings.get_view(types.def_key(id)) is .Some(m) {
-                        if m.to_owned() is .Enum { info } {
-                            for vi in 0..info.variants.len() {
-                                if info.variants[vi].name == last { return "({ tag: $vi })" }
-                            }
-                        }
-                    }
-                }
-            }
-            "$$.None"
-        }
-        // An integer has no -0.
-        .Unary { inner, .. } => {
-            let iv = inner.view().to_owned()
-            if iv.kind is .Int { text, .. } {
-                if ty is .I64 | .U64 {
-                    "-${types.int_digits(text)}n"
-                } else {
-                    "0 - ${types.int_digits(text)}"
-                }
-            } else {
-                "-${json_default(env, iv, ty)}"
-            }
-        }
-        _ => "undefined",
-    }
-}
-
 /// A thunk that evaluates a field's default expression anew each time a field is missing in JSON.
-priv fn json_default_thunk(
+fn json_default_thunk(
     env: types.Env,
     mut g: Gen,
     def_module: str,
@@ -129,7 +83,7 @@ priv fn json_default_thunk(
     g.ctx = "$$.noCtx"
     g.outer_ctx = ""
     g.outer_services = []
-    g.dicts = []
+    if !tmap.is_empty() { g.dicts = [] }
     g.reads = Map.new()
     g.arms = []
     g.deps = []

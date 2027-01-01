@@ -1466,4 +1466,34 @@ test("WebSocket Origin check, keepalive ping, client ping/pong, close, SSE remov
   });
 });
 
+test("dev server attaches stdin error handler so compiler EPIPE exit does not crash process", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bls-dev-epipe-"));
+  const uncaught = [];
+  const onUncaught = (err) => uncaught.push(err);
+  process.on("uncaughtException", onUncaught);
+  try {
+    const epipeCompiler = join(dir, ".epipe-compiler.mjs");
+    // Immediately closes stdin and exits without reading so writes to stdin hit EPIPE.
+    await writeFile(epipeCompiler, "process.stdin.destroy(); process.exit(1);\n");
+    await writeFile(join(dir, "app.blsx"), "export const App = 1;\n");
+
+    const srv = await startDevServer({
+      rootDir: dir,
+      port: 0,
+      compilerCmd: process.execPath,
+      compilerArgs: [epipeCompiler],
+      restartDelayMs: 10000,
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(uncaught.length, 0);
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    process.off("uncaughtException", onUncaught);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 

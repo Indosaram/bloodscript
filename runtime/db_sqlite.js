@@ -579,6 +579,9 @@ export async function migrateDb(db, migrations) {
     let didApply = false;
     await target.transaction(callerCtx, async (txCtx) => {
       const txDb = txCtx?.std$Db ?? target;
+      if (target?.dialect === "postgres" || txDb?.dialect === "postgres") {
+        await txDb.query("SELECT pg_advisory_xact_lock(7283910421849301)", []);
+      }
       const existing = await txDb.query(
         "SELECT 1 FROM _bls_migrations WHERE version = ?",
         [DbValue.Int(BigInt(m.version))]
@@ -1296,6 +1299,7 @@ async function openSqliteWorker(
           try {
             result = await body(nestedTxCtx);
           } catch (err) {
+            nestedOpen = false;
             try {
               await writer.request("exec", {
                 sql: `ROLLBACK TO SAVEPOINT ${spName}`,
@@ -1308,6 +1312,7 @@ async function openSqliteWorker(
             }
             throw err;
           }
+          nestedOpen = false;
           try {
             await writer.request("exec", { sql: `RELEASE SAVEPOINT ${spName}` });
           } catch (err) {
@@ -1414,6 +1419,7 @@ async function openSqliteWorker(
         try {
           result = await body(txCtx);
         } catch (err) {
+          scopeOpen = false;
           try {
             await writer.request("exec", { sql: "ROLLBACK" });
           } catch {
@@ -1421,6 +1427,7 @@ async function openSqliteWorker(
           }
           throw err;
         }
+        scopeOpen = false;
         try {
           await writer.request("exec", { sql: "COMMIT" });
         } catch (err) {
@@ -1564,6 +1571,7 @@ export async function openSqlite(
   }
 
   const stmtCache = new Map();
+  let closed = false;
   let hits = 0;
   let misses = 0;
   let txDepth = 0;
@@ -1695,6 +1703,7 @@ export async function openSqlite(
           try {
             result = await body(nestedTxCtx);
           } catch (err) {
+            nestedOpen = false;
             try {
               raw.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
               raw.exec(`RELEASE SAVEPOINT ${spName}`);
@@ -1703,6 +1712,7 @@ export async function openSqlite(
             }
             throw err;
           }
+          nestedOpen = false;
           try {
             raw.exec(`RELEASE SAVEPOINT ${spName}`);
           } catch (err) {
@@ -1792,6 +1802,7 @@ export async function openSqlite(
         try {
           result = await body(txCtx);
         } catch (err) {
+          scopeOpen = false;
           try {
             raw.exec("ROLLBACK");
           } catch {
@@ -1799,6 +1810,7 @@ export async function openSqlite(
           }
           throw err;
         }
+        scopeOpen = false;
         try {
           raw.exec("COMMIT");
         } catch (err) {
@@ -1821,6 +1833,8 @@ export async function openSqlite(
     },
 
     close() {
+      if (closed) return;
+      closed = true;
       stmtCache.clear();
       raw.close();
     },

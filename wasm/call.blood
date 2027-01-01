@@ -54,6 +54,97 @@ priv fn check_failing(mut f: Fn) {
     f.close()
 }
 
+struct EvalArgs { fn_tmp: Option<u64>, temps: Vec<u64>, ok: bool }
+
+priv fn call_check_supported(mut w: Gen, mut f: Fn, callee: types.Callee, sig: types.FnTy, e: types.TExpr) -> bool {
+    if sig.is_async { w.fail(f, "E_WASM_ASYNC", e.span, "WebAssembly code cannot call async functions"); f.op(0x00); return false }
+    match callee {
+        .Builtin { ty, name, .. } => {
+            if ty == "Json" { w.fail(f, "E_WASM_EXTERN", e.span, "WebAssembly code cannot read or write JSON"); f.op(0x00); return false }
+            if ty == "Url" { w.fail(f, "E_WASM_EXTERN", e.span, "WebAssembly code cannot parse or build URLs"); f.op(0x00); return false }
+            match ty {
+                "i32" | "u32" | "i64" | "u64" | "f64" | "str" | "bool"
+                | "Option" | "Result" | "List" | "Map" | "Set" | "Bytes" | "F64Array" | "Range" => true,
+                _ => {
+                    w.fail(f, "E_WASM_STD", e.span, "WebAssembly code cannot use `$ty.$name`")
+                    f.op(0x00)
+                    false
+                }
+            }
+        }
+        .Service { .. } => { w.fail(f, "E_WASM_SERVICE", e.span, "WebAssembly code cannot use services"); f.op(0x00); false }
+        .Extern { .. } => { w.fail(f, "E_WASM_EXTERN", e.span, "WebAssembly code cannot call imported JavaScript"); f.op(0x00); false }
+        _ => true,
+    }
+}
+
+fn call_eval_args(p: Program, mut w: Gen, mut f: Fn, callee: types.Callee, args: Vec<types.TExpr>, sig: types.FnTy, e: types.TExpr) -> EvalArgs {
+    if !call_check_supported(mut w, mut f, callee, sig, e) {
+        return EvalArgs { fn_tmp: .None, temps: [], ok: false }
+    }
+    let fn_tmp: Option<u64> = if callee is .Value { callee: target } {
+        expr(p, mut w, mut f, target.view())
+        Option.Some(f.keep(.Ref))
+    } else {
+        Option<u64>.None
+    }
+    let temps: Vec<u64> = []
+    for a in args {
+        expr(p, mut w, mut f, a)
+        temps.push(f.keep(val_of(f.ty(a.ty))))
+    }
+    EvalArgs { fn_tmp, temps, ok: true }
+}
+
+fn call_after_args(p: Program, mut w: Gen, mut f: Fn, callee: types.Callee, args: Vec<types.TExpr>, pre: EvalArgs, sig: types.FnTy, e: types.TExpr) {
+    if !pre.ok { f.op(0x00); return }
+    match callee {
+        .Fn { id, type_args } => {
+            let tys = call_types(f, type_args)
+            for t in pre.temps { f.get(t) }
+            if id.module == "std" { call_std_after_args(p, mut w, mut f, id.name, tys, e); return }
+            if id.module == std_path() && id.name.starts_with("raw_") { call_raw(p, mut w, mut f, id.name, tys, e) }
+            else if f.gc && id.module == std_path() && id.name == "str_find" { f.call(w.imported("index_of")) }
+            else { f.call(fn_instance(p, mut w, id, tys)) }
+        }
+        .Method { owner, name, type_args } => {
+            for t in pre.temps { f.get(t) }
+            let tys = call_types(f, type_args)
+            for imp in p.env.impls { if imp.id == owner { f.call(impl_instance(mut w, imp, name, tys)) } }
+        }
+        .Builtin { ty, name, type_args } => {
+            for t in pre.temps { f.get(t) }
+            if changes_it(ty, name) { w.note_change(mut f, args[0]) }
+            let on = if args.is_empty() { types.Ty.Unit } else { f.ty(args[0].ty) }
+            call_builtin(p, mut w, mut f, ty, name, call_types(f, type_args), on, e.span)
+        }
+        .Bound { owner, name, self_ty, type_args } => {
+            for t in pre.temps { f.get(t) }
+            let own: Vec<types.Ty> = []
+            if trait_method(p, owner, name) is .Some((_, m)) {
+                let tys = call_types(f, type_args)
+                for i in tys.len() - std.num.min(tys.len(), m.generics.len())..tys.len() { own.push(tys[i].clone()) }
+            }
+            method_of(p, mut w, mut f, f.ty(self_ty), owner, name, own, e.span)
+        }
+        .Dyn { owner, name } => {
+            for t in pre.temps { f.get(t) }
+            call_dyn(p, mut w, mut f, owner, name, e.span)
+        }
+        .Value { .. } => {
+            let c = pre.fn_tmp ?? 0
+            f.get(c)
+            let params: Vec<Val> = [.Ref]
+            for i in 0..pre.temps.len() { f.get(pre.temps[i]); params.push(val_of(f.ty(args[i].ty))) }
+            f.get(c); get_tag(mut w, mut f)
+            call_table(mut w, mut f, params, val_of(f.ty(sig.ret)))
+        }
+        _ => { f.op(0x00); return }
+    }
+    if sig.fails.is_some() { check_failing(mut f) }
+    if e.ty == .Never { f.op(0x00) }
+}
+
 fn call(p: Program, mut w: Gen, mut f: Fn, callee: types.Callee, args: Vec<types.TExpr>, sig: types.FnTy, e: types.TExpr) {
     if sig.is_async { w.fail(f, "E_WASM_ASYNC", e.span, "WebAssembly code cannot call async functions"); f.op(0x00); return }
     match callee {
@@ -132,6 +223,10 @@ priv fn call_table(mut w: Gen, mut f: Fn, params: Vec<Val>, ret: Val) {
 /// The functions that need no import.
 priv fn call_std(p: Program, mut w: Gen, mut f: Fn, name: str, args: Vec<types.TExpr>, tys: Vec<types.Ty>, e: types.TExpr) {
     expr_all(p, mut w, mut f, args)
+    call_std_after_args(p, mut w, mut f, name, tys, e)
+}
+
+priv fn call_std_after_args(p: Program, mut w: Gen, mut f: Fn, name: str, tys: Vec<types.Ty>, e: types.TExpr) {
     let site = w.site(p, f, e.span)
     match name {
         "print" => { f.call(w.imported("print")); f.i32(0) }

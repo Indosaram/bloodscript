@@ -82,6 +82,22 @@ fn expr(p: Program, mut w: Gen, mut f: Fn, e: types.TExpr) {
         .Coalesce { left, right, leave } => {
             let ty = f.ty(e.ty)
             if leave == .Fails {
+                if left.view().kind is .Call { callee, args, sig } {
+                    let s = sig.view()
+                    let pre = call_eval_args(p, mut w, mut f, callee, args, s, left.view())
+                    let end = f.open_as(0x02, ty)
+                    let fail = f.open(0x02)
+                    let outer = f.fail_to
+                    f.fail_to = .Some(fail)
+                    call_after_args(p, mut w, mut f, callee, args, pre, s, left.view())
+                    f.br(end)
+                    f.close()
+                    f.fail_to = outer
+                    f.i32(0); f.set_global(global_failing())
+                    expr(p, mut w, mut f, right.view())
+                    f.close_as(ty)
+                    return
+                }
                 let end = f.open_as(0x02, ty)
                 let fail = f.open(0x02)
                 let outer = f.fail_to
@@ -198,8 +214,32 @@ fn bind_local(mut w: Gen, mut f: Fn, id: u64) {
 
 priv fn expr_int(mut f: Fn, text: str, ty: types.Ty) {
     let minus = text.starts_with("-")
+    let i: u64 = if minus { 1 } else { 0 }
+    let base: u64 = 10
+    if i + 2 <= text.len() && text.byte(i) == 48 {
+        let p = text.byte(i + 1)
+        if p == 120 || p == 88 { base = 16; i += 2 }
+        else if p == 98 || p == 66 { base = 2; i += 2 }
+        else if p == 111 || p == 79 { base = 8; i += 2 }
+    }
     let n: u64 = 0
-    for i in 0..text.len() { let c = text.byte(i); if c >= 48 && c <= 57 { n = n * 10 + (c - 48).to_u64() } }
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if c == 95 { continue }
+        if c == 105 || c == 117 { break }
+        let d: u64 = if c >= 48 && c <= 57 {
+            (c - 48).to_u64()
+        } else if base == 16 && c >= 97 && c <= 102 {
+            (c - 87).to_u64()
+        } else if base == 16 && c >= 65 && c <= 70 {
+            (c - 55).to_u64()
+        } else {
+            break
+        }
+        if d >= base { break }
+        n = n * base + d
+    }
     let bits = if minus && n > 0 { 0xFFFFFFFFFFFFFFFF - n + 1 } else { n }
     match val_of(ty) { .I64 => f.i64(bits), .F64 => f.f64(expr_float(text)), _ => f.i32(bits % 0x100000000) }
 }

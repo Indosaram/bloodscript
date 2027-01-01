@@ -23,73 +23,93 @@ export async fn action(req: Request) -> HttpResponse needs { Db, Crypto, Clock, 
             return HttpResponse.text(400, "invalid form")
         }
     }
-    let email = (form.get("email") ?? "").trim()
+    let email = (form.get("email") ?? "").trim().to_lower()
     let password = form.get("password") ?? ""
-    if email.is_empty() || password.len() < 8 {
-        return HttpResponse.text(400, "email and 8+ character password required")
+    if email.is_empty() || password.len() < 8 || password.len() > 200 {
+        return HttpResponse.text(400, "email and 8-200 character password required")
+    }
+    let existing = try {
+        await Db.query("SELECT id, password_hash FROM users WHERE email = ?", [DbValue.Text(email)])?
+    } catch {
+        _ => {
+            return HttpResponse.text(500, "database error")
+        }
     }
     let token = Crypto.random_bytes(32).to_base64url()
-    let now_ms = Clock.now_unix_ms()
-    let expires_ms = now_ms + 86400000
-    let status = try {
-        await Db.transaction(async fn() {
-            let existing = await Db.query("SELECT id, password_hash FROM users WHERE email = ?", [DbValue.Text(email)])?
-            var user_id: i64 = 0
-            if existing.is_empty() {
-                let hashed = try {
-                    await Crypto.hash_password(password)?
-                } catch {
-                    _ => {
-                        return 500
-                    }
+    let token_hash = Crypto.sha256_hex(token)
+    if !existing.is_empty() {
+        let user_id = match existing[0].i64("id") {
+            Ok(id) => id
+            Err(_) => {
+                return HttpResponse.text(500, "database error")
+            }
+        }
+        let stored_hash = match existing[0].str("password_hash") {
+            Ok(h) => h
+            Err(_) => {
+                return HttpResponse.text(401, "invalid credentials")
+            }
+        }
+        if stored_hash.is_empty() {
+            return HttpResponse.text(401, "invalid credentials")
+        }
+        let verified = try {
+            await Crypto.verify_password(password, stored_hash)?
+        } catch {
+            _ => false
+        }
+        if !verified {
+            return HttpResponse.text(401, "invalid credentials")
+        }
+        let now_ms = Clock.now_unix_ms()
+        let expires_ms = now_ms + 86400000
+        let ok = try {
+            let _ = await Db.execute("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)", [DbValue.Text(token_hash), DbValue.Int(user_id), DbValue.Int(expires_ms)])?
+            true
+        } catch {
+            _ => false
+        }
+        if !ok {
+            return HttpResponse.text(500, "database error")
+        }
+    } else {
+        let hashed = try {
+            await Crypto.hash_password(password)?
+        } catch {
+            _ => {
+                return HttpResponse.text(500, "password hashing error")
+            }
+        }
+        let now_ms = Clock.now_unix_ms()
+        let expires_ms = now_ms + 86400000
+        let status = try {
+            await Db.transaction(async fn() {
+                let raced = await Db.query("SELECT id FROM users WHERE email = ?", [DbValue.Text(email)])?
+                if !raced.is_empty() {
+                    return 409
                 }
                 let inserted = await Db.execute("INSERT INTO users (email, name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)", [DbValue.Text(email), DbValue.Text(email), DbValue.Text(hashed), DbValue.Text("member"), DbValue.Int(now_ms)])?
-                match inserted.last_insert_id {
-                    Some(id) => {
-                        user_id = id
-                    }
+                let user_id = match inserted.last_insert_id {
+                    Some(id) => id
                     None => {
                         fail DbError.Failed("missing inserted user id")
                     }
                 }
-            } else {
-                match existing[0].i64("id") {
-                    Ok(id) => {
-                        user_id = id
-                    }
-                    Err(_) => {
-                        return 500
-                    }
-                }
-                let stored_hash = match existing[0].str("password_hash") {
-                    Ok(h) => h
-                    Err(_) => {
-                        return 401
-                    }
-                }
-                if stored_hash.is_empty() {
-                    return 401
-                }
-                let verified = try {
-                    await Crypto.verify_password(password, stored_hash)?
-                } catch {
-                    _ => false
-                }
-                if !verified {
-                    return 401
-                }
-            }
-            let _ = await Db.execute("INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)", [DbValue.Text(token), DbValue.Int(user_id), DbValue.Int(expires_ms)])?
-            200
-        })?
-    } catch {
-        _ => 500
-    }
-    if status == 401 {
-        return HttpResponse.text(401, "invalid credentials")
-    }
-    if status != 200 {
-        return HttpResponse.text(500, "database error")
+                let _ = await Db.execute("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)", [DbValue.Text(token_hash), DbValue.Int(user_id), DbValue.Int(expires_ms)])?
+                200
+            })?
+        } catch {
+            Constraint(_) => 409
+            Failed(why) => if why.contains("UNIQUE") { 409 } else { 500 }
+            Query(why) => if why.contains("UNIQUE") { 409 } else { 500 }
+            _ => 500
+        }
+        if status == 409 {
+            return HttpResponse.text(409, "account already exists, please retry")
+        }
+        if status != 200 {
+            return HttpResponse.text(500, "database error")
+        }
     }
     let csp = Csp.build([("default-src", "'self'"), ("style-src", "'self'")], None)
     HttpResponse.redirect(302, "/dashboard").with_header("content-security-policy", csp).with_cookie(SetCookie { name: "session", value: token, http_only: true, secure: true, same_site: SameSite.Lax, path: "/", max_age: Some(86400) })

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
-import { cacheControlOf, isHashedName, startServer } from "./serve.js";
+import { cacheControlOf, decodeSafePath, isHashedName, isServerPath, startServer } from "./serve.js";
 
 const SERVE_PATH = fileURLToPath(new URL("./serve.js", import.meta.url));
 
@@ -599,6 +599,125 @@ test("CLI exits cleanly on SIGHUP and SIGTERM with no process left", async () =>
       child.kill(sig);
       const res = await exited;
       assert.equal(res.code, 0, sig);
+    }
+  });
+});
+
+test("blocks server/deploy/DB/dotfile paths, hides server dirs for server.js/routes.server.js, normalizes // for SSR, guards >4MiB & uncached HEAD compression, and sends nosniff", async () => {
+  assert.deepEqual(decodeSafePath("//"), { path: "/", trailingSlash: false });
+  assert.deepEqual(decodeSafePath("///about//"), { path: "/about/", trailingSlash: true });
+
+  for (const p of [
+    "/server.js",
+    "/sub/server.mjs",
+    "/server.js.map",
+    "/server.mjs.map",
+    "/main.js",
+    "/main.js.map",
+    "/worker.js",
+    "/worker.js.map",
+    "/Dockerfile",
+    "/dockerfile",
+    "/wrangler.toml",
+    "/vercel.json",
+    "/.env",
+    "/nested/.env.local",
+    "/.git/config",
+    "/data/app.db",
+    "/app.db-wal",
+    "/app.db-shm",
+  ]) {
+    assert.equal(isServerPath(p, false), true, `should block ${p} even when hideServerDirs=false`);
+  }
+  for (const ok of ["/app.js", "/app.js.map", "/page.js", "/assets/page.js"]) {
+    assert.equal(isServerPath(ok, false), false, `should allow ${ok}`);
+    assert.equal(isServerPath(ok, true), false, `should allow ${ok}`);
+  }
+
+  // resolveBuild sets hideServerDirs=true when server.js or routes.server.js exists alongside index.html
+  for (const serverFile of ["server.js", "routes.server.js"]) {
+    await withTempDir(async (dir) => {
+      await mkdir(join(dir, "modules"), { recursive: true });
+      await writeFile(join(dir, "index.html"), "<h1>ok</h1>");
+      await writeFile(join(dir, serverFile), "export default {};");
+      await writeFile(join(dir, "modules/secret.js"), "secret");
+      await writeFile(join(dir, ".env"), "SECRET=1");
+      await writeFile(join(dir, "data.db"), "sqlite");
+      await writeFile(join(dir, "app.js"), "console.log(1);");
+      await writeFile(join(dir, "app.js.map"), "{}");
+
+      const srv = await startServer({ dir, port: 0 });
+      try {
+        for (const blocked of [`/${serverFile}`, "/modules/secret.js", "/.env", "/data.db"]) {
+          const r = await rawReq(srv.port, blocked);
+          assert.equal(r.status, 403, `${serverFile}: ${blocked}`);
+        }
+        const okJs = await rawReq(srv.port, "/app.js");
+        assert.equal(okJs.status, 200);
+        assert.equal(okJs.headers["x-content-type-options"], "nosniff");
+        const okMap = await rawReq(srv.port, "/app.js.map");
+        assert.equal(okMap.status, 200);
+      } finally {
+        await srv.close();
+      }
+    });
+  }
+
+  // GET // does not bypass --ssr root matching
+  await withTempDir(async (dir) => {
+    await writeFile(join(dir, "app.html"), "<div>STATIC-BYPASS</div>");
+    await writeFile(
+      join(dir, "app.server.js"),
+      `export function stream() { return new ReadableStream({ start(c) { c.enqueue("<div>SSR-ROOT</div>"); c.close(); } }); }\n`,
+    );
+    const srv = await startServer({ dir, port: 0, ssr: true });
+    try {
+      const r = await rawReq(srv.port, "//");
+      assert.equal(r.status, 200);
+      assert.equal(r.headers["x-content-type-options"], "nosniff");
+      assert.match(r.body.toString(), /SSR-ROOT/);
+      assert.ok(!r.body.toString().includes("STATIC-BYPASS"));
+    } finally {
+      await srv.close();
+    }
+  });
+
+  // Uncached HEAD skips compression; cached HEAD reuses cache; >4MiB skips in-memory compression
+  await withTempDir(async (dir) => {
+    const smallText = "hello compressible world ".repeat(100);
+    await writeFile(join(dir, "index.html"), smallText);
+    await writeFile(join(dir, "huge.txt"), Buffer.alloc(4 * 1024 * 1024 + 1, 65));
+
+    const srv = await startServer({ dir, port: 0 });
+    try {
+      const headUncached = await rawReq(srv.port, "/", { method: "HEAD", headers: { "accept-encoding": "br, gzip" } });
+      assert.equal(headUncached.status, 200);
+      assert.equal(headUncached.headers["content-encoding"], undefined);
+      assert.equal(headUncached.headers["content-length"], String(smallText.length));
+      assert.equal(headUncached.headers["x-content-type-options"], "nosniff");
+      assert.equal(srv.cache.compressions, 0);
+
+      const getBr = await rawReq(srv.port, "/", { headers: { "accept-encoding": "br" } });
+      assert.equal(getBr.status, 200);
+      assert.equal(getBr.headers["content-encoding"], "br");
+      assert.equal(getBr.headers["x-content-type-options"], "nosniff");
+      assert.equal(srv.cache.compressions, 1);
+
+      const headCached = await rawReq(srv.port, "/", { method: "HEAD", headers: { "accept-encoding": "br" } });
+      assert.equal(headCached.status, 200);
+      assert.equal(headCached.headers["content-encoding"], "br");
+      assert.equal(headCached.headers["content-length"], String(getBr.body.length));
+      assert.equal(headCached.body.length, 0);
+      assert.equal(srv.cache.compressions, 1);
+
+      const huge = await rawReq(srv.port, "/huge.txt", { headers: { "accept-encoding": "br, gzip" } });
+      assert.equal(huge.status, 200);
+      assert.equal(huge.headers["content-encoding"], undefined);
+      assert.equal(huge.headers["x-content-type-options"], "nosniff");
+      assert.equal(huge.body.length, 4 * 1024 * 1024 + 1);
+      assert.equal(srv.cache.compressions, 1);
+    } finally {
+      await srv.close();
     }
   });
 });

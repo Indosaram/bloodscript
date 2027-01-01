@@ -106,8 +106,10 @@ priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.s
             if !problem.is_empty() { return main_failed(problem) }
             if is_default {
                 std.sys.Stdio.write_out("created $dir\n\n  cd $dir\n  bls dev\n  bls build\n  node out/main.js\n")?
+            } else if tmpl == "fullstack" || tmpl == "api" {
+                std.sys.Stdio.write_out("created $dir (template: $tmpl)\n\n  cd $dir\n  bls check\n  bls test\n  bls build\n  node out/server.js\n")?
             } else {
-                std.sys.Stdio.write_out("created $dir (template: $tmpl)\n\n  cd $dir\n  bls dev\n")?
+                std.sys.Stdio.write_out("created $dir (template: $tmpl)\n\n  cd $dir\n  bls dev\n  bls build\n")?
             }
             return 0
         }
@@ -145,6 +147,8 @@ priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.s
         if options.files.is_empty() { return main_failed("there is no main.bls, app.blsx, or page below pages/ here; name a file") }
     } else if args[0] == "build" && types.is_static_page(std.path.normalize(options.files[0])) {
         return main_failed("the pages of a site are built together; run `bls build` without a file")
+    } else if args[0] == "build" && std.path.normalize(options.files[0]).starts_with("routes/") {
+        return main_failed("routes are built together; run `bls build` without a file")
     }
     if args[0] == "check" { check_command(options)? } else { build_command(options)? }
 }

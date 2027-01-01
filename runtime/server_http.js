@@ -21,14 +21,18 @@ import {
   acceptNodeWebSocket,
   acceptWebSocketPair,
   createBunWsHandlers,
+  isAllowedWsOrigin,
 } from "./realtime.js";
 
 const Some = (v) => ({ tag: 1, _0: v });
 const BODY_EMPTY = Object.freeze({ tag: 0 });
 const STREAMING_RES = Symbol("bls.streamingResponse");
+const BODY_TOO_LARGE_SYM = Symbol.for("bls.bodyTooLarge");
 
 const DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024;
 const DEFAULT_DRAIN_TIMEOUT_MS = 10_000;
+const DEFAULT_HEADERS_TIMEOUT_MS = 60_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 300_000;
 const DEFAULT_MAX_AGE_IMMUTABLE = 31_536_000;
 const SMALL_STATIC_FILE_BYTES = 64 * 1024;
 
@@ -66,7 +70,7 @@ const MIME_TYPES = Object.freeze(Object.assign(Object.create(null), {
   ".wav": "audio/wav",
 }));
 
-const FINGERPRINT_RE = /[.-][a-f0-9]{8,}\.[a-z0-9]+$/i;
+const FINGERPRINT_RE = /[.-](?=[a-f0-9]*[0-9])[a-f0-9]{8,}\.(?!html?$)[a-z0-9]+$/i;
 const IPV6_HOST_RE = /^\[[0-9a-fA-F:]+\](?::\d{1,5})?$/;
 const REGNAME_HOST_RE =
   /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.?(?::\d{1,5})?$/;
@@ -114,24 +118,29 @@ class PayloadTooLargeError extends Error {
   }
 }
 
-function isPayloadTooLarge(err) {
+function isPayloadTooLarge(err, bodyState = null) {
   if (!err || typeof err !== "object") return false;
   if (
     err instanceof PayloadTooLargeError ||
     err.status === 413 ||
-    err.name === "PayloadTooLargeError"
+    err.name === "PayloadTooLargeError" ||
+    err[BODY_TOO_LARGE_SYM] === true
   ) {
     return true;
   }
-  // BodyError.TooLarge(i64) -> Fail({ tag: 0, _0: bigint })
-  if (
-    err instanceof Fail &&
-    err.value &&
-    typeof err.value === "object" &&
-    err.value.tag === 0 &&
-    typeof err.value._0 === "bigint"
-  ) {
-    return true;
+  if (err instanceof Fail && err.value && typeof err.value === "object") {
+    if (err.value[BODY_TOO_LARGE_SYM] === true) {
+      return true;
+    }
+    if (
+      bodyState &&
+      (bodyState.tooLarge || bodyState.cancelled) &&
+      err.value.tag === 0 &&
+      typeof err.value._0 === "bigint" &&
+      err.value._0 >= 0n
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -158,6 +167,7 @@ function toUrlStruct(rawUrl) {
 
 function isFail(v) {
   if (v === null || typeof v !== "object") return false;
+  if (typeof globalThis.Response === "function" && v instanceof globalThis.Response) return false;
   if (typeof Fail === "function") {
     try {
       if (v instanceof Fail) return true;
@@ -286,14 +296,7 @@ function shouldTrustProxy(trustProxy, peerIp) {
   return false;
 }
 
-function firstForwardedValue(headerVal) {
-  if (!headerVal) return null;
-  const comma = headerVal.indexOf(",");
-  const first = (comma === -1 ? headerVal : headerVal.slice(0, comma)).trim();
-  return first || null;
-}
-
-function trustedForwardedFor(headerVal, trustedHops = 1) {
+function trustedForwardedValue(headerVal, trustedHops = 1) {
   if (!headerVal) return null;
   const parts = headerVal
     .split(",")
@@ -313,9 +316,9 @@ function applyProxyHeaders(rawUrl, headers, trustProxy, peerIp, trustedHops = 1)
     };
   }
 
-  const fwdProto = firstForwardedValue(getHeader(headers, "x-forwarded-proto"));
-  const fwdHost = firstForwardedValue(getHeader(headers, "x-forwarded-host"));
-  const fwdFor = trustedForwardedFor(getHeader(headers, "x-forwarded-for"), trustedHops);
+  const fwdProto = trustedForwardedValue(getHeader(headers, "x-forwarded-proto"), trustedHops);
+  const fwdHost = trustedForwardedValue(getHeader(headers, "x-forwarded-host"), trustedHops);
+  const fwdFor = trustedForwardedValue(getHeader(headers, "x-forwarded-for"), trustedHops);
 
   let resolvedUrl = rawUrl;
   if (fwdProto || fwdHost) {
@@ -507,8 +510,8 @@ function bsResponseToWebResponse(bsRes) {
   return new globalThis.Response(null, { status, headers: webHeaders });
 }
 
-function createLimitedWebBodyStream(sourceStream, maxBodyBytes) {
-  if (!sourceStream || maxBodyBytes <= 0) return sourceStream;
+function createLimitedWebBodyStream(sourceStream, maxBodyBytes, bodyState = null) {
+  if (!sourceStream) return sourceStream;
   let received = 0;
   const reader = sourceStream.getReader();
   return new ReadableStream({
@@ -520,7 +523,8 @@ function createLimitedWebBodyStream(sourceStream, maxBodyBytes) {
       }
       const len = value?.byteLength ?? value?.length ?? 0;
       received += len;
-      if (received > maxBodyBytes) {
+      if (maxBodyBytes > 0 && received > maxBodyBytes) {
+        if (bodyState) bodyState.tooLarge = true;
         const err = new PayloadTooLargeError(maxBodyBytes);
         controller.error(err);
         try {
@@ -533,6 +537,7 @@ function createLimitedWebBodyStream(sourceStream, maxBodyBytes) {
       controller.enqueue(value);
     },
     async cancel(reason) {
+      if (bodyState) bodyState.cancelled = true;
       try {
         await reader.cancel(reason);
       } catch {
@@ -659,6 +664,7 @@ export function createFetchHandler(options = {}) {
     trustProxy = options.trust_proxy ?? "none",
     trustedHops = options.trusted_hops ?? 1,
     maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
+    allowedWsOrigins = options.allowed_ws_origins,
     onError,
   } = options;
 
@@ -696,15 +702,13 @@ export function createFetchHandler(options = {}) {
       trustedHops,
     );
 
+    const bodyState = { tooLarge: false, cancelled: false };
     const bsBody =
       webReq.body === null || webReq.body === undefined
         ? BODY_EMPTY
         : {
             tag: 3,
-            _0:
-              maxBodyBytes > 0
-                ? createLimitedWebBodyStream(webReq.body, maxBodyBytes)
-                : webReq.body,
+            _0: createLimitedWebBodyStream(webReq.body, maxBodyBytes, bodyState),
           };
 
     const req = {
@@ -751,6 +755,22 @@ export function createFetchHandler(options = {}) {
         throw result;
       }
       if (result && result[WS_UPGRADE_SYM]) {
+        const originHeader = webReq.headers.get("origin");
+        if (originHeader !== null) {
+          let targetHost = req.url?.host || "";
+          if (!targetHost) {
+            try {
+              targetHost = new URL(resolvedUrl).host;
+            } catch {}
+          }
+          const effectiveAllowed = result[WS_UPGRADE_SYM]?.options?.allowedWsOrigins ?? allowedWsOrigins;
+          if (!isAllowedWsOrigin(originHeader, targetHost, effectiveAllowed)) {
+            return new globalThis.Response("Forbidden", {
+              status: 403,
+              headers: { "content-type": "text/plain; charset=utf-8" },
+            });
+          }
+        }
         if (typeof execCtx?.onWsUpgrade === "function") {
           return execCtx.onWsUpgrade(result[WS_UPGRADE_SYM]);
         }
@@ -764,16 +784,20 @@ export function createFetchHandler(options = {}) {
       }
       return bsResponseToWebResponse(result);
     } catch (err) {
-      if (isPayloadTooLarge(err)) {
+      if (isPayloadTooLarge(err, bodyState)) {
         return new globalThis.Response("Payload Too Large", {
           status: 413,
           headers: { "content-type": "text/plain; charset=utf-8" },
         });
       }
       if (typeof onError === "function") {
-        const handled = await onError(err, req, ctx);
-        if (handled !== undefined && handled !== null) {
-          return bsResponseToWebResponse(handled);
+        try {
+          const handled = await onError(err, req, ctx);
+          if (handled !== undefined && handled !== null) {
+            return bsResponseToWebResponse(handled);
+          }
+        } catch {
+          // Fall through to plain 500
         }
       }
       return new globalThis.Response("Internal Server Error", {
@@ -814,6 +838,7 @@ export async function serveBun(options = {}) {
     trustProxy = options.trust_proxy ?? "none",
     trustedHops = options.trusted_hops ?? 1,
     maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
+    allowedWsOrigins = options.allowed_ws_origins,
     services = {},
     onError,
     signals = true,
@@ -829,6 +854,7 @@ export async function serveBun(options = {}) {
     trustProxy,
     trustedHops,
     maxBodyBytes,
+    allowedWsOrigins,
     onError,
   });
 
@@ -883,6 +909,20 @@ export async function serveBun(options = {}) {
         signal,
         waitUntil: (p) => tracker.track(p),
         onWsUpgrade(upgradeDesc) {
+          const originHeader = webReq.headers.get("origin");
+          if (originHeader !== null) {
+            let targetHost = "";
+            try {
+              targetHost = new URL(webReq.url).host;
+            } catch {}
+            const effectiveAllowed = upgradeDesc?.options?.allowedWsOrigins ?? allowedWsOrigins;
+            if (!isAllowedWsOrigin(originHeader, targetHost, effectiveAllowed)) {
+              return new globalThis.Response("Forbidden", {
+                status: 403,
+                headers: { "content-type": "text/plain; charset=utf-8" },
+              });
+            }
+          }
           const ok = bunServer.upgrade(webReq, { data: { upgradeDesc, wsHandle: null } });
           if (!ok) {
             return new globalThis.Response("Upgrade Required", {
@@ -1059,7 +1099,7 @@ function nodeRawHeadersToWebHeaders(rawHeaders) {
   return h;
 }
 
-function createNodeRequestBodyStream(nodeReq, maxBodyBytes) {
+function createNodeRequestBodyStream(nodeReq, maxBodyBytes, bodyState = null) {
   let received = 0;
   let settled = false;
 
@@ -1074,6 +1114,7 @@ function createNodeRequestBodyStream(nodeReq, maxBodyBytes) {
         received += u8.byteLength;
         if (maxBodyBytes > 0 && received > maxBodyBytes) {
           settled = true;
+          if (bodyState) bodyState.tooLarge = true;
           const err = new PayloadTooLargeError(maxBodyBytes);
           nodeReq.pause();
           controller.error(err);
@@ -1102,6 +1143,7 @@ function createNodeRequestBodyStream(nodeReq, maxBodyBytes) {
     },
     cancel() {
       settled = true;
+      if (bodyState) bodyState.cancelled = true;
       nodeReq.pause();
     },
   });
@@ -1232,6 +1274,9 @@ export async function serveNode(options = {}) {
     trustedHops = options.trusted_hops ?? 1,
     maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
     drainTimeoutMs = DEFAULT_DRAIN_TIMEOUT_MS,
+    headersTimeout = options.headersTimeoutMs ?? DEFAULT_HEADERS_TIMEOUT_MS,
+    requestTimeout = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    allowedWsOrigins = options.allowed_ws_origins,
     services = {},
     onError,
     signals = true,
@@ -1254,6 +1299,8 @@ export async function serveNode(options = {}) {
   let closePromise = null;
 
   const server = http.createServer((nodeReq, nodeRes) => {
+    nodeReq.on("error", () => {});
+    nodeRes.on("error", () => {});
     const reqController = new AbortController();
     activeRequestControllers.add(reqController);
 
@@ -1269,6 +1316,7 @@ export async function serveNode(options = {}) {
     const handleTask = (async () => {
       let req = null;
       let ctx = null;
+      const bodyState = { tooLarge: false, cancelled: false };
       try {
         if (closing) {
           nodeRes.writeHead(503, {
@@ -1354,7 +1402,7 @@ export async function serveNode(options = {}) {
             nodeReq.headers["content-length"] === undefined);
 
         const bsBody = hasBody
-          ? { tag: 3, _0: createNodeRequestBodyStream(nodeReq, maxBodyBytes) }
+          ? { tag: 3, _0: createNodeRequestBodyStream(nodeReq, maxBodyBytes, bodyState) }
           : BODY_EMPTY;
 
         req = {
@@ -1405,7 +1453,7 @@ export async function serveNode(options = {}) {
           }
           return;
         }
-        if (isPayloadTooLarge(err)) {
+        if (isPayloadTooLarge(err, bodyState)) {
           nodeReq.pause();
           nodeRes.writeHead(413, {
             "content-type": "text/plain; charset=utf-8",
@@ -1445,7 +1493,22 @@ export async function serveNode(options = {}) {
     inFlight.add(handleTask);
   });
 
+  if (typeof requestTimeout === "number" && Number.isFinite(requestTimeout) && requestTimeout >= 0) {
+    server.requestTimeout = requestTimeout;
+  }
+  if (typeof headersTimeout === "number" && Number.isFinite(headersTimeout) && headersTimeout >= 0) {
+    const effectiveHeadersTimeout =
+      options.headersTimeout === undefined &&
+      options.headersTimeoutMs === undefined &&
+      typeof server.requestTimeout === "number" &&
+      server.requestTimeout > 0
+        ? Math.min(headersTimeout, server.requestTimeout)
+        : headersTimeout;
+    server.headersTimeout = effectiveHeadersTimeout;
+  }
+
   server.on("upgrade", (nodeReq, socket, head) => {
+    nodeReq.on("error", () => {});
     socket.on("error", () => {});
     const upgradeTask = (async () => {
       if (closing) {
@@ -1488,6 +1551,18 @@ export async function serveNode(options = {}) {
           peerIp,
           trustedHops,
         );
+        let resolvedHost = hostHeader;
+        try {
+          resolvedHost = new URL(resolvedUrl).host || hostHeader;
+        } catch {}
+        const rawOriginHeader = nodeReq.headers.origin;
+        if (rawOriginHeader !== undefined) {
+          const originVal = Array.isArray(rawOriginHeader) ? rawOriginHeader[0] : rawOriginHeader;
+          if (!isAllowedWsOrigin(originVal, resolvedHost, allowedWsOrigins)) {
+            socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+            return;
+          }
+        }
         const req = {
           method: Method_from_str("GET"),
           url: toUrlStruct(resolvedUrl),
@@ -1526,6 +1601,8 @@ export async function serveNode(options = {}) {
         if (result && result[WS_UPGRADE_SYM]) {
           await acceptNodeWebSocket(nodeReq, socket, head, result[WS_UPGRADE_SYM], {
             activeSockets: activeWsSockets,
+            expectedHost: resolvedHost,
+            allowedWsOrigins: result[WS_UPGRADE_SYM]?.options?.allowedWsOrigins ?? allowedWsOrigins,
           });
           return;
         }
@@ -1865,6 +1942,14 @@ function parseAcceptEncoding(headerVal) {
   return candidates;
 }
 
+function hasDotSegment(p) {
+  const parts = p.split("/");
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i].length > 0 && parts[i].startsWith(".")) return true;
+  }
+  return false;
+}
+
 export async function serveStatic(req, options = {}) {
   const {
     rootDir = options.dir,
@@ -1903,6 +1988,12 @@ export async function serveStatic(req, options = {}) {
     pathname = decodeURIComponent(pathname);
   } catch {
     return makeTextResponse(400, "Bad Request", [
+      ["content-type", "text/plain; charset=utf-8"],
+    ]);
+  }
+
+  if (hasDotSegment(pathname)) {
+    return makeTextResponse(403, "Forbidden", [
       ["content-type", "text/plain; charset=utf-8"],
     ]);
   }
@@ -2017,6 +2108,8 @@ export async function serveStatic(req, options = {}) {
   ];
   if (contentEncoding) {
     baseHeaders.push(["content-encoding", contentEncoding]);
+  }
+  if (precompressed) {
     baseHeaders.push(["vary", "Accept-Encoding"]);
   }
 

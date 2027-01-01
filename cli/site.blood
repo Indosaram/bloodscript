@@ -157,13 +157,14 @@ process.exit(await writeSite(pages, ${json_text(site_out)}, ${json_text(island_u
     site_list(site_out, "", mut paths)?
     for p in paths { files.push(driver.OutFile { path: "site/$p", text: std.sys.Fs.read_text("$site_out/$p")? }) }
     if std.sys.Fs.exists(site_out)? { std.sys.Fs.remove_tree(site_out)? }
-    if std.sys.Fs.exists("public")? {
+    let pub_dir = assets_trim_slash(o.cfg.public_dir)
+    if !pub_dir.is_empty() && std.sys.Fs.exists(pub_dir)? {
         let given: Vec<str> = []
-        site_list("public", "", mut given)?
+        site_list(pub_dir, "", mut given)?
         for p in given {
-            if paths.contains(p) { return "public/$p and a page both make $p" }
-            if p.starts_with("islands/") { return "public/islands is taken: the code of the islands goes there" }
-            files.push(driver.OutFile { path: "site/$p", text: "", data: std.sys.Fs.read("public/$p")? })
+            if paths.contains(p) { return "$pub_dir/$p and a page both make $p" }
+            if p.starts_with("islands/") { return "$pub_dir/islands is taken: the code of the islands goes there" }
+            files.push(driver.OutFile { path: "site/$p", text: "", data: std.sys.Fs.read("$pub_dir/$p")? })
         }
     }
     if s.islands.is_empty() { return "" }
@@ -215,7 +216,7 @@ priv fn site_list(dir: str, below: str, mut out: Vec<str>) needs { std.sys.Fs } 
     for e in std.sys.Fs.list("$dir/$below")? { names.push((e.name.clone(), e.kind is .Dir)) }
     names.sort()
     for (name, is_dir) in names {
-        if name == ".DS_Store" { continue }
+        if name.starts_with(".") { continue }
         if is_dir { site_list(dir, "$below$name/", mut out)? } else { out.push("$below$name") }
     }
 }

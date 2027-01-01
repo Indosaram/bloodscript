@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { cp, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -336,6 +337,60 @@ test("reloading while a render is in flight returns fresh output without hanging
     } finally {
       release();
       await dev.close();
+      await new Promise((r) => srv.close(r));
+    }
+  });
+});
+
+test("dev pages worker exits via grace timer when stdin closes during a hung render", async () => {
+  await withServerDir(async ({ root, serverDir }) => {
+    let hitResolve;
+    const hit = new Promise((r) => { hitResolve = r; });
+    const sockets = new Set();
+    const srv = createServer((_req, _res) => { hitResolve(); });
+    srv.on("connection", (s) => { sockets.add(s); s.on("close", () => sockets.delete(s)); });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const { port } = srv.address();
+
+    await writeMod(serverDir, "pages/hang.js", `
+      import { resourceOut } from "../../runtime/html.js";
+      export function App() {
+        return (out) => {
+          const v = resourceOut(() => fetch("http://127.0.0.1:${port}/").then((r) => r.text())).get();
+          out.push("<p>" + (v.tag ? v._0 : "") + "</p>");
+        };
+      }
+    `);
+
+    const workerPath = join(RUNTIME_DIR, "dev_pages.js");
+    const child = spawn(process.execPath, [workerPath, "--bls-dev-pages-worker"], {
+      cwd: root,
+      stdio: ["pipe", "ignore", "ignore", "pipe"],
+      env: {
+        ...process.env,
+        BLS_DEV_PAGES_EXIT_GRACE_MS: "150",
+        BLS_DEV_PAGES_CONFIG: JSON.stringify({
+          serverDir,
+          pages: ["pages/hang.blsx"],
+          clientScript: "/@bls/client.js",
+          islandScript: "/islands/start.js",
+        }),
+      },
+    });
+    const exited = new Promise((r) => child.once("exit", (code, signal) => r({ code, signal })));
+    try {
+      child.stdin.write(JSON.stringify({ id: 1, url: "/hang" }) + "\n");
+      await hit;
+      // Simulate parent dev_server dying: close stdin pipe while render is hung.
+      child.stdin.end();
+      const res = await Promise.race([
+        exited,
+        new Promise((_, rej) => setTimeout(() => rej(new Error("worker orphaned past grace period")), 7000)),
+      ]);
+      assert.equal(res.code, 0);
+    } finally {
+      try { child.kill("SIGKILL"); } catch {}
+      for (const s of sockets) s.destroy();
       await new Promise((r) => srv.close(r));
     }
   });

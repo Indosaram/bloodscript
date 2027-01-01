@@ -324,8 +324,12 @@ priv fn markup_check_element(env: Env, mut cx: Cx, el: syntax.Element) -> TMarku
                         }
                     }
                 } else {
-                    if attr.name.text.starts_with("on") {
+                    let lower = markup_ascii_lower(attr.name.text)
+                    if lower.starts_with("on") {
                         cx.error("E_ATTR_EVENT", attr.name.span, "event attribute '${attr.name.text}' must use 'on:'")
+                    }
+                    if lower == "srcdoc" {
+                        cx.error("E_URL", attr.name.span, "`srcdoc` would run its text as a page")
                     }
                     match attr.value {
                         .Flag => TExpr { kind: .Bool { value: true }, ty: .Bool, span: attr.span },
@@ -526,12 +530,16 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
             match kh {
                 .Error | .Never => kte,
                 .Fn { sig } => {
-                    cx.use_needs(sig.view().needs, cx.frame_needs(), kte.span)
-                    if sig.view().params.len() != 1 || !cx.infer.unify(sig.view().params[0].clone(), elem_ty) {
+                    let s = sig.view()
+                    cx.use_needs(s.needs, cx.frame_needs(), kte.span)
+                    if s.is_async || s.fails.is_some() {
+                        let shown = env.show_ty_in(cx.module, cx.infer.resolve(kte.ty))
+                        cx.error("E_KEY_TYPE", kte.span, "For key must be a synchronous non-failing function, got $shown")
+                    } else if s.params.len() != 1 || !cx.infer.unify(s.params[0].clone(), elem_ty) {
                         let shown = env.show_ty_in(cx.module, cx.infer.resolve(kte.ty))
                         cx.error("E_KEY_TYPE", kte.span, "For key must take one item parameter, got $shown")
                     } else {
-                        let ret_ty = cx.infer.head(sig.view().ret.clone())
+                        let ret_ty = cx.infer.head(s.ret.clone())
                         cx.infer.at = kte.span
                         if !implements(env, mut cx, ret_ty, std_id("Key")) {
                             let shown = env.show_ty_in(cx.module, cx.infer.resolve(ret_ty))
@@ -568,13 +576,14 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
                 match bh {
                     .Error | .Never => bte,
                     .Fn { sig } => {
-                        cx.use_needs(sig.view().needs, cx.frame_needs(), bte.span)
-                        let ok_param = (sig.view().params.len() == 1 && cx.infer.unify(sig.view().params[0].clone(), elem_ty))
-                            || (sig.view().params.len() == 2 && cx.infer.unify(sig.view().params[0].clone(), elem_ty) && cx.infer.unify(sig.view().params[1].clone(), .I32))
-                        let ok_ret = cx.infer.unify(sig.view().ret.clone(), std_ty("ViewNode", []))
-                        if !ok_param || !ok_ret {
+                        let s = sig.view()
+                        cx.use_needs(s.needs, cx.frame_needs(), bte.span)
+                        let ok_param = (s.params.len() == 1 && cx.infer.unify(s.params[0].clone(), elem_ty))
+                            || (s.params.len() == 2 && cx.infer.unify(s.params[0].clone(), elem_ty) && cx.infer.unify(s.params[1].clone(), .I32))
+                        let ok_ret = cx.infer.unify(s.ret.clone(), std_ty("ViewNode", []))
+                        if s.is_async || s.fails.is_some() || !ok_param || !ok_ret {
                             let shown = env.show_ty_in(cx.module, cx.infer.resolve(bte.ty))
-                            cx.error("E_CHILD_TYPE", bte.span, "For body must be a function returning ViewNode, got $shown")
+                            cx.error("E_CHILD_TYPE", bte.span, "For body must be a synchronous non-failing function returning ViewNode, got $shown")
                         }
                         bte
                     }
@@ -976,6 +985,21 @@ priv fn markup_check_view(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
                     .None => {
                         cx.error("E_PROP_MISSING", el.tag.span, "missing required prop '${p.name}' on view '${el.tag.text}'")
                         props.push(TField { name: p.name.clone(), value: TExpr.error(el.tag.span) })
+                    }
+                }
+            }
+        }
+    }
+    cx.infer.at = el.tag.span
+    for b in info.bounds {
+        let param_ty = subst_map.get(b.param) ?? Ty.Param { name: b.param.clone() }
+        let resolved = cx.infer.resolve(param_ty)
+        if resolved != .Error {
+            for tr in b.traits {
+                let tr_sub = subst(tr, subst_map, eff_map)
+                if tr_sub is .Named { id: trait_id, args: _ } {
+                    if !implements(env, mut cx, resolved, trait_id) {
+                        cx.error("E_BOUND", el.tag.span, "`${env.show_ty_in(cx.module, resolved)}` does not implement `${env.display_name(cx.module, trait_id)}`")
                     }
                 }
             }

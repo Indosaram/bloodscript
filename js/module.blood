@@ -251,11 +251,28 @@ priv fn module_types(env: types.Env, mut g: Gen, d: types.TypedDef) {
                     parts.push("${gen_prop(f.name)}: (...$$a) => ${info.id.name}$$${f.name}(${std.text.join(forward, ", ")})")
                 }
             }
-            if info.service == types.std_id("Http") && !written.contains("request") {
+            if info.service == types.std_id("Clock") {
+                let n = info.id.name
+                let now_call = if is_factory { "$n$$now_ms(${std.text.join(fparams, ", ")})" } else { "$n$$now_ms()" }
+                if !written.contains("monotonic_ms") { parts.push("monotonic_ms: () => $now_call") }
+                if !written.contains("now_unix_ms") { parts.push("now_unix_ms: () => BigInt(Math.trunc($now_call))") }
+            }
+            if info.service == types.std_id("Http") {
                 let n = info.id.name
                 let get_call = if is_factory { "$n$$get(${std.text.join(fparams, ", ")}, url)" } else { "$n$$get(url)" }
                 let post_call = if is_factory { "$n$$post(${std.text.join(fparams, ", ")}, url, body)" } else { "$n$$post(url, body)" }
-                parts.push("request: async (method, url, headers, body) => { const m = method.toUpperCase(); if (m === \"GET\") return $get_call; if (m === \"POST\") return $post_call; throw new $$.Fail({ tag: 0, _0: \"Http.request not implemented by layer\" }); }")
+                if !written.contains("request") {
+                    parts.push("request: async (method, url, headers, body) => { const m = method.toUpperCase(); if (m === \"GET\") return $get_call; if (m === \"POST\") return $post_call; throw new $$.Fail({ tag: 0, _0: \"Http.request not implemented by layer\" }); }")
+                }
+                if !written.contains("send") {
+                    let http = g.aux_http()
+                    let req_call = if written.contains("request") {
+                        if is_factory { "$n$$request(${std.text.join(fparams, ", ")}, m, url, headers, body)" } else { "$n$$request(m, url, headers, body)" }
+                    } else {
+                        "(m === \"GET\" ? $get_call : m === \"POST\" ? $post_call : Promise.reject(new $$.Fail({ tag: 0, _0: \"Http.request not implemented by layer\" })))"
+                    }
+                    parts.push("send: async (req) => { const ms = [\"GET\", \"POST\", \"PUT\", \"PATCH\", \"DELETE\", \"HEAD\", \"OPTIONS\"]; const mt = req?.method; const m = typeof mt === \"string\" ? mt.toUpperCase() : (mt && mt.tag >= 0 && mt.tag < 7 ? ms[mt.tag] : String(mt?._0 ?? \"GET\")).toUpperCase(); const url = String(req?.url ?? \"\"); const headers = req?.headers && typeof req.headers.entries === \"function\" ? Array.from(req.headers.entries()) : []; const rb = req?.body; const body = rb?.tag === 1 ? String(rb._0) : rb?.tag === 2 ? new TextDecoder().decode(rb._0) : \"\"; const res = await $req_call; return { status: res.status, headers: $http.Headers_from_list(res.headers ?? []), body: { tag: 2, _0: new TextEncoder().encode(String(res.body ?? \"\")) } }; }")
+                }
             }
             if info.service == types.std_id("Dom") {
                 for name in ["push_url", "replace_url", "on_url"] { if !written.contains(name) { parts.push("$name: () => {}") } }
@@ -382,7 +399,10 @@ priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.Typed
             g.tests = .Some(list)
         }
         .View => {
-            for b in d.bodies { view_fn(env, mut g, b, d.id.name) }
+            let bounds: Vec<types.Bound> = if env.meanings.get_view(types.def_key(d.id)) is .Some(m) {
+                if m.to_owned() is .View { info } { info.bounds } else { [] }
+            } else { [] }
+            for b in d.bodies { view_fn(env, mut g, b, d.id.name, bounds) }
             if d.id.name == "App" && !types.is_static_page(g.module) {
                 for b in d.bodies {
                     if b.params.len() == 1 && b.locals[b.params[0]].name == "url" && b.sig.params[0] == .Str {

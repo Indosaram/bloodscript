@@ -13,7 +13,22 @@ const gzipAsync = promisify(gzip);
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 4173;
 const DEFAULT_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_COMPRESS_BYTES = 4 * 1024 * 1024;
 const MAX_PORT_TRIES = 100;
+const NOSNIFF = "nosniff";
+const SERVER_FILENAMES = new Set([
+  "server.js",
+  "server.mjs",
+  "server.js.map",
+  "server.mjs.map",
+  "main.js",
+  "main.js.map",
+  "worker.js",
+  "worker.js.map",
+  "dockerfile",
+  "wrangler.toml",
+  "vercel.json",
+]);
 
 export const CONTENT_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -157,7 +172,8 @@ export function decodeSafePath(rawUrl) {
   for (let i = 1; i < parts.length; i++) {
     if (parts[i] === "." || parts[i] === "..") return { error: 403 };
   }
-  return { path: decoded, trailingSlash: decoded.length > 1 && decoded.endsWith("/") };
+  const normalized = decoded.replace(/\/{2,}/g, "/");
+  return { path: normalized, trailingSlash: normalized.length > 1 && normalized.endsWith("/") };
 }
 
 async function safeFile(rootReal, candidate) {
@@ -199,16 +215,23 @@ async function resolveFile(rootDir, rootReal, decoded, trailingSlash, indexFallb
   return { found: false };
 }
 
-// Blocks server-only build outputs (app.server.js, server modules/runtime) case-insensitively.
+// Blocks server-only build outputs, deploy configs, DB files, and dotfiles case-insensitively.
 export function isServerPath(decodedPath, hideServerDirs = true) {
   const parts = decodedPath.split("/").filter(Boolean).map((p) => p.toLowerCase());
   if (parts.length === 0) return false;
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i].startsWith(".")) return true;
+  }
   const last = parts[parts.length - 1];
   if (
+    SERVER_FILENAMES.has(last) ||
     last.endsWith(".server.js") ||
     last.endsWith(".server.js.map") ||
     last.endsWith(".server.mjs") ||
-    last.endsWith(".server.mjs.map")
+    last.endsWith(".server.mjs.map") ||
+    last.endsWith(".db") ||
+    last.endsWith(".db-wal") ||
+    last.endsWith(".db-shm")
   ) {
     return true;
   }
@@ -230,8 +253,16 @@ class CompressionCache {
     this.compressions = 0;
   }
 
+  keyOf(real, st, encoding) {
+    return `${real}\0${st.mtimeMs}\0${st.size}\0${encoding}`;
+  }
+
+  peek(real, st, encoding) {
+    return this.entries.get(this.keyOf(real, st, encoding)) ?? null;
+  }
+
   async get(real, st, encoding) {
-    const key = `${real}\0${st.mtimeMs}\0${st.size}\0${encoding}`;
+    const key = this.keyOf(real, st, encoding);
     if (this.entries.has(key)) {
       const buf = this.entries.get(key);
       this.entries.delete(key);
@@ -305,7 +336,9 @@ async function resolveBuild(dir, ssr) {
   }
   if (await isFile(join(absDir, "index.html"))) {
     const rootReal = await realpath(absDir);
-    const hasServer = await isFile(join(absDir, "app.server.js"));
+    const hasServer = (await isFile(join(absDir, "app.server.js"))) ||
+      (await isFile(join(absDir, "server.js"))) ||
+      (await isFile(join(absDir, "routes.server.js")));
     return { rootDir: absDir, rootReal, indexFallback: null, ssrStream: null, hideServerDirs: hasServer };
   }
   throw new Error(`no build found in ${dir} (run \`bls build\` first)`);
@@ -329,7 +362,11 @@ async function serveSsr(req, res, ssrStream, ssrTakesUrl, pageUrl) {
       skipBody = true;
       return;
     }
-    res.writeHead(status === 404 ? 404 : 200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" });
+    res.writeHead(status === 404 ? 404 : 200, {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-cache",
+      "x-content-type-options": NOSNIFF,
+    });
     if (req.method === "HEAD") {
       res.end();
       skipBody = true;
@@ -411,7 +448,7 @@ async function serveSsr(req, res, ssrStream, ssrTakesUrl, pageUrl) {
 async function sendFile(req, res, real, st, status, cache) {
   const ct = contentTypeOf(real);
   const cc = status === 200 ? cacheControlOf(real) : "no-cache";
-  const compressible = isCompressible(ct) && st.size > 0;
+  const compressible = isCompressible(ct) && st.size > 0 && st.size <= MAX_COMPRESS_BYTES;
   const isHead = req.method === "HEAD";
 
   // Range requests apply only to 200 responses and serve raw bytes.
@@ -431,6 +468,7 @@ async function sendFile(req, res, real, st, status, cache) {
         "accept-ranges": "bytes",
         "etag": etag,
         "cache-control": cc,
+        "x-content-type-options": NOSNIFF,
       });
       if (isHead) { res.end(); return; }
       const stream = createReadStream(real, { start: range.start, end: range.end });
@@ -443,7 +481,9 @@ async function sendFile(req, res, real, st, status, cache) {
     }
   }
 
-  const encoding = compressible ? pickEncoding(req.headers["accept-encoding"]) : null;
+  const requestedEncoding = compressible ? pickEncoding(req.headers["accept-encoding"]) : null;
+  const cachedHeadBody = requestedEncoding && isHead ? cache.peek(real, st, requestedEncoding) : null;
+  const encoding = requestedEncoding && (!isHead || cachedHeadBody !== null) ? requestedEncoding : null;
   const etag = etagOf(st, encoding);
 
   if (status === 200 && etagMatches(req.headers["if-none-match"], etag)) {
@@ -455,7 +495,7 @@ async function sendFile(req, res, real, st, status, cache) {
   }
 
   if (encoding) {
-    const body = await cache.get(real, st, encoding);
+    const body = cachedHeadBody ?? await cache.get(real, st, encoding);
     const headers = {
       "content-type": ct,
       "content-length": String(body.length),
@@ -464,6 +504,7 @@ async function sendFile(req, res, real, st, status, cache) {
       "accept-ranges": "bytes",
       "etag": etag,
       "cache-control": cc,
+      "x-content-type-options": NOSNIFF,
     };
     res.writeHead(status, headers);
     res.end(isHead ? undefined : body);
@@ -476,6 +517,7 @@ async function sendFile(req, res, real, st, status, cache) {
     "accept-ranges": "bytes",
     "etag": etag,
     "cache-control": cc,
+    "x-content-type-options": NOSNIFF,
   };
   if (compressible) headers["vary"] = "Accept-Encoding";
   res.writeHead(status, headers);

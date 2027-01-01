@@ -269,3 +269,21 @@ test("Url runtime code is tree-shaken out of browser bundles when unused", () =>
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Url_parse rejects relative URLs with control characters, leading /\\, or changed origin", () => {
+  for (const bypass of [
+    "/\\example.com/foo",
+    "/\t/example.com/foo",
+    "/\n/example.com/foo",
+    "/\r/example.com/foo",
+    "/path\x00evil",
+    "/path\x1fevil",
+    "/path\x7fevil",
+    "?a=\t1",
+    "#sec\ntion",
+  ]) {
+    const res = Url_parse(bypass);
+    assert.equal(res.tag, 1, `expected Err for ${JSON.stringify(bypass)}`);
+    assert.equal(res._0, "invalid url");
+  }
+});

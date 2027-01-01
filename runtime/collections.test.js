@@ -344,6 +344,18 @@ describe("index, setIndex, and Range dictionaries", () => {
     const floats = F64Array_new(1);
     setIndex(floats, 0, 3.5);
     assert.equal(index(floats, 0), 3.5);
+
+    assert.throws(
+      () => setIndex(list, Number.NaN, 1),
+      (err) => err instanceof Trap && err.code === "index",
+    );
+    for (const badByte of [-1, 256, Number.NaN, 1.5, Infinity, -Infinity]) {
+      assert.throws(
+        () => setIndex(bytes, 0, badByte),
+        (err) => err instanceof Trap && err.code === "convert",
+        `expected convert trap for ${badByte}`,
+      );
+    }
   });
 
   it("handles u32 and BigInt i64/u64 indexes and keeps convert traps scoped to Bytes", () => {

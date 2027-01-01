@@ -81,7 +81,7 @@ export function errorBoundary(el, start, content, fallback) {
   };
 
   const onError = (e) => {
-    if (e instanceof Fail) throw e;
+    if (e instanceof Fail || e?.code === "hydration") throw e;
     if (failed) return;
     failed = true;
     if (mounting) {
@@ -96,19 +96,26 @@ export function errorBoundary(el, start, content, fallback) {
 
   const mount = () => {
     const hydrating = nextNode() !== undefined;
+    const mark = hydrating ? nextNode() : null;
+    const ssrFallback = mark?.nodeType === 8 && mark.data === "eb:err";
+    if (ssrFallback) at.empty();
     mounting = true;
     caughtErr = null;
     const prev = activeBoundary;
     activeBoundary = onError;
     try {
-      withError(onError, () => {
-        scope((s) => {
-          active = s;
-          put(content, at);
-        }, true);
-      });
+      const runContent = () => {
+        withError(onError, () => {
+          scope((s) => {
+            active = s;
+            put(content, at);
+          }, true);
+        });
+      };
+      if (ssrFallback) withCursor(undefined, runContent);
+      else runContent();
     } catch (e) {
-      if (e instanceof Fail) {
+      if (e instanceof Fail || e?.code === "hydration") {
         mounting = false;
         disposeContent();
         throw e;
@@ -129,6 +136,8 @@ export function errorBoundary(el, start, content, fallback) {
         showFallback(err);
       });
       if (hydrating) withCursor(at.before);
+    } else if (ssrFallback) {
+      withCursor(at.before);
     }
   };
 
@@ -146,6 +155,7 @@ export function errorBoundaryOut(out, content, fallback) {
     if (typeof content === "function") content(buf);
   } catch (e) {
     if (e instanceof Fail || (e && typeof e === "object" && !("message" in e) && !("code" in e))) throw e;
+    out.push("<!--eb:err-->");
     const fb = fallback(toTrapInfo(e), () => {});
     if (typeof fb === "function") fb(out);
     else if (typeof fb === "string") out.push(fb);

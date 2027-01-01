@@ -665,3 +665,107 @@ test("forms: bindGroup default isCheckbox, sameOpt Object.is, Signal_new_eq, bin
   $.dispose(sDlg);
   $.dispose(sHeadless);
 });
+
+test("flush sorts drained later effects so rank 1e15 runs before regular view effects", () => {
+  const order = [];
+  const s = $.scope(() => {
+    $.batch(() => {
+      $.effect(() => { order.push("view-1"); });
+      $.effect(() => { order.push("view-2"); });
+      $.effect(() => { order.push("settle-1"); }, 1e15);
+      $.effect(() => { order.push("settle-2"); }, 1e15);
+    });
+  }, true);
+  assert.deepEqual(order, ["settle-1", "settle-2", "view-1", "view-2"]);
+  $.dispose(s);
+});
+
+test("flush resets queued and later node states on reactive_cycle so unrelated effects stay live", () => {
+  const cycleSig = $.signal(0);
+  const otherSig = $.signal(0);
+  const otherSeen = [];
+  const laterSeen = [];
+  const s = $.scope(() => {
+    $.render(() => {
+      const v = cycleSig.get();
+      if (v > 0) cycleSig.set(v + 1);
+    });
+    $.render(() => { otherSeen.push(otherSig.get()); });
+    $.effect(() => { laterSeen.push(otherSig.get()); });
+  }, true);
+
+  assert.deepEqual(otherSeen, [0]);
+  assert.deepEqual(laterSeen, [0]);
+
+  assert.throws(() => {
+    $.batch(() => {
+      cycleSig.set(1);
+      otherSig.set(1);
+    });
+  }, (e) => e.code === "reactive_cycle");
+
+  // Unrelated render and effect must NOT be stuck in dirty state after reactive_cycle
+  otherSig.set(2);
+  assert.equal(otherSeen.at(-1), 2);
+  assert.equal(laterSeen.at(-1), 2);
+  $.dispose(s);
+});
+
+test("each disposes partial and already-created row scopes when body throws during initial mount or diff", () => {
+  const El = mockDom();
+
+  // 1. Initial mount throws on row 2 -> rows 0, 1, and partial row 2 must all be disposed
+  const ul1 = new El("ul");
+  const disposed1 = [];
+  assert.throws(() => {
+    const s = $.scope(() => {
+      $.each(
+        ul1,
+        null,
+        () => [{ id: 1 }, { id: 2 }, { id: 3 }],
+        (x) => x.id,
+        (item) => (p, b) => {
+          const id = item.get().id;
+          $.adopt(() => disposed1.push(id));
+          if (id === 3) throw new Error("row-3-boom");
+          const li = new El("li");
+          li.text = String(id);
+          return $.close(li, li, p, b);
+        },
+        true,
+      );
+    }, true);
+    $.dispose(s);
+  }, /row-3-boom/);
+  assert.deepEqual(disposed1.sort((a, b) => a - b), [1, 2, 3]);
+  assert.equal(ul1.childNodes.length, 0);
+
+  // 2. Diff pass throws while creating new rows -> newly created rows and partial failing row are disposed
+  const ul2 = new El("ul");
+  const items2 = $.signal([{ id: 1 }]);
+  const disposed2 = [];
+  const root2 = $.scope(() => {
+    $.each(
+      ul2,
+      null,
+      () => items2.get(),
+      (x) => x.id,
+      (item) => (p, b) => {
+        const id = item.get().id;
+        $.adopt(() => disposed2.push(id));
+        if (id === 2) throw new Error("diff-row-2-boom");
+        const li = new El("li");
+        li.text = String(id);
+        return $.close(li, li, p, b);
+      },
+      true,
+    );
+  }, true);
+  // Diff iterates hi-1 down to head: id=3 is created first, then id=2 throws -> both 3 and 2 must be disposed!
+  assert.throws(() => {
+    items2.set([{ id: 1 }, { id: 2 }, { id: 3 }]);
+  }, /diff-row-2-boom/);
+  assert.deepEqual(disposed2.sort((a, b) => a - b), [2, 3]);
+  $.dispose(root2);
+  assert.deepEqual(disposed2.sort((a, b) => a - b), [1, 2, 3]);
+});

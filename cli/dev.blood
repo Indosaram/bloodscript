@@ -49,6 +49,7 @@ struct DevState {
     server_has_app: bool,
     server_runtime_ready: bool,
     pages: Vec<str>,
+    cfg: Config,
     cache: hir.GraphCache,
     store: cache.Store,
     app: DevUnit,
@@ -110,6 +111,11 @@ fn dev_compile_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio,
         entry = dev_norm_path(a)
         explicit_entry = true
     }
+    let (cfg, cfg_err) = try { load_config(".")? } catch {
+        std.sys.IoError { .. } => (default_config(), ""),
+        std.Malformed { .. } => (default_config(), "bls.toml is not valid UTF-8"),
+    }
+    if !cfg_err.is_empty() { return main_failed("bls.toml: $cfg_err") }
     let timing = std.sys.Env.var("BLS_DEV_TIMING") == .Some("1")
     let state = DevState {
         entry,
@@ -120,6 +126,7 @@ fn dev_compile_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio,
         server_has_app: false,
         server_runtime_ready: false,
         pages: [],
+        cfg,
         cache: hir.new_cache(),
         store: cache.Store.in_memory(),
         app: dev_unit_new(),
@@ -298,6 +305,7 @@ priv fn dev_update_unit(
     dirty_files: Set<str>,
     unit_changed: Vec<str>,
     entries_changed: bool,
+    paths: Map<str, str>,
 ) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     if entries.is_empty() {
         u.graph = .None
@@ -316,7 +324,7 @@ priv fn dev_update_unit(
         return true
     }
 
-    let loaded = hir.load_cached_many(".", entries, mut cache, full_scan, dirty_files, false)
+    let loaded = hir.load_cached_many_with_paths(".", entries, mut cache, full_scan, dirty_files, false, paths)
     let g = loaded.graph
     let watched = loaded.watched
     let ext_files = if g.externs.is_empty() { [] } else { extern_files(g)? }
@@ -827,6 +835,18 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     let full_scan = changed.is_empty()
     let dirty_files: Set<str> = Set.new()
     for p in changed { let _ = dirty_files.insert(p.clone()) }
+    if full_scan || dirty_files.contains("bls.toml") {
+        let (next_cfg, next_err) = try { load_config(".")? } catch {
+            std.sys.IoError { .. } => (default_config(), ""),
+            std.Malformed { .. } => (default_config(), "bls.toml is not valid UTF-8"),
+        }
+        if next_err.is_empty() {
+            if next_cfg.raw_hash != s.cfg.raw_hash {
+                full_scan = true
+            }
+            s.cfg = next_cfg
+        }
+    }
 
     // Invalidate cached extern texts/hashes and deleted files up front so errors never leave stale disk cache.
     if full_scan {
@@ -893,12 +913,12 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     s.server_has_app = want_server_app
 
     let app_entries: Vec<str> = if has_entry { [s.entry.clone()] } else { [] }
-    let fast_app = dev_update_unit(mut s.app, mut s.cache, app_entries, full_scan, dirty_files, app_changed, entry_presence_changed)?
-    let fast_page = dev_update_unit(mut s.page, mut s.cache, pages, full_scan, dirty_files, page_changed, pages_changed)?
+    let fast_app = dev_update_unit(mut s.app, mut s.cache, app_entries, full_scan, dirty_files, app_changed, entry_presence_changed, s.cfg.paths)?
+    let fast_page = dev_update_unit(mut s.page, mut s.cache, pages, full_scan, dirty_files, page_changed, pages_changed, s.cfg.paths)?
     let fast_server = if !has_main && !main_presence_changed && s.server.graph.is_none() {
         true
     } else {
-        dev_update_unit(mut s.server, mut s.cache, server_entries, full_scan, dirty_files, server_changed_files, server_entries_changed)?
+        dev_update_unit(mut s.server, mut s.cache, server_entries, full_scan, dirty_files, server_changed_files, server_entries_changed, s.cfg.paths)?
     }
 
     if !(fast_app && fast_page && fast_server && !pages_changed && !entry_presence_changed && !server_entries_changed) {
@@ -947,7 +967,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     if has_ag {
         entry_path = if ag.modules.is_empty() { s.entry.clone() } else { ag.modules[ag.modules.len() - 1].path.clone() }
         app_target = types.target_of(entry_path)
-        let checked = driver.check_types(ag, mut s.store, "", SOURCE_HASH, app_target, entry_path)
+        let checked = driver.check_types_opts(ag, mut s.store, "", SOURCE_HASH, app_target, entry_path, s.cfg.raw_hash)
         for d in checked.diags { diags.push(d.clone()) }
         for def_id in checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
         if checked.diags.is_empty() && !ag.modules.is_empty() {
@@ -961,7 +981,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
 
     let page_checked: Option<driver.CheckResult> = .None
     if has_pg && !pages.is_empty() {
-        let checked = driver.check_types(pg, mut s.store, "", SOURCE_HASH, .Server, pages[0])
+        let checked = driver.check_types_opts(pg, mut s.store, "", SOURCE_HASH, .Server, pages[0], s.cfg.raw_hash)
         for d in checked.diags { diags.push(d.clone()) }
         for def_id in checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
         for i in 1..pages.len() {
@@ -979,7 +999,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     let server_checked: Option<driver.CheckResult> = .None
     let next_server_active = false
     if has_sg && !sg.modules.is_empty() && sg.diags.is_empty() {
-        let checked = driver.check_types(sg, mut s.store, "", SOURCE_HASH, .Server, "main.bls")
+        let checked = driver.check_types_opts(sg, mut s.store, "", SOURCE_HASH, .Server, "main.bls", s.cfg.raw_hash)
         let needs_server = main_needs_server(sg, checked.env, "main.bls")
         next_server_active = needs_server
         if needs_server || s.server_active {
@@ -989,12 +1009,12 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         if needs_server && checked.diags.is_empty() {
             if !s.server_has_app && has_entry && build_is_page(s.entry) {
                 let up_entries: Vec<str> = ["main.bls", s.entry.clone()]
-                let _ = dev_update_unit(mut s.server, mut s.cache, up_entries, false, Set.new(), [], true)?
+                let _ = dev_update_unit(mut s.server, mut s.cache, up_entries, false, Set.new(), [], true, s.cfg.paths)?
                 s.server_has_app = true
                 dev_sync_sources(mut s)
                 sg = s.server.graph.take() ?? hir.Graph { modules: [], externs: [], diags: [] }
                 fast_server = false
-                let up_checked = driver.check_types(sg, mut s.store, "", SOURCE_HASH, .Server, "main.bls")
+                let up_checked = driver.check_types_opts(sg, mut s.store, "", SOURCE_HASH, .Server, "main.bls", s.cfg.raw_hash)
                 for d in up_checked.diags { diags.push(d.clone()) }
                 for def_id in up_checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
                 server_checked = .Some(up_checked)

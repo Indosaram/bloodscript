@@ -130,6 +130,12 @@ const wrapDbErr = (e, defaultTag = 4) => {
 export const serverServices = (options = {}) => {
   let sqlite = options.sqlite ? openSqlite(options.sqlite) : null;
   sqlite?.catch(() => {}); // Reported by the first query.
+  let sqliteLifecycle = Promise.resolve();
+  const serializeSqliteLifecycle = (fn) => {
+    const run = sqliteLifecycle.then(fn, fn);
+    sqliteLifecycle = run.catch(() => {});
+    return run;
+  };
 
   const useSqlite = async (run) => {
     if (!sqlite) throw new Fail({ tag: 3, _0: "no database is configured" });
@@ -159,27 +165,31 @@ export const serverServices = (options = {}) => {
   });
 
   const stdSqlite = Object.freeze({
-    async open(dbPath) {
-      const prev = sqlite;
-      const next = await openSqlite(dbPath).catch((e) => { throw wrapDbErr(e, 3); });
-      sqlite = Promise.resolve(next);
-      if (prev) {
-        try {
-          await (await prev).close();
-        } catch {}
-      }
+    open(dbPath) {
+      return serializeSqliteLifecycle(async () => {
+        const prev = sqlite;
+        const next = await openSqlite(dbPath).catch((e) => { throw wrapDbErr(e, 3); });
+        sqlite = Promise.resolve(next);
+        if (prev) {
+          try {
+            await (await prev).close();
+          } catch {}
+        }
+      });
     },
     exec: (sql) => useSqlite((db) => db.exec(sql)),
     query: (sql, args = []) => useSqlite((db) => db.query(sql, args)),
     execute: (sql, args = []) => useSqlite((db) => db.execute(sql, args)),
-    async close() {
-      const prev = sqlite;
-      sqlite = null;
-      if (prev) {
-        try {
-          await (await prev).close();
-        } catch {}
-      }
+    close() {
+      return serializeSqliteLifecycle(async () => {
+        const prev = sqlite;
+        sqlite = null;
+        if (prev) {
+          try {
+            await (await prev).close();
+          } catch {}
+        }
+      });
     },
   });
 

@@ -531,3 +531,271 @@ describe("isDataRequest & formatDataResponse round-trip with stateIn", () => {
     router.dispose();
   });
 });
+
+describe("router security, race, basePath, link-click, and protocol edge cases", () => {
+  it("stripBasePath skips matching paths outside basePath", async () => {
+    const router = createRouter({
+      routes: [
+        { id: "home", path: "/" },
+        { id: "about", path: "/about" },
+      ],
+      basePath: "/app",
+      initialUrl: "/other",
+      fetchData: async () => ({
+        status: 200,
+        text: async () => formatDataResponse({ status: 200, propsByRoute: {} }).body,
+      }),
+    });
+
+    assert.equal(router.matchedRoute(), null);
+    assert.equal(router.hasMatch("/other"), false);
+    assert.equal(router.hasMatch("/app2/about"), false);
+    assert.equal(router.hasMatch("/"), false);
+    assert.equal(router.hasMatch("/app"), true);
+    assert.equal(router.hasMatch("/app/about"), true);
+
+    await router.navigate("/app2");
+    assert.equal(router.matchedRoute(), null);
+
+    await router.navigate("/app/about");
+    assert.equal(router.matchedRoute()?.id, "about");
+    router.dispose();
+  });
+
+  it("handleLinkClick inspects closest anchor for target/download and skips unmatched routes", () => {
+    const router = createRouter({
+      routes: [
+        { id: "home", path: "/" },
+        { id: "about", path: "/about" },
+      ],
+      initialUrl: "/",
+      fetchData: async () => ({
+        status: 200,
+        text: async () => formatDataResponse({ status: 200, propsByRoute: {} }).body,
+      }),
+    });
+
+    const makeDelegatedEvent = ({ targetAttr = null, hasDownload = false } = {}) => {
+      const anchor = {
+        getAttribute(name) { return name === "target" ? targetAttr : null; },
+        hasAttribute(name) { return name === "download" ? hasDownload : false; },
+      };
+      return {
+        button: 0,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        defaultPrevented: false,
+        currentTarget: { getAttribute: () => null, hasAttribute: () => false },
+        target: { closest: (sel) => (sel === "a" ? anchor : null) },
+        preventDefault() { this.defaultPrevented = true; },
+      };
+    };
+
+    // Unmatched route (e.g. /api/export, /file.pdf) must NOT call preventDefault
+    const apiEv = makeDelegatedEvent();
+    assert.equal(handleLinkClick(router, apiEv, "/api/export"), false);
+    assert.equal(apiEv.defaultPrevented, false);
+
+    // Delegated <a target="_blank"> / <a target="frame"> / <a download> must NOT call preventDefault
+    const blankEv = makeDelegatedEvent({ targetAttr: "_blank" });
+    assert.equal(handleLinkClick(router, blankEv, "/about"), false);
+    assert.equal(blankEv.defaultPrevented, false);
+
+    const frameEv = makeDelegatedEvent({ targetAttr: "custom-frame" });
+    assert.equal(handleLinkClick(router, frameEv, "/about"), false);
+    assert.equal(frameEv.defaultPrevented, false);
+
+    const dlEv = makeDelegatedEvent({ hasDownload: true });
+    assert.equal(handleLinkClick(router, dlEv, "/about"), false);
+    assert.equal(dlEv.defaultPrevented, false);
+
+    // target="" and target="_self" on matched route proceed with SPA navigation
+    const selfEv = makeDelegatedEvent({ targetAttr: "_self" });
+    assert.equal(handleLinkClick(router, selfEv, "/about"), true);
+    assert.equal(selfEv.defaultPrevented, true);
+
+    const emptyTargetEv = makeDelegatedEvent({ targetAttr: "" });
+    assert.equal(handleLinkClick(router, emptyTargetEv, "/about"), true);
+    assert.equal(emptyTargetEv.defaultPrevented, true);
+
+    router.dispose();
+  });
+
+  it("submitAction aborts stale revalidation on concurrent navigate and follows revalidation redirects", async () => {
+    const prevDoc = globalThis.document;
+    globalThis.document = { title: "Initial" };
+    try {
+      const revalGate = deferred();
+      let revalSignal = null;
+
+      const router = createRouter({
+        routes: [
+          { id: "todos", path: "/todos" },
+          { id: "other", path: "/other" },
+          { id: "login", path: "/login" },
+        ],
+        initialUrl: "/todos",
+        initialProps: { todos: { v: 1 } },
+        fetchData(url, init) {
+          if (init.method === "POST") {
+            return Promise.resolve({
+              status: 200,
+              text: async () => formatDataResponse({ status: 200, data: { saved: true } }).body,
+            });
+          }
+          if (url === "/todos") {
+            revalSignal = init.signal;
+            return revalGate.promise;
+          }
+          return Promise.resolve({
+            status: 200,
+            text: async () =>
+              formatDataResponse({
+                status: 200,
+                propsByRoute: { other: { v: 99 } },
+                head: { title: "Other" },
+              }).body,
+          });
+        },
+      });
+
+      const actionPromise = router.submitAction("/todos/save", "x=1");
+      await new Promise((r) => setTimeout(r, 0));
+      assert.ok(revalSignal instanceof AbortSignal);
+
+      // Navigate away while revalidation GET is still pending
+      await router.navigate("/other");
+      assert.equal(revalSignal.aborted, true);
+      assert.equal(globalThis.document.title, "Other");
+
+      // Resolving stale revalidation must NOT overwrite /other props or title
+      revalGate.resolve({
+        status: 200,
+        text: async () =>
+          formatDataResponse({
+            status: 200,
+            propsByRoute: { todos: { v: 2 } },
+            head: { title: "Stale Todos" },
+          }).body,
+      });
+      await actionPromise;
+      assert.deepEqual(router.propsByRoute(), { other: { v: 99 } });
+      assert.equal(globalThis.document.title, "Other");
+      router.dispose();
+
+      // Revalidation redirect is followed cleanly
+      const router2 = createRouter({
+        routes: [
+          { id: "todos", path: "/todos" },
+          { id: "login", path: "/login" },
+        ],
+        initialUrl: "/todos",
+        fetchData: async (url, init) => {
+          if (init.method === "POST") {
+            return { status: 200, text: async () => formatDataResponse({ status: 200, data: { ok: true } }).body };
+          }
+          if (url === "/todos") {
+            return { status: 302, text: async () => formatDataResponse({ status: 302, redirect: "/login" }).body };
+          }
+          return { status: 200, text: async () => formatDataResponse({ status: 200, propsByRoute: { login: { ok: 1 } } }).body };
+        },
+      });
+      await router2.submitAction("/todos/save", "x=1");
+      assert.equal(router2.pathname(), "/login");
+      assert.deepEqual(router2.propsByRoute(), { login: { ok: 1 } });
+      router2.dispose();
+    } finally {
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+    }
+  });
+
+  it("fetchRouteData handles res.redirected and non-DATA_MIME HTML responses cleanly without SyntaxError", async () => {
+    const router = createRouter({
+      routes: [
+        { id: "home", path: "/" },
+        { id: "old", path: "/old" },
+        { id: "login", path: "/login" },
+        { id: "broken", path: "/broken" },
+      ],
+      initialUrl: "/",
+      fetchData: async (url) => {
+        if (url === "/old") {
+          return {
+            status: 200,
+            redirected: true,
+            url: "http://localhost/login?next=%2Fold",
+            headers: new Headers({ "content-type": "text/html; charset=utf-8" }),
+            text: async () => "<!doctype html><h1>Login HTML</h1>",
+          };
+        }
+        if (url === "/login?next=%2Fold") {
+          return {
+            status: 200,
+            redirected: false,
+            url: "http://localhost/login?next=%2Fold",
+            headers: new Headers({ "content-type": DATA_CONTENT_TYPE }),
+            text: async () => formatDataResponse({ status: 200, propsByRoute: { login: { from: "/old" } } }).body,
+          };
+        }
+        return {
+          status: 500,
+          redirected: false,
+          url: "http://localhost/broken",
+          headers: new Headers({ "content-type": "text/html; charset=utf-8" }),
+          text: async () => "<!doctype html><h1>500 Error</h1>",
+        };
+      },
+    });
+
+    const ok = await router.navigate("/old");
+    assert.equal(ok.ok, true);
+    assert.equal(router.pathname(), "/login");
+    assert.equal(router.url(), "/login?next=%2Fold");
+    assert.deepEqual(router.propsByRoute(), { login: { from: "/old" } });
+
+    await assert.rejects(
+      () => router.navigate("/broken"),
+      (err) => !(err instanceof SyntaxError) && /Expected application\/x-bls-data/.test(err.message),
+    );
+    assert.equal(router.navigating(), false);
+    assert.equal(router.pathname(), "/login");
+    router.dispose();
+  });
+
+  it("prefetch, handleLinkClick, and popstate do not emit unhandledRejection on fetch failure", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const prevWin = globalThis.window;
+    const prevLoc = globalThis.location;
+    let popHandler = null;
+    globalThis.window = {
+      addEventListener(type, fn) { if (type === "popstate") popHandler = fn; },
+      removeEventListener(type, fn) { if (type === "popstate" && popHandler === fn) popHandler = null; },
+    };
+    globalThis.location = { origin: "http://localhost", pathname: "/fail", search: "", hash: "" };
+
+    try {
+      const router = createRouter({
+        routes: [{ id: "home", path: "/" }, { id: "fail", path: "/fail" }],
+        initialUrl: "/",
+        fetchData: async () => { throw new Error("network-down"); },
+      });
+
+      router.prefetch("/fail");
+      handleLinkClick(router, { button: 0, preventDefault() {} }, "/fail");
+      popHandler?.({ state: null });
+
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(unhandled.length, 0);
+      router.dispose();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+      if (prevLoc === undefined) delete globalThis.location; else globalThis.location = prevLoc;
+    }
+  });
+});

@@ -491,3 +491,300 @@ test("realtime WS exports sanity check", () => {
   assert.equal(typeof acceptWebSocketPair, "function");
   assert.equal(typeof createBunWsHandlers, "function");
 });
+
+test("serveNode + createFetchHandler: CSWSH Origin validation and allowedWsOrigins", async () => {
+  const srvDefault = await serveNode({ fetch: makeEchoHandler(), port: 0, hostname: "127.0.0.1", signals: false });
+  const srvAllowlist = await serveNode({
+    fetch: makeEchoHandler(),
+    port: 0,
+    hostname: "127.0.0.1",
+    signals: false,
+    allowedWsOrigins: ["https://trusted.example"],
+  });
+
+  try {
+    // 1. Cross-origin, null, and non-http(s) Origin rejected with 403
+    for (const badOrigin of ["https://evil.example", "null", "javascript:alert(1)", "file:///etc/passwd"]) {
+      const r = await rawUpgrade(srvDefault.port, "/ws", { Origin: badOrigin });
+      assert.equal(r.status, 403, `expected 403 for Origin: ${badOrigin}`);
+      r.client.destroy();
+    }
+
+    // 2. Same-host Origin succeeds
+    const sameRes = await rawUpgrade(srvDefault.port, "/ws", { Origin: `http://127.0.0.1:${srvDefault.port}` });
+    assert.equal(sameRes.status, 101);
+    sameRes.client.destroy();
+
+    // 3. Explicit allowedWsOrigins allows listed origin and blocks unlisted
+    const allowedRes = await rawUpgrade(srvAllowlist.port, "/ws", { Origin: "https://trusted.example" });
+    assert.equal(allowedRes.status, 101);
+    allowedRes.client.destroy();
+
+    const deniedRes = await rawUpgrade(srvAllowlist.port, "/ws", { Origin: "https://evil.example" });
+    assert.equal(deniedRes.status, 403);
+    deniedRes.client.destroy();
+
+    // 4. createFetchHandler rejects cross-origin WS upgrade with 403
+    const origPair = globalThis.WebSocketPair;
+    globalThis.WebSocketPair = class MockPair {
+      constructor() {
+        const ep = () => Object.assign(new EventTarget(), { accept() {}, send() {}, close() {} });
+        this[0] = ep();
+        this[1] = ep();
+      }
+    };
+    try {
+      const fh = createFetchHandler({
+        fetch: (req, ctx) => WebSocket_upgrade(ctx, req, () => {}),
+      });
+      const rBad = await fh(new Request("https://app.example/ws", {
+        headers: { Upgrade: "websocket", Origin: "https://evil.example" },
+      }));
+      assert.equal(rBad.status, 403);
+
+      const rGood = await fh(new Request("https://app.example/ws", {
+        headers: { Upgrade: "websocket", Origin: "https://app.example" },
+      }));
+      assert.equal(rGood.status, 101);
+    } finally {
+      if (origPair === undefined) delete globalThis.WebSocketPair;
+      else globalThis.WebSocketPair = origPair;
+    }
+  } finally {
+    await Promise.all([srvDefault.close(), srvAllowlist.close()]);
+  }
+});
+
+test("realtime RFC 6455 hardening: fragment flood cap (1009), pipelined frames > maxRxBufferBytes, UTF-8 close truncation", async () => {
+  const utf8Fatal = new TextDecoder("utf-8", { fatal: true });
+
+  const srv = await serveNode({
+    port: 0,
+    hostname: "127.0.0.1",
+    signals: false,
+    fetch: (req, ctx) => {
+      if (req.url?.pathname === "/ws-small") {
+        return WebSocket_upgrade(
+          ctx,
+          req,
+          (c, ws) => {
+            WsSocket_on_message(c, ws, (_c, text) => {
+              if (text === "close-utf8") {
+                // 122 ASCII bytes + 4-byte emoji = 126 bytes (splits right across byte 123)
+                WsSocket_close(ws, 1000, "a".repeat(122) + "😀extra");
+                return;
+              }
+              WsSocket_send(ws, `ok:${text.length}`);
+            });
+          },
+          { maxMessageBytes: 1024 }
+        );
+      }
+      return Response_text(404, "Not Found");
+    },
+  });
+
+  try {
+    // 1. Continuation fragment flood (> 1024 0-byte continuation frames) closes with 1009
+    {
+      const { status, client } = await rawUpgrade(srv.port, "/ws-small");
+      assert.equal(status, 101);
+      const chunks = [encodeClientFrame(0x1, Buffer.alloc(0), { fin: false })];
+      for (let i = 0; i < 1025; i++) {
+        chunks.push(encodeClientFrame(0x0, Buffer.alloc(0), { fin: false }));
+      }
+      client.socket.write(Buffer.concat(chunks));
+      const cf = await client.nextFrame();
+      assert.equal(cf.opcode, 0x8);
+      assert.equal(parseClosePayload(cf.payload).code, 1009);
+      client.destroy();
+    }
+
+    // 2. Pipelined valid frames totaling > maxRxBufferBytes (80 * 1000B = 80 KiB > 66560B) all succeed
+    {
+      const { status, client } = await rawUpgrade(srv.port, "/ws-small");
+      assert.equal(status, 101);
+      const payload = "x".repeat(1000);
+      const batch = [];
+      for (let i = 0; i < 80; i++) {
+        batch.push(encodeClientFrame(0x1, Buffer.from(payload, "utf8")));
+      }
+      client.socket.write(Buffer.concat(batch));
+      for (let i = 0; i < 80; i++) {
+        const f = await client.nextFrame();
+        assert.equal(f.opcode, 0x1);
+        assert.equal(f.payload.toString("utf8"), "ok:1000");
+      }
+      client.destroy();
+    }
+
+    // 3. Close reason truncation never splits a multi-byte UTF-8 codepoint at byte 123
+    {
+      const { status, client } = await rawUpgrade(srv.port, "/ws-small");
+      assert.equal(status, 101);
+      client.sendText("close-utf8");
+      const cf = await client.nextFrame();
+      assert.equal(cf.opcode, 0x8);
+      assert.ok(cf.payload.length <= 125);
+      const reasonBytes = cf.payload.subarray(2);
+      const decoded = utf8Fatal.decode(reasonBytes);
+      assert.equal(decoded, "a".repeat(122));
+      client.destroy();
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test("realtime async on_open race: buffers early frames and quick disconnects across Node, Bun handlers, and WebSocketPair", async () => {
+  // 1. Node serveNode: async on_open awaits DB lookup (40ms) before attaching on_message & on_close
+  let quickCloseReceived = null;
+  let quickCloseResolve;
+  const quickCloseDone = new Promise((r) => { quickCloseResolve = r; });
+
+  const srv = await serveNode({
+    port: 0,
+    hostname: "127.0.0.1",
+    signals: false,
+    fetch: (req, ctx) => {
+      if (req.url?.pathname === "/ws-slow-open") {
+        return WebSocket_upgrade(ctx, req, async (c, ws) => {
+          await new Promise((r) => setTimeout(r, 40));
+          WsSocket_on_message(c, ws, (_c, msg) => WsSocket_send(ws, `delayed:${msg}`));
+        });
+      }
+      if (req.url?.pathname === "/ws-slow-open-close") {
+        return WebSocket_upgrade(ctx, req, async (c, ws) => {
+          await new Promise((r) => setTimeout(r, 40));
+          WsSocket_on_close(c, ws, (_c, code, reason) => {
+            quickCloseReceived = { code, reason };
+            quickCloseResolve();
+          });
+        });
+      }
+      if (req.url?.pathname === "/ws-await-msg") {
+        return WebSocket_upgrade(ctx, req, async (c, ws) => {
+          let resolveMsg;
+          const gotMsg = new Promise((r) => { resolveMsg = r; });
+          WsSocket_on_message(c, ws, (_c, msg) => {
+            WsSocket_send(ws, `awaited:${msg}`);
+            resolveMsg();
+          });
+          await gotMsg;
+        });
+      }
+      return Response_text(404, "Not Found");
+    },
+  });
+
+  try {
+    // 1a. Early message sent immediately upon 101 arrives after async on_open finishes
+    {
+      const { status, client } = await rawUpgrade(srv.port, "/ws-slow-open");
+      assert.equal(status, 101);
+      client.sendText("early-bird");
+      const reply = await client.nextFrame();
+      assert.equal(reply.opcode, 0x1);
+      assert.equal(reply.payload.toString("utf8"), "delayed:early-bird");
+      client.destroy();
+    }
+
+    // 1b. Quick disconnect during async on_open still delivers on_close
+    {
+      quickCloseReceived = null;
+      const { status, client } = await rawUpgrade(srv.port, "/ws-slow-open-close");
+      assert.equal(status, 101);
+      client.sendClose(1000, "bye-fast");
+      await Promise.race([
+        quickCloseDone,
+        new Promise((_, rej) => setTimeout(() => rej(new Error("timed out waiting for quick on_close")), 2000)),
+      ]);
+      assert.deepEqual(quickCloseReceived, { code: 1000, reason: "bye-fast" });
+      client.destroy();
+    }
+
+    // 1c. Awaiting a message inside async on_open after attaching on_message does NOT deadlock
+    {
+      const { status, client } = await rawUpgrade(srv.port, "/ws-await-msg");
+      assert.equal(status, 101);
+      client.sendText("ping-no-deadlock");
+      const reply = await client.nextFrame();
+      assert.equal(reply.payload.toString("utf8"), "awaited:ping-no-deadlock");
+      client.destroy();
+    }
+  } finally {
+    await srv.close();
+  }
+
+  // 2. createBunWsHandlers: buffers early messages and close during async on_open in FIFO order
+  {
+    const log = [];
+    const handlers = createBunWsHandlers();
+    const fakeBunWs = {
+      data: {
+        upgradeDesc: {
+          ctx: undefined,
+          onOpen: async (_c, ws) => {
+            await new Promise((r) => setTimeout(r, 25));
+            WsSocket_on_message(ws, (m) => log.push(`msg:${m}`));
+            WsSocket_on_close(ws, (code, reason) => log.push(`close:${code}:${reason}`));
+          },
+        },
+        wsHandle: null,
+      },
+      send() {},
+      close() {},
+      readyState: 1,
+    };
+    handlers.open(fakeBunWs);
+    handlers.message(fakeBunWs, "first");
+    handlers.message(fakeBunWs, "second");
+    handlers.close(fakeBunWs, 1000, "done");
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(log, ["msg:first", "msg:second", "close:1000:done"]);
+  }
+
+  // 3. acceptWebSocketPair: buffers early messages and close during async on_open in FIFO order
+  {
+    const origPair = globalThis.WebSocketPair;
+    let clientEp = null;
+    class MockEndpoint extends EventTarget {
+      constructor() { super(); this.peer = null; }
+      accept() {}
+      send(data) { this.peer.dispatchEvent(new MessageEvent("message", { data })); }
+      close(code = 1000, reason = "") {
+        this.peer.dispatchEvent(Object.assign(new Event("close"), { code, reason }));
+      }
+    }
+    globalThis.WebSocketPair = class MockPair {
+      constructor() {
+        const c = new MockEndpoint();
+        const s = new MockEndpoint();
+        c.peer = s;
+        s.peer = c;
+        this[0] = c;
+        this[1] = s;
+        clientEp = c;
+      }
+    };
+    try {
+      const log = [];
+      acceptWebSocketPair({
+        ctx: undefined,
+        onOpen: async (_c, ws) => {
+          await new Promise((r) => setTimeout(r, 25));
+          WsSocket_on_message(ws, (m) => log.push(`msg:${m}`));
+          WsSocket_on_close(ws, (code, reason) => log.push(`close:${code}:${reason}`));
+        },
+      });
+      clientEp.send("cf-1");
+      clientEp.send("cf-2");
+      clientEp.close(1000, "cf-done");
+      await new Promise((r) => setTimeout(r, 50));
+      assert.deepEqual(log, ["msg:cf-1", "msg:cf-2", "close:1000:cf-done"]);
+    } finally {
+      if (origPair === undefined) delete globalThis.WebSocketPair;
+      else globalThis.WebSocketPair = origPair;
+    }
+  }
+});

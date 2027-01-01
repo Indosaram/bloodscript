@@ -43,9 +43,9 @@ fn server_block(env: types.Env, mut g: Gen, nodes: Vec<types.TMarkup>) -> str {
     view_flatten(nodes, mut items)
     let p = Page.new()
     g.open()
-    if items.len() == 1 && items[0] is .View { id, props, .. } {
+    if items.len() == 1 && items[0] is .View { id, type_args, props, .. } {
         g.uses.shown.push(id.clone())
-        let call = view_call(env, mut g, id, props)
+        let call = view_call(env, mut g, id, type_args, props)
         g.line("$call(out);")
         return "((out) => {\n${g.close()}})"
     }
@@ -260,16 +260,22 @@ priv fn server_part(env: types.Env, mut g: Gen, mut p: Page, n: types.TMarkup, p
             let v = expr(env, mut g, value)
             g.line("$$.putOut(out, ${v.code});")
         }
-        .View { id, props, .. } => {
+        .View { id, type_args, props, .. } => {
             if !g.uses.shown.contains(id) { g.uses.shown.push(id.clone()) }
-            let call = view_call(env, mut g, id, props)
+            let call = view_call(env, mut g, id, type_args, props)
             g.line("$$.partOut(out, (out) => $call(out));")
         }
         .Island { on, view } => {
-            let .View { id, props, .. } = view.view() else { return }
+            let .View { id, type_args, props, .. } = view.view() else { return }
             if !g.uses.islands.contains(id) { g.uses.islands.push(id.clone()) }
             let values = view_props(env, mut g, props)
-            g.line("$$.islandOut(out, ${gen_quote(types.def_key(id))}, ${gen_quote(on)}, ${g.item(id.module, id.name)}, ${g.ctx}, $values);")
+            let dargs = view_dict_args(env, mut g, id, type_args)
+            let target = if dargs.is_empty() {
+                g.item(id.module, id.name)
+            } else {
+                "($$c, $$p) => ${g.item(id.module, id.name)}($$c, ${std.text.join(dargs, ", ")}, $$p)"
+            }
+            g.line("$$.islandOut(out, ${gen_quote(types.def_key(id))}, ${gen_quote(on)}, $target, ${g.ctx}, $values);")
         }
         .Show { when, fallback, children } => {
             let cond = expr(env, mut g, when)

@@ -134,6 +134,7 @@ function wait(at, content, fallback, error, first, initErr) {
       if (r.loading.get()) s = 0;
     }
     if (s === 1) used.done = true;
+    if (s === 2) drop();
     state.set(s);
   };
   const retry = () => batch(() => {
@@ -173,7 +174,7 @@ export function portal(target, content) {
     const start = document.createComment("["), end = document.createComment("]");
     el.append(start, end);
     const at = place(null, start);
-    untrack(() => put(content, at));
     adopt(() => { at.empty(); start.remove(); end.remove(); });
+    untrack(() => put(content, at));
   });
 }

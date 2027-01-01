@@ -4,7 +4,6 @@ import { velocity_score } from "@/analytics.bls"
 export view App(authenticated: bool, user_email: str, points: List<f64>) {
     signal accent = "#2563eb"
     signal epoch = 0
-    signal should_fail = false
     let score = velocity_score(points)
     let on_mount = fn(node: DomNode) {
         on_cleanup(fn() {})
@@ -13,7 +12,7 @@ export view App(authenticated: bool, user_email: str, points: List<f64>) {
         epoch = epoch + 1
     }}>Refresh panel ({epoch})</button></header><section class="card"><h2>Sprint Velocity (Wasm)</h2><p class="score">{score}</p></section><Key by={epoch}><ErrorBoundary fallback={fn(info, reset) {
         <p class="error">Recovered widget error: {info.message} <button on:click={reset}>Retry</button></p>
-    }}><section class="card"><Show when={!should_fail} fallback={<p>Resetting...</p>}><p>Live metrics healthy.</p></Show><button class="btn secondary" on:click|once={fn() {
+    }}><section class="card"><p>Live metrics healthy.</p><button class="btn secondary" on:click|once={fn() {
         accent = "#0f766e"
     }}>Apply accent</button></section></ErrorBoundary></Key></Show></main></>
 }

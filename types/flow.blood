@@ -514,21 +514,23 @@ priv fn flow_check_try(
     let pushed = cx.frames.len() > 0
     if pushed {
         let last = cx.frames.len() - 1
-        cx.frames[last].tries.push(err_var.clone())
+        cx.frames[last].tries.push(TryFrame { err: err_var.clone(), raised: false })
     }
 
     let (tbody, body_ty) = check_block(env, mut cx, body, expect)
 
+    let try_raised = false
     if pushed && cx.frames.len() > 0 {
         let last = cx.frames.len() - 1
         if cx.frames[last].tries.len() > 0 {
-            let _ = cx.frames[last].tries.pop() ?? Ty.Error
+            let popped = cx.frames[last].tries.pop() ?? TryFrame { err: Ty.Error, raised: false }
+            try_raised = popped.raised
         }
     }
 
     let err_head = cx.infer.head(err_var)
-    let raised = match err_head {
-        .Var { id } => id != err_var_id,
+    let raised = try_raised || match err_head {
+        .Var { id } => id != err_var_id || (id < cx.infer.lits.len() && cx.infer.lits[id] != .Any),
         _ => true,
     }
 
@@ -568,7 +570,8 @@ priv fn flow_check_propagate(env: Env, mut cx: Cx, inner: Box<syntax.Expr>, span
             let last = cx.frames.len() - 1
             let target: Option<Ty> = if cx.frames[last].tries.len() > 0 {
                 let t_last = cx.frames[last].tries.len() - 1
-                .Some(cx.frames[last].tries[t_last].clone())
+                cx.frames[last].tries[t_last].raised = true
+                .Some(cx.frames[last].tries[t_last].err.clone())
             } else {
                 cx.frames[last].fails.clone()
             }

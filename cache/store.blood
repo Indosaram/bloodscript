@@ -293,10 +293,21 @@ pub fn Store.get_all(mut s: Store, keys: Vec<Key>) -> Vec<Option<Entry>> needs {
         return out
     }
     try {
-        store_get_all(s.path, keys)?
+        let lock = std.sys.Fs.lock_path("${s.path}.lock")?
+        defer std.sys.Fs.Lock.release(move lock)
+        try {
+            store_get_all(s.path, keys)?
+        } catch {
+            e => {
+                s.warning = .Some("cache read failed: ${bsqlite.error_text(e)}")
+                let none: Vec<Option<Entry>> = []
+                for _ in keys { none.push(.None) }
+                none
+            }
+        }
     } catch {
         e => {
-            s.warning = .Some("cache read failed: ${bsqlite.error_text(e)}")
+            s.warning = .Some("cache is locked: $e")
             let none: Vec<Option<Entry>> = []
             for _ in keys { none.push(.None) }
             none

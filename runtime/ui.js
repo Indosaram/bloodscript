@@ -110,11 +110,14 @@ function flush() {
   const runs = new Map();
   depth++;
   try {
-    while (queue.length || (queue = later.reverse(), later = [], n = queue.length)) {
+    while (queue.length || (queue = later.reverse(), later = [], n = 0, queue.length)) {
       if (queue.length > n) queue.sort((a, b) => b.rank - a.rank);
       n = queue.length - 1;
       const node = queue.pop(), times = (runs.get(node) ?? 0) + 1;
-      if (times > 100) { queue = []; later = []; trap("reactive_cycle"); }
+      if (times > 100) {
+        for (const q of (queue.push(node, ...later), queue)) if (q.state < 3) q.state = 0;
+        queue = []; later = []; trap("reactive_cycle");
+      }
       runs.set(node, times);
       try { if (node.state !== 3) refresh(node); } catch (e) { if (!onErr(node, e)) failed ??= [e]; }
     }
@@ -153,7 +156,7 @@ function parse(t) {
 export function open(t) {
   if (cursor !== undefined) {
     const tag = /^<([\w-]+)/.exec(t.html);
-    if (!cursor || (tag && tag[1] !== cursor.localName)) throw new Error("expected " + t.html);
+    if (!cursor || (tag && tag[1] !== cursor.localName)) trap("hydration", "expected " + t.html);
     return cursor;
   }
   const node = (t.node ?? parse(t)).cloneNode(true);
@@ -228,67 +231,77 @@ function remove(row) {
 // With live set, body takes the item as a signal and rows survive a new item with the same key.
 export function each(el, start, list, key, body, live, fb) {
   const at = place(el, start);
-  let rows = [], fbScope;
+  let rows = [], fbScope, added;
   adopt(() => { for (const row of rows) dispose(row.scope); if (fbScope) dispose(fbScope); });
   const create = (k, item, before) => {
     const row = { k, item: live ? signal(item) : item, first: null, last: null, scope: null };
-    row.scope = scope(() => {
-      row.first = body(row.item)(at.parent, before);
-      row.last = lastNode;
-    }, true);
+    try {
+      scope((s) => { row.scope = s; row.first = body(row.item)(at.parent, before); row.last = lastNode; }, true);
+    } catch (e) {
+      if (row.scope) dispose(row.scope);
+      throw e;
+    }
+    added.push(row);
     return row;
   };
   render(() => {
     const items = list();
     untrack(() => {
-      const old = rows, n = items.length;
-      if (!n) {
-        rows = [];
-        if (old.length) { for (const row of old) dispose(row.scope); at.empty(); }
-        if (fb) fbScope ??= scope(() => insert(el, start, fb), true);
-        return;
-      }
-      const seen = new Map();
-      const add = (x) => {
-        const k = key(x);
-        if (seen.has(k)) trap("duplicate_key", String(k));
-        seen.set(k, -1);
-        return k;
-      };
-      if (!old.length) {
-        rows = items.map(add).map((k, i) => (fbScope && (fbScope = dispose(fbScope), at.empty()), create(k, items[i], at.before)));
-        return;
-      }
-      const next = new Array(n);
-      let head = 0, hi = n, oh = old.length;
-      // Rows at both ends that kept their place need no work.
-      while (head < hi && head < oh && old[head].k === key(items[head])) next[head] = old[head++];
-      while (head < hi && head < oh && old[oh - 1].k === key(items[hi - 1])) next[--hi] = old[--oh];
-      const keys = items.slice(head, hi).map(add);
-      if (seen.size) for (let i = 0; i < old.length; i++) {
-        const k = old[i].k;
-        if (seen.has(k)) i < head || i >= oh ? trap("duplicate_key", String(k)) : seen.set(k, i);
-      }
-      for (let i = head; i < oh; i++) if (!seen.has(old[i].k)) remove(old[i]);
-      let before = next[hi]?.first ?? at.before;
-      const olds = keys.map((k) => seen.get(k));
-      let [keep, prev] = longest(olds);
-      for (let i = hi - 1; i >= head; i--) {
-        const o = olds[i - head];
-        const row = (next[i] = o < 0 ? create(keys[i - head], items[i], before) : old[o]);
-        if (i - head === keep) keep = prev[keep];
-        else if (o >= 0) nodes(row, (m) => at.parent.insertBefore(m, before));
-        before = row.first;
-      }
-      rows = next;
-      for (let i = 0; i < n; i++) {
-        const row = next[i];
-        if (live) row.item.set(items[i]);
-        else if (row.item !== items[i]) {
-          const after = row.last.nextSibling;
-          remove(row);
-          next[i] = create(row.k, items[i], after);
+      added = [];
+      try {
+        const old = rows, n = items.length;
+        if (!n) {
+          rows = [];
+          if (old.length) { for (const row of old) dispose(row.scope); at.empty(); }
+          if (fb) fbScope ??= scope(() => insert(el, start, fb), true);
+          return;
         }
+        const seen = new Map();
+        const add = (x) => {
+          const k = key(x);
+          if (seen.has(k)) trap("duplicate_key", String(k));
+          seen.set(k, -1);
+          return k;
+        };
+        if (!old.length) {
+          rows = items.map(add).map((k, i) => (fbScope && (fbScope = dispose(fbScope), at.empty()), create(k, items[i], at.before)));
+          return;
+        }
+        const next = new Array(n);
+        let head = 0, hi = n, oh = old.length;
+        // Rows at both ends that kept their place need no work.
+        while (head < hi && head < oh && old[head].k === key(items[head])) next[head] = old[head++];
+        while (head < hi && head < oh && old[oh - 1].k === key(items[hi - 1])) next[--hi] = old[--oh];
+        const keys = items.slice(head, hi).map(add);
+        if (seen.size) for (let i = 0; i < old.length; i++) {
+          const k = old[i].k;
+          if (seen.has(k)) i < head || i >= oh ? trap("duplicate_key", String(k)) : seen.set(k, i);
+        }
+        for (let i = head; i < oh; i++) if (!seen.has(old[i].k)) remove(old[i]);
+        let before = next[hi]?.first ?? at.before;
+        const olds = keys.map((k) => seen.get(k));
+        let [keep, prev] = longest(olds);
+        for (let i = hi - 1; i >= head; i--) {
+          const o = olds[i - head];
+          const row = (next[i] = o < 0 ? create(keys[i - head], items[i], before) : old[o]);
+          if (i - head === keep) keep = prev[keep];
+          else if (o >= 0) nodes(row, (m) => at.parent.insertBefore(m, before));
+          before = row.first;
+        }
+        rows = next;
+        for (let i = 0; i < n; i++) {
+          const row = next[i];
+          if (live) row.item.set(items[i]);
+          else if (row.item !== items[i]) {
+            const after = row.last.nextSibling;
+            remove(row);
+            next[i] = create(row.k, items[i], after);
+          }
+        }
+      } catch (e) {
+        for (const row of added) remove(row);
+        rows = rows.filter((r) => r.scope.state !== 3);
+        throw e;
       }
     });
   });

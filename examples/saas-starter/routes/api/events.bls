@@ -1,8 +1,26 @@
 import { Clock } from "std/shared"
-import { Sse } from "std/server"
-import { HttpResponse, Request } from "std/http"
+import { Crypto } from "std/crypto"
+import { Db, DbValue, Sse } from "std/server"
+import { Cookie, HttpResponse, Request } from "std/http"
 
-export fn get(req: Request) -> HttpResponse needs { Clock } {
+export async fn get(req: Request) -> HttpResponse needs { Clock, Crypto, Db } {
+    let cookie_header = req.headers.get("cookie") ?? ""
+    let token = Cookie.parse_header(cookie_header).get("session") ?? ""
+    if token.is_empty() {
+        return HttpResponse.text(401, "unauthorized")
+    }
+    let token_hash = Crypto.sha256_hex(token)
+    let now_ms = Clock.now_unix_ms()
+    let rows = try {
+        await Db.query("SELECT 1 FROM sessions WHERE token_hash = ? AND expires_at > ? LIMIT 1", [DbValue.Text(token_hash), DbValue.Int(now_ms)])?
+    } catch {
+        _ => {
+            return HttpResponse.text(500, "database error")
+        }
+    }
+    if rows.is_empty() {
+        return HttpResponse.text(401, "unauthorized")
+    }
     Sse.stream(async fn(send) {
         send("connected")
         await Clock.sleep_ms(10)

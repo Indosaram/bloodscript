@@ -1430,7 +1430,7 @@ test "t22_dev_compile_site_differential_fuzz" {
     }
 }
 
-/// The fullstack template ships a Db-backed API route with inline tests and builds end-to-end.
+/// The fullstack template ships a Db-backed API route with inline tests, migrates, builds, and serves HTTP end-to-end.
 test "t25_fullstack_template_checks_tests_and_builds" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
         let got = cli_run("fullstack-tmpl", "set -e
@@ -1438,13 +1438,195 @@ $$bls new app --template fullstack >/dev/null
 cd app
 $$bls check >/dev/null
 $$bls test --all
+$$bls db migrate
 $$bls build >/dev/null
 test -f routes/api/items.bls
 test -f out/server.js
 test -f out/routes.server.js
-echo OK")?
+node - <<'EOF'
+const net = require(\"node:net\");
+const http = require(\"node:http\");
+const { spawn } = require(\"node:child_process\");
+const assert = require(\"node:assert/strict\");
+
+const freePort = () => new Promise((res, rej) => {
+  const s = net.createServer();
+  s.once(\"error\", rej);
+  s.listen(0, \"127.0.0.1\", () => {
+    const p = s.address().port;
+    s.close(() => res(p));
+  });
+});
+
+const req = (port, method, path, body) => new Promise((res, rej) => {
+  const headers = body ? { \"content-type\": \"application/json\", \"content-length\": String(Buffer.byteLength(body)) } : {};
+  const r = http.request({ host: \"127.0.0.1\", port, method, path, headers }, (m) => {
+    const bufs = [];
+    m.on(\"data\", (c) => bufs.push(c));
+    m.on(\"end\", () => res({ status: m.statusCode, body: Buffer.concat(bufs).toString() }));
+  });
+  r.on(\"error\", rej);
+  if (body) r.write(body);
+  r.end();
+});
+
+(async () => {
+  const port = await freePort();
+  const child = spawn(process.execPath, [\"out/server.js\"], {
+    env: Object.assign({}, process.env, { PORT: String(port), HOST: \"127.0.0.1\" }),
+    stdio: [\"ignore\", \"pipe\", \"pipe\"],
+  });
+  let errLog = \"\";
+  child.stderr.on(\"data\", (d) => errLog += d);
+  let exited = false;
+  const exitP = new Promise((r) => child.once(\"exit\", (code, sig) => { exited = true; r({ code, sig }); }));
+  try {
+    const deadline = Date.now() + 10000;
+    let health = null;
+    while (Date.now() < deadline) {
+      if (exited) throw new Error(\"server exited early: \" + errLog);
+      try {
+        health = await req(port, \"GET\", \"/api/health\");
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+    assert.ok(health, \"server did not become ready: \" + errLog);
+    assert.equal(health.status, 200);
+    assert.equal(health.body, \"ok\");
+
+    const postRes = await req(port, \"POST\", \"/api/items\", JSON.stringify({ title: \"first-item\" }));
+    assert.equal(postRes.status, 201);
+
+    const listRes = await req(port, \"GET\", \"/api/items\");
+    assert.equal(listRes.status, 200);
+    assert.ok(listRes.body.includes(\"first-item\"));
+
+    const homeRes = await req(port, \"GET\", \"/\");
+    assert.equal(homeRes.status, 200);
+    assert.ok(homeRes.body.includes(\"<!doctype html>\"));
+    assert.ok(homeRes.body.includes(\"Clicked 0\"));
+
+    child.kill(\"SIGINT\");
+    const fin = await exitP;
+    assert.equal(fin.code, 0);
+    console.log(\"OK\");
+  } finally {
+    if (!exited) child.kill(\"SIGKILL\");
+  }
+})().catch((e) => { console.error(e); process.exit(1); });
+EOF")?
         assert got.contains("items get returns empty list")
         assert got.contains("1 passed, 0 failed")
+        assert got.contains("applied 001_init.sql")
+        assert got.ends_with("OK\n")
+    }
+}
+
+/// The saas-starter example checks, tests, migrates, builds, and enforces hashed sessions and SSE auth.
+test "t25_saas_starter_checks_and_builds" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("saas-starter", "set -e
+cp -R \"$$root/examples/saas-starter/.\" .
+$$bls check >/dev/null
+$$bls test --all
+$$bls db migrate
+$$bls build >/dev/null
+test -f out/server.js
+test -f out/routes.server.js
+node - <<'EOF'
+const net = require(\"node:net\");
+const http = require(\"node:http\");
+const { spawn } = require(\"node:child_process\");
+const assert = require(\"node:assert/strict\");
+
+const freePort = () => new Promise((res, rej) => {
+  const s = net.createServer();
+  s.once(\"error\", rej);
+  s.listen(0, \"127.0.0.1\", () => {
+    const p = s.address().port;
+    s.close(() => res(p));
+  });
+});
+
+const req = (port, method, path, headers, body) => new Promise((res, rej) => {
+  const h = Object.assign({}, headers || {});
+  if (body) h[\"content-length\"] = String(Buffer.byteLength(body));
+  const r = http.request({ host: \"127.0.0.1\", port, method, path, headers: h }, (m) => {
+    const bufs = [];
+    m.on(\"data\", (c) => bufs.push(c));
+    m.on(\"end\", () => res({ status: m.statusCode, headers: m.headers, body: Buffer.concat(bufs).toString() }));
+  });
+  r.on(\"error\", rej);
+  if (body) r.write(body);
+  r.end();
+});
+
+(async () => {
+  const port = await freePort();
+  const origin = \"http://127.0.0.1:\" + port;
+  const child = spawn(process.execPath, [\"out/server.js\"], {
+    env: Object.assign({}, process.env, { PORT: String(port), HOST: \"127.0.0.1\", APP_ORIGIN: origin }),
+    stdio: [\"ignore\", \"pipe\", \"pipe\"],
+  });
+  let errLog = \"\";
+  child.stderr.on(\"data\", (d) => errLog += d);
+  let exited = false;
+  const exitP = new Promise((r) => child.once(\"exit\", (code, sig) => { exited = true; r({ code, sig }); }));
+  try {
+    const deadline = Date.now() + 10000;
+    let home = null;
+    while (Date.now() < deadline) {
+      if (exited) throw new Error(\"server exited early: \" + errLog);
+      try {
+        home = await req(port, \"GET\", \"/\");
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+    assert.ok(home && home.status === 200, \"server did not become ready: \" + errLog);
+
+    const sseUnauth = await req(port, \"GET\", \"/api/events\");
+    assert.equal(sseUnauth.status, 401);
+
+    const tooLong = await req(port, \"POST\", \"/login\", {
+      origin,
+      \"content-type\": \"application/x-www-form-urlencoded\",
+    }, \"email=Alice@Example.COM&password=\" + \"a\".repeat(201));
+    assert.equal(tooLong.status, 400);
+
+    const signup = await req(port, \"POST\", \"/login\", {
+      origin,
+      \"content-type\": \"application/x-www-form-urlencoded\",
+    }, \"email=+Alice@Example.COM+&password=supersecret123\");
+    assert.equal(signup.status, 302);
+    const setCookie = (signup.headers[\"set-cookie\"] || [])[0] || \"\";
+    const m = setCookie.match(/session=([^;]+)/);
+    assert.ok(m, \"missing session cookie: \" + setCookie);
+    const cookieHeader = \"session=\" + m[1];
+
+    const dash = await req(port, \"GET\", \"/dashboard\", { cookie: cookieHeader });
+    assert.equal(dash.status, 200);
+    assert.ok(dash.body.includes(\"alice@example.com\"));
+
+    const sseAuth = await req(port, \"GET\", \"/api/events\", { cookie: cookieHeader });
+    assert.equal(sseAuth.status, 200);
+    assert.ok(sseAuth.body.includes(\"connected\") && sseAuth.body.includes(\"heartbeat\"));
+
+    child.kill(\"SIGINT\");
+    const fin = await exitP;
+    assert.equal(fin.code, 0);
+    console.log(\"OK\");
+  } finally {
+    if (!exited) child.kill(\"SIGKILL\");
+  }
+})().catch((e) => { console.error(e); process.exit(1); });
+EOF")?
+        assert got.contains("velocity score computes deterministic weighted average")
+        assert got.contains("1 passed, 0 failed")
+        assert got.contains("applied 001_init.sql")
         assert got.ends_with("OK\n")
     }
 }

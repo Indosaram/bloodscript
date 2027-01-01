@@ -271,7 +271,13 @@ priv fn default_validate_expr(e: TExpr, mut cx: Cx) {
                 default_validate_expr(a.body, mut cx)
             }
         }
-        .Provide { body, .. } | .Block { block: body } => default_validate_block(body, mut cx),
+        .Provide { layers, body } => {
+            for l in layers {
+                for a in l.args { default_validate_expr(a, mut cx) }
+            }
+            default_validate_block(body, mut cx)
+        }
+        .Block { block: body } => default_validate_block(body, mut cx),
         .Try { body, arms, .. } => {
             default_validate_block(body, mut cx)
             for a in arms {
@@ -538,7 +544,15 @@ priv fn subst_default_expr(e: TExpr, tmap: Map<str, Ty>, offset: u64, sp: syntax
                 body: subst_default_block(body, tmap, offset, sp),
             }
         }
-        .Provide { layers, body } => .Provide { layers: layers.clone(), body: subst_default_block(body, tmap, offset, sp) },
+        .Provide { layers, body } => {
+            let out_layers: Vec<LayerUse> = []
+            for l in layers {
+                let out_args: Vec<TExpr> = []
+                for a in l.args { out_args.push(subst_default_expr(a, tmap, offset, sp)) }
+                out_layers.push(LayerUse { layer: l.layer.clone(), service: l.service.clone(), args: out_args })
+            }
+            .Provide { layers: out_layers, body: subst_default_block(body, tmap, offset, sp) }
+        }
         .Try { body, error, arms } => .Try {
             body: subst_default_block(body, tmap, offset, sp),
             error: subst(error, tmap, emap),

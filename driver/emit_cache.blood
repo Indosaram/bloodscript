@@ -35,9 +35,11 @@ pub fn emit_mode_tag(mode: js.Mode) -> str {
     }
 }
 
-pub fn emit_slot_key(out_path: str, runtime: str, hot: bool) -> str {
+pub fn emit_slot_key(out_path: str, mode: js.Mode, runtime: str, hot: bool, need_maps: bool) -> str {
+    let m = emit_mode_tag(mode)
     let h = if hot { "1" } else { "0" }
-    "$out_path\n$runtime\n$h"
+    let nm = if need_maps { "1" } else { "0" }
+    "$out_path\n$m\n$runtime\n$h\n$nm"
 }
 
 /// Unique direct imported module paths of `m`, sorted.
@@ -142,6 +144,7 @@ pub fn emit_base_key_hash(
     compiler: str,
     mode: js.Mode,
     hot: bool,
+    need_maps: bool,
     runtime: str,
     m: hir.Module,
     dep_sig_hash: str,
@@ -149,11 +152,13 @@ pub fn emit_base_key_hash(
 ) -> str {
     let src_h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(m.source)))
     let h = if hot { "1" } else { "0" }
+    let nm = if need_maps { "1" } else { "0" }
     hir.hash_parts([
-        "emit-v1",
+        "emit-v2",
         compiler.clone(),
         emit_mode_tag(mode),
         h,
+        nm,
         runtime.clone(),
         m.path.clone(),
         src_h,

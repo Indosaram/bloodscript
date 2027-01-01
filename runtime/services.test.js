@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -82,6 +83,17 @@ describe("browserServices", () => {
     const phc = await ctx.std$Crypto.hash_password("pw", { iterations: 1000 });
     assert.equal(await ctx.std$Crypto.verify_password("pw", phc), true);
     assert.equal(await ctx.std$Crypto.verify_password("nope", phc), false);
+
+    // Browser Crypto.random_token & synchronous pure-JS sha256_hex
+    const bTok1 = ctx.std$Crypto.random_token(32);
+    const bTok2 = ctx.std$Crypto.random_token(32);
+    assert.match(bTok1, /^[A-Za-z0-9_-]{43}$/);
+    assert.notEqual(bTok1, bTok2);
+    assert.throws(() => ctx.std$Crypto.random_token(0), (e) => e instanceof Trap && e.code === "panic");
+    assert.throws(() => ctx.std$Crypto.random_token(-1), (e) => e instanceof Trap && e.code === "panic");
+    for (const s of ["", "abc", "a".repeat(55), "a".repeat(56), "a".repeat(64), "a".repeat(130), "한국어 🚀 café"]) {
+      assert.equal(ctx.std$Crypto.sha256_hex(s), createHash("sha256").update(s, "utf8").digest("hex"));
+    }
 
     const r = ctx.std$Random.next_f64();
     assert.ok(r >= 0 && r < 1);
@@ -259,6 +271,129 @@ describe("browserServices", () => {
           (err) => err instanceof Fail && err.value.tag === 0 && err[aborted] === true,
         );
       },
+    );
+  });
+
+  it("enforces outbound URL scheme allowlist, response size cap, and forwards signal/redirect/credentials", async () => {
+    let fetchCalls = 0;
+    let lastInit = null;
+    const ctx = browserServices({
+      fetch: async (url, init) => {
+        fetchCalls++;
+        lastInit = init;
+        if (url === "/rel-ok" || url === "./api/note") {
+          return new Response("ok-rel", { status: 200 });
+        }
+        if (url === "https://example.test/declared-big") {
+          return new Response("small", {
+            status: 200,
+            headers: { "content-length": String(60 * 1024 * 1024) },
+          });
+        }
+        if (url === "https://example.test/stream-big") {
+          const rs = new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(10));
+              controller.enqueue(new Uint8Array(10));
+              controller.close();
+            },
+          });
+          return new Response(rs, { status: 200 });
+        }
+        if (url === "https://example.test/opts") {
+          return new Response("opts-ok", { status: 200 });
+        }
+        if (url === "https://example.test/abortable") {
+          return new Promise((_res, rej) => {
+            init.signal.addEventListener("abort", () => rej(new Error("aborted")));
+          });
+        }
+        return new Response("ok", { status: 200 });
+      },
+    });
+
+    // Reject disallowed URL schemes, protocol-relative URLs, and control characters before calling fetch
+    for (const bad of [
+      "file:///etc/passwd",
+      "data:text/html,<script>1</script>",
+      "blob:https://example.test/123",
+      "ftp://example.test/a",
+      "javascript:alert(1)",
+      "//evil.example/path",
+      "https://example.test/\r\nX-Inject: 1",
+    ]) {
+      await assert.rejects(
+        () => ctx.std$Http.get(bad),
+        (err) => err instanceof Fail && err.value.tag === 0 && err.value._0 === "unsupported url protocol",
+      );
+      await assert.rejects(
+        () => ctx.std$Http.send({ method: { tag: 0 }, url: bad }),
+        (err) => err instanceof Fail && err.value.tag === 0 && err.value._0 === "unsupported url protocol",
+      );
+    }
+    assert.equal(fetchCalls, 0);
+
+    // Allow relative URLs without scheme
+    const r1 = await ctx.std$Http.get("/rel-ok");
+    assert.equal(r1.body, "ok-rel");
+    const r2 = await ctx.std$Http.send({ method: { tag: 0 }, url: "./api/note" });
+    assert.equal(new TextDecoder().decode(r2.body._0), "ok-rel");
+
+    // Default 50 MiB Content-Length cap in both get() and send()
+    await assert.rejects(
+      () => ctx.std$Http.get("https://example.test/declared-big"),
+      (err) => err instanceof Fail && err.value.tag === 0 && err.value._0 === "response too large",
+    );
+    await assert.rejects(
+      () => ctx.std$Http.send({ method: { tag: 0 }, url: "https://example.test/declared-big" }),
+      (err) => err instanceof Fail && err.value.tag === 0 && err.value._0 === "response too large",
+    );
+
+    // Streamed body cap via req.max_bytes and stdHttp({ maxResponseBytes })
+    await assert.rejects(
+      () => ctx.std$Http.send({ method: { tag: 0 }, url: "https://example.test/stream-big", max_bytes: 15 }),
+      (err) => err instanceof Fail && err.value.tag === 0 && err.value._0 === "response too large",
+    );
+    const cappedHttp = stdHttp({
+      maxResponseBytes: 15,
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(new TextEncoder().encode("0123456789"));
+              c.enqueue(new TextEncoder().encode("0123456789"));
+              c.close();
+            },
+          }),
+          { status: 200 },
+        ),
+    });
+    await assert.rejects(
+      () => cappedHttp.get("https://example.test/stream-big"),
+      (err) => err instanceof Fail && err.value.tag === 0 && err.value._0 === "response too large",
+    );
+
+    // Forward redirect, credentials, and req.signal in makeHttp.send
+    await ctx.std$Http.send({
+      method: { tag: 0 },
+      url: "https://example.test/opts",
+      redirect: { tag: 1, _0: "manual" },
+      credentials: "include",
+    });
+    assert.equal(lastInit.redirect, "manual");
+    assert.equal(lastInit.credentials, "include");
+
+    const reqAc = new AbortController();
+    const p = ctx.std$Http.send({
+      method: { tag: 0 },
+      url: "https://example.test/abortable",
+      signal: reqAc.signal,
+      timeout_ms: 5000,
+    });
+    queueMicrotask(() => reqAc.abort(new Error("user cancel")));
+    await assert.rejects(
+      () => p,
+      (err) => err instanceof Fail && err.value.tag === 0 && err[aborted] === true,
     );
   });
 
@@ -619,6 +754,23 @@ describe("serverServices", () => {
           assert.equal(persisted[1].v, "2");
         } finally {
           await direct.close();
+        }
+
+        // Concurrent Sqlite.open() calls serialize cleanly without leaking worker pools
+        const fileA = join(dir, "concurrent_a.db");
+        const fileB = join(dir, "concurrent_b.db");
+        await Promise.all([ctx.std$Sqlite.open(fileA), ctx.std$Sqlite.open(fileB)]);
+        await ctx.std$Sqlite.exec("CREATE TABLE win (v TEXT);");
+        await ctx.std$Sqlite.execute("INSERT INTO win VALUES (?)", [DbValue.Text("b")]);
+        await ctx.std$Sqlite.close();
+
+        const checkB = await openSqlite(fileB);
+        try {
+          const rowsB = await checkB.query("SELECT v FROM win", []);
+          assert.equal(rowsB.length, 1);
+          assert.equal(rowsB[0].v, "b");
+        } finally {
+          await checkB.close();
         }
       } finally {
         await rm(dir, { recursive: true, force: true });

@@ -202,6 +202,7 @@ function makeScopedDb(client, rootPool, state, isScopeOpen = () => state.active)
   const db = {
     typed: true,
     isBloodScriptDb: true,
+    dialect: "postgres",
 
     async query(sql, args = []) {
       assertActive();
@@ -290,6 +291,7 @@ export function wrapPostgresPool(pool) {
   const db = {
     typed: true,
     isBloodScriptDb: true,
+    dialect: "postgres",
 
     async query(sql, args = []) {
       try {
@@ -333,6 +335,7 @@ export function wrapPostgresPool(pool) {
         try {
           await client.query("BEGIN");
         } catch (err) {
+          state.poisoned = true;
           if (err instanceof Fail) throw err;
           throw new Fail(mapPgError(err));
         }
@@ -381,12 +384,26 @@ export function wrapPostgresPool(pool) {
   return db;
 }
 
+function attachPoolErrorListener(pool, onError) {
+  if (typeof pool?.on !== "function") return;
+  if (typeof onError === "function") {
+    pool.on("error", onError);
+    return;
+  }
+  const existing = typeof pool.listenerCount === "function" ? pool.listenerCount("error") : 0;
+  if (existing === 0) {
+    pool.on("error", () => {});
+  }
+}
+
 export async function connectPostgres(poolOrUrl, opts = {}) {
+  const { onError, ...poolOpts } = opts ?? {};
   if (
     poolOrUrl !== null &&
     typeof poolOrUrl === "object" &&
     typeof poolOrUrl.query === "function"
   ) {
+    attachPoolErrorListener(poolOrUrl, onError);
     return wrapPostgresPool(poolOrUrl);
   }
   let pg;
@@ -415,6 +432,7 @@ export async function connectPostgres(poolOrUrl, opts = {}) {
   if (!Pool) {
     throw new Fail(DbError.Connection("pg module did not export Pool"));
   }
-  const pool = new Pool({ connectionString: poolOrUrl, ...opts });
+  const pool = new Pool({ connectionString: poolOrUrl, ...poolOpts });
+  attachPoolErrorListener(pool, onError);
   return wrapPostgresPool(pool);
 }

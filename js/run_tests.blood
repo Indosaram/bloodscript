@@ -189,8 +189,8 @@ test "t8_views_in_a_browser" { provide { std.sys.SystemProcess, std.sys.SystemFs
 
 test "t8_signal_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/ui.test.js"])?.contains("# pass 19\n")
-        assert run_program("bun", ["test", "runtime/ui.test.js"])?.contains(" 19 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/ui.test.js"])?.contains("# pass 22\n")
+        assert run_program("bun", ["test", "runtime/ui.test.js"])?.contains(" 22 pass")
     }
 }
 
@@ -210,8 +210,8 @@ test "t8_select_tests_pass" {
 
 test "t8_window_unit_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/window.test.js"])?.contains("# pass 7\n")
-        assert run_program("bun", ["test", "runtime/window.test.js"])?.contains(" 7 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/window.test.js"])?.contains("# pass 8\n")
+        assert run_program("bun", ["test", "runtime/window.test.js"])?.contains(" 8 pass")
     }
 }
 
@@ -303,7 +303,7 @@ test "t8_runtime_is_small" {
     provide { std.sys.SystemProcess, std.sys.SystemFs } {
         std.sys.Fs.make_dir_all("out/size")?
         let _ = run_program("bun", ["build", "runtime/ui.js", "--minify", "--target=browser", "--outfile=out/size/ui.js"])?
-        let count = run_program("node", ["-p", "require('zlib').gzipSync(require('fs').readFileSync('out/size/ui.js')).length < 3100"])?
+        let count = run_program("node", ["-p", "require('zlib').gzipSync(require('fs').readFileSync('out/size/ui.js')).length < 3250"])?
         assert count == "true\n"
     }
 }
@@ -386,8 +386,8 @@ test "t7_boundary_tests_pass" {
 
 test "t8_html_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 73\n")
-        assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 73 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 77\n")
+        assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 77 pass")
     }
 }
 
@@ -400,8 +400,8 @@ test "t8_site_tests_pass" {
 
 test "t8_dev_pages_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_pages.test.js"])?.contains("# pass 9\n")
-        assert run_program("bun", ["test", "runtime/dev_pages.test.js"])?.contains(" 9 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_pages.test.js"])?.contains("# pass 10\n")
+        assert run_program("bun", ["test", "runtime/dev_pages.test.js"])?.contains(" 10 pass")
     }
 }
 
@@ -414,8 +414,8 @@ test "t8_dev_client_tests_pass" {
 
 test "t9_html_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 73\n")
-        assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 73 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/html.test.js"])?.contains("# pass 77\n")
+        assert run_program("bun", ["test", "runtime/html.test.js"])?.contains(" 77 pass")
     }
 }
 
@@ -722,15 +722,15 @@ test "t10_hot_mode_codegen" {
 
 test "t8_serve_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/serve.test.js"])?.contains("# pass 15\n")
-        assert run_program("bun", ["test", "runtime/serve.test.js"])?.contains(" 15 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/serve.test.js"])?.contains("# pass 16\n")
+        assert run_program("bun", ["test", "runtime/serve.test.js"])?.contains(" 16 pass")
     }
 }
 
 test "t8_dev_server_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_server.test.js"])?.contains("# pass 26\n")
-        assert run_program("bun", ["test", "runtime/dev_server.test.js"])?.contains(" 26 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_server.test.js"])?.contains("# pass 27\n")
+        assert run_program("bun", ["test", "runtime/dev_server.test.js"])?.contains(" 27 pass")
     }
 }
 

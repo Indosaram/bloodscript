@@ -97,6 +97,7 @@ priv fn test_run_once(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     }
     if !r.diags.is_empty() { return print_report(o, r, [])? }
     let store = cache.Store.open(".bls/cache.db")?
+    let use_cache = o.seed.is_empty() && o.timeout.is_empty()
     let names: Set<str> = Set.new()
     let picked: Vec<Picked> = []
     let entries: Vec<str> = []
@@ -114,11 +115,13 @@ priv fn test_run_once(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
                 space: "test", project: "", compiler: SOURCE_HASH, target: o.engine.clone(), options: if o.browser { "browser" } else { "" },
                 module: t.id.module.clone(), name: t.id.name.clone(), sig_hash: "", body_hash: "",
             }
-            let last = store.get(key)
             let seed = ""
-            if last is .Some(e) {
-                if e.value == "ok ${t.hash}" && t.stable && !o.all { skipped += 1; continue }
-                if e.value.starts_with("failed ") { seed = e.value[7..e.value.len()].clone() }
+            if use_cache {
+                let last = store.get(key)
+                if last is .Some(e) {
+                    if e.value == "ok ${t.hash}" && t.stable && !o.all { skipped += 1; continue }
+                    if e.value.starts_with("failed ") { seed = e.value[7..e.value.len()].clone() }
+                }
             }
             let options = if seed.is_empty() { "" } else { ", seed: $seed" }
             entries.push("[${json_text(js.output_path(t.id.module))}, ${json_text(t.id.name)}, ${json_text(name)}, ${picked.len()}, {${if options.is_empty() { "" } else { options[2..options.len()] }}}]")
@@ -156,10 +159,13 @@ priv fn test_run_once(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
             let state = states.lookup("$idx") ?? "unfinished"
             if state != "ok" { failed.push(picked[idx].name.clone()) }
             if state == "unfinished" && !o.json && !o.junit { std.sys.Stdio.write_out("FAIL ${picked[idx].name}\n    did not finish\n")? }
+            if !use_cache && state == "ok" { continue }
             let value = if state == "ok" { "ok ${picked[idx].seed}" } else { state }
             saved.push((picked[idx].key.clone(), cache.Entry { reads: [], value }))
         }
-        let _ = store.put_all(saved)
+        if !saved.is_empty() {
+            let _ = store.put_all(saved)
+        }
     }
     let passed = picked.len() - failed.len()
     if o.json { std.sys.Stdio.write_out("{\"passed\":$passed,\"failed\":${json_list(failed)},\"unchanged\":$skipped}\n")? }
@@ -193,10 +199,10 @@ fs.watch(\".\", { recursive: true }, (_ev, f) => {
 "
 }
 
-priv fn test_watch(o: Options) -> u8 needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn test_watch(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let dev_dir = ".bls/dev"
     std.sys.Fs.make_dir_all(dev_dir)?
-    let bls_bin = if std.sys.Fs.exists("out/bls")? { "out/bls" } else if std.sys.Fs.exists("out/test-bls")? { "out/test-bls" } else { "bls" }
+    let bls_bin = std.sys.Process.self_path()?
     let pass_args: Vec<str> = ["\"test\""]
     if o.all { pass_args.push("\"--all\"") }
     if o.json { pass_args.push("\"--format\""); pass_args.push("\"json\"") }
@@ -210,11 +216,8 @@ priv fn test_watch(o: Options) -> u8 needs { std.sys.Fs, std.sys.Process } fails
     let script = test_watch_script(bls_bin, pass_args)
     build_write(dev_dir, driver.OutFile { path: "test_watch.mjs", text: script })?
     let cmd = std.sys.command(o.engine)
-    cmd.stdout = std.sys.Stream.Inherit
-    cmd.stderr = std.sys.Stream.Inherit
     std.sys.arg(mut cmd, "$dev_dir/test_watch.mjs")
-    let r = std.sys.Process.run_status(cmd)?
-    if r.status is std.sys.Exit.Code { code: 0 } { 0 } else { 1 }
+    run_inherited(cmd)?
 }
 
 /// Returns `(stdout, stderr, results)` from the test runner process.

@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # Supported release targets: darwin-arm64, darwin-x64, linux-x64, linux-arm64.
@@ -93,7 +93,7 @@ jobs:
           find "$WORK/$MUSL_ARCH/usr/lib" \( -name '*.a' -o -name '*.o' \) -exec cp {} "$WORK/sysroot/usr/lib/$MUSL_ARCH-linux-musl/" \;
           test -f "$WORK/sysroot/usr/lib/$MUSL_ARCH-linux-musl/libc.a"
           echo "BLOOD_MUSL_SYSROOT=$WORK/sysroot" >> "$GITHUB_ENV"
-      - name: Build & pack @bloodscript/${{ matrix.slug }}
+      - name: Build & pack bloodscript-${{ matrix.slug }}
         env:
           SLUG: "${{ matrix.slug }}"
           TARGET: "${{ matrix.target }}"
@@ -115,7 +115,7 @@ jobs:
             const pkgDir = process.env.PKG_DIR;
             if (!version || !pkgDir) throw new Error("VERSION and PKG_DIR must be set");
             const pkg = {
-              name: "@bloodscript/" + process.env.SLUG,
+              name: "bloodscript-" + process.env.SLUG,
               version,
               description: "BloodScript native binary (" + process.env.SLUG + ")",
               license: "MIT",
@@ -147,14 +147,33 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
-          mkdir -p dist/launcher dist/release
+          mkdir -p dist/launcher/docs dist/release
           cp npm/bls.js README.md LICENSE dist/launcher/
+          cp docs/*.md dist/launcher/docs/
           chmod +x dist/launcher/bls.js
           VERSION="$VERSION" node -e '
             const fs = require("node:fs");
             const path = require("node:path");
             const v = process.env.VERSION;
             if (!v) throw new Error("VERSION must be set");
+            const readmePath = "dist/launcher/README.md";
+            const rawBase = "https://raw.githubusercontent.com/Indosaram/bloodscript/main/";
+            const blobBase = "https://github.com/Indosaram/bloodscript/blob/main/";
+            const treeBase = "https://github.com/Indosaram/bloodscript/tree/main/";
+            let readme = fs.readFileSync(readmePath, "utf8");
+            readme = readme.replace(/!\[([^\]]*)\]\((?:\.\/)?(docs\/[^)\s]+)\)/g, (_, alt, p) => {
+              return `![${alt}](${rawBase}${p})`;
+            });
+            readme = readme.replace(/(?<!!)\[([^\]]+)\]\((?:\.\/)?((?:docs|examples|site)(?:\/[^)\s]*)?)\)/g, (_, text, p) => {
+              const clean = p.split(/[?#]/)[0];
+              const isDir = clean.endsWith("/") || !/\.[a-z0-9]+$/i.test(clean.split("/").pop());
+              return `[${text}](${isDir ? treeBase : blobBase}${p})`;
+            });
+            const leftover = readme.match(/\]\((?:\.\/)?(?:docs|examples|site)(?:\/[^)\s]*)?\)/g);
+            if (leftover) {
+              throw new Error(`Relative links remain in packaged README.md: ${leftover.join(", ")}`);
+            }
+            fs.writeFileSync(readmePath, readme);
             const builtSlugs = fs.readdirSync("dist/artifacts", { withFileTypes: true })
               .filter((d) => d.isDirectory() && d.name.startsWith("bloodscript-"))
               .map((d) => {
@@ -164,7 +183,7 @@ jobs:
               })
               .sort();
             if (builtSlugs.length === 0) throw new Error("No platform artifacts found in dist/artifacts");
-            const builtPkgs = new Set(builtSlugs.map((slug) => "@bloodscript/" + slug));
+            const builtPkgs = new Set(builtSlugs.map((slug) => "bloodscript-" + slug));
             const pkg = JSON.parse(fs.readFileSync("npm/package.json", "utf8"));
             pkg.version = v;
             const alignedDeps = {};

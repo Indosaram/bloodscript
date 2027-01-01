@@ -451,7 +451,7 @@ priv fn dict_json_maker(env: types.Env, mut g: Gen, id: hir.DefId) -> str {
                     let d = dict_expr(env, mut g, f.ty, jtr)
                     let theirs = gen_quote(f.json ?? f.name)
                     let ours = gen_quote(gen_prop(f.name))
-                    let def_part = if f.default is .Some(dv) { ", () => ${json_default(env, dv, f.ty)}" } else { "" }
+                    let def_part = if f.default is .Some(dv) { ", ${json_default_thunk(env, mut g, id.module, types.def_key(id), f.name, info.generics, Map.new(), dv, f.ty)}" } else { "" }
                     fs.push("[$theirs, $ours, () => $d$def_part]")
                 }
                 "$$.jsonStruct(${gen_quote(id.name)}, [${std.text.join(fs, ", ")}])"
@@ -465,7 +465,7 @@ priv fn dict_json_maker(env: types.Env, mut g: Gen, id: hir.DefId) -> str {
                     let d = dict_expr(env, mut g, f.ty, jtr)
                     let theirs = gen_quote(f.json ?? (if v.shape == .Tuple { gen_prop(f.name) } else { f.name }))
                     let ours = gen_quote(gen_prop(f.name))
-                    let def_part = if f.default is .Some(dv) { ", () => ${json_default(env, dv, f.ty)}" } else { "" }
+                    let def_part = if f.default is .Some(dv) { ", ${json_default_thunk(env, mut g, id.module, "${types.def_key(id)}.${v.name}", f.name, info.generics, Map.new(), dv, f.ty)}" } else { "" }
                     fs.push("[$theirs, $ours, () => $d$def_part]")
                 }
                 vs.push("[${gen_quote(v.json ?? v.name)}, [${std.text.join(fs, ", ")}]]")

@@ -120,7 +120,7 @@ pub fn render_asset_manifest(m: AssetManifest) -> str {
 priv fn assets_has_bun() -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("bun")
     std.sys.arg(mut cmd, "--version")
-    let ran = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    let ran = try { Option.Some(run_program(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
     if ran is .Some(r) { r.status is std.sys.Exit.Code { code: 0 } } else { false }
 }
 
@@ -166,7 +166,7 @@ priv fn read_bundled_css(
         let safe_file = assets_safe_cli_path(file)
         let safe_out = assets_safe_cli_path(css_out_dir)
         for a in ["build", safe_file, "--outdir=$safe_out", "--minify"] { std.sys.arg(mut cmd, a) }
-        let ran = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+        let ran = try { Option.Some(run_program(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
         if ran is .Some(r) {
             if r.status is std.sys.Exit.Code { code: 0 } {
                 let bundled = "$css_out_dir/$base_name"

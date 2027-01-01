@@ -29,7 +29,7 @@ import {
   openSqlite,
   createMemoryDb,
 } from "./db_sqlite.js";
-import { convertPlaceholders, mapPgError, wrapPostgresPool } from "./db_postgres.js";
+import { connectPostgres, convertPlaceholders, mapPgError, wrapPostgresPool } from "./db_postgres.js";
 import { d1Adapter } from "./db_d1.js";
 import { createRow } from "./server_core.js";
 
@@ -823,7 +823,7 @@ test("P1-11: postgres wraps tx control errors and destroys poisoned client on RO
     return { db: wrapPostgresPool(pool), releaseCalls };
   }
 
-  // BEGIN failure wrapped as Fail(DbError)
+  // BEGIN failure wrapped as Fail(DbError) and poisons client so dead connection is discarded
   {
     const { db, releaseCalls } = makePgHarness(async (sql) => {
       if (sql === "BEGIN") {
@@ -837,7 +837,7 @@ test("P1-11: postgres wraps tx control errors and destroys poisoned client on RO
       () => db.transaction({ std$Db: db }, async () => "never"),
       (err) => err instanceof Fail && err.value?.tag === 3
     );
-    assert.deepEqual(releaseCalls, [undefined]);
+    assert.deepEqual(releaseCalls, [true]);
   }
 
   // COMMIT failure (40001 Serialization) wrapped as Fail(DbError.Serialization)
@@ -1741,4 +1741,141 @@ test("DbRow_bytes decodes Cloudflare workerd D1 number[] BLOB arrays cleanly", (
   assert.equal(opt._0.tag, 1);
   assert.deepEqual(Array.from(opt._0._0), [9, 8, 7]);
   assert.equal(DbRow_bytes(row, "bad").tag, 1);
+});
+
+test("sqlite non-worker close() is idempotent and worker tx closes scope before COMMIT/ROLLBACK IPC", async () => {
+  const mem = await createMemoryDb("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+  mem.close();
+  assert.doesNotThrow(() => mem.close());
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bls-sqlite-scope-race-"));
+  const dbPath = path.join(dir, "race.db");
+  const db = await openSqlite(dbPath, { wal: true, readerPoolSize: 0 });
+  try {
+    await db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    let lateWriteErr = null;
+    await db.transaction({ std$Db: db }, async (txCtx) => {
+      await txCtx.std$Db.execute("INSERT INTO t VALUES (?)", [DbValue.Int(1n)]);
+      // Schedule an unawaited write two microtasks out so it fires right as body() settles
+      // while COMMIT IPC is still in flight to the SQLite worker thread.
+      lateWriteErr = Promise.resolve()
+        .then(() => Promise.resolve())
+        .then(() => txCtx.std$Db.execute("INSERT INTO t VALUES (?)", [DbValue.Int(2n)]))
+        .then(
+          () => null,
+          (err) => err
+        );
+    });
+    const commitRaceErr = await lateWriteErr;
+    assert.ok(commitRaceErr instanceof Fail && commitRaceErr.value?.tag === 6);
+    const rows = await db.query("SELECT id FROM t ORDER BY id", []);
+    assert.deepEqual(rows.map((r) => DbRow_i64(r, "id")._0), [1n]);
+
+    // Same for rollback path (fires while ROLLBACK IPC is in flight)
+    let lateRollbackErr = null;
+    await assert.rejects(
+      () =>
+        db.transaction({ std$Db: db }, async (txCtx) => {
+          await txCtx.std$Db.execute("INSERT INTO t VALUES (?)", [DbValue.Int(3n)]);
+          lateRollbackErr = Promise.resolve()
+            .then(() => Promise.resolve())
+            .then(() => txCtx.std$Db.execute("INSERT INTO t VALUES (?)", [DbValue.Int(4n)]))
+            .then(
+              () => null,
+              (err) => err
+            );
+          throw new Fail(DbError.Query("abort"));
+        }),
+      (err) => err instanceof Fail && err.value?.tag === 4
+    );
+    const rollbackRaceErr = await lateRollbackErr;
+    assert.ok(rollbackRaceErr instanceof Fail && rollbackRaceErr.value?.tag === 6);
+    const rowsAfter = await db.query("SELECT id FROM t ORDER BY id", []);
+    assert.deepEqual(rowsAfter.map((r) => DbRow_i64(r, "id")._0), [1n]);
+  } finally {
+    await db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("postgres: connectPostgres attaches error listener and migrateDb acquires advisory xact lock", async () => {
+  const { EventEmitter } = await import("node:events");
+
+  // 1. Default error listener prevents unhandled 'error' crash
+  const pool1 = Object.assign(new EventEmitter(), {
+    async query() { return { rows: [], rowCount: 0 }; },
+    async connect() {
+      return { async query() { return { rows: [], rowCount: 0 }; }, release() {} };
+    },
+    async end() {},
+  });
+  await connectPostgres(pool1);
+  assert.doesNotThrow(() => pool1.emit("error", new Error("idle reset")));
+
+  // 2. Custom opts.onError receives pool errors
+  const seenErrors = [];
+  const pool2 = Object.assign(new EventEmitter(), {
+    async query() { return { rows: [], rowCount: 0 }; },
+    async connect() {
+      return { async query() { return { rows: [], rowCount: 0 }; }, release() {} };
+    },
+    async end() {},
+  });
+  await connectPostgres(pool2, { onError: (e) => seenErrors.push(e.message) });
+  pool2.emit("error", new Error("custom-idle-err"));
+  assert.deepEqual(seenErrors, ["custom-idle-err"]);
+
+  // 3. migrateDb acquires pg_advisory_xact_lock before checking _bls_migrations inside tx
+  const txSql = [];
+  const pgPool = {
+    async query() { return { rows: [], rowCount: 0 }; },
+    async connect() {
+      return {
+        async query(sql) {
+          txSql.push(sql);
+          return { rows: [], rowCount: 0 };
+        },
+        release() {},
+      };
+    },
+    async end() {},
+  };
+  const pgDb = wrapPostgresPool(pgPool);
+  assert.equal(pgDb.dialect, "postgres");
+  await migrateDb(pgDb, [{ version: 1, name: "001_init.sql", sql: "CREATE TABLE x (id INT);" }]);
+  const lockIdx = txSql.findIndex((s) => s.includes("pg_advisory_xact_lock(7283910421849301)"));
+  const checkIdx = txSql.findIndex((s) => s.includes("SELECT 1 FROM _bls_migrations"));
+  assert.ok(lockIdx >= 0, `expected pg_advisory_xact_lock in tx queries: ${JSON.stringify(txSql)}`);
+  assert.ok(checkIdx > lockIdx, `expected advisory lock before _bls_migrations check: ${JSON.stringify(txSql)}`);
+});
+
+test("d1: mapD1Error only maps connection/network when prefixed by D1_ERROR", async () => {
+  const makeD1 = (errMsg) =>
+    d1Adapter({
+      prepare() {
+        return {
+          async all() {
+            throw new Error(errMsg);
+          },
+          async run() {
+            throw new Error(errMsg);
+          },
+        };
+      },
+    });
+
+  // Regular query error mentioning "connection" must map to Query (tag 4), NOT Connection (tag 3)
+  await assert.rejects(
+    () => makeD1("no such column: connection_id").query("SELECT connection_id FROM t", []),
+    (err) => err instanceof Fail && err.value?.tag === 4
+  );
+  // Actual D1_ERROR connection/network failures map to Connection (tag 3)
+  await assert.rejects(
+    () => makeD1("D1_ERROR: connection reset by peer").query("SELECT 1", []),
+    (err) => err instanceof Fail && err.value?.tag === 3
+  );
+  await assert.rejects(
+    () => makeD1("D1_ERROR: network timeout").query("SELECT 1", []),
+    (err) => err instanceof Fail && err.value?.tag === 3
+  );
 });

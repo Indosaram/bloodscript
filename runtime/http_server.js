@@ -30,6 +30,20 @@ const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9a-zA-Z]+$/;
 const UNSAFE_HEADER_VALUE_RE = /[\r\n\0\x01-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 const BUILT_CLIENT_ASSETS = new Set(["/app.js", "/app.js.map", "/app.wasm", "/app.gc.wasm"]);
+const IPV6_HOST_RE = /^\[[0-9a-fA-F:]+\](?::\d{1,5})?$/;
+const REGNAME_HOST_RE =
+  /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.?(?::\d{1,5})?$/;
+
+function isValidHostHeader(host) {
+  if (typeof host !== "string" || host.length === 0 || host.length > 255) return false;
+  if (!IPV6_HOST_RE.test(host) && !REGNAME_HOST_RE.test(host)) return false;
+  const colonIdx = host.lastIndexOf(":");
+  if (colonIdx !== -1 && (host[0] !== "[" || host.indexOf("]") < colonIdx)) {
+    const portNum = Number(host.slice(colonIdx + 1));
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+  }
+  return true;
+}
 
 const DEFAULT_SECURITY_HEADERS = {
   "x-content-type-options": "nosniff",
@@ -191,7 +205,7 @@ export function headersToBsMap(rawHeaders) {
 
 function buildRequestUrl(rawTarget, hostHeader, decodedPathname, search) {
   const target = rawTarget && rawTarget.startsWith("/") ? rawTarget : `${decodedPathname}${search}`;
-  if (hostHeader) {
+  if (hostHeader && isValidHostHeader(hostHeader)) {
     const parsed = Url_parse(`http://${hostHeader}${target}`);
     if (parsed.tag === 0) return parsed._0;
   }
@@ -209,25 +223,59 @@ function buildRequestUrl(rawTarget, hostHeader, decodedPathname, search) {
   };
 }
 
-function checkCsrf(method, reqHeaders) {
-  if (SAFE_METHODS.has(method)) return true;
-  const sfs = reqHeaders["sec-fetch-site"];
-  if (typeof sfs === "string" && sfs.length > 0) {
-    const v = sfs.trim().toLowerCase();
-    return v === "same-origin" || v === "none";
+function matchesHostOrigin(rawUrl, reqHeaders, isEncrypted) {
+  if (typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.toLowerCase() === "null") return false;
+  let u;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return false;
   }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+  if (u.origin === "null") return false;
+  if (isEncrypted && u.protocol !== "https:") return false;
+  const rawHost = reqHeaders["host"];
+  const host = Array.isArray(rawHost) ? rawHost[0] : rawHost;
+  if (typeof host !== "string" || !isValidHostHeader(host.trim())) return false;
+  const expectedHost = host.trim().toLowerCase();
+  let normExpected = expectedHost;
+  try {
+    normExpected = new URL(`${u.protocol}//${expectedHost}`).host.toLowerCase();
+  } catch {}
+  return u.host.toLowerCase() === normExpected;
+}
+
+export function checkCsrf(method, reqHeaders, isEncrypted = false) {
+  if (SAFE_METHODS.has(method)) return true;
+
+  const sfs = reqHeaders["sec-fetch-site"];
+  const hasSfs = sfs !== undefined;
+  if (hasSfs) {
+    const sfsStr = String(Array.isArray(sfs) ? sfs[0] : sfs).trim().toLowerCase();
+    if (sfsStr !== "same-origin" && sfsStr !== "none") return false;
+  }
+
   const origin = reqHeaders["origin"];
-  if (typeof origin === "string" && origin.length > 0) {
-    try {
-      const u = new URL(origin);
-      if (u.protocol !== "http:" && u.protocol !== "https:") return false;
-      const host = reqHeaders["host"];
-      if (!host) return false;
-      return u.host.toLowerCase() === String(host).trim().toLowerCase();
-    } catch {
+  const hasOrigin = origin !== undefined;
+  if (hasOrigin) {
+    const originVal = Array.isArray(origin) ? origin[0] : origin;
+    if (!matchesHostOrigin(originVal, reqHeaders, isEncrypted)) {
       return false;
     }
   }
+
+  if (!hasSfs && !hasOrigin) {
+    const referer = reqHeaders["referer"];
+    if (referer !== undefined) {
+      const refVal = Array.isArray(referer) ? referer[0] : referer;
+      if (!matchesHostOrigin(refVal, reqHeaders, isEncrypted)) {
+        return false;
+      }
+    }
+  }
+
   return true;
 }
 
@@ -236,7 +284,10 @@ async function readBody(req, res, maxBytes) {
   if (cl !== undefined) {
     const s = String(cl).trim();
     if (!/^\d+$/.test(s)) return { error: 400 };
-    if (Number(s) > maxBytes) return { error: 413 };
+    if (Number(s) > maxBytes) {
+      req.pause();
+      return { error: 413 };
+    }
   }
   const parts = [];
   let size = 0;
@@ -246,7 +297,7 @@ async function readBody(req, res, maxBytes) {
       const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
       size += buf.length;
       if (size > maxBytes) {
-        req.resume();
+        req.pause();
         return { error: 413 };
       }
       parts.push(buf);
@@ -435,6 +486,7 @@ export function createServerService({
   signal: externalSignal = null,
   onListening = null,
   quiet = false,
+  trustProxy = false,
 } = {}) {
   const buildDirPath = toDirPath(buildDir);
 
@@ -535,16 +587,50 @@ export function createServerService({
         return await handler(ctx, blsReq);
       };
 
+      const isRequestEncrypted = (req) => {
+        if (req.socket?.encrypted) return true;
+        if (trustProxy) {
+          const rawProto = req.headers["x-forwarded-proto"];
+          if (rawProto !== undefined) {
+            const parts = String(Array.isArray(rawProto) ? rawProto[0] : rawProto)
+              .split(",")
+              .map((p) => p.trim().toLowerCase())
+              .filter(Boolean);
+            if (parts.length > 0 && parts[parts.length - 1] === "https") return true;
+          }
+        }
+        return false;
+      };
+
       const handleApi = async (req, res, method, rawUrl, pathname, search) => {
         const isHead = method === "HEAD";
-        if (!checkCsrf(method, req.headers)) {
+        if (!checkCsrf(method, req.headers, isRequestEncrypted(req))) {
           return sendPlain(res, 403, "", isHead);
         }
         let bodyUnion = BODY_EMPTY;
         if (method !== "GET" && !isHead) {
           const read = await readBody(req, res, opts.max_body_bytes);
           if (read.aborted) return;
-          if (read.error) return sendPlain(res, read.error, "", isHead);
+          if (read.error) {
+            if (read.error === 413) {
+              req.pause();
+              if (!res.writableEnded && !res.destroyed) {
+                res.writeHead(413, {
+                  ...DEFAULT_SECURITY_HEADERS,
+                  "content-type": "text/plain; charset=utf-8",
+                  connection: "close",
+                });
+                res.end(isHead ? undefined : "", () => {
+                  try {
+                    req.destroy();
+                    req.socket?.destroy();
+                  } catch {}
+                });
+              }
+              return;
+            }
+            return sendPlain(res, read.error, "", isHead);
+          }
           bodyUnion = read.body;
         }
         if (res.writableEnded || res.destroyed) return;
@@ -723,6 +809,16 @@ export function createServerService({
 
       const handle = async (req, res) => {
         const method = String(req.method || "GET").toUpperCase();
+        const rawHostHeader = req.headers.host;
+        if (rawHostHeader !== undefined && !isValidHostHeader(rawHostHeader)) {
+          res.writeHead(400, {
+            ...DEFAULT_SECURITY_HEADERS,
+            "content-type": "text/plain; charset=utf-8",
+            connection: "close",
+          });
+          res.end(method === "HEAD" ? undefined : "Bad Request");
+          return;
+        }
         const rawUrl = req.url || "/";
         const qIdx = rawUrl.indexOf("?");
         const search = qIdx === -1 ? "" : rawUrl.slice(qIdx);
@@ -791,7 +887,12 @@ export function createServerService({
             socket.end("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nConnection: close\r\n\r\n");
             return;
           }
-          const hostHeader = req.headers.host || boundHostHeader;
+          const rawHostHeader = req.headers.host;
+          if (rawHostHeader !== undefined && !isValidHostHeader(rawHostHeader)) {
+            socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+            return;
+          }
+          const hostHeader = rawHostHeader || boundHostHeader;
           const originHeader = req.headers.origin;
           if (originHeader !== undefined) {
             let sameOrigin = false;

@@ -440,4 +440,49 @@ describe("trait Json interop, defaults, legacy compat, and edge cases", () => {
     assert.ok(v._0.entries.has("k\ufffd"));
     assert.deepEqual(v._0.entries.get("k\ufffd")[1], { tag: 2, _0: 2 });
   });
+
+  it("guards against stack overflow on deeply nested JSON in Json_decode and Json_decode_bytes", () => {
+    // 1. Nested arrays > MAX_JSON_DEPTH (256) with jsonValue
+    const deepArr = "[".repeat(300) + "1" + "]".repeat(300);
+    const errArr = unwrapErr(Json_decode(jsonValue, deepArr));
+    assert.equal(errArr.message, "nesting depth exceeded");
+
+    // 2. Nested objects > MAX_JSON_DEPTH (256) with jsonValue
+    const deepObj = '{"a":'.repeat(300) + "1" + "}".repeat(300);
+    const errObj = unwrapErr(Json_decode(jsonValue, deepObj));
+    assert.equal(errObj.message, "nesting depth exceeded");
+
+    // 3. Recursive struct codec exceeding depth limit
+    const NodeCodec = jsonStruct("Node", [
+      ["next", "next", () => jsonOption(NodeCodec)],
+    ]);
+    const deepNodes = '{"next":'.repeat(300) + "null" + "}".repeat(300);
+    const errNode = unwrapErr(Json_decode(NodeCodec, deepNodes));
+    assert.equal(errNode.message, "nesting depth exceeded");
+
+    // 4. Extreme depth returns Err cleanly (never throws RangeError)
+    const extreme = "[".repeat(20000) + "0" + "]".repeat(20000);
+    const errExtreme = unwrapErr(Json_decode(jsonValue, extreme));
+    assert.ok(errExtreme.path.startsWith("$"));
+    assert.equal(errExtreme.message, "nesting depth exceeded");
+
+    const errBytes = unwrapErr(Json_decode_bytes(jsonValue, new TextEncoder().encode(extreme)));
+    assert.ok(errBytes.path.startsWith("$"));
+    assert.equal(errBytes.message, "nesting depth exceeded");
+
+    // 4b. RangeError fallback catches stack overflow from custom decoders cleanly
+    const rangeErrCodec = {
+      json_read() {
+        throw new RangeError("Maximum call stack size exceeded");
+      },
+    };
+    const errFallback = unwrapErr(Json_decode(rangeErrCodec, "{}"));
+    assert.equal(errFallback.path, "$");
+    assert.equal(errFallback.message, "nesting depth exceeded");
+
+    // 5. Large flat arrays succeed cleanly without hitting depth cap
+    const flat = "[" + Array.from({ length: 1000 }, (_, i) => i).join(",") + "]";
+    const decodedFlat = unwrapOk(Json_decode(jsonList(jsonI32), flat));
+    assert.equal(decodedFlat.length, 1000);
+  });
 });

@@ -104,16 +104,35 @@ priv fn serve_child_env(port: str, host: str) -> Vec<str> needs { std.sys.Env } 
     out
 }
 
-fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let o = ServeOptions { dir: "out", port: "", host: "127.0.0.1", ssr: false }
+priv fn serve_has_program(prog: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    std.sys.arg(mut cmd, "--version")
+    let ran = try { Option.Some(run_program(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    if ran is .Some(r) { r.status is std.sys.Exit.Code { code: 0 } } else { false }
+}
+
+priv fn serve_pick_runtime(adapter: str) -> Option<str> needs { std.sys.Process } {
+    if adapter == "bun" {
+        return if serve_has_program("bun") { .Some("bun") } else { .None }
+    }
+    if serve_has_program("node") { return .Some("node") }
+    if serve_has_program("bun") { return .Some("bun") }
+    .None
+}
+
+fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let (cfg, cerr) = load_config(".")?
+    if !cerr.is_empty() { return main_failed("bls.toml: $cerr") }
+    let o = ServeOptions { dir: cfg.out.clone(), port: "", host: "127.0.0.1", ssr: false }
     let problem = serve_options(args, mut o)
     if !problem.is_empty() { return main_failed(problem) }
 
     if !std.sys.Fs.exists(o.dir)? {
         return main_failed("no build found in `${o.dir}` (run `bls build` first)")
     }
-    let app_server = !o.ssr && serve_has_app_server(o.dir)?
-    if !app_server {
+    let has_adapter_server = !o.ssr && std.sys.Fs.exists("${o.dir}/server.js")?
+    let app_server = !o.ssr && !has_adapter_server && serve_has_app_server(o.dir)?
+    if !has_adapter_server && !app_server {
         if o.ssr {
             if !std.sys.Fs.exists("${o.dir}/app.server.js")? {
                 return main_failed("no app.server.js in `${o.dir}` (run `bls build` first)")
@@ -121,6 +140,17 @@ fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.s
         } else if !std.sys.Fs.exists("${o.dir}/site")? && !std.sys.Fs.exists("${o.dir}/app.html")? && !std.sys.Fs.exists("${o.dir}/index.html")? {
             return main_failed("no build found in `${o.dir}` (run `bls build` first)")
         }
+    }
+
+    if has_adapter_server {
+        let .Some(rt) = serve_pick_runtime(cfg.adapter) else {
+            return main_failed(if cfg.adapter == "bun" { "Bun is needed to serve: https://bun.sh" } else { "Node.js or Bun is needed to serve" })
+        }
+        let cmd = std.sys.command(rt)
+        std.sys.arg(mut cmd, "${o.dir}/server.js")
+        let port = if !o.port.is_empty() { o.port.clone() } else { "4173" }
+        cmd.env = .Some(serve_child_env(port, o.host))
+        return run_inherited(cmd)?
     }
 
     let check = std.sys.command("bun")

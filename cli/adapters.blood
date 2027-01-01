@@ -37,6 +37,7 @@ priv fn adapter_entry_spec(entry_module: str, prefix: str) -> str {
 priv fn node_dockerfile() -> str {
     let lines: Vec<str> = [
         "FROM node:22-alpine AS runtime",
+        "RUN mkdir -p /app && chown node:node /app",
         "WORKDIR /app",
         "ENV NODE_ENV=production",
         "ENV PORT=3000",
@@ -57,6 +58,40 @@ pub struct AdapterSpec {
     pub project_name: str,
     pub has_db: bool,
     pub db_url: str,
+    pub base_path: str = "/",
+}
+
+priv fn push_base_path_helper(mut lines: Vec<str>, base_path: str) {
+    let norm_base = assets_normalize_base(base_path)
+    lines.push("const BASE_PATH = ${json_text(norm_base)};")
+    lines.push("function stripBasePathReq(req) {")
+    lines.push("  if (!BASE_PATH) return req;")
+    lines.push("  const rawUrl = req?.url;")
+    lines.push("  const pathname = typeof rawUrl === \"string\" ? new URL(rawUrl, \"http://localhost\").pathname : (rawUrl && typeof rawUrl.pathname === \"string\" ? (rawUrl.pathname || \"/\") : \"/\");")
+    lines.push("  if (pathname !== BASE_PATH && !pathname.startsWith(BASE_PATH + \"/\")) return null;")
+    lines.push("  const stripped = pathname.slice(BASE_PATH.length) || \"/\";")
+    lines.push("  if (typeof rawUrl === \"string\") {")
+    lines.push("    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawUrl)) {")
+    lines.push("      const u = new URL(rawUrl);")
+    lines.push("      u.pathname = stripped;")
+    lines.push("      return { ...req, url: u.href };")
+    lines.push("    }")
+    lines.push("    const qIdx = rawUrl.indexOf(\"?\");")
+    lines.push("    const hIdx = rawUrl.indexOf(\"#\");")
+    lines.push("    const suffixIdx = qIdx !== -1 && hIdx !== -1 ? Math.min(qIdx, hIdx) : (qIdx !== -1 ? qIdx : hIdx);")
+    lines.push("    const suffix = suffixIdx === -1 ? \"\" : rawUrl.slice(suffixIdx);")
+    lines.push("    return { ...req, url: stripped + suffix };")
+    lines.push("  }")
+    lines.push("  if (rawUrl instanceof URL) {")
+    lines.push("    const u = new URL(rawUrl.href);")
+    lines.push("    u.pathname = stripped;")
+    lines.push("    return { ...req, url: u };")
+    lines.push("  }")
+    lines.push("  if (rawUrl && typeof rawUrl === \"object\") {")
+    lines.push("    return { ...req, url: { ...rawUrl, pathname: stripped } };")
+    lines.push("  }")
+    lines.push("  return { ...req, url: stripped };")
+    lines.push("}")
 }
 
 priv fn push_open_db_helper(mut lines: Vec<str>, runtime_prefix: str) {
@@ -84,6 +119,9 @@ priv fn push_request_context_helper(mut lines: Vec<str>) {
     lines.push("  if (signal) {")
     lines.push("    next.signal = signal;")
     lines.push("    next[abortSignal] = signal;")
+    lines.push("    if (typeof base?.std$$Http?.[abortSignal] === \"function\") {")
+    lines.push("      next.std$$Http = base.std$$Http[abortSignal](signal);")
+    lines.push("    }")
     lines.push("  }")
     lines.push("  return Object.freeze(next);")
     lines.push("}")
@@ -108,6 +146,7 @@ pub fn adapter_emit_node(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
     lines.push("")
     lines.push("const rootDir = dirname(fileURLToPath(import.meta.url));")
     lines.push("const publicDir = join(rootDir, \"public\");")
+    push_base_path_helper(mut lines, spec_in.base_path)
     push_open_db_helper(mut lines, "./")
     push_request_context_helper(mut lines)
     lines.push("const dbUrl = process.env.DATABASE_URL || process.env.SQLITE_PATH || ${json_text(spec_in.db_url)} || ($has_db_js ? resolve(\"app.db\") : \"\");")
@@ -122,7 +161,9 @@ pub fn adapter_emit_node(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
     if has_setup { lines.push("let setupRan = false;") }
     lines.push("")
     lines.push("async function fetchHandler(req, ctx) {")
-    lines.push("  const staticRes = await serveStatic(req, { rootDir: publicDir });")
+    lines.push("  const staticReq = stripBasePathReq(req);")
+    lines.push("  if (!staticReq) return { status: 404, headers: new Headers({ \"content-type\": \"text/plain\" }), body: { tag: 1, _0: \"Not Found\" } };")
+    lines.push("  const staticRes = await serveStatic(staticReq, { rootDir: publicDir });")
     lines.push("  if (staticRes && staticRes.status !== 404 && staticRes.status !== 405) return staticRes;")
     lines.push("  const reqSvcs = withRequestContext(services, ctx);")
     if has_routes {
@@ -194,6 +235,7 @@ pub fn adapter_emit_bun(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
     lines.push("")
     lines.push("const rootDir = dirname(fileURLToPath(import.meta.url));")
     lines.push("const publicDir = join(rootDir, \"public\");")
+    push_base_path_helper(mut lines, spec_in.base_path)
     push_open_db_helper(mut lines, "./")
     push_request_context_helper(mut lines)
     lines.push("const dbUrl = (typeof Bun !== \"undefined\" ? (Bun.env.DATABASE_URL || Bun.env.SQLITE_PATH) : (process.env.DATABASE_URL || process.env.SQLITE_PATH)) || ${json_text(spec_in.db_url)} || ($has_db_js ? resolve(\"app.db\") : \"\");")
@@ -208,7 +250,9 @@ pub fn adapter_emit_bun(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
     if has_setup { lines.push("let setupRan = false;") }
     lines.push("")
     lines.push("async function fetchHandler(req, ctx) {")
-    lines.push("  const staticRes = await serveStatic(req, { rootDir: publicDir });")
+    lines.push("  const staticReq = stripBasePathReq(req);")
+    lines.push("  if (!staticReq) return { status: 404, headers: new Headers({ \"content-type\": \"text/plain\" }), body: { tag: 1, _0: \"Not Found\" } };")
+    lines.push("  const staticRes = await serveStatic(staticReq, { rootDir: publicDir });")
     lines.push("  if (staticRes && staticRes.status !== 404 && staticRes.status !== 405) return staticRes;")
     lines.push("  const reqSvcs = withRequestContext(services, ctx);")
     if has_routes {
@@ -312,6 +356,11 @@ pub fn adapter_emit_cloudflare(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
         "main = \"worker.js\"",
         "compatibility_date = \"2025-01-01\"",
     ]
+    if has_routes {
+        toml_lines.push("")
+        toml_lines.push("[assets]")
+        toml_lines.push("directory = \"./public\"")
+    }
     [
         driver.OutFile { path: "worker.js", text: "${std.text.join(lines, "\n")}\n", data: [] },
         driver.OutFile { path: "wrangler.toml", text: "${std.text.join(toml_lines, "\n")}\n", data: [] },
@@ -337,6 +386,7 @@ pub fn adapter_emit_vercel(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
     lines.push("const rootDir = dirname(fileURLToPath(import.meta.url));")
     lines.push("const publicDir = join(rootDir, \"..\", \"public\");")
     lines.push("const configuredDbUrl = ${json_text(spec_in.db_url)};")
+    push_base_path_helper(mut lines, spec_in.base_path)
     push_open_db_helper(mut lines, "../")
     push_request_context_helper(mut lines)
     lines.push("let dbPromise = null;")
@@ -361,7 +411,9 @@ pub fn adapter_emit_vercel(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
     lines.push("}")
     lines.push("")
     lines.push("async function fetchHandler(req, ctx) {")
-    lines.push("  const staticRes = await serveStatic(req, { rootDir: publicDir });")
+    lines.push("  const staticReq = stripBasePathReq(req);")
+    lines.push("  if (!staticReq) return { status: 404, headers: new Headers({ \"content-type\": \"text/plain\" }), body: { tag: 1, _0: \"Not Found\" } };")
+    lines.push("  const staticRes = await serveStatic(staticReq, { rootDir: publicDir });")
     lines.push("  if (staticRes && staticRes.status !== 404 && staticRes.status !== 405) return staticRes;")
     lines.push("  const env = ctx?.env ?? process.env;")
     lines.push("  const db = await getDb(env);")
@@ -435,11 +487,13 @@ pub fn adapter_emit_deno(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
     let has_setup = has_entry && spec_in.has_setup
     let has_shutdown = has_entry && spec_in.has_shutdown
     let has_routes = spec_in.has_routes
+    let has_db_js = if spec_in.has_db { "true" } else { "false" }
     let lines: Vec<str> = [
         "import { fileURLToPath } from \"node:url\";",
-        "import { dirname, join } from \"node:path\";",
+        "import { dirname, join, resolve } from \"node:path\";",
         "import { serverServices } from \"./runtime/server.js\";",
         "import { createFetchHandler, serveStatic } from \"./runtime/server_http.js\";",
+        "import { createWsHandleFromWebSocket } from \"./runtime/realtime.js\";",
         "import { abortSignal, waitUntilSym } from \"./runtime/services.js\";",
     ]
     if has_entry { lines.push("import * as userApp from $spec;") }
@@ -449,13 +503,14 @@ pub fn adapter_emit_deno(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
     lines.push("const publicDir = join(rootDir, \"public\");")
     lines.push("const envObj = typeof Deno !== \"undefined\" ? Deno.env.toObject() : (process.env ?? {});")
     lines.push("const configuredDbUrl = ${json_text(spec_in.db_url)};")
+    push_base_path_helper(mut lines, spec_in.base_path)
     push_open_db_helper(mut lines, "./")
     push_request_context_helper(mut lines)
     lines.push("let dbPromise = null;")
     lines.push("let dbClosed = false;")
     if has_setup { lines.push("let setupRan = false;") }
     lines.push("function getDb(env) {")
-    lines.push("  const dbUrl = env?.DATABASE_URL || env?.SQLITE_PATH || configuredDbUrl || \"\";")
+    lines.push("  const dbUrl = env?.DATABASE_URL || env?.SQLITE_PATH || configuredDbUrl || ($has_db_js ? resolve(\"app.db\") : \"\");")
     lines.push("  if (!dbUrl) return Promise.resolve(undefined);")
     lines.push("  if (!dbPromise) {")
     lines.push("    dbClosed = false;")
@@ -471,9 +526,43 @@ pub fn adapter_emit_deno(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
     lines.push("  const db = await pending.catch(() => undefined);")
     lines.push("  await db?.close?.();")
     lines.push("}")
+    lines.push("function upgradeDenoWebSocket(request, upgradeDesc) {")
+    lines.push("  if (typeof globalThis.Deno?.upgradeWebSocket !== \"function\") {")
+    lines.push("    return new Response(\"Upgrade Required\", { status: 426, headers: { upgrade: \"websocket\" } });")
+    lines.push("  }")
+    lines.push("  const { socket, response } = globalThis.Deno.upgradeWebSocket(request);")
+    lines.push("  try { socket.binaryType = \"arraybuffer\"; } catch {}")
+    lines.push("  const wsHandle = createWsHandleFromWebSocket(socket, upgradeDesc?.ctx);")
+    lines.push("  const callOnOpen = () => {")
+    lines.push("    const fn = upgradeDesc?.onOpen;")
+    lines.push("    if (typeof fn !== \"function\") return;")
+    lines.push("    try {")
+    lines.push("      const res = fn.length >= 2 ? fn(upgradeDesc.ctx, wsHandle) : fn(wsHandle);")
+    lines.push("      if (res && typeof res.then === \"function\") {")
+    lines.push("        res.catch(() => { try { wsHandle.close(1011, \"Internal Server Error\"); } catch {} });")
+    lines.push("      }")
+    lines.push("    } catch {")
+    lines.push("      try { wsHandle.close(1011, \"Internal Server Error\"); } catch {}")
+    lines.push("    }")
+    lines.push("  };")
+    lines.push("  if (socket.readyState === 1) callOnOpen();")
+    lines.push("  else socket.addEventListener(\"open\", callOnOpen, { once: true });")
+    lines.push("  socket.addEventListener(\"message\", (evt) => {")
+    lines.push("    if (typeof evt.data === \"string\") wsHandle._emitMessage(evt.data);")
+    lines.push("    else if (evt.data instanceof Uint8Array) wsHandle._emitBytes(evt.data);")
+    lines.push("    else if (evt.data instanceof ArrayBuffer) wsHandle._emitBytes(new Uint8Array(evt.data));")
+    lines.push("    else if (ArrayBuffer.isView(evt.data)) wsHandle._emitBytes(new Uint8Array(evt.data.buffer, evt.data.byteOffset, evt.data.byteLength));")
+    lines.push("    else if (evt.data && typeof evt.data.arrayBuffer === \"function\") void evt.data.arrayBuffer().then((buf) => wsHandle._emitBytes(new Uint8Array(buf))).catch(() => {});")
+    lines.push("  });")
+    lines.push("  socket.addEventListener(\"close\", (evt) => { wsHandle._markClosed?.(); wsHandle._emitClose(evt?.code ?? 1000, evt?.reason ?? \"\"); });")
+    lines.push("  socket.addEventListener(\"error\", () => { wsHandle._markClosed?.(); wsHandle._emitClose(1006, \"\"); });")
+    lines.push("  return response;")
+    lines.push("}")
     lines.push("")
     lines.push("async function fetchHandler(req, ctx) {")
-    lines.push("  const staticRes = await serveStatic(req, { rootDir: publicDir });")
+    lines.push("  const staticReq = stripBasePathReq(req);")
+    lines.push("  if (!staticReq) return { status: 404, headers: new Headers({ \"content-type\": \"text/plain\" }), body: { tag: 1, _0: \"Not Found\" } };")
+    lines.push("  const staticRes = await serveStatic(staticReq, { rootDir: publicDir });")
     lines.push("  if (staticRes && staticRes.status !== 404 && staticRes.status !== 405) return staticRes;")
     lines.push("  const env = ctx?.env ?? envObj;")
     lines.push("  const db = await getDb(env);")
@@ -491,7 +580,7 @@ pub fn adapter_emit_deno(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
     lines.push("  return { status: 404, headers: new Headers({ \"content-type\": \"text/plain\" }), body: { tag: 1, _0: \"Not Found\" } };")
     lines.push("}")
     lines.push("")
-    lines.push("const handler = createFetchHandler({")
+    lines.push("const baseHandler = createFetchHandler({")
     lines.push("  alwaysShutdown: true,")
     if has_setup {
         lines.push("  setup: async (arg) => {")
@@ -532,6 +621,13 @@ pub fn adapter_emit_deno(spec_in: AdapterSpec) -> Vec<driver.OutFile> {
     }
     lines.push("  fetch: fetchHandler,")
     lines.push("});")
+    lines.push("const handler = Object.assign(")
+    lines.push("  (request, env = envObj, execCtx = {}) => baseHandler(request, env, {")
+    lines.push("    ...execCtx,")
+    lines.push("    onWsUpgrade: execCtx?.onWsUpgrade ?? ((upgradeDesc) => upgradeDenoWebSocket(request, upgradeDesc)),")
+    lines.push("  }),")
+    lines.push("  { shutdown: () => baseHandler.shutdown(), _internal: baseHandler._internal },")
+    lines.push(");")
     lines.push("export { fetchHandler, fetchHandler as fetch, handler };")
     lines.push("export { closeDb };")
     lines.push("export default handler;")
@@ -554,7 +650,7 @@ test "t10_adapters_parse_and_emit" {
     let cf = adapter_emit_cloudflare(AdapterSpec { entry_module: "modules/main.js", has_setup: true, has_shutdown: false, has_routes: true, public_dir: "public", project_name: "edge-demo", has_db: true, db_url: "" })
     assert cf.len() == 2 && cf[0].path == "worker.js" && !cf[0].text.contains("node:") && cf[0].text.contains("d1Adapter")
     assert cf[0].text.contains("\"env\" in arg") && cf[0].text.contains("withRequestContext(")
-    assert cf[1].path == "wrangler.toml" && cf[1].text.contains("compatibility_date")
+    assert cf[1].path == "wrangler.toml" && cf[1].text.contains("compatibility_date") && cf[1].text.contains("[assets]\ndirectory = \"./public\"")
     let nd = adapter_emit_node(AdapterSpec { entry_module: "modules/main.js", has_setup: true, has_shutdown: true, has_routes: false, public_dir: "static", project_name: "", has_db: true, db_url: "sqlite:./data.db" })
     assert nd.len() == 2 && nd[0].path == "server.js" && nd[0].text.contains("serveNode")
     assert nd[0].text.contains("BLS_DEV_NO_LISTEN") && nd[0].text.contains("export { fetchHandler, fetchHandler as fetch }")
@@ -564,8 +660,9 @@ test "t10_adapters_parse_and_emit" {
     assert nd[0].text.contains("alwaysShutdown: true") && nd[0].text.contains("let setupRan = false;")
     assert nd[0].text.contains("if (setupRan && typeof userApp.shutdown === \"function\")")
     assert nd[0].text.contains("withRequestContext(services, ctx)") && nd[0].text.contains("userApp.fetch(reqSvcs, req, ctx?.state)")
+    assert nd[0].text.contains("next.std$$Http = base.std$$Http[abortSignal](signal);")
     assert nd[0].text.contains("export { db, closeDb };")
-    assert nd[1].path == "Dockerfile" && nd[1].text.contains("CMD [\"node\", \"server.js\"]")
+    assert nd[1].path == "Dockerfile" && nd[1].text.contains("RUN mkdir -p /app && chown node:node /app\nWORKDIR /app") && nd[1].text.contains("CMD [\"node\", \"server.js\"]")
     let bn = adapter_emit_bun(AdapterSpec { entry_module: "modules/main.js", has_setup: false, has_shutdown: false, has_routes: true, public_dir: "public", project_name: "", has_db: true, db_url: "" })
     assert bn.len() == 1 && bn[0].path == "server.js" && bn[0].text.contains("serveBun")
     assert bn[0].text.contains("Bun.env.DATABASE_URL || Bun.env.SQLITE_PATH") && bn[0].text.contains("serverServices({ db })")
@@ -595,4 +692,26 @@ test "t10_adapters_db_auto_wiring" {
     assert bn_db[0].text.contains("sqlite:./custom.db")
     assert bn_db[0].text.contains("finally { await closeDb(); }")
     assert bn_db[0].text.contains("export { db, closeDb };")
+}
+
+test "t10_adapters_base_path_and_deno_ws" {
+    let spec = AdapterSpec { entry_module: "modules/main.js", has_setup: false, has_shutdown: false, has_routes: true, public_dir: "public", project_name: "demo", has_db: true, db_url: "", base_path: "/sub/" }
+    let nd = adapter_emit_node(spec)
+    let bn = adapter_emit_bun(spec)
+    let vc = adapter_emit_vercel(spec)
+    let dn = adapter_emit_deno(spec)
+    for txt in [nd[0].text.clone(), bn[0].text.clone(), vc[0].text.clone(), dn[0].text.clone()] {
+        assert txt.contains("const BASE_PATH = \"/sub\";")
+        assert txt.contains("const staticReq = stripBasePathReq(req);")
+        assert txt.contains("if (!staticReq) return { status: 404")
+        assert txt.contains("serveStatic(staticReq, { rootDir: publicDir })")
+        assert txt.contains("next.std$$Http = base.std$$Http[abortSignal](signal);")
+    }
+    assert dn[0].text.contains("true ? resolve(\"app.db\") : \"\"")
+    assert dn[0].text.contains("upgradeDenoWebSocket")
+    assert dn[0].text.contains("Deno.upgradeWebSocket")
+    assert dn[0].text.contains("onWsUpgrade:")
+
+    let cf_no_routes = adapter_emit_cloudflare(AdapterSpec { entry_module: "modules/main.js", has_setup: false, has_shutdown: false, has_routes: false, public_dir: "public", project_name: "api-only", has_db: false, db_url: "", base_path: "/" })
+    assert !cf_no_routes[1].text.contains("[assets]")
 }

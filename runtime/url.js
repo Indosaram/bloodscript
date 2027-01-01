@@ -35,10 +35,16 @@ export function Url_parse(raw) {
     (raw.startsWith("/") && !raw.startsWith("//")) ||
     raw.startsWith("?") ||
     raw.startsWith("#");
+  if (isRelative && (/[\x00-\x1f\x7f]/.test(raw) || raw.startsWith("/\\"))) {
+    return Err("invalid url");
+  }
   let u;
   try {
     u = isRelative ? new URL(raw, "http://example.invalid") : new URL(raw);
   } catch {
+    return Err("invalid url");
+  }
+  if (isRelative && u.origin !== "http://example.invalid") {
     return Err("invalid url");
   }
   return Ok({

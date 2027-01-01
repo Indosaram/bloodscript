@@ -333,6 +333,23 @@ export function formatDataResponse({
   };
 }
 
+function getHeader(headers, name) {
+  if (!headers) return null;
+  const lower = name.toLowerCase();
+  if (typeof headers.get === "function") {
+    const raw = headers.get(lower);
+    return raw && typeof raw === "object" && "tag" in raw ? (raw.tag === 1 ? raw._0 : null) : raw;
+  }
+  if (typeof headers === "object") {
+    for (const key in headers) {
+      if (Object.prototype.hasOwnProperty.call(headers, key) && key.toLowerCase() === lower) {
+        return typeof headers[key] === "string" ? headers[key] : null;
+      }
+    }
+  }
+  return null;
+}
+
 async function decodeDataPayload(response) {
   if (response == null) return null;
   if (typeof response === "string") {
@@ -377,7 +394,12 @@ export function createRouter({
     if (!normBasePath) return p;
     if (p === normBasePath) return "/";
     if (p.startsWith(normBasePath + "/")) return p.slice(normBasePath.length) || "/";
-    return p;
+    return null;
+  };
+  const matchPathname = (p) => {
+    if (!compiledTree) return null;
+    const stripped = stripBasePath(p);
+    return stripped === null ? null : matchRoute(compiledTree, stripped);
   };
   const routeKeyOf = (route) => route?.id ?? route?.pattern ?? route?.path;
   const baseOrigin = getBaseOrigin();
@@ -388,9 +410,7 @@ export function createRouter({
       : "/");
 
   const initialParsed = parseRelativeUrl(startUrl, baseOrigin + "/");
-  const initialMatch = compiledTree
-    ? matchRoute(compiledTree, stripBasePath(initialParsed.pathname))
-    : null;
+  const initialMatch = matchPathname(initialParsed.pathname);
 
   const mkSig = (v) => { const s = signal(v); return [() => s.get(), (n) => s.set(n)]; };
   const [url, setUrl] = mkSig(initialParsed.relUrl);
@@ -459,13 +479,42 @@ export function createRouter({
     }
   }
 
+  async function parseProtocolResponse(res, reqRelUrl) {
+    if (res && typeof res === "object") {
+      const contentType = getHeader(res.headers, "content-type");
+      const isData = contentType === null || contentType.toLowerCase().includes(DATA_MIME);
+      if (res.redirected && res.url) {
+        const dest = new URL(res.url, baseOrigin + "/");
+        const target =
+          dest.origin === baseOrigin
+            ? normalizePathname(dest.pathname) + dest.search
+            : dest.href;
+        const reqPath =
+          reqRelUrl && reqRelUrl.includes("#")
+            ? reqRelUrl.slice(0, reqRelUrl.indexOf("#"))
+            : reqRelUrl;
+        if (target !== reqPath) {
+          return { status: 200, redirect: target, propsByRoute: {}, head: null };
+        }
+      }
+      if (!isData) {
+        if (res.status >= 300 && res.status < 400) {
+          const loc = getHeader(res.headers, "location");
+          if (loc) return { status: res.status, redirect: loc, propsByRoute: {}, head: null };
+        }
+        throw new Error(`Expected ${DATA_MIME} response (got ${contentType}, status ${res.status ?? "unknown"})`);
+      }
+    }
+    return decodeDataPayload(res);
+  }
+
   async function fetchRouteData(relUrl, abortSignal) {
     const res = await fetcher(relUrl, {
       method: "GET",
       headers: { Accept: DATA_MIME },
       signal: abortSignal,
     });
-    return decodeDataPayload(res);
+    return parseProtocolResponse(res, relUrl);
   }
 
   function loadRouteView(route) {
@@ -526,9 +575,7 @@ export function createRouter({
     const controller = new AbortController();
     activeController = controller;
 
-    const match = compiledTree
-      ? matchRoute(compiledTree, stripBasePath(parsed.pathname))
-      : null;
+    const match = matchPathname(parsed.pathname);
     setNavigating(true);
 
     try {
@@ -636,9 +683,7 @@ export function createRouter({
     const existing = getWarmPrefetch(parsed.relUrl);
     if (existing) return existing;
 
-    const match = compiledTree
-      ? matchRoute(compiledTree, stripBasePath(parsed.pathname))
-      : null;
+    const match = matchPathname(parsed.pathname);
     const dataPromise = fetchRouteData(parsed.relUrl, undefined).catch((err) => {
       prefetchCache.delete(parsed.relUrl);
       throw err;
@@ -647,6 +692,8 @@ export function createRouter({
       prefetchCache.delete(parsed.relUrl);
       throw err;
     });
+    dataPromise.catch(() => {});
+    viewPromise.catch(() => {});
 
     const entry = {
       dataPromise,
@@ -678,16 +725,24 @@ export function createRouter({
       init.body = formData;
     }
 
+    const myNavId = navId;
     setNavigating(true);
+    let revalController = null;
+    let actionResult = null;
     try {
       const res = await fetcher(parsed.relUrl, init);
-      const payload = (await decodeDataPayload(res)) || {};
+      const payload = (await parseProtocolResponse(res, parsed.relUrl)) || {};
       const result = {
         status: payload.status ?? res?.status ?? 200,
         redirect: payload.redirect ?? null,
         data: payload.data ?? null,
         errors: payload.errors ?? null,
       };
+      actionResult = result;
+
+      if (disposed || myNavId !== navId) {
+        return result;
+      }
 
       if (result.redirect) {
         await navigate(result.redirect, { replace: false });
@@ -697,25 +752,51 @@ export function createRouter({
       // Automatically revalidate active route loaders
       const activeRelUrl = untrack(url);
       prefetchCache.delete(activeRelUrl);
-      const revalidated = await fetchRouteData(activeRelUrl, undefined);
+      revalController = new AbortController();
+      if (activeController) activeController.abort();
+      activeController = revalController;
+      const revalidated = await fetchRouteData(activeRelUrl, revalController.signal);
 
-      if (!disposed) {
-        batch(() => {
-          if (revalidated && revalidated.propsByRoute !== undefined) {
-            setPropsByRoute(revalidated.propsByRoute);
-          }
-          setNavigating(false);
-        });
-        if (revalidated && revalidated.head) {
-          applyHead(revalidated.head);
+      if (disposed || myNavId !== navId || revalController.signal.aborted) {
+        return result;
+      }
+
+      if (revalidated && revalidated.redirect) {
+        await navigate(revalidated.redirect, { replace: true });
+        return result;
+      }
+
+      batch(() => {
+        if (revalidated && revalidated.propsByRoute !== undefined) {
+          setPropsByRoute(revalidated.propsByRoute);
         }
+        setNavigating(false);
+      });
+      if (revalidated && revalidated.head) {
+        applyHead(revalidated.head);
       }
 
       return result;
     } catch (err) {
-      if (!disposed) setNavigating(false);
+      if (revalController && (disposed || myNavId !== navId || revalController.signal.aborted || err?.name === "AbortError")) {
+        return actionResult ?? { status: 0, redirect: null, data: null, errors: null };
+      }
+      if (!disposed && myNavId === navId) setNavigating(false);
       throw err;
+    } finally {
+      if (revalController && activeController === revalController) {
+        activeController = null;
+      }
     }
+  }
+
+  function hasMatch(to) {
+    if (!compiledTree) return true;
+    if (!isSafeUrl(to)) return false;
+    const currentBase = new URL(untrack(url), baseOrigin + "/").href;
+    const parsed = parseRelativeUrl(to, currentBase);
+    if (parsed.origin !== baseOrigin) return false;
+    return matchPathname(parsed.pathname) !== null;
   }
 
   function onPopState(e) {
@@ -728,7 +809,7 @@ export function createRouter({
       _fromPopstate: true,
       _restoreKey: e?.state?.__blsKey ?? null,
       scroll: true,
-    });
+    }).catch(() => {});
   }
 
   if (
@@ -777,6 +858,7 @@ export function createRouter({
     navigate,
     prefetch,
     submitAction,
+    hasMatch,
     dispose,
   };
 }
@@ -791,18 +873,25 @@ export function handleLinkClick(router, e, href, opts = {}) {
   if (e.button !== undefined && e.button !== 0) return false;
   if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return false;
 
-  const target = opts.target ?? e.currentTarget?.getAttribute?.("target");
+  const anchor = e.target?.closest?.("a") ?? e.currentTarget;
+  const target = opts.target ?? anchor?.getAttribute?.("target");
   if (target && target !== "_self") return false;
-  if (opts.download || e.currentTarget?.hasAttribute?.("download")) return false;
+  if (opts.download || anchor?.hasAttribute?.("download")) return false;
 
   if (!isSafeUrl(href)) return false;
 
   const baseOrigin = getBaseOrigin();
-  const parsed = new URL(href, baseOrigin + "/");
+  const currentBase =
+    typeof router?.url === "function"
+      ? new URL(untrack(router.url), baseOrigin + "/").href
+      : baseOrigin + "/";
+  const parsed = new URL(href, currentBase);
   if (parsed.origin !== baseOrigin) return false;
 
+  if (typeof router?.hasMatch === "function" && !router.hasMatch(href)) return false;
+
   e.preventDefault?.();
-  router.navigate(href, opts);
+  Promise.resolve(router.navigate(href, opts)).catch(() => {});
   return true;
 }
 

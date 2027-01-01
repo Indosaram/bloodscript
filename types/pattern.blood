@@ -124,15 +124,8 @@ priv fn pattern_check_literal(env: Env, mut cx: Cx, p: syntax.Pattern, ty: Ty) -
                         cx.error("E_PATTERN_FLOAT", lit_span, "floating-point literals are not allowed in patterns")
                         return TPattern { kind: .Error, ty: .Error, span: p.span }
                     },
-                    .Int { text, .. } => {
-                        let is_signed = pattern_is_signed_int_ty(ty) || pattern_is_var_ty(cx, ty)
-                        if !is_signed && ty != .Error {
-                            cx.error("E_PATTERN_TYPE", lit_span, "negative integer literal cannot match type '${env.show_ty_in(cx.module, ty)}'")
-                            return TPattern { kind: .Error, ty: .Error, span: p.span }
-                        }
-                        let neg_text = if text.starts_with("-") { text.clone() } else { "-${text}" }
-                        let tex = TExpr { kind: .Int { text: neg_text }, ty: ty.clone(), span: lit_span }
-                        return TPattern { kind: .Literal { value: Box.new(tex) }, ty: ty.clone(), span: p.span }
+                    .Int { text, suffix } => {
+                        return pattern_check_int_literal(env, mut cx, text.clone(), suffix, .Neg, ty, lit_span, p.span)
                     },
                     _ => {
                         cx.error("E_PATTERN_TYPE", lit_span, "invalid literal pattern of type '${env.show_ty_in(cx.module, ty)}'")
@@ -153,20 +146,8 @@ priv fn pattern_check_literal(env: Env, mut cx: Cx, p: syntax.Pattern, ty: Ty) -
             let tex = TExpr { kind: .Bool { value }, ty: .Bool, span: lit_span }
             return TPattern { kind: .Literal { value: Box.new(tex) }, ty: .Bool, span: p.span }
         },
-        .Int { text, .. } => {
-            let ok = pattern_is_int_ty(ty) || pattern_is_var_ty(cx, ty)
-            if !ok {
-                cx.error("E_PATTERN_TYPE", lit_span, "expected '${env.show_ty_in(cx.module, ty)}', found integer literal pattern")
-                return TPattern { kind: .Error, ty: .Error, span: p.span }
-            }
-            let target_ty = if pattern_is_var_ty(cx, ty) {
-                let _ = cx.infer.unify(ty, .I32)
-                Ty.I32
-            } else {
-                ty.clone()
-            }
-            let tex = TExpr { kind: .Int { text: text.clone() }, ty: target_ty.clone(), span: lit_span }
-            return TPattern { kind: .Literal { value: Box.new(tex) }, ty: target_ty, span: p.span }
+        .Int { text, suffix } => {
+            return pattern_check_int_literal(env, mut cx, text.clone(), suffix, .Pos, ty, lit_span, p.span)
         },
         .Str { parts } => {
             let ok = ty == .Str || pattern_is_var_ty(cx, ty)
@@ -194,6 +175,110 @@ priv fn pattern_check_literal(env: Env, mut cx: Cx, p: syntax.Pattern, ty: Ty) -
             return TPattern { kind: .Error, ty: .Error, span: p.span }
         },
     }
+}
+
+@derive(Copy, Eq) priv enum PatSign { Pos, Neg }
+
+priv fn pattern_int_suffix_ty(suffix: syntax.NumSuffix, text: str) -> Option<Ty> {
+    match suffix {
+        .I32 => Option.Some(.I32),
+        .U32 => Option.Some(.U32),
+        .I64 => Option.Some(.I64),
+        .U64 => Option.Some(.U64),
+        .F64 => Option.Some(.F64),
+        .None => {
+            let clean = text.replace("_", "")
+            if clean.ends_with("i32") { Option.Some(.I32) }
+            else if clean.ends_with("u32") { Option.Some(.U32) }
+            else if clean.ends_with("i64") { Option.Some(.I64) }
+            else if clean.ends_with("u64") { Option.Some(.U64) }
+            else { Option<Ty>.None }
+        },
+    }
+}
+
+priv fn pattern_check_int_literal(
+    env: Env,
+    mut cx: Cx,
+    text: str,
+    suffix: syntax.NumSuffix,
+    sign: PatSign,
+    ty: Ty,
+    lit_span: syntax.Span,
+    pat_span: syntax.Span,
+) -> TPattern {
+    let suf_ty = pattern_int_suffix_ty(suffix, text)
+    if suf_ty is .Some(.F64) {
+        cx.error("E_PATTERN_FLOAT", lit_span, "floating-point literals are not allowed in patterns")
+        return TPattern { kind: .Error, ty: .Error, span: pat_span }
+    }
+    let target_ty: Ty = match sign {
+        .Neg => {
+            match suf_ty {
+                .Some(sty) => {
+                    if sty is .U32 | .U64 {
+                        cx.error("E_PATTERN_TYPE", lit_span, "negative integer literal cannot match type '${env.show_ty_in(cx.module, ty)}'")
+                        return TPattern { kind: .Error, ty: .Error, span: pat_span }
+                    }
+                    if !cx.infer.unify(ty, sty) {
+                        cx.error("E_PATTERN_TYPE", lit_span, "expected '${env.show_ty_in(cx.module, ty)}', found '${env.show_ty_in(cx.module, sty)}' literal pattern")
+                        return TPattern { kind: .Error, ty: .Error, span: pat_span }
+                    }
+                    sty
+                },
+                .None => {
+                    let is_signed = pattern_is_signed_int_ty(ty) || pattern_is_var_ty(cx, ty)
+                    if !is_signed && ty != .Error {
+                        cx.error("E_PATTERN_TYPE", lit_span, "negative integer literal cannot match type '${env.show_ty_in(cx.module, ty)}'")
+                        return TPattern { kind: .Error, ty: .Error, span: pat_span }
+                    }
+                    if pattern_is_var_ty(cx, ty) {
+                        if !cx.infer.unify(ty, .I32) {
+                            cx.error("E_PATTERN_TYPE", lit_span, "negative integer literal cannot match type '${env.show_ty_in(cx.module, ty)}'")
+                            return TPattern { kind: .Error, ty: .Error, span: pat_span }
+                        }
+                        Ty.I32
+                    } else {
+                        ty.clone()
+                    }
+                },
+            }
+        },
+        .Pos => {
+            match suf_ty {
+                .Some(sty) => {
+                    if !cx.infer.unify(ty, sty) {
+                        cx.error("E_PATTERN_TYPE", lit_span, "expected '${env.show_ty_in(cx.module, ty)}', found '${env.show_ty_in(cx.module, sty)}' literal pattern")
+                        return TPattern { kind: .Error, ty: .Error, span: pat_span }
+                    }
+                    sty
+                },
+                .None => {
+                    let ok = pattern_is_int_ty(ty) || pattern_is_var_ty(cx, ty)
+                    if !ok {
+                        cx.error("E_PATTERN_TYPE", lit_span, "expected '${env.show_ty_in(cx.module, ty)}', found integer literal pattern")
+                        return TPattern { kind: .Error, ty: .Error, span: pat_span }
+                    }
+                    if pattern_is_var_ty(cx, ty) {
+                        if !cx.infer.unify(ty, .I32) {
+                            cx.error("E_PATTERN_TYPE", lit_span, "expected '${env.show_ty_in(cx.module, ty)}', found integer literal pattern")
+                            return TPattern { kind: .Error, ty: .Error, span: pat_span }
+                        }
+                        Ty.I32
+                    } else {
+                        ty.clone()
+                    }
+                },
+            }
+        },
+    }
+    let clean = int_digits(text)
+    let lit_text = match sign {
+        .Neg => if clean.starts_with("-") { clean } else { "-${clean}" },
+        .Pos => clean,
+    }
+    let tex = TExpr { kind: .Int { text: lit_text }, ty: target_ty.clone(), span: lit_span }
+    TPattern { kind: .Literal { value: Box.new(tex) }, ty: target_ty, span: pat_span }
 }
 
 priv fn pattern_extract_str(parts: Vec<syntax.StrPart>) -> str {
@@ -345,7 +430,7 @@ priv fn pattern_resolve_variant(env: Env, mut cx: Cx, path: Vec<syntax.Name>, ty
                 let meaning_opt = env.get(mut cx, id)
                 match meaning_opt {
                     .Some(.Enum { info }) => {
-                        return pattern_match_enum_variant(info, id, args, last_name.text, span)
+                        return pattern_match_enum_variant(env, mut cx, info, id, args, last_name.text, last_name.span)
                     },
                     _ => {},
                 }
@@ -362,7 +447,7 @@ priv fn pattern_resolve_variant(env: Env, mut cx: Cx, path: Vec<syntax.Name>, ty
                         }
                         let enum_ty = Ty.Named { id: info.id.clone(), args: fresh_args.clone() }
                         let _ = cx.infer.unify(ty, enum_ty)
-                        return pattern_match_enum_variant(info, info.id, fresh_args, last_name.text, span)
+                        return pattern_match_enum_variant(env, mut cx, info, info.id, fresh_args, last_name.text, last_name.span)
                     },
                     _ => {},
                 }
@@ -389,7 +474,10 @@ priv fn pattern_resolve_variant(env: Env, mut cx: Cx, path: Vec<syntax.Name>, ty
                             i += 1
                         }
                         let enum_ty = Ty.Named { id: info.id.clone(), args: args.clone() }
-                        let _ = cx.infer.unify(ty, enum_ty)
+                        if !cx.infer.unify(ty, enum_ty) {
+                            cx.error("E_TYPE", span, "expected '${env.show_ty_in(cx.module, ty)}', found '${env.display_name(cx.module, info.id)}'")
+                            return .None
+                        }
                     }
                 },
                 .Var { .. } => {
@@ -406,7 +494,7 @@ priv fn pattern_resolve_variant(env: Env, mut cx: Cx, path: Vec<syntax.Name>, ty
                     return .None
                 },
             }
-            pattern_match_enum_variant(info, info.id, args, last_name.text, span)
+            pattern_match_enum_variant(env, mut cx, info, info.id, args, last_name.text, last_name.span)
         },
         _ => {
             cx.error("E_PATTERN_TYPE", span, "unknown enum '${enum_name.text}'")
@@ -415,7 +503,7 @@ priv fn pattern_resolve_variant(env: Env, mut cx: Cx, path: Vec<syntax.Name>, ty
     }
 }
 
-priv fn pattern_match_enum_variant(info: EnumInfo, enum_id: hir.DefId, args: Vec<Ty>, variant_name: str, span: syntax.Span) -> Option<ResolvedVariant> {
+priv fn pattern_match_enum_variant(env: Env, mut cx: Cx, info: EnumInfo, enum_id: hir.DefId, args: Vec<Ty>, variant_name: str, variant_span: syntax.Span) -> Option<ResolvedVariant> {
     let type_map: Map<str, Ty> = Map.new()
     let g: u64 = 0
     while g < info.generics.len() && g < args.len() {
@@ -451,6 +539,7 @@ priv fn pattern_match_enum_variant(info: EnumInfo, enum_id: hir.DefId, args: Vec
         }
         i += 1
     }
+    cx.error("E_UNKNOWN_NAME", variant_span, "unknown variant '${variant_name}' on '${env.display_name(cx.module, enum_id)}'")
     .None
 }
 
@@ -466,7 +555,39 @@ priv fn pattern_check_record(env: Env, mut cx: Cx, p: syntax.Pattern, ty: Ty, mu
     let struct_info_opt: Option<(StructInfo, Vec<Ty>)> = match head {
         .Named { id, args } => {
             match env.get(mut cx, id) {
-                .Some(.Struct { info }) => Option.Some((info, args)),
+                .Some(.Struct { info }) => {
+                    if path.len() > 0 {
+                        if path.len() != 1 {
+                            cx.error("E_UNKNOWN_NAME", p.span, "unknown struct path")
+                            return pattern_bind_error_tree(mut cx, p, mutable)
+                        }
+                        let sname = path[0].clone()
+                        match env.lookup(mut cx, sname.text) {
+                            .Some(.Struct { info: pat_info }) => {
+                                if pat_info.id != id {
+                                    cx.error("E_TYPE", p.span, "expected '${env.show_ty_in(cx.module, ty)}', found '${env.display_name(cx.module, pat_info.id)}'")
+                                    return pattern_bind_error_tree(mut cx, p, mutable)
+                                }
+                            },
+                            .Some(.Alias { ty: alias_ty, .. }) => {
+                                let matches_alias = if alias_ty is .Named { id: aid, .. } { aid == id } else { false }
+                                if !matches_alias {
+                                    cx.error("E_TYPE", p.span, "expected '${env.show_ty_in(cx.module, ty)}', found '${sname.text}'")
+                                    return pattern_bind_error_tree(mut cx, p, mutable)
+                                }
+                            },
+                            .Some(_) => {
+                                cx.error("E_TYPE", sname.span, "expected '${env.show_ty_in(cx.module, ty)}', found '${sname.text}'")
+                                return pattern_bind_error_tree(mut cx, p, mutable)
+                            },
+                            .None => {
+                                cx.error("E_UNKNOWN_NAME", sname.span, "unknown struct '${sname.text}'")
+                                return pattern_bind_error_tree(mut cx, p, mutable)
+                            },
+                        }
+                    }
+                    Option.Some((info, args))
+                },
                 _ => Option.None,
             }
         },

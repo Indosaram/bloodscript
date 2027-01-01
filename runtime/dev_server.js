@@ -778,6 +778,7 @@ export async function startDevServer(options = {}) {
       stdio: ["pipe", "pipe", "pipe"],
     });
     child = proc;
+    proc.stdin.on("error", () => {});
 
     proc.stdout.setEncoding("utf8");
     proc.stdout.on("data", (chunk) => {

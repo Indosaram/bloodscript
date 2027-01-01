@@ -147,8 +147,8 @@ export function F64Array_to_list(a) {
 
 export const index = (xs, i) => (i >= 0 && i < xs.length ? xs[i] : trap("index"));
 export function setIndex(xs, i, v) {
-  if (i < 0 || i >= xs.length) trap("index");
-  if (xs instanceof Uint8Array && v > 255) trap("convert");
+  if (!(i >= 0 && i < xs.length)) trap("index");
+  if (xs instanceof Uint8Array && !(v >= 0 && v <= 255 && Number.isInteger(v))) trap("convert");
   xs[i] = v;
 }
 

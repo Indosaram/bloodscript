@@ -127,6 +127,7 @@ export function createDevPages(options) {
         BLS_DEV_PAGES_CONFIG: JSON.stringify({ serverDir, pages: pageList, clientScript, islandScript }),
       },
     });
+    child.stdin.on("error", () => {});
     const pending = new Map();
     let buf = "";
     let resolveExit;
@@ -361,8 +362,25 @@ async function runWorker() {
   const out = createWriteStream(null, { fd: 3 });
   let inFlight = 0;
   let stdinClosed = false;
+  let exitTimer = null;
   const maybeExit = () => {
-    if (stdinClosed && inFlight === 0) out.end(() => process.exit(0));
+    if (stdinClosed && inFlight === 0) {
+      if (exitTimer) { clearTimeout(exitTimer); exitTimer = null; }
+      out.end(() => process.exit(0));
+    }
+  };
+  const onStdinEnd = () => {
+    stdinClosed = true;
+    if (inFlight === 0) {
+      maybeExit();
+      return;
+    }
+    if (!exitTimer) {
+      const graceRaw = Number(process.env.BLS_DEV_PAGES_EXIT_GRACE_MS);
+      const graceMs = Number.isFinite(graceRaw) && graceRaw > 0 ? graceRaw : 5000;
+      exitTimer = setTimeout(() => process.exit(0), graceMs);
+      exitTimer.unref?.();
+    }
   };
 
   let buf = "";
@@ -394,8 +412,8 @@ async function runWorker() {
         });
     }
   });
-  process.stdin.on("end", () => { stdinClosed = true; maybeExit(); });
-  process.stdin.on("close", () => { stdinClosed = true; maybeExit(); });
+  process.stdin.on("end", onStdinEnd);
+  process.stdin.on("close", onStdinEnd);
 }
 
 if (process.argv.includes(WORKER_FLAG)) {

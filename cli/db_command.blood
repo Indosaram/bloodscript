@@ -20,7 +20,8 @@ priv fn parse_migration_version(name: str) -> Result<u64, str> {
 }
 
 priv fn db_runner_script(url: str, cfg_db_url: str, sub: str, mig_items: Vec<str>) -> str {
-    "import { openSqlite, migrateDb } from \"./runtime/db_sqlite.js\";
+    "import { existsSync } from \"node:fs\";
+import { openSqlite, migrateDb } from \"./runtime/db_sqlite.js\";
 import { connectPostgres } from \"./runtime/db_postgres.js\";
 const url = ${json_text(url)} || process.env.DATABASE_URL || process.env.SQLITE_PATH || ${json_text(cfg_db_url)} || \"file:./app.db\";
 const sub = ${json_text(sub)};
@@ -28,7 +29,12 @@ const migrations = [
 ${std.text.join(mig_items, "\n")}
 ];
 const isPg = url.startsWith(\"postgres://\") || url.startsWith(\"postgresql://\");
-const db = isPg ? await connectPostgres(url) : await openSqlite(url.replace(/^file:/, \"\").replace(/^sqlite:/, \"\"));
+const sqlitePath = url.replace(/^file:/, \"\").replace(/^sqlite:/, \"\");
+if (sub === \"status\" && !isPg && sqlitePath !== \":memory:\" && !existsSync(sqlitePath)) {
+  for (const m of migrations) console.log(\"[pending] \" + m.name);
+  process.exit(0);
+}
+const db = isPg ? await connectPostgres(url) : await openSqlite(sqlitePath, sub === \"status\" ? { wal: false } : undefined);
 try {
   if (sub === \"migrate\") {
     const res = await migrateDb(db, migrations);
@@ -37,9 +43,24 @@ try {
     if (versions.length === 0) console.log(\"up to date\");
     else for (const v of versions) console.log(\"applied \" + (byVersion.get(Number(v)) ?? String(v)));
   } else {
-    await db.execute(\"CREATE TABLE IF NOT EXISTS _bls_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)\", []);
-    const rows = await db.query(\"SELECT version, name, applied_at FROM _bls_migrations ORDER BY version\", []);
-    const done = new Set(rows.map((r) => Number(typeof r.i64 === \"function\" ? r.i64(\"version\") : (r.raw ? r.raw.version : r.version))));
+    let hasTable = false;
+    if (isPg) {
+      const check = await db.query(\"SELECT to_regclass('_bls_migrations') AS tbl\", []);
+      const row = check[0];
+      const val = row ? (row.raw ? row.raw.tbl : row.tbl) : null;
+      hasTable = val !== null && val !== undefined;
+    } else {
+      const check = await db.query(\"SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_bls_migrations'\", []);
+      hasTable = check.length > 0;
+    }
+    const done = new Set();
+    if (hasTable) {
+      const rows = await db.query(\"SELECT version, name, applied_at FROM _bls_migrations ORDER BY version\", []);
+      for (const r of rows) {
+        const v = typeof r.i64 === \"function\" ? r.i64(\"version\") : (r.raw ? r.raw.version : r.version);
+        done.add(Number(v && typeof v === \"object\" && \"tag\" in v ? v._0 : v));
+      }
+    }
     for (const m of migrations) console.log((done.has(Number(m.version)) ? \"[applied] \" : \"[pending] \") + m.name);
   }
 } finally {
@@ -104,7 +125,7 @@ pub fn db_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     build_write(stage, driver.OutFile { path: "run.mjs", text: runner })?
     let cmd = std.sys.command("node")
     std.sys.arg(mut cmd, "$stage/run.mjs")
-    let ran = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    let ran = try { Option.Some(run_program(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
     if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
     let .Some(r) = ran else { return main_failed("node is required to run `bls db`") }
     if !r.stdout.is_empty() { std.sys.Stdio.write_out(r.stdout)? }
@@ -121,6 +142,9 @@ test "t10_db_parse_migration_version" {
 test "t10_db_runner_script_config_and_bigint" {
     let script = db_runner_script("", "sqlite:./custom.db", "status", [])
     assert script.contains("process.env.DATABASE_URL || process.env.SQLITE_PATH || \"sqlite:./custom.db\" || \"file:./app.db\"")
-    assert script.contains("openSqlite(url.replace(/^file:/, \"\").replace(/^sqlite:/, \"\"))")
-    assert script.contains("version BIGINT PRIMARY KEY")
+    assert script.contains("url.replace(/^file:/, \"\").replace(/^sqlite:/, \"\")")
+    assert !script.contains("CREATE TABLE")
+    assert script.contains("sqlite_master")
+    assert script.contains("to_regclass('_bls_migrations')")
+    assert script.contains("existsSync(sqlitePath)")
 }

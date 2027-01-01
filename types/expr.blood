@@ -97,7 +97,10 @@ pub fn int_digits(text: str) -> str {
     for s in ["i32", "u32", "i64", "u64"] {
         if t.ends_with(s) { t = t[0..t.len() - s.len()].clone() }
     }
-    let base: u32 = if t.starts_with("0x") { 16 } else if t.starts_with("0b") { 2 } else { 10 }
+    let base: u32 = if t.starts_with("0x") || t.starts_with("0X") { 16 }
+        else if t.starts_with("0b") || t.starts_with("0B") { 2 }
+        else if t.starts_with("0o") || t.starts_with("0O") { 8 }
+        else { 10 }
     if base == 10 {
         // `f64` is a suffix only here: it is also three hexadecimal digits.
         return t.replace("f64", "")

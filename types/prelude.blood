@@ -549,17 +549,17 @@ impl WsSocket {
     fn send_bytes(self: WsSocket, data: Bytes) -> bool
     fn close(self: WsSocket, code: i32 = 1000, reason: str = "")
     fn is_open(self: WsSocket) -> bool
-    fn on_message<effect e>(self: WsSocket, handler: Fn(str) -> () needs e)
-    fn on_bytes<effect e>(self: WsSocket, handler: Fn(Bytes) -> () needs e)
-    fn on_close<effect e>(self: WsSocket, handler: Fn(i32, str) -> () needs e)
+    fn on_message<effect e>(self: WsSocket, handler: Fn(str) -> () needs e) needs e
+    fn on_bytes<effect e>(self: WsSocket, handler: Fn(Bytes) -> () needs e) needs e
+    fn on_close<effect e>(self: WsSocket, handler: Fn(i32, str) -> () needs e) needs e
 }
 impl WebSocket {
     fn connect(url: str, protocols: List<str> = []) -> WebSocket
     fn upgrade<effect e>(req: Request, on_open: async Fn(WsSocket) -> () needs e) -> HttpResponse needs e
     fn send(self: WebSocket, text: str) -> bool
     fn close(self: WebSocket, code: i32 = 1000, reason: str = "")
-    fn on_message<effect e>(self: WebSocket, handler: Fn(str) -> () needs e)
-    fn on_close<effect e>(self: WebSocket, handler: Fn(i32, str) -> () needs e)
+    fn on_message<effect e>(self: WebSocket, handler: Fn(str) -> () needs e) needs e
+    fn on_close<effect e>(self: WebSocket, handler: Fn(i32, str) -> () needs e) needs e
 }
 
 export trait Clock {

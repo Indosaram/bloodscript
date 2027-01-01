@@ -1080,8 +1080,11 @@ fn suggest_names(p: Program, m: hir.Module, at: u64) -> Vec<Suggestion> {
 /// Markup tag and directive completions inside `.blsx` files.
 fn suggest_markup(p: Program, m: hir.Module, at: u64) -> Option<Vec<Suggestion>> {
     if !m.path.ends_with(".blsx") || at == 0 { return .None }
-    let start = if at > 16 { at - 16 } else { 0 }
-    let tail = m.source[start..at].clone()
+    let end = std.num.min(at, m.source.len())
+    while end > 0 && end < m.source.len() && m.source.byte(end) >= 128 && m.source.byte(end) < 192 { end -= 1 }
+    let start = if end > 16 { end - 16 } else { 0 }
+    while start > 0 && start < m.source.len() && m.source.byte(start) >= 128 && m.source.byte(start) < 192 { start -= 1 }
+    let tail = m.source[start..end].clone()
     if tail.ends_with("<") {
         let out: Vec<Suggestion> = []
         for b in ["For", "Show", "Suspense", "Portal", "Island", "Key", "ErrorBoundary", "Head", "JsonLd"] {

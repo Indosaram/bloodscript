@@ -170,3 +170,100 @@ test("Page.open omits table aria-rowcount with tfoot or multiple tbodies or sibl
     assert.equal(document.querySelector("table").getAttribute("aria-rowcount"), null, html);
   }
 });
+
+test("eachWindow with live=false does not crash when list shrinks past scroll while a focused row's item changes", () => {
+  install();
+  const prevWin = globalThis.window;
+  const prevRO = globalThis.ResizeObserver;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const prevGCS = globalThis.getComputedStyle;
+  globalThis.window = { innerHeight: 200, addEventListener() {}, removeEventListener() {} };
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  globalThis.requestAnimationFrame = (f) => f();
+  globalThis.getComputedStyle = () => ({ overflowY: "visible" });
+
+  try {
+    document.body.textContent = "";
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    host.getClientRects = () => [{ top: 0, bottom: 200, left: 0, right: 100 }];
+
+    // Simulate listTop = -2000 (scrolled down 2000px), then clamped to 0 after spacers shrink
+    let listTop = 0;
+    const origCreate = document.createElement.bind(document);
+    const patchRect = (node) => {
+      node.getBoundingClientRect = () => ({ top: listTop, bottom: listTop + 200, left: 0, right: 100 });
+      return node;
+    };
+
+    const items = signal(Array.from({ length: 100 }, (_, i) => ({ id: i, label: "v1-" + i })));
+    const root = scope(() => {
+      eachWindow(
+        host,
+        null,
+        () => items.get(),
+        (x) => x.id,
+        (item) => (p, b) => {
+          const btn = origCreate("button");
+          btn.textContent = item.label;
+          p.insertBefore(btn, b);
+          return btn;
+        },
+        false,
+        20,
+      );
+    }, true);
+
+    // Patch topSpacer so computeRange sees scrolled-past-end geometry before clamp, then 0 after clamp
+    const topSpacer = host.firstChild;
+    let clamped = false;
+    topSpacer.getBoundingClientRect = () => {
+      if (clamped) return { top: 0, bottom: 0, left: 0, right: 100 };
+      return { top: listTop, bottom: listTop, left: 0, right: 100 };
+    };
+    const origSetHeight = Object.getOwnPropertyDescriptor(topSpacer.style, "height");
+    // Simulate browser clamping scrollTop once spacers shrink during reconcile(0, 0, ...)
+    const bottomSpacer = host.lastChild;
+    const prevSetStyle = bottomSpacer.style;
+    const origStyle = bottomSpacer.style;
+    let shrinkCount = 0;
+    bottomSpacer.style = new Proxy(origStyle, {
+      set(target, prop, value) {
+        target[prop] = value;
+        if (prop === "height" && value === "60px") {
+          shrinkCount++;
+          clamped = true;
+        }
+        return true;
+      },
+    });
+    void prevSetStyle;
+    void origSetHeight;
+    void patchRect;
+
+    // Focus row 0, then scroll past the upcoming shrunk length (3 rows * 20px = 60px)
+    const focusedBtn = host.querySelector("button");
+    assert.ok(focusedBtn);
+    focusedBtn.focus();
+    assert.equal(document.activeElement, focusedBtn);
+    listTop = -1000;
+
+    // Shrink list to 3 items and replace item 0 with a new object (live=false triggers pin = -1 and unmount in first reconcile)
+    assert.doesNotThrow(() => {
+      items.set([
+        { id: 0, label: "v2-0" },
+        { id: 1, label: "v2-1" },
+        { id: 2, label: "v2-2" },
+      ]);
+    });
+    assert.ok(shrinkCount >= 1);
+    assert.ok(host.textContent.includes("v2-0"));
+    dispose(root);
+  } finally {
+    document.activeElement?.blur?.();
+    if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+    if (prevRO === undefined) delete globalThis.ResizeObserver; else globalThis.ResizeObserver = prevRO;
+    if (prevRAF === undefined) delete globalThis.requestAnimationFrame; else globalThis.requestAnimationFrame = prevRAF;
+    if (prevGCS === undefined) delete globalThis.getComputedStyle; else globalThis.getComputedStyle = prevGCS;
+  }
+});
