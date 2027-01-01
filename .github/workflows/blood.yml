@@ -201,9 +201,9 @@ jobs:
             $want = [System.IO.File]::ReadAllText("$env:GITHUB_WORKSPACE\fixtures\lsp\session.out").Replace("`r", "").Trim()
             if ($got -cne $want) { Write-Host $got; throw "the language server session differs from fixtures/lsp/session.out" }
             Write-Host "=== npm launcher ==="
-            New-Item -ItemType Directory -Force -Path "npm\node_modules\@bloodscript\win32-x64\bin" | Out-Null
+            New-Item -ItemType Directory -Force -Path "npm\node_modules\bloodscript-win32-x64\bin" | Out-Null
             Copy-Item "$env:GITHUB_WORKSPACE\npm\bls.js", "$env:GITHUB_WORKSPACE\npm\package.json" "npm"
-            Copy-Item -LiteralPath $bls "npm\node_modules\@bloodscript\win32-x64\bin\bls.exe"
+            Copy-Item -LiteralPath $bls "npm\node_modules\bloodscript-win32-x64\bin\bls.exe"
             & node npm\bls.js --version
             if ($LASTEXITCODE -ne 0) { throw "npm launcher failed (exit $LASTEXITCODE)" }
             $env:BLS_PLAYWRIGHT = "$work\pw\"
@@ -305,7 +305,7 @@ jobs:
           for _ in $(seq 100); do grep -q serving registry.txt && break; sleep 0.1; done
           npm install -g bloodscript --registry http://localhost:4873
           # Only this machine's program came.
-          [ "$(ls "$(npm root -g)/bloodscript/node_modules/@bloodscript")" = "$(node -p 'process.platform + "-" + process.arch')" ]
+          [ "$(ls "$(npm root -g)/bloodscript/node_modules")" = "$(node -p '"bloodscript-" + process.platform + "-" + process.arch')" ]
           cd "$RUNNER_TEMP"
           bls --version
           bls new demo && cd demo
@@ -339,8 +339,8 @@ jobs:
           node C:\clean\bloodscript\bls.js --version || exit /b 1
           node C:\clean\bloodscript\bls.js new demo || exit /b 1
           cd demo
-          C:\clean\bloodscript\node_modules\@bloodscript\win32-x64\bin\bls.exe check || exit /b 1
-          C:\clean\bloodscript\node_modules\@bloodscript\win32-x64\bin\bls.exe build main.bls || exit /b 1
+          C:\clean\bloodscript\node_modules\bloodscript-win32-x64\bin\bls.exe check || exit /b 1
+          C:\clean\bloodscript\node_modules\bloodscript-win32-x64\bin\bls.exe build main.bls || exit /b 1
           node out\main.js || exit /b 1
           echo CLEAN_WINDOWS_OK
           '@

@@ -11,9 +11,9 @@ if (!["darwin-arm64", "linux-arm64", "linux-x64", "win32-x64"].includes(target))
 // npm installs only the package with this machine's program.
 let program;
 try {
-  program = createRequire(import.meta.url).resolve(`@bloodscript/${target}/bin/bls${process.platform === "win32" ? ".exe" : ""}`);
+  program = createRequire(import.meta.url).resolve(`bloodscript-${target}/bin/bls${process.platform === "win32" ? ".exe" : ""}`);
 } catch {
-  console.error(`bls: the package @bloodscript/${target} is missing; install bloodscript again on this machine, with optional dependencies`);
+  console.error(`bls: the package bloodscript-${target} is missing; install bloodscript again on this machine, with optional dependencies`);
   process.exit(1);
 }
 const child = spawn(program, process.argv.slice(2), { stdio: "inherit" });

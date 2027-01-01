@@ -33,7 +33,7 @@ rm -rf out/npm; mkdir -p "$modules/bloodscript"
 platforms=(darwin-arm64 linux-arm64 linux-x64 win32-x64)
 built_platforms=()
 for platform in "${platforms[@]}"; do
-  dir="$modules/@bloodscript/$platform"; mkdir -p "$dir/bin"
+  dir="$modules/bloodscript-$platform"; mkdir -p "$dir/bin"
   case "$platform" in
     darwin-arm64) target=aarch64-apple-darwin ;;
     linux-arm64) target=aarch64-unknown-linux-musl ;;
@@ -54,9 +54,9 @@ const { version, license, homepage, repository, bugs } = main;
 const builtPkgs = new Set();
 for (const platform of platforms) {
   const [os, cpu] = platform.split("-");
-  const name = "@bloodscript/" + platform;
+  const name = "bloodscript-" + platform;
   builtPkgs.add(name);
-  write({ name, version, description: `The bls program of bloodscript for ${platform}`, license, homepage, repository, bugs, files: ["bin"], os: [os], cpu: [cpu], publishConfig: { access: "public" } });
+  write({ name, version, description: `The bls program of bloodscript for ${platform}`, license, homepage, repository, bugs, files: ["bin"], os: [os], cpu: [cpu] });
 }
 const alignedDeps = {};
 for (const k of Object.keys(main.optionalDependencies || {})) {
@@ -69,4 +69,4 @@ write({ ...main, optionalDependencies: alignedDeps });
 JS
 want="bls $(node -p 'require("./npm/package.json").version') $hash"; got="$(node "$modules/bloodscript/bls.js" --version)"
 [ "$want" = "$got" ] || { echo "the package is $want, but the program says $got" >&2; exit 1; }
-for dir in "$modules/bloodscript" "$modules"/@bloodscript/*; do npm pack "./$dir" --pack-destination out/npm; done
+for dir in "$modules"/*; do npm pack "./$dir" --pack-destination out/npm; done
