@@ -254,10 +254,11 @@ assert.ok(readme.includes(\"[docs/dev.md](https://github.com/Indosaram/bloodscri
 assert.ok(readme.includes(\"[examples/saas-starter](https://github.com/Indosaram/bloodscript/tree/main/examples/saas-starter)\"));
 
 const wf = fs.readFileSync(path.join(root, \".github/workflows/release.yml\"), \"utf8\");
-assert.ok(wf.includes(\"bloodscript-\"), \"release.yml must use unscoped bloodscript-\");
-assert.ok(!wf.includes(\"@bloodscript/\"), \"release.yml must never use @bloodscript/\");
+assert.ok(wf.includes(\"uses: ./.github/workflows/blood.yml\"), \"release.yml must release the packages that blood.yml makes and tries\");
 assert.ok(wf.includes(\"contents: read\"), \"release.yml must set contents: read\");
-assert.ok(wf.includes(\"docs/*.md\"), \"release.yml must bundle docs/*.md\");
+const pack = fs.readFileSync(path.join(root, \"scripts/pack-npm.sh\"), \"utf8\");
+assert.ok(pack.includes(\"docs/*.md\"), \"pack-npm.sh must bundle docs/*.md\");
+assert.ok(pack.includes(\"@bloodscript/\") && fs.readFileSync(path.join(root, \"npm/bls.js\"), \"utf8\").includes(\"@bloodscript/\"), \"the launcher and the packages must use the same names\");
 
 console.log(\"OK\");
 EOF")?
