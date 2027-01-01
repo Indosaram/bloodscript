@@ -71,7 +71,7 @@ priv fn coverage_expand(env: Env, mut cx: Cx, p: TPattern) -> Vec<Cover> {
             if env.get(mut cx, id) is .Some(.Struct { info }) {
                 for f in info.fields { names.push(f.name.clone()) }
             }
-            let ctor = CoverCtor { kind: .Single, label: id.name.clone(), arity: names.len() }
+            let ctor = CoverCtor { kind: .Single, label: env.display_name(cx.module, id), arity: names.len() }
             coverage_product(env, mut cx, ctor, coverage_align(names, fields))
         }
         .Or { options } => {

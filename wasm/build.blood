@@ -8,6 +8,8 @@ pub struct Built {
     /// Loops that run in the module, by `lift_key`. A GC module has none.
     pub lifts: Map<str, Lift>,
     pub diags: Vec<hir.ModuleDiag>,
+    /// True when the module calls any host import beyond `bls.trap` or imports string constants.
+    pub extra_host: bool,
 }
 
 /// Whether type arguments have grown past anything a person would write.
@@ -62,8 +64,20 @@ pub fn build_module(g: hir.Graph, gc: bool) -> Option<Built> {
         for (_, d) in w.diags { if d.diag.code == "E_WASM_LOOP" { diags.push(d.clone()) } }
     }
     let end = (base_address() + w.out.data.len() + 7) / 8 * 8
+    let extra_host = has_extra_host(w)
     let bytes = w.out.write([("heap", end), ("failing", 0), ("site", 0)], base_address(), w.texts.len())
-    .Some(Built { bytes, exports, lifts, changed: w.changed, sites: w.sites, texts: w.texts, diags })
+    .Some(Built { bytes, exports, lifts, changed: w.changed, sites: w.sites, texts: w.texts, diags, extra_host })
+}
+
+priv fn has_extra_host(w: Gen) -> bool {
+    if !w.texts.is_empty() { return true }
+    let limit = w.out.imports.len()
+    for (_, called) in w.calls.entries() {
+        for idx in called {
+            if idx > 0 && idx < limit { return true }
+        }
+    }
+    false
 }
 
 /// Export what JavaScript needs to exchange values of the type. Returns the first type it cannot, or "". `seen` collects

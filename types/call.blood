@@ -37,7 +37,8 @@ pub fn check_path(env: Env, mut cx: Cx, segments: Vec<syntax.Name>, span: syntax
                 if call_find_variant(info.variants, var_name) is .Some(pair) {
                     return call_unit_variant_expr(mut cx, info, pair.0, pair.1, span)
                 }
-                cx.error("E_UNKNOWN_NAME", segments[1].span, "unknown variant `$var_name` on `${info.id.name}`")
+                let hint = call_shadowed_builtin_hint(env, cx, enum_name, var_name)
+                cx.error("E_UNKNOWN_NAME", segments[1].span, "unknown variant `$var_name` on `${env.display_name(cx.module, info.id)}`$hint")
                 return TExpr.error(span)
             }
         }
@@ -108,7 +109,8 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                             if find_static(env, mut cx, self_ty, rhs) is .Some(m) {
                                 return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .None, args, span, .None)
                             }
-                            cx.error("E_UNKNOWN_NAME", rhs_span, "no variant or static method `$rhs` on `$lhs`")
+                            let hint = call_shadowed_builtin_hint(env, cx, lhs, rhs)
+                            cx.error("E_UNKNOWN_NAME", rhs_span, "no variant or static method `$rhs` on `$lhs`$hint")
                             return TExpr.error(span)
                         }
                         .Trait { info } => {
@@ -124,9 +126,10 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                                 return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .None, args, span, .None)
                             }
                             if !info.is_service {
-                                cx.error("E_TYPE", lhs_span, "trait `${info.id.name}` is not a service")
+                                cx.error("E_TYPE", lhs_span, "trait `${env.display_name(cx.module, info.id)}` is not a service")
                             } else {
-                                cx.error("E_UNKNOWN_NAME", rhs_span, "no method `$rhs` on service `${info.id.name}`")
+                                let hint = call_shadowed_builtin_hint(env, cx, lhs, rhs)
+                                cx.error("E_UNKNOWN_NAME", rhs_span, "no method `$rhs` on service `${env.display_name(cx.module, info.id)}`$hint")
                             }
                             return TExpr.error(span)
                         }
@@ -135,7 +138,8 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                             if find_static(env, mut cx, self_ty, rhs) is .Some(m) {
                                 return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .None, args, span, .None)
                             }
-                            cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`")
+                            let hint = call_shadowed_builtin_hint(env, cx, lhs, rhs)
+                            cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`$hint")
                             return TExpr.error(span)
                         }
                         .ExternType { id, generics, .. } => {
@@ -143,7 +147,8 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                             if find_static(env, mut cx, self_ty, rhs) is .Some(m) {
                                 return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .None, args, span, .None)
                             }
-                            cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`")
+                            let hint = call_shadowed_builtin_hint(env, cx, lhs, rhs)
+                            cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`$hint")
                             return TExpr.error(span)
                         }
                         .Alias { generics, ty } => {
@@ -155,7 +160,8 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                             if find_static(env, mut cx, self_ty, rhs) is .Some(m) {
                                 return call_invoke_fn(env, mut cx, m.callee, m.info, m.types, type_args, .None, args, span, .None)
                             }
-                            cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`")
+                            let hint = call_shadowed_builtin_hint(env, cx, lhs, rhs)
+                            cx.error("E_UNKNOWN_NAME", rhs_span, "no static method `$rhs` on `$lhs`$hint")
                             return TExpr.error(span)
                         }
                         _ => {}
@@ -195,7 +201,7 @@ pub fn check_call(env: Env, mut cx: Cx, callee: syntax.Expr, type_args: Vec<synt
                 let field_expr = TExpr { kind: .Field { target: Box.new(move recv), name: name.text.clone() }, ty: fty, span: callee.span }
                 return call_invoke_value(env, mut cx, move field_expr, type_args, args, span)
             }
-            cx.error("E_UNKNOWN_NAME", name.span, "no method or field `${name.text}` on `${show_ty(recv_ty)}`")
+            cx.error("E_UNKNOWN_NAME", name.span, "no method or field `${name.text}` on `${env.show_ty_in(cx.module, recv_ty)}`")
             // The value before the dot is kept for editors.
             TExpr { kind: .Field { target: Box.new(move recv), name: name.text.clone() }, ty: .Error, span }
         }
@@ -216,7 +222,7 @@ pub fn check_struct(env: Env, mut cx: Cx, path: Vec<syntax.Name>, fields: Vec<sy
         if env.lookup(mut cx, name) is .Some(meaning) {
             if meaning is .Struct { info } {
                 if info.builtin {
-                    cx.error("E_NO_LITERAL", span, "cannot construct builtin struct `${info.id.name}` with a literal")
+                    cx.error("E_NO_LITERAL", span, "cannot construct builtin struct `${env.display_name(cx.module, info.id)}` with a literal")
                     return TExpr.error(span)
                 }
                 return call_check_record_fields(env, mut cx, info.id, info.generics, info.fields, fields, base, span, expect, .None)
@@ -249,7 +255,7 @@ pub fn check_struct(env: Env, mut cx: Cx, path: Vec<syntax.Name>, fields: Vec<sy
                     cx.error("E_TYPE", path[1].span, "variant `${vinfo.name}` is not a record variant")
                     return TExpr.error(span)
                 }
-                cx.error("E_UNKNOWN_NAME", path[1].span, "unknown variant `$var_name` on `${info.id.name}`")
+                cx.error("E_UNKNOWN_NAME", path[1].span, "unknown variant `$var_name` on `${env.display_name(cx.module, info.id)}`")
                 return TExpr.error(span)
             }
         }
@@ -269,13 +275,13 @@ pub fn check_field(env: Env, mut cx: Cx, target: syntax.Expr, name: syntax.Name,
     if call_lookup_field_ty(env, mut cx, ty, name.text) is .Some(fty) {
         return TExpr { kind: .Field { target: Box.new(move t), name: name.text.clone() }, ty: fty, span }
     }
-    cx.error("E_FIELD_UNKNOWN", name.span, "no field `${name.text}` on `${show_ty(ty)}`")
+    cx.error("E_FIELD_UNKNOWN", name.span, "no field `${name.text}` on `${env.show_ty_in(cx.module, ty)}`")
     TExpr { kind: .Field { target: Box.new(move t), name: name.text.clone() }, ty: .Error, span }
 }
 
-/// A default value filled in at a use site. Mistakes in it are reported where it is declared.
+/// A default value filled in at a use site (retained for `types/flow.blood` layer parameter defaults).
+/// Mistakes in it are reported where it is declared.
 pub fn check_default(env: Env, mut cx: Cx, value: syntax.Expr, want: Ty) -> TExpr {
-    if !is_default(value) { return TExpr.error(value.span) }
     let diags = cx.diags.clone()
     let e = check_as(env, mut cx, value, want)
     cx.diags = move diags
@@ -587,7 +593,7 @@ priv fn call_invoke_value(env: Env, mut cx: Cx, move fn_expr: TExpr, type_args: 
         let res_ty = if s.is_async { std_ty("Promise", [s.ret.clone()]) } else { s.ret.clone() }
         return TExpr { kind: .Call { callee: .Value { callee: Box.new(move fn_expr) }, args: targs, sig: Box.new(move s) }, ty: res_ty, span }
     }
-    cx.error("E_TYPE", fn_expr.span, "cannot call value of type `${show_ty(fn_ty)}`")
+    cx.error("E_TYPE", fn_expr.span, "cannot call value of type `${env.show_ty_in(cx.module, fn_ty)}`")
     TExpr.error(span)
 }
 
@@ -644,6 +650,8 @@ priv fn call_invoke_fn(
     if args.len() > expected_count {
         cx.error("E_ARG_COUNT", span, "expected at most $expected_count arguments, got ${args.len()}")
     }
+    let def_owner_key = if info.owner is .Some(own) { "${def_key(own)}.${info.name}" } else { def_key(info.id) }
+    let def_owner_mod = if info.owner is .Some(own) { own.module.clone() } else { info.id.module.clone() }
     let i: u64 = 0
     while i < expected_count {
         let pi = i + param_offset
@@ -660,7 +668,8 @@ priv fn call_invoke_fn(
         } else {
             if pi < info.params.len() {
                 if info.params[pi].default is .Some(def_expr) {
-                    let da = check_default(env, mut cx, def_expr, pty)
+                    let (def_generics, def_bounds, def_self) = default_fn_context(env, info)
+                    let da = check_default_use(env, mut cx, def_owner_mod, def_owner_key, info.params[pi].name, def_generics, def_bounds, def_self, tmap, def_expr, info.params[pi].ty, span)
                     targs.push(move da)
                 } else {
                     cx.error("E_ARG_COUNT", span, "expected $expected_count arguments, got ${args.len()}")
@@ -688,7 +697,7 @@ priv fn call_invoke_fn(
                 let tr_sub = subst(tr, tmap, emap)
                 if tr_sub is .Named { id: trait_id, args: _ } {
                     if !implements(env, mut cx, resolved, trait_id) {
-                        cx.error("E_BOUND", span, "`${show_ty(resolved)}` does not implement `${trait_id.name}`")
+                        cx.error("E_BOUND", span, "`${env.show_ty_in(cx.module, resolved)}` does not implement `${env.display_name(cx.module, trait_id)}`")
                     }
                 }
             }
@@ -819,18 +828,18 @@ priv fn call_check_record_fields(
             }
             tfields.push(TField { name: fi.name.text.clone(), value: move val })
         } else {
-            cx.error("E_FIELD_UNKNOWN", fi.name.span, "unknown field `${fi.name.text}` on `${show_ty(result_ty)}`")
+            cx.error("E_FIELD_UNKNOWN", fi.name.span, "unknown field `${fi.name.text}` on `${env.show_ty_in(cx.module, result_ty)}`")
         }
     }
     if tbase.is_none() {
         for fdef in def_fields {
             if !seen.contains(fdef.name) {
                 if fdef.default is .Some(def_expr) {
-                    let fty = subst(fdef.ty, tmap, Map.new())
-                    let val = check_default(env, mut cx, def_expr, fty)
+                    let owner_key = if variant is .Some(v) { "${def_key(def_id)}.${v.1}" } else { def_key(def_id) }
+                    let val = check_default_use(env, mut cx, def_id.module, owner_key, fdef.name, generics, [], .None, tmap, def_expr, fdef.ty, span)
                     tfields.push(TField { name: fdef.name.clone(), value: move val })
                 } else {
-                    cx.error("E_FIELD_MISSING", span, "missing field `${fdef.name}` in `${show_ty(result_ty)}`")
+                    cx.error("E_FIELD_MISSING", span, "missing field `${fdef.name}` in `${env.show_ty_in(cx.module, result_ty)}`")
                 }
             }
         }
@@ -839,4 +848,37 @@ priv fn call_check_record_fields(
         return TExpr { kind: .Variant { id: def_id.clone(), index: v.0, name: v.1.clone(), fields: tfields }, ty: result_ty, span }
     }
     TExpr { kind: .Struct { id: def_id.clone(), fields: tfields, base: tbase }, ty: result_ty, span }
+}
+
+/// True when `lhs` is a prelude type that defines a static method or variant named `rhs`.
+priv fn call_builtin_has_static(env: Env, lhs: str, rhs: str) -> bool {
+    if !prelude_names().contains(lhs) { return false }
+    let .Some(meaning) = env.meanings.get_view("std#$lhs") else { return false }
+    if meaning is .Enum { info } && call_find_variant(info.variants, rhs).is_some() {
+        return true
+    }
+    for imp in env.impls {
+        if imp.id.module == "std" && imp.trait_ty.is_none() {
+            if imp.self_ty is .Named { id, .. } && id.module == "std" && id.name == lhs {
+                for m in imp.methods {
+                    if !m.has_self && m.name == rhs { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Explain when an import or local declaration hides a built-in type that defines `rhs`.
+priv fn call_shadowed_builtin_hint(env: Env, cx: Cx, lhs: str, rhs: str) -> str {
+    if !call_builtin_has_static(env, lhs, rhs) { return "" }
+    let own = "${cx.module}#$lhs"
+    if env.imports.get_view(own) is .Some(target) {
+        if target.module != "std" {
+            return "; `$lhs` here is imported from `${target.module}` and hides the built-in `$lhs`"
+        }
+    } else if env.has_own(cx.module, lhs) {
+        return "; `$lhs` here is declared in this file and hides the built-in `$lhs`"
+    }
+    ""
 }

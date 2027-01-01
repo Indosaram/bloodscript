@@ -1,13 +1,29 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { Trap, Fail, keyPrim, setTaskErrorHandler } from "./core.js";
+import { join, resolve } from "node:path";
+import { createServer } from "node:http";
+import { Trap, Fail, None, keyPrim, setTaskErrorHandler } from "./core.js";
 import { BsMap, Map_get } from "./collections.js";
-import { BsHeaders, abortSignal, aborted, browserCoreServices, browserServices, withUnsafeJs } from "./services.js";
+import {
+  BsHeaders,
+  Response_header,
+  abortSignal,
+  aborted,
+  browserCoreServices,
+  browserServices,
+  stdClock,
+  stdDom,
+  stdHttp,
+  stdRandom,
+  stdUnsafeJs,
+  withUnsafeJs,
+} from "./services.js";
+import { Response_header as indexResponseHeader } from "./index.js";
 import { createRow } from "./server_core.js";
-import { serverServices } from "./server.js";
+import { DbRow_i64, DbRow_opt_str, DbRow_str, DbValue, openSqlite, serverServices } from "./server.js";
 import { renderToStream, resourceOut } from "./html.js";
 
 function withGlobals(overrides, fn) {
@@ -114,10 +130,10 @@ describe("browserServices", () => {
       },
       async () => {
         const g = await ctx.std$Http.get("https://example.test/a");
-        assert.deepEqual(g, { status: 200, body: "GET:https://example.test/a:" });
+        assert.deepEqual(g, { status: 200, body: "GET:https://example.test/a:", headers: [], status_text: "" });
 
         const p = await ctx.std$Http.post("https://example.test/b", "hi");
-        assert.deepEqual(p, { status: 404, body: "POST:https://example.test/b:hi" });
+        assert.deepEqual(p, { status: 404, body: "POST:https://example.test/b:hi", headers: [], status_text: "" });
 
         // Http.send with Prelude Method enum, BsHeaders, Body.Text, Option<i32> timeout
         const reqHeaders = new BsHeaders({ "X-Token": "abc" });
@@ -152,14 +168,14 @@ describe("browserServices", () => {
 
     await withGlobals(
       {
-        setTimeout: (cb) => {
-          queueMicrotask(cb);
-          return 1;
-        },
-        clearTimeout: () => {},
         fetch: (_url, init) =>
           new Promise((_resolve, reject) => {
-            init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+            // An open connection keeps the process alive; the timer of AbortSignal.timeout does not.
+            const connection = setInterval(() => {}, 1000);
+            init.signal.addEventListener("abort", () => {
+              clearInterval(connection);
+              reject(new Error("aborted"));
+            });
           }),
       },
       async () => {
@@ -246,10 +262,13 @@ describe("browserServices", () => {
     );
   });
 
-  it("handles Dom methods and blocks javascript: and data: navigate URLs", () => {
+  it("handles Dom methods including push_url/replace_url/on_url and blocks javascript: and data: URLs", () => {
     const ctx = browserServices();
     let focused = false;
     let navigatedTo = null;
+    const pushed = [];
+    const replaced = [];
+    const listeners = new Map();
     const doc = {
       title: "",
       getElementById(id) {
@@ -264,34 +283,84 @@ describe("browserServices", () => {
     };
     const loc = {
       href: "https://example.test/home",
+      pathname: "/home",
+      search: "",
+      hash: "",
       assign(url) {
         navigatedTo = url;
       },
     };
+    const hist = {
+      pushState(_s, _t, url) {
+        pushed.push(url);
+        const u = new URL(url, loc.href);
+        loc.href = u.href;
+        loc.pathname = u.pathname;
+        loc.search = u.search;
+        loc.hash = u.hash;
+      },
+      replaceState(_s, _t, url) {
+        replaced.push(url);
+        const u = new URL(url, loc.href);
+        loc.href = u.href;
+        loc.pathname = u.pathname;
+        loc.search = u.search;
+        loc.hash = u.hash;
+      },
+    };
 
-    withGlobals({ document: doc, location: loc }, () => {
-      ctx.std$Dom.set_title("Hello");
-      assert.equal(doc.title, "Hello");
+    withGlobals(
+      {
+        document: doc,
+        location: loc,
+        history: hist,
+        addEventListener(ev, fn) {
+          listeners.set(ev, fn);
+        },
+        removeEventListener(ev, fn) {
+          if (listeners.get(ev) === fn) listeners.delete(ev);
+        },
+      },
+      () => {
+        ctx.std$Dom.set_title("Hello");
+        assert.equal(doc.title, "Hello");
 
-      ctx.std$Dom.focus("missing");
-      assert.equal(focused, false);
-      ctx.std$Dom.focus("btn");
-      assert.equal(focused, true);
+        ctx.std$Dom.focus("missing");
+        assert.equal(focused, false);
+        ctx.std$Dom.focus("btn");
+        assert.equal(focused, true);
 
-      assert.equal(ctx.std$Dom.location(), "https://example.test/home");
+        assert.equal(ctx.std$Dom.location(), "https://example.test/home");
 
-      ctx.std$Dom.navigate("https://example.test/next");
-      assert.equal(navigatedTo, "https://example.test/next");
+        ctx.std$Dom.navigate("https://example.test/next");
+        assert.equal(navigatedTo, "https://example.test/next");
 
-      assert.throws(
-        () => ctx.std$Dom.navigate(" \t\x00JaVa\nScRiPt:alert(1)"),
-        (err) => err instanceof Trap && err.code === "panic",
-      );
-      assert.throws(
-        () => ctx.std$Dom.navigate(" \x1fdata:text/html,hi"),
-        (err) => err instanceof Trap && err.code === "panic",
-      );
-    });
+        // push_url avoids duplicate history entries for the current URL
+        ctx.std$Dom.push_url("/home");
+        assert.deepEqual(pushed, []);
+        ctx.std$Dom.push_url("/tasks?tab=1#top");
+        assert.deepEqual(pushed, ["/tasks?tab=1#top"]);
+        ctx.std$Dom.replace_url("/tasks?tab=2");
+        assert.deepEqual(replaced, ["/tasks?tab=2"]);
+
+        // on_url fires on popstate with pathname + search + hash
+        const seenUrls = [];
+        ctx.std$Dom.on_url((_c, u) => seenUrls.push(u));
+        listeners.get("popstate")?.();
+        assert.deepEqual(seenUrls, ["/tasks?tab=2"]);
+
+        for (const method of ["navigate", "push_url", "replace_url"]) {
+          assert.throws(
+            () => ctx.std$Dom[method](" \t\x00JaVa\nScRiPt:alert(1)"),
+            (err) => err instanceof Trap && err.code === "panic",
+          );
+          assert.throws(
+            () => ctx.std$Dom[method](" \x1fdata:text/html,hi"),
+            (err) => err instanceof Trap && err.code === "panic",
+          );
+        }
+      },
+    );
   });
 });
 
@@ -347,9 +416,9 @@ describe("serverServices", () => {
     const ctx = serverServices({
       db: {
         async query(sql, args) {
-          assert.equal(sql, "select * from t where id = ?");
-          assert.deepEqual(args, ["1"]);
-          return [{ id: 1, name: "alice", note: null }];
+          assert.equal(sql, "select * from t where id = ? and note is ?");
+          assert.deepEqual(args, [{ tag: 4, _0: "1" }, { tag: 0 }]);
+          return [{ id: 1, name: "alice", empty: "", note: null }];
         },
         async execute() {
           return { rows_affected: 2n, last_insert_id: { tag: 0 } };
@@ -357,7 +426,10 @@ describe("serverServices", () => {
       },
     });
 
-    const rows = await ctx.std$Db.query("select * from t where id = ?", ["1"]);
+    const rows = await ctx.std$Db.query("select * from t where id = ? and note is ?", [
+      { tag: 4, _0: "1" },
+      { tag: 0 },
+    ]);
     assert.equal(rows.length, 1);
     assert.equal(rows[0].i64("id"), 1n);
     assert.equal(rows[0].str("name"), "alice");
@@ -426,6 +498,169 @@ describe("serverServices", () => {
     assert.equal(allEnv instanceof BsMap, true);
     assert.deepEqual(Map_get(keyPrim, allEnv, "PORT"), { tag: 1, _0: "8080" });
   });
+
+  it("hashes and verifies passwords with Crypto without blocking the event loop, plus random_token and sha256_hex", async () => {
+    const ctx = serverServices();
+    const c = ctx.std$Crypto;
+
+    let ticked = false;
+    const h1p = c.hash_password("correct horse battery staple");
+    await new Promise((r) => setImmediate(() => { ticked = true; r(); }));
+    const h1 = await h1p;
+    assert.equal(ticked, true);
+
+    assert.ok(h1.startsWith("$scrypt$"));
+    const parts = h1.split("$");
+    assert.equal(parts.length, 5);
+    assert.equal(parts[1], "scrypt");
+
+    const h2 = await c.hash_password("correct horse battery staple");
+    assert.notEqual(h1, h2);
+
+    assert.equal(await c.verify_password("correct horse battery staple", h1), true);
+    assert.equal(await c.verify_password("wrong password", h1), false);
+    assert.equal(await c.verify_password("correct horse battery staple", h1.slice(0, -1) + (h1.endsWith("A") ? "B" : "A")), false);
+    assert.equal(await c.verify_password("x", "not-a-hash"), false);
+    assert.equal(await c.verify_password("x", "$scrypt$ln=100,r=8,p=1$aa$bb"), false);
+
+    const t1 = c.random_token(32);
+    const t2 = c.random_token(32);
+    assert.equal(t1.length, 64);
+    assert.match(t1, /^[0-9a-f]+$/);
+    assert.notEqual(t1, t2);
+    assert.equal(c.random_token(16).length, 32);
+    assert.throws(() => c.random_token(0), (err) => err instanceof Trap && err.code === "panic");
+
+    assert.equal(c.sha256_hex(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert.equal(c.sha256_hex("hello"), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+  });
+
+  it("reads environment variables with Env and returns None when missing", () => {
+    const ctx = serverServices();
+    const key = "BLS_TEST_ENV_VAR_STDSERVER";
+    const prev = process.env[key];
+    try {
+      delete process.env[key];
+      assert.deepEqual(ctx.std$Env.get(key), { tag: 0 });
+      process.env[key] = "hello";
+      assert.deepEqual(ctx.std$Env.get(key), { tag: 1, _0: "hello" });
+      process.env[key] = "";
+      assert.deepEqual(ctx.std$Env.get(key), { tag: 1, _0: "" });
+    } finally {
+      if (prev === undefined) delete process.env[key];
+      else process.env[key] = prev;
+    }
+  });
+
+  it("supports Sqlite in memory and on disk with typed DbValue/DbRow/ExecResult and SQL NULL distinct from empty string", async () => {
+    const unconfigured = serverServices();
+    await assert.rejects(
+      () => unconfigured.std$Sqlite.query("select 1", []),
+      (err) => err instanceof Fail && err.value.tag === 3 && err.value._0 === "no database is configured",
+    );
+
+    const ctx = serverServices({ sqlite: ":memory:" });
+    try {
+      await ctx.std$Sqlite.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, note TEXT);");
+      const ins = await ctx.std$Sqlite.execute("INSERT INTO items (name, note) VALUES (?, ?), (?, ?)", [
+        DbValue.Text("a"),
+        DbValue.Null,
+        DbValue.Text("b"),
+        DbValue.Text(""),
+      ]);
+      assert.equal(ins.rows_affected, 2n);
+
+      const rows = await ctx.std$Sqlite.query("SELECT id, name, note FROM items ORDER BY id", []);
+      assert.equal(rows.length, 2);
+      assert.deepEqual(DbRow_str(rows[0], "name"), { tag: 0, _0: "a" });
+      assert.deepEqual(DbRow_opt_str(rows[0], "note"), { tag: 0, _0: None });
+      assert.deepEqual(DbRow_opt_str(rows[1], "note"), { tag: 0, _0: { tag: 1, _0: "" } });
+
+      const nulls = await ctx.std$Sqlite.query("SELECT name FROM items WHERE note IS NULL", []);
+      assert.equal(nulls.length, 1);
+
+      // Same sqlite option also serves std$Db (including transactions) with SQL NULL distinct from empty string.
+      const dbRows = await ctx.std$Db.query("SELECT id, name, note FROM items ORDER BY id", []);
+      assert.equal(dbRows.length, 2);
+      assert.deepEqual(DbRow_i64(dbRows[0], "id"), { tag: 0, _0: 1n });
+      assert.deepEqual(DbRow_str(dbRows[0], "name"), { tag: 0, _0: "a" });
+      assert.deepEqual(DbRow_opt_str(dbRows[0], "note"), { tag: 0, _0: None });
+      assert.deepEqual(DbRow_opt_str(dbRows[1], "note"), { tag: 0, _0: { tag: 1, _0: "" } });
+
+      const dbIns = await ctx.std$Db.execute("INSERT INTO items (name, note) VALUES (?, ?)", [
+        DbValue.Text("c"),
+        DbValue.Null,
+      ]);
+      assert.equal(dbIns.rows_affected, 1n);
+      assert.deepEqual(dbIns.last_insert_id, { tag: 1, _0: 3n });
+
+      const dbNulls = await ctx.std$Db.query("SELECT name FROM items WHERE note IS NULL ORDER BY id", []);
+      assert.equal(dbNulls.length, 2);
+      assert.deepEqual(DbRow_str(dbNulls[1], "name"), { tag: 0, _0: "c" });
+
+      // File persistence via Sqlite.open (worker_threads) and openSqlite.
+      const dir = await mkdtemp(join(tmpdir(), "bls-sqlite-"));
+      try {
+        const file = join(dir, "test.db");
+        await ctx.std$Sqlite.open(file);
+        await ctx.std$Sqlite.exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);");
+        await ctx.std$Sqlite.execute("INSERT INTO kv (k, v) VALUES (?, ?)", [DbValue.Text("x"), DbValue.Text("1")]);
+        // Db.transaction works on the newly opened file SQLite
+        await ctx.std$Db.transaction(ctx, async (txCtx) => {
+          await txCtx.std$Db.execute("INSERT INTO kv (k, v) VALUES (?, ?)", [DbValue.Text("y"), DbValue.Text("2")]);
+        });
+        await ctx.std$Sqlite.close();
+
+        const direct = await openSqlite(file);
+        try {
+          const persisted = await direct.query("SELECT k, v FROM kv ORDER BY k", []);
+          assert.equal(persisted.length, 2);
+          assert.equal(persisted[0].v, "1");
+          assert.equal(persisted[1].v, "2");
+        } finally {
+          await direct.close();
+        }
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    } finally {
+      await ctx.std$Sqlite.close();
+    }
+  });
+
+  it("hides only the node:sqlite ExperimentalWarning in openSqlite while keeping other warnings and user listeners", () => {
+    const serverUrl = new URL("./server.js", import.meta.url).href;
+    const script = `
+      import assert from "node:assert/strict";
+      import { openSqlite } from ${JSON.stringify(serverUrl)};
+      const seen = [];
+      process.on("warning", (w) => seen.push(w.name + ":" + w.message));
+      const before = process.emitWarning;
+      const db = await openSqlite(":memory:");
+      assert.equal(process.emitWarning, before);
+      await db.exec("CREATE TABLE t (x TEXT);");
+      await db.execute("INSERT INTO t VALUES (?)", [null]);
+      const rows = await db.query("SELECT x FROM t", []);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].x, null);
+      db.close();
+      process.emitWarning("other experimental", "ExperimentalWarning");
+      process.emitWarning("custom deprecation", "DeprecationWarning");
+      await new Promise((r) => setImmediate(r));
+      console.log(JSON.stringify(seen));
+    `;
+    const isBun = typeof globalThis.Bun !== "undefined";
+    const args = isBun ? ["-e", script] : ["--input-type=module", "-e", script];
+    const res = spawnSync(process.execPath, args, { encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(!res.stderr.includes("SQLite is an experimental feature"), `unexpected sqlite warning in stderr: ${res.stderr}`);
+    const seen = JSON.parse(res.stdout.trim());
+    assert.ok(!seen.some((s) => s.includes("SQLite is an experimental feature")), `unexpected sqlite warning in listener: ${seen}`);
+    if (!isBun) {
+      assert.ok(seen.includes("ExperimentalWarning:other experimental"), `missing other ExperimentalWarning: ${seen}`);
+      assert.ok(seen.includes("DeprecationWarning:custom deprecation"), `missing DeprecationWarning: ${seen}`);
+    }
+  });
 });
 
 describe("renderToStream disconnect abort", () => {
@@ -456,8 +691,8 @@ describe("renderToStream disconnect abort", () => {
       },
     });
 
-    assert.deepEqual(Object.keys(ctx.std$Http), ["get", "post", "send"]);
-    assert.deepEqual(Object.getOwnPropertyNames(ctx.std$Http), ["get", "post", "send"]);
+    assert.deepEqual(Object.keys(ctx.std$Http), ["get", "post", "request", "send"]);
+    assert.deepEqual(Object.getOwnPropertyNames(ctx.std$Http), ["get", "post", "request", "send"]);
 
     const reported = [];
     setTaskErrorHandler((e) => reported.push(e));
@@ -507,5 +742,199 @@ describe("renderToStream disconnect abort", () => {
     await reader.cancel();
     await new Promise((r) => setImmediate(r));
     assert.equal(seenUrl, "https://host.test/item");
+  });
+});
+
+describe("Http.request, Response headers, and per-service factories", () => {
+  it("exports individual per-service factories and Response_header from runtime/index.js", () => {
+    assert.equal(indexResponseHeader, Response_header);
+    assert.equal(typeof stdClock().now_ms(), "number");
+    const n = stdRandom().next_f64();
+    assert.ok(n >= 0 && n < 1);
+    assert.equal(stdUnsafeJs().eval("6 * 7"), "42");
+    assert.equal(typeof stdDom().navigate, "function");
+    assert.deepEqual(Object.keys(stdHttp()), ["get", "post", "request"]);
+  });
+
+  it("reads headers case-insensitively with Response_header and keeps first match", () => {
+    const res = {
+      status: 200,
+      body: "",
+      headers: [
+        ["content-type", "application/json"],
+        ["set-cookie", "a=1; Path=/"],
+        ["set-cookie", "b=2; Path=/"],
+      ],
+      status_text: "OK",
+    };
+    assert.deepEqual(Response_header(res, "Content-Type"), { tag: 1, _0: "application/json" });
+    assert.deepEqual(Response_header(res, "SET-COOKIE"), { tag: 1, _0: "a=1; Path=/" });
+    assert.equal(Response_header(res, "x-missing"), None);
+    assert.equal(Response_header({}, "x-missing"), None);
+  });
+
+  it("wraps invalid request header errors in Fail(HttpError.Network)", async () => {
+    const http = stdHttp({
+      fetch: async () => {
+        throw new Error("should not reach fetch");
+      },
+    });
+    await assert.rejects(
+      () => http.request("GET", "https://example.test/", [["bad\nname", "val"]], ""),
+      (err) => err instanceof Fail && err.value.tag === 0 && typeof err.value._0 === "string",
+    );
+  });
+
+  it("omits empty body on GET/HEAD and aborts only GET/HEAD via abortSignal", async () => {
+    const seen = [];
+    const http = stdHttp({
+      fetch: async (url, init) => {
+        seen.push({ url, method: init.method, hasBody: "body" in init, body: init.body, aborted: init.signal.aborted });
+        if (init.signal.aborted) throw new Error("aborted");
+        return {
+          status: 200,
+          statusText: "OK",
+          headers: new Headers([["X-Reply", "yes"]]),
+          text: async () => "ok",
+        };
+      },
+    });
+
+    const ac = new AbortController();
+    ac.abort();
+    const scoped = http[abortSignal](ac.signal);
+
+    await assert.rejects(
+      () => scoped.request("get", "https://example.test/g", [], ""),
+      (err) => err instanceof Fail && err.value.tag === 0 && err[aborted] === true,
+    );
+    await assert.rejects(
+      () => scoped.request("HEAD", "https://example.test/h", [], ""),
+      (err) => err instanceof Fail && err.value.tag === 0 && err[aborted] === true,
+    );
+
+    for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+      const r = await scoped.request(method, `https://example.test/${method}`, [["x-test", "1"]], "payload");
+      assert.equal(r.status, 200);
+      assert.equal(r.status_text, "OK");
+      assert.deepEqual(Response_header(r, "x-reply"), { tag: 1, _0: "yes" });
+    }
+
+    assert.equal(seen[0].method, "GET");
+    assert.equal(seen[0].hasBody, false);
+    assert.equal(seen[1].method, "HEAD");
+    assert.equal(seen[1].hasBody, false);
+    assert.equal(seen[2].method, "POST");
+    assert.equal(seen[2].body, "payload");
+    assert.equal(seen[2].aborted, false);
+  });
+
+  it("works against a real HTTP server with multiple Set-Cookie headers, HEAD, PUT, DELETE, and 204", async (t) => {
+    const server = createServer((req, res) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        if (req.url === "/cookies") {
+          res.writeHead(200, "Fine", {
+            "content-type": "text/plain",
+            "x-seen-method": req.method,
+            "x-seen-custom": req.headers["x-custom"] ?? "",
+            "set-cookie": ["sid=abc; HttpOnly; Path=/", "pref=dark; Path=/"],
+          });
+          res.end(req.method === "HEAD" ? "" : `echo:${body}`);
+          return;
+        }
+        if (req.url === "/empty") {
+          res.writeHead(204, "No Content", { "x-done": "1" });
+          res.end();
+          return;
+        }
+        res.writeHead(404);
+        res.end("missing");
+      });
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+    const { port } = server.address();
+    const base = `http://127.0.0.1:${port}`;
+    const http = stdHttp();
+
+    const r1 = await http.request("PUT", `${base}/cookies`, [["X-Custom", "one"], ["X-Custom", "two"]], "hello");
+    assert.equal(r1.status, 200);
+    assert.equal(r1.status_text, "Fine");
+    assert.equal(r1.body, "echo:hello");
+    assert.deepEqual(Response_header(r1, "x-seen-method"), { tag: 1, _0: "PUT" });
+    assert.deepEqual(Response_header(r1, "x-seen-custom"), { tag: 1, _0: "one, two" });
+    const cookies = r1.headers.filter(([k]) => k === "set-cookie").map(([, v]) => v);
+    assert.deepEqual(cookies, ["sid=abc; HttpOnly; Path=/", "pref=dark; Path=/"]);
+
+    const r2 = await http.request("HEAD", `${base}/cookies`, [], "");
+    assert.equal(r2.status, 200);
+    assert.equal(r2.body, "");
+    assert.deepEqual(Response_header(r2, "x-seen-method"), { tag: 1, _0: "HEAD" });
+
+    const r3 = await http.request("DELETE", `${base}/empty`, [], "");
+    assert.equal(r3.status, 204);
+    assert.equal(r3.body, "");
+    assert.deepEqual(Response_header(r3, "X-Done"), { tag: 1, _0: "1" });
+  });
+});
+
+describe("browser bundle tree-shaking", () => {
+  it("drops stdHttp completely from a minified browser bundle that does not need Http", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bls-shake-"));
+    try {
+      const idx = resolve("runtime/index.js");
+      await writeFile(
+        join(dir, "no_http.js"),
+        `import { stdClock } from ${JSON.stringify(idx)};\nglobalThis.__t = Object.freeze({ std$Clock: stdClock() }).std$Clock.now_ms();\n`,
+      );
+      await writeFile(
+        join(dir, "with_http.js"),
+        `import { stdHttp } from ${JSON.stringify(idx)};\nglobalThis.__h = Object.freeze({ std$Http: stdHttp() });\n`,
+      );
+      execFileSync("bun", ["build", join(dir, "no_http.js"), "--outdir", join(dir, "out"), "--minify", "--target=browser"], { stdio: "pipe" });
+      execFileSync("bun", ["build", join(dir, "with_http.js"), "--outdir", join(dir, "out"), "--minify", "--target=browser"], { stdio: "pipe" });
+      const noHttp = await readFile(join(dir, "out/no_http.js"), "utf8");
+      const withHttp = await readFile(join(dir, "out/with_http.js"), "utf8");
+      assert.equal(noHttp.includes("getSetCookie"), false);
+      assert.equal(noHttp.includes("AbortSignal"), false);
+      assert.equal(withHttp.includes("getSetCookie"), true);
+      assert.equal(withHttp.includes("AbortSignal"), true);
+      assert.ok(noHttp.length < withHttp.length);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("drops unused runtime initializers and unused wasm codecs from minified browser bundles", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bls-shake-rt-"));
+    try {
+      const idx = resolve("runtime/index.js");
+      const wasmMod = resolve("runtime/wasm.js");
+      const wasmGcMod = resolve("runtime/wasm_gc.js");
+      await writeFile(
+        join(dir, "min_view.js"),
+        `import { template, mount } from ${JSON.stringify(idx)};\nconst t = template("<p>hi</p>");\nglobalThis.__m = mount(document.body, () => t());\n`,
+      );
+      await writeFile(
+        join(dir, "min_wasm.js"),
+        `import { i32, load, wrap } from ${JSON.stringify(wasmMod)};\nimport { supported, load as gcLoad } from ${JSON.stringify(wasmGcMod)};\nglobalThis.__w = async (u) => { const io = supported() ? await gcLoad(u) : await load(u); return wrap(io, "add", [i32, i32], i32); };\n`,
+      );
+      execFileSync("bun", ["build", join(dir, "min_view.js"), "--outdir", join(dir, "out"), "--minify", "--target=browser"], { stdio: "pipe" });
+      execFileSync("bun", ["build", join(dir, "min_wasm.js"), "--outdir", join(dir, "out"), "--minify", "--target=browser"], { stdio: "pipe" });
+      const minView = await readFile(join(dir, "out/min_view.js"), "utf8");
+      const minWasm = await readFile(join(dir, "out/min_wasm.js"), "utf8");
+      assert.equal(minView.includes("bls.abortSignal"), false);
+      assert.equal(minView.includes("bls.aborted"), false);
+      assert.equal(minView.includes("Buffer"), false);
+      assert.equal(minView.includes("TextEncoder"), false);
+      assert.equal(minWasm.includes("BigInt.asIntN"), false);
+      assert.equal(minWasm.includes("F64Array"), false);
+      assert.equal(minWasm.includes("BsMap"), false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

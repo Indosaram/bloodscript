@@ -3,14 +3,14 @@ namespace lsp
 
 /// Paths are relative to `root`. `shown` is what was last published for each URI. Nothing here is written to disk.
 struct Server {
-    root: str, compiler: str, open: Map<str, str>, store: cache.Store, programs: Vec<Program>,
+    root: str, compiler: str, open: Map<str, str>, uris: Map<str, str>, store: cache.Store, programs: Vec<Program>,
     shown: Map<str, str>, diags: Vec<hir.ModuleDiag>, unsent: bool, changed: bool, started: bool, stopped: bool,
 }
 
 /// Runs until the editor says "exit" or closes the input. Returns the exit code.
 pub fn serve(compiler: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let s = Server {
-        root: "", compiler: compiler.clone(), open: Map.new(), store: cache.Store.in_memory(), programs: [],
+        root: "", compiler: compiler.clone(), open: Map.new(), uris: Map.new(), store: cache.Store.in_memory(), programs: [],
         shown: Map.new(), diags: [], unsent: false, changed: false, started: false, stopped: false,
     }
     let input = std.bytes.Bytes.new()
@@ -100,8 +100,15 @@ priv fn server_notify(mut s: Server, method: str, params: str) fails { std.json.
             let doc = c.field("textDocument")?
             let uri = doc.field("uri")?.as_str()?
             if !uri.starts_with("file://") { return }
-            if s.root.is_empty() { s.root = std.path.parent(server_file(uri)) ?? "/" }
-            s.open.insert(server_path(s, uri), doc.field("text")?.as_str()?)
+            if s.root.is_empty() {
+                let file = server_file(uri)
+                s.root = try { std.path.parent_in(std.path.host_flavor(), file)? } catch {
+                    std.NotFound { .. } => if is_win_drive(file) { file.clone() } else { "/" },
+                }
+            }
+            let path = server_path(s, uri)
+            s.open.insert(path.clone(), doc.field("text")?.as_str()?)
+            s.uris.insert(path, uri.clone())
             s.changed = true
         }
         "textDocument/didChange" => {
@@ -123,7 +130,9 @@ priv fn server_notify(mut s: Server, method: str, params: str) fails { std.json.
             s.changed = true
         }
         "textDocument/didClose" => {
-            let _ = s.open.remove(server_path(s, c.field("textDocument")?.field("uri")?.as_str()?))
+            let path = server_path(s, c.field("textDocument")?.field("uri")?.as_str()?)
+            let _ = s.open.remove(path)
+            let _ = s.uris.remove(path)
             s.changed = true
         }
         // Another file may have changed too.
@@ -470,7 +479,7 @@ priv fn server_refresh(mut s: Server) needs { std.sys.Fs } {
     s.unsent = true
     let entries: Vec<str> = []
     for f in ["main.bls", "app.blsx"] {
-        let there = s.open.get_view(f).is_some() || (try { std.sys.Fs.exists(std.path.join(s.root, f))? } catch { std.sys.IoError { .. } => false })
+        let there = s.open.get_view(f).is_some() || (try { std.sys.Fs.exists(std.path.join_in(std.path.host_flavor(), s.root, f))? } catch { std.sys.IoError { .. } => false })
         if there { entries.push(f.clone()) }
     }
     if !s.root.is_empty() {
@@ -525,21 +534,88 @@ priv fn server_check(mut s: Server) needs { std.sys.Stdio, std.sys.Fs } fails { 
     }
 }
 
-priv fn server_file(uri: str) -> str {
-    let path = text_decode_uri(uri[7..uri.len()])
-    if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path }
+priv fn is_ascii_alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+priv fn is_win_drive(path: str) -> bool {
+    path.len() >= 3 && is_ascii_alpha(path.byte(0)) && path.byte(1) == 58 && path.byte(2) == 47
 }
+
+fn uri_to_file(uri: str, windows: bool) -> str {
+    let raw = if uri.starts_with("file://") { uri[7..uri.len()].clone() } else { uri.clone() }
+    let path = text_decode_uri(raw)
+    if windows {
+        let p = path.replace("\\", "/")
+        if p.len() >= 3 && p.byte(0) == 47 && is_ascii_alpha(p.byte(1)) && p.byte(2) == 58
+            && (p.len() == 3 || p.byte(3) == 47)
+        {
+            let file = if p.len() == 3 { "${p[1..2].upper()}:/" } else { "${p[1..2].upper()}${p[2..p.len()]}" }
+            return if file.len() > 3 && file.ends_with("/") { file[0..file.len() - 1].clone() } else { file }
+        }
+        if p.len() >= 2 && is_ascii_alpha(p.byte(0)) && p.byte(1) == 58
+            && (p.len() == 2 || p.byte(2) == 47)
+        {
+            let file = if p.len() == 2 { "${p[0..1].upper()}:/" } else { "${p[0..1].upper()}${p[1..p.len()]}" }
+            return if file.len() > 3 && file.ends_with("/") { file[0..file.len() - 1].clone() } else { file }
+        }
+        if p.len() > 1 && p.ends_with("/") { p[0..p.len() - 1].clone() } else { p }
+    } else if path.len() > 1 && path.ends_with("/") {
+        path[0..path.len() - 1].clone()
+    } else {
+        path
+    }
+}
+
 /// The file as modules name it. One outside the root keeps its whole path.
-priv fn server_path(s: Server, uri: str) -> str {
+fn uri_to_path(root: str, uri: str, windows: bool) -> str {
     if !uri.starts_with("file://") { return uri.clone() }
-    let file = server_file(uri)
-    if s.root.is_empty() { return file }
-    let prefix = if s.root == "/" { "/" } else { "${s.root}/" }
-    if file.starts_with(prefix) { file[prefix.len()..file.len()].clone() } else { file }
+    let file = uri_to_file(uri, windows)
+    if windows {
+        let base = if is_win_drive(root) { "${root[0..1].upper()}${root[1..root.len()]}" } else { root.clone() }
+        if base.is_empty() { return file }
+        if base.ends_with("/") {
+            if file.starts_with(base) && file.len() > base.len() { file[base.len()..file.len()].clone() } else { file }
+        } else if file.starts_with("$base/") {
+            file[base.len() + 1..file.len()].clone()
+        } else {
+            file
+        }
+    } else if root.is_empty() {
+        file
+    } else if root == "/" {
+        if file.starts_with("/") && file.len() > 1 { file[1..file.len()].clone() } else { file }
+    } else if file.starts_with("$root/") {
+        file[root.len() + 1..file.len()].clone()
+    } else {
+        file
+    }
 }
-priv fn server_uri(s: Server, path: str) -> str {
-    let full = if text_is_abs_path(path) { path.clone() } else if s.root == "/" { "/$path" } else { "${s.root}/$path" }
-    "file://${text_encode_path(full)}"
+
+fn path_to_uri(root: str, path: str, windows: bool) -> str {
+    if windows {
+        let full = if is_win_drive(path) || path.starts_with("/") {
+            path.clone()
+        } else if root.ends_with("/") {
+            "$root$path"
+        } else {
+            "$root/$path"
+        }
+        if is_win_drive(full) {
+            "file:///${full[0..2].upper()}${text_encode_path(full[2..full.len()].clone())}"
+        } else {
+            "file://${text_encode_path(full)}"
+        }
+    } else {
+        let full = if path.starts_with("/") { path.clone() } else if root == "/" { "/$path" } else { "$root/$path" }
+        "file://${text_encode_path(full)}"
+    }
+}
+
+fn server_is_windows() -> bool { std.path.host_flavor() is .Windows }
+priv fn server_file(uri: str) -> str { uri_to_file(uri, server_is_windows()) }
+priv fn server_path(s: Server, uri: str) -> str { uri_to_path(s.root, uri, server_is_windows()) }
+fn server_uri(s: Server, path: str) -> str {
+    if s.uris.lookup(path) is .Some(uri) { return uri }
+    path_to_uri(s.root, path, server_is_windows())
 }
 
 test "t17_lsp_paths_semantic_tokens_and_rename" {
@@ -552,7 +628,7 @@ test "t17_lsp_paths_semantic_tokens_and_rename" {
         std.sys.Fs.write("/proj/routes/b.blsx", std.bytes.of_str("import { greet } from \"@/shared.bls\"\nexport view App() { <div>{greet(\"b\")}</div> }\n"))?
 
         let s = Server {
-            root: "/proj", compiler: "test", open: Map.new(), store: cache.Store.in_memory(), programs: [],
+            root: "/proj", compiler: "test", open: Map.new(), uris: Map.new(), store: cache.Store.in_memory(), programs: [],
             shown: Map.new(), diags: [], unsent: false, changed: true, started: true, stopped: false,
         }
         s.open.insert("src/shared.bls", "// helper comment\nexport fn greet(who: str) -> str { \"fn if greet\" }\n")
@@ -579,30 +655,21 @@ test "t17_lsp_paths_semantic_tokens_and_rename" {
 }
 
 test "t17_lsp_win_drive_case_and_root_slash" {
-    let win = Server {
-        root: server_file("file:///C:/proj"), compiler: "test", open: Map.new(), store: cache.Store.in_memory(), programs: [],
-        shown: Map.new(), diags: [], unsent: false, changed: false, started: true, stopped: false,
-    }
-    assert win.root == "C:/proj"
-    assert server_path(win, "file:///c%3A/proj/a.bls") == "a.bls"
-    assert server_path(win, "file:///C:/proj/sub/b.bls") == "sub/b.bls"
-    assert server_uri(win, "a.bls") == "file:///C:/proj/a.bls"
+    let win_root = uri_to_file("file:///C:/proj", true)
+    assert win_root == "C:/proj"
+    assert uri_to_path(win_root, "file:///c%3A/proj/a.bls", true) == "a.bls"
+    assert uri_to_path(win_root, "file:///C:/proj/sub/b.bls", true) == "sub/b.bls"
+    assert path_to_uri(win_root, "a.bls", true) == "file:///C:/proj/a.bls"
 
-    let win_lower_root = Server {
-        root: server_file("file:///c%3A/proj"), compiler: "test", open: Map.new(), store: cache.Store.in_memory(), programs: [],
-        shown: Map.new(), diags: [], unsent: false, changed: false, started: true, stopped: false,
-    }
-    assert win_lower_root.root == "C:/proj"
-    assert server_path(win_lower_root, "file:///C:/proj/a.bls") == "a.bls"
+    let win_lower_root = uri_to_file("file:///c%3A/proj", true)
+    assert win_lower_root == "C:/proj"
+    assert uri_to_path(win_lower_root, "file:///C:/proj/a.bls", true) == "a.bls"
 
-    let slash = Server {
-        root: server_file("file:///"), compiler: "test", open: Map.new(), store: cache.Store.in_memory(), programs: [],
-        shown: Map.new(), diags: [], unsent: false, changed: false, started: true, stopped: false,
-    }
-    assert slash.root == "/"
-    assert server_path(slash, "file:///a.bls") == "a.bls"
-    assert server_path(slash, "file:///dir/b.bls") == "dir/b.bls"
-    assert server_uri(slash, "a.bls") == "file:///a.bls"
+    let slash_root = uri_to_file("file:///", false)
+    assert slash_root == "/"
+    assert uri_to_path(slash_root, "file:///a.bls", false) == "a.bls"
+    assert uri_to_path(slash_root, "file:///dir/b.bls", false) == "dir/b.bls"
+    assert path_to_uri(slash_root, "a.bls", false) == "file:///a.bls"
 }
 
 test "t17_lsp_rename_skips_field_labels_and_html_attrs" {
@@ -612,7 +679,7 @@ test "t17_lsp_rename_skips_field_labels_and_html_attrs" {
         std.sys.Fs.write("/proj/app.blsx", std.bytes.of_str(src))?
 
         let s = Server {
-            root: "/proj", compiler: "test", open: Map.new(), store: cache.Store.in_memory(), programs: [],
+            root: "/proj", compiler: "test", open: Map.new(), uris: Map.new(), store: cache.Store.in_memory(), programs: [],
             shown: Map.new(), diags: [], unsent: false, changed: true, started: true, stopped: false,
         }
         s.open.insert("app.blsx", src.clone())
@@ -686,7 +753,7 @@ test "t17_lsp_rename_local_and_shorthand_field" {
         std.sys.Fs.write("/proj/app.blsx", std.bytes.of_str(src))?
 
         let s = Server {
-            root: "/proj", compiler: "test", open: Map.new(), store: cache.Store.in_memory(), programs: [],
+            root: "/proj", compiler: "test", open: Map.new(), uris: Map.new(), store: cache.Store.in_memory(), programs: [],
             shown: Map.new(), diags: [], unsent: false, changed: true, started: true, stopped: false,
         }
         s.open.insert("app.blsx", src.clone())
@@ -716,7 +783,7 @@ test "t17_lsp_directives_closing_tags_and_view_rename" {
         std.sys.Fs.write("/proj/app.blsx", std.bytes.of_str(src))?
 
         let s = Server {
-            root: "/proj", compiler: "test", open: Map.new(), store: cache.Store.in_memory(), programs: [],
+            root: "/proj", compiler: "test", open: Map.new(), uris: Map.new(), store: cache.Store.in_memory(), programs: [],
             shown: Map.new(), diags: [], unsent: false, changed: true, started: true, stopped: false,
         }
         s.open.insert("app.blsx", src.clone())

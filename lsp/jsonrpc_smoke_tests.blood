@@ -20,3 +20,107 @@ test "t1_jsonrpc_malformed" {
     }
     assert failed
 }
+
+test "t1_lsp_import_as_hover_def_completion" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lsp")?
+        std.sys.Fs.write("/lsp/model.bls", std.bytes.of_str("""
+/// A user page model.
+export struct Page { title: str }
+impl Page {
+    fn blank() -> Page { Page { title: "" } }
+}
+export fn greet(p: Page) -> str { p.title }
+"""))?
+        let app_src = """
+import { Page as TaskPage, greet as hello } from "./model.bls"
+export fn use_it(p: TaskPage) -> str {
+    let q = TaskPage.blank()
+    hello(p) + q.title
+}
+"""
+        std.sys.Fs.write("/lsp/app.bls", std.bytes.of_str(app_src))?
+        let g = hir.load("/lsp", "app.bls")
+        let env = types.Env.build(g)
+        let p = Program { entry: "app.bls", graph: g, env }
+        let .Some(m) = find_module(p, "app.bls") else { assert false; return }
+
+        // Hover / go-to-definition on original name `Page` in import list.
+        let imp_orig_at = app_src.find("Page as")?
+        let .Some(f_orig) = find_at(p, m, imp_orig_at + 1) else { assert false; return }
+        assert f_orig.module == "model.bls" && f_orig.text.contains("struct Page")
+
+        // Hover / go-to-definition on alias `TaskPage` in import list.
+        let imp_alias_at = app_src.find("TaskPage,")?
+        let .Some(f_alias) = find_at(p, m, imp_alias_at + 2) else { assert false; return }
+        assert f_alias.module == "model.bls" && f_alias.text.contains("struct TaskPage")
+
+        // Hover / go-to-definition on aliased function call `hello(p)`.
+        let call_at = app_src.find("hello(p)")?
+        let .Some(f_call) = find_at(p, m, call_at + 1) else { assert false; return }
+        assert f_call.module == "model.bls" && f_call.text.contains("fn hello(p: TaskPage) -> str")
+
+        // Completion suggests alias `TaskPage` and `hello`, and `TaskPage.` suggests `blank`.
+        let names = suggest_names(p, m, call_at)
+        let has_task_page = false
+        let has_hello = false
+        for s in names {
+            if s.name == "TaskPage" { has_task_page = true }
+            if s.name == "hello" { has_hello = true }
+        }
+        assert has_task_page && has_hello
+
+        let dot_at = app_src.find("TaskPage.blank")?
+        let members = suggest_members(p, m, dot_at + 8)
+        let has_blank = false
+        for s in members { if s.name == "blank" { has_blank = true } }
+        assert has_blank
+    }
+}
+
+test "t1_lsp_rich_defaults_hover_def_completion" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lspdef")?
+        let src = """
+/// Default offset helper.
+fn base_offset() -> i32 { 7 }
+struct Point { x: i32, y: i32 }
+struct Config {
+    origin: Point = Point { x: 0, y: 0 },
+    meta: Map<str, i32> = Map.new(),
+    off: i32 = base_offset(),
+}
+fn run(first_param: i32, n: i32 = base_offset()) -> i32 { first_param + n }
+"""
+        std.sys.Fs.write("/lspdef/app.bls", std.bytes.of_str(src))?
+        let g = hir.load("/lspdef", "app.bls")
+        let env = types.Env.build(g)
+        let p = Program { entry: "app.bls", graph: g, env }
+        let .Some(m) = find_module(p, "app.bls") else { assert false; return }
+
+        // Hover on `new` in `Map.new()` inside struct field default.
+        let map_new_at = src.find("Map.new()")?
+        let .Some(f_new) = find_at(p, m, map_new_at + 5) else { assert false; return }
+        assert f_new.text.contains("fn new")
+
+        // Hover / go-to-def on `base_offset` inside struct field default.
+        let off_at = src.find("off: i32 = base_offset()")?
+        let .Some(f_off) = find_at(p, m, off_at + 14) else { assert false; return }
+        assert f_off.module == "app.bls" && f_off.text.contains("fn base_offset() -> i32")
+
+        // Hover / go-to-def on `base_offset` inside fn parameter default.
+        let fn_def_at = src.find("n: i32 = base_offset()")?
+        let .Some(f_param) = find_at(p, m, fn_def_at + 12) else { assert false; return }
+        assert f_param.module == "app.bls" && f_param.text.contains("fn base_offset() -> i32")
+
+        // Name completion inside fn parameter default must NOT suggest sibling `first_param`.
+        let names = suggest_names(p, m, fn_def_at + 12)
+        let has_sibling = false
+        let has_helper = false
+        for s in names {
+            if s.name == "first_param" { has_sibling = true }
+            if s.name == "base_offset" { has_helper = true }
+        }
+        assert !has_sibling && has_helper
+    }
+}

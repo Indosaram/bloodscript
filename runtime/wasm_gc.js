@@ -1,7 +1,7 @@
 // The same as wasm.js for a module whose values are objects of the engine. Text passes as it is. Everything else is made
 // and read by functions that the module exports, named by what the parts are: see `export_access` in wasm/layout.blood.
 import { utf8Dec as decoder, utf8Enc as encoder } from "./collections.js";
-import { imports, instantiate, Io as MemoryIo, map as memoryMap, set as memorySet, shared } from "./wasm.js";
+import { imports, instantiate, Io as MemoryIo, map as memoryMap, set as memorySet, shared, stub, trapImport } from "./wasm.js";
 export { bool, f64, i32, i64, u32, u64, unit, wrap } from "./wasm.js";
 
 const STRICT = { fatal: true, ignoreBOM: true };
@@ -32,7 +32,7 @@ export class Io extends MemoryIo {
 
 export const str = { wasm: "text", plain: true, id: true, put: (io, s) => s, take: (io, s) => s };
 
-const isId = (c) => c.id;
+const isId = (c) => Boolean(c.id);
 const describe = (fields) => fields.map(([, , codec]) => codec.wasm).join(",");
 
 // Resolve exports once per module instance; fast 1-slot check with WeakMap fallback if shared across instances.
@@ -249,5 +249,10 @@ const strings = {
 export async function load(url, sites, texts) {
   const io = new Io(sites);
   io.start(await instantiate(url, { bls: gcImports(io), "wasm:js-string": strings, text: { ...texts } }, { builtins: ["js-string"] }));
+  return io;
+}
+export async function loadMin(url, sites) {
+  const io = new Io(sites);
+  io.start(await instantiate(url, { bls: stub(trapImport(io, (_, s) => s)), "wasm:js-string": stub({}) }, { builtins: ["js-string"] }));
   return io;
 }

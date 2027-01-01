@@ -130,7 +130,7 @@ priv fn markup_check_children(env: Env, mut cx: Cx, children: Vec<syntax.Child>)
             .Expr { value } => {
                 let te = check_expr(env, mut cx, value, .None)
                 if !markup_is_child_ty(cx.infer, te.ty) {
-                    let shown = show_ty(cx.infer.resolve(te.ty))
+                    let shown = env.show_ty_in(cx.module, cx.infer.resolve(te.ty))
                     cx.error("E_CHILD_TYPE", te.span, "invalid child expression of type $shown")
                 }
                 out.push(.Dynamic { value: te })
@@ -159,13 +159,13 @@ priv fn markup_check_event_attr(env: Env, mut cx: Cx, attr: syntax.MarkupAttr) -
                     let ok_ret = cx.infer.unify(sig.view().ret.clone(), .Unit)
                     let ok_fails = sig.view().fails.is_none()
                     if !ok_params || !ok_ret || !ok_fails {
-                        let shown = show_ty(cx.infer.resolve(te.ty))
+                        let shown = env.show_ty_in(cx.module, cx.infer.resolve(te.ty))
                         cx.error("E_EVENT_HANDLER", te.span, "event handler must be a non-failing function taking () or Event and returning (), got $shown")
                     }
                     te
                 }
                 _ => {
-                    let shown = show_ty(cx.infer.resolve(te.ty))
+                    let shown = env.show_ty_in(cx.module, cx.infer.resolve(te.ty))
                     cx.error("E_EVENT_HANDLER", te.span, "event handler must be a function, got $shown")
                     te
                 }
@@ -178,20 +178,20 @@ priv fn markup_check_event_attr(env: Env, mut cx: Cx, attr: syntax.MarkupAttr) -
     }
 }
 
-priv fn markup_check_bind_inner_ty(mut cx: Cx, kind: str, inner: Ty, span: syntax.Span) {
+priv fn markup_check_bind_inner_ty(env: Env, mut cx: Cx, kind: str, inner: Ty, span: syntax.Span) {
     if inner is .Error | .Never | .Var { .. } { return }
     match kind {
         "value" => {
             let ok = inner is .Str | .F64 | .I32
                 || (inner is .Named { id, args } && id == std_id("Option") && args.len() == 1 && (args[0] is .I32 | .F64))
             if !ok {
-                let shown = show_ty(cx.infer.resolve(inner))
+                let shown = env.show_ty_in(cx.module, cx.infer.resolve(inner))
                 cx.error("E_BIND_TARGET", span, "bind:value requires a Signal of str, f64, i32, i32?, or f64?, got $shown")
             }
         }
         "checked" | "open" => {
             if !(inner is .Bool) {
-                let shown = show_ty(cx.infer.resolve(inner))
+                let shown = env.show_ty_in(cx.module, cx.infer.resolve(inner))
                 cx.error("E_BIND_TARGET", span, "bind:$kind requires a Signal of bool, got $shown")
             }
         }
@@ -205,21 +205,21 @@ priv fn markup_check_bind_inner_ty(mut cx: Cx, kind: str, inner: Ty, span: synta
                 false
             }
             if !ok {
-                let shown = show_ty(cx.infer.resolve(inner))
+                let shown = env.show_ty_in(cx.module, cx.infer.resolve(inner))
                 cx.error("E_BIND_TARGET", span, "bind:group requires a Signal of str or List<str>, got $shown")
             }
         }
         "values" => {
             let ok = inner is .Named { id, args } && id == std_id("List") && args.len() == 1 && args[0] == .Str
             if !ok {
-                let shown = show_ty(cx.infer.resolve(inner))
+                let shown = env.show_ty_in(cx.module, cx.infer.resolve(inner))
                 cx.error("E_BIND_TARGET", span, "bind:values requires a Signal of List<str>, got $shown")
             }
         }
         "files" => {
             let ok = inner is .Named { id, args } && id == std_id("List") && args.len() == 1 && args[0] == std_ty("File", [])
             if !ok {
-                let shown = show_ty(cx.infer.resolve(inner))
+                let shown = env.show_ty_in(cx.module, cx.infer.resolve(inner))
                 cx.error("E_BIND_TARGET", span, "bind:files requires a Signal of List<File>, got $shown")
             }
         }
@@ -239,7 +239,7 @@ priv fn markup_check_bind_attr(env: Env, mut cx: Cx, attr: syntax.MarkupAttr) ->
             // First-class Signal<T> expression (e.g., store.email or props.sig)
             let th = cx.infer.head(te.ty)
             if th is .Named { id, args } && id == std_id("Signal") && args.len() == 1 {
-                markup_check_bind_inner_ty(mut cx, bname, cx.infer.head(args[0].clone()), value.span)
+                markup_check_bind_inner_ty(env, mut cx, bname, cx.infer.head(args[0].clone()), value.span)
                 return te
             }
             match value.kind {
@@ -260,7 +260,7 @@ priv fn markup_check_bind_attr(env: Env, mut cx: Cx, attr: syntax.MarkupAttr) ->
                                     return te
                                 }
                                 let inner = markup_unwrap_signal_ty(cx.infer, loc_ty)
-                                markup_check_bind_inner_ty(mut cx, bname, inner, value.span)
+                                markup_check_bind_inner_ty(env, mut cx, bname, inner, value.span)
                                 return te
                             }
                         }
@@ -333,7 +333,7 @@ priv fn markup_check_element(env: Env, mut cx: Cx, el: syntax.Element) -> TMarku
                         .Expr { value } => {
                             let te = check_expr(env, mut cx, value, .None)
                             if !markup_is_plain_attr_ty(cx.infer, te.ty) {
-                                let shown = show_ty(cx.infer.resolve(te.ty))
+                                let shown = env.show_ty_in(cx.module, cx.infer.resolve(te.ty))
                                 cx.error("E_TYPE", te.span, "attribute '${attr.name.text}' has invalid type $shown")
                             }
                             te
@@ -487,7 +487,7 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
                     let te = check_expr(env, mut cx, value, .None)
                     let h = cx.infer.head(te.ty)
                     if !(h is .I32 | .F64 | .Error | .Never | .Var { .. }) {
-                        let shown = show_ty(cx.infer.resolve(te.ty))
+                        let shown = env.show_ty_in(cx.module, cx.infer.resolve(te.ty))
                         cx.error("E_TYPE", te.span, "For 'row_height' expects i32 or f64, got $shown")
                     }
                     row_height_opt = .Some(te)
@@ -528,20 +528,20 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
                 .Fn { sig } => {
                     cx.use_needs(sig.view().needs, cx.frame_needs(), kte.span)
                     if sig.view().params.len() != 1 || !cx.infer.unify(sig.view().params[0].clone(), elem_ty) {
-                        let shown = show_ty(cx.infer.resolve(kte.ty))
+                        let shown = env.show_ty_in(cx.module, cx.infer.resolve(kte.ty))
                         cx.error("E_KEY_TYPE", kte.span, "For key must take one item parameter, got $shown")
                     } else {
                         let ret_ty = cx.infer.head(sig.view().ret.clone())
                         cx.infer.at = kte.span
                         if !implements(env, mut cx, ret_ty, std_id("Key")) {
-                            let shown = show_ty(cx.infer.resolve(ret_ty))
+                            let shown = env.show_ty_in(cx.module, cx.infer.resolve(ret_ty))
                             cx.error("E_KEY_TYPE", kte.span, "For key type $shown does not implement Key")
                         }
                     }
                     kte
                 }
                 _ => {
-                    let shown = show_ty(cx.infer.resolve(kte.ty))
+                    let shown = env.show_ty_in(cx.module, cx.infer.resolve(kte.ty))
                     cx.error("E_KEY_TYPE", kte.span, "For key must be a function, got $shown")
                     kte
                 }
@@ -573,13 +573,13 @@ priv fn markup_check_for(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
                             || (sig.view().params.len() == 2 && cx.infer.unify(sig.view().params[0].clone(), elem_ty) && cx.infer.unify(sig.view().params[1].clone(), .I32))
                         let ok_ret = cx.infer.unify(sig.view().ret.clone(), std_ty("ViewNode", []))
                         if !ok_param || !ok_ret {
-                            let shown = show_ty(cx.infer.resolve(bte.ty))
+                            let shown = env.show_ty_in(cx.module, cx.infer.resolve(bte.ty))
                             cx.error("E_CHILD_TYPE", bte.span, "For body must be a function returning ViewNode, got $shown")
                         }
                         bte
                     }
                     _ => {
-                        let shown = show_ty(cx.infer.resolve(bte.ty))
+                        let shown = env.show_ty_in(cx.module, cx.infer.resolve(bte.ty))
                         cx.error("E_CHILD_TYPE", bte.span, "For body must be a function returning ViewNode, got $shown")
                         bte
                     }
@@ -760,7 +760,7 @@ priv fn markup_check_island(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup
     if children[0] is .View { id, span, .. } && env.get(mut cx, id) is .Some(.View { info }) {
         let there = Target.Browser.services()
         for s in needs_union(info.render, info.client).services {
-            if !there.contains(s) { cx.error("E_ISLAND_SERVICE", span, "`${id.name}` needs `${service_name(s)}`, which the browser does not provide; load it outside and pass the result") }
+            if !there.contains(s) { cx.error("E_ISLAND_SERVICE", span, "`${env.display_name(cx.module, id)}` needs `${env.display_service(cx.module, s)}`, which the browser does not provide; load it outside and pass the result") }
         }
     }
     .Island { on, view: Box.new(children[0].clone()) }
@@ -970,8 +970,7 @@ priv fn markup_check_view(env: Env, mut cx: Cx, el: syntax.Element) -> TMarkup {
             .None => {
                 match p.default {
                     .Some(def_expr) => {
-                        let want = subst(p.ty, subst_map, eff_map)
-                        let val = check_default(env, mut cx, def_expr, want)
+                        let val = check_default_use(env, mut cx, info.id.module, def_key(info.id), p.name, info.generics, info.bounds, .None, subst_map, def_expr, p.ty, el.tag.span)
                         props.push(TField { name: p.name.clone(), value: val })
                     }
                     .None => {

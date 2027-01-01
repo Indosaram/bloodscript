@@ -22,6 +22,11 @@ test("integers stay in range and are never -0", () => {
     [() => $.f64_to_i32(2147483647.9), 2147483647], [() => $.f64_to_i64(9223372036854775807), "convert"], [() => $.f64_to_u64(NaN), "convert"],
     [() => $.f64_to_u64(-0.5), 0n], [() => $.i64_to_i32(9007199254740993n), "overflow"], [() => $.i32_to_u64(-1), "overflow"],
     [() => $.str_parse_i32("-0"), { tag: 1, _0: 0 }], [() => $.str_parse_i32("2147483648"), $.None], [() => $.str_parse_f64("1."), $.None],
+    [() => $.str_decode_url($.str_encode_url("a&b=c d/é🙂+")), { tag: 1, _0: "a&b=c d/é🙂+" }],
+    [() => $.str_decode_url("a+b%2Bc"), { tag: 1, _0: "a+b+c" }],
+    [() => $.str_decode_url("%EF%BB%BF"), { tag: 1, _0: "\uFEFF" }],
+    [() => $.str_decode_url("%"), $.None], [() => $.str_decode_url("%2"), $.None], [() => $.str_decode_url("%GG"), $.None],
+    [() => $.str_decode_url("%80"), $.None], [() => $.str_decode_url("%C0%AF"), $.None], [() => $.str_decode_url("%ED%A0%80"), $.None],
   ]) assert.deepStrictEqual(code(f), want, f.toString());
 });
 

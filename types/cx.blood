@@ -47,6 +47,8 @@ pub struct Cx {
     pub diags: Vec<syntax.Diag>, pub asked: Vec<Question>, pub client: Needs,
     /// Set while checking a test, where markup can be given to `Page.open`.
     pub in_test: bool,
+    /// Active default keys (`module#owner#member`) being expanded, to detect cycles.
+    pub default_stack: Vec<str>,
 }
 
 pub fn Infer.new() -> Infer { Infer { binds: [], lits: [], next_needs: 0, pending: [], uses: [], at: syntax.Span { start: 0, end: 0 } } }
@@ -59,7 +61,7 @@ pub fn Cx.new(module: str) -> Cx {
     Cx {
         module: module.clone(), self_ty: .None, generics: [], effects: [], bounds: [],
         infer: Infer.new(), locals: [], read: [], scopes: [[]], frames: [], view: false,
-        diags: [], asked: [], client: Needs.none(), in_test: false,
+        diags: [], asked: [], client: Needs.none(), in_test: false, default_stack: [],
     }
 }
 

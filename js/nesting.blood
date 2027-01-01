@@ -7,20 +7,41 @@ struct NestOpen { tag: str, view: u64 }
 struct NestChildren { module: str, view: u64, items: Vec<syntax.Child>, outer: Vec<NestChildren> }
 /// Where the markup being looked at is. `parent` is empty at the start of a view.
 struct NestAt { module: str, view: u64, parent: NestOpen, open: Vec<NestOpen>, given: Vec<NestChildren> }
-struct Nest { calls: u64, seen: Set<str>, found: Vec<str>, diags: Vec<hir.ModuleDiag> }
+/// `modules` says where in the graph the module with a path is.
+struct Nest { modules: Map<str, u64>, calls: u64, seen: Set<str>, found: Vec<str>, diags: Vec<hir.ModuleDiag> }
 
 pub fn check_nesting(g: hir.Graph) -> Vec<hir.ModuleDiag> {
-    let n = Nest { calls: 0, seen: Set.new(), found: [], diags: [] }
+    let modules: Map<str, u64> = Map.new()
+    for i in 0..g.modules.len() { let _ = modules.insert(g.modules[i].path.clone(), i) }
+    let n = Nest { modules, calls: 0, seen: Set.new(), found: [], diags: [] }
     for m in g.modules {
-        for item in m.file.items {
-            let at = NestAt { module: m.path.clone(), view: 0, parent: NestOpen { tag: "", view: 0 }, open: [], given: [] }
-            match item.kind {
-                .View { body, .. } => nest_block(g, mut n, at, body),
-                _ => {}
-            }
+        check_nesting_in_module(g, mut n, m)
+    }
+    n.diags
+}
+
+/// Check only modules whose path is in `only`, matching what `check_nesting(g)` reports for them.
+pub fn check_nesting_modules(g: hir.Graph, only: Set<str>) -> Vec<hir.ModuleDiag> {
+    if only.is_empty() { return [] }
+    let modules: Map<str, u64> = Map.new()
+    for i in 0..g.modules.len() { let _ = modules.insert(g.modules[i].path.clone(), i) }
+    let n = Nest { modules, calls: 0, seen: Set.new(), found: [], diags: [] }
+    for m in g.modules {
+        if only.contains(m.path) {
+            check_nesting_in_module(g, mut n, m)
         }
     }
     n.diags
+}
+
+priv fn check_nesting_in_module(g: hir.Graph, mut n: Nest, m: hir.Module) {
+    for item in m.file.items {
+        let at = NestAt { module: m.path.clone(), view: 0, parent: NestOpen { tag: "", view: 0 }, open: [], given: [] }
+        match item.kind {
+            .View { body, .. } => nest_block(g, mut n, at, body),
+            _ => {}
+        }
+    }
 }
 
 priv fn nest_block(g: hir.Graph, mut n: Nest, at: NestAt, b: syntax.Block) {
@@ -94,24 +115,30 @@ priv fn nest_element(g: hir.Graph, mut n: Nest, at: NestAt, el: syntax.Element) 
 priv fn nest_report(mut n: Nest, at: NestAt, around: NestOpen, why: str, span: syntax.Span) {
     if why.is_empty() || (at.view != 0 && around.view == at.view) { return }
     if n.calls > 0 { n.found.push(why.clone()); return }
-    if n.diags.len() > 0 { let last = n.diags[n.diags.len() - 1].diag.span; if last == span { return } }
+    if n.diags.len() > 0 {
+        let last = n.diags[n.diags.len() - 1]
+        if last.module == at.module && last.diag.span == span { return }
+    }
     n.diags.push(hir.ModuleDiag { module: at.module.clone(), diag: syntax.Diag { code: "E_HTML_NESTING", span, message: why.clone() } })
 }
 
 /// Look into the view `name` as if it were written here. Its mistakes are reported at the outermost call.
 priv fn nest_call(g: hir.Graph, mut n: Nest, at: NestAt, name: str, children: Vec<syntax.Child>, span: syntax.Span) {
     if at.parent.tag.is_empty() && at.open.is_empty() && children.is_empty() { return }
-    let .Some((module, body)) = nest_find(g, at.module, name) else { return }
+    let .Some((module, index)) = nest_find(g, n, at.module, name) else { return }
     let around: Vec<str> = []
     for o in at.open { around.push(o.tag.clone()) }
-    let key = "$module#$name ${at.parent.tag} ${std.text.join(around, ",")} ${children.len()} ${if children.is_empty() { 0u64 } else { span.start }}"
+    let key = "${g.modules[module].path}#$name ${at.parent.tag} ${std.text.join(around, ",")} ${children.len()} ${if children.is_empty() { 0u64 } else { span.start }}"
     if n.seen.contains(key) { return }
     let _ = n.seen.insert(key)
     let outermost = n.calls == 0
     n.calls += 1
     let given: Vec<NestChildren> = if children.is_empty() { [] } else { [NestChildren { module: at.module.clone(), view: at.view, items: children.clone(), outer: at.given.clone() }] }
-    let inner = NestAt { module: module.clone(), view: n.calls, parent: at.parent.clone(), open: at.open.clone(), given }
-    nest_block(g, mut n, inner, body)
+    let inner = NestAt { module: g.modules[module].path.clone(), view: n.calls, parent: at.parent.clone(), open: at.open.clone(), given }
+    match g.modules[module].file.items[index].kind {
+        .View { body, .. } => nest_block(g, mut n, inner, body),
+        _ => {}
+    }
     if !outermost { return }
     if !n.found.is_empty() {
         let why = "${n.found[0]}, which `$name` would do here"
@@ -122,16 +149,15 @@ priv fn nest_call(g: hir.Graph, mut n: Nest, at: NestAt, name: str, children: Ve
     n.seen = Set.new()
 }
 
-priv fn nest_find(g: hir.Graph, module: str, name: str) -> Option<(str, syntax.Block)> {
-    for m in g.modules {
-        if m.path != module { continue }
-        for item in m.file.items {
-            match item.kind {
-                .View { name: own, body, .. } => { if own.text == name { return .Some((module.clone(), body.clone())) } }
-                _ => {}
-            }
+/// The view that `name` means in `module`: the index of its module, and its own among the items there.
+priv fn nest_find(g: hir.Graph, n: Nest, module: str, name: str) -> Option<(u64, u64)> {
+    let .Some(at) = n.modules.get_view(module) else { return .None }
+    for k in 0..g.modules[at].file.items.len() {
+        match g.modules[at].file.items[k].kind {
+            .View { name: own, .. } => { if own.text == name { return .Some((at, k)) } }
+            _ => {}
         }
-        for i in m.imports { if i.name.text == name { return nest_find(g, i.target.module, i.target.name) } }
     }
+    for i in g.modules[at].imports { if i.name.text == name { return nest_find(g, n, i.target.module, i.target.name) } }
     .None
 }

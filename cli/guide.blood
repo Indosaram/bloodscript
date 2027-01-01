@@ -19,6 +19,7 @@ After each change run `bls check`; `--format json` gives the same mistakes as da
 - An enum value is `Status.Empty`. Just `Empty` works only where the type is already known: in `match`, for a parameter, a declared result, or
   `let s: Status = Empty`.
 - Functions name every parameter type, the result, the services in `needs`, and the failure in `fails`. Closures need none of that.
+- Parameter, prop, and field defaults can be any pure expression (such as `Map.new()`, `Set.new()`, a struct or enum literal, a constant, or a helper call) that needs no service, is not async, cannot fail, and does not refer to other parameters or fields. Each use evaluates the default anew.
 
 ## Values and functions
 ```bls
@@ -87,7 +88,7 @@ async fn load(url: str) -> List<User> needs { Http } fails str {
 
 export async fn main() needs { Http } {
     print("$${parse_age("x") ?? 0}")
-    let found = try { await load("https://example.com/users?q=$${"a b".encode_url()}")? } catch { why => { print("failed: $${why}")
+    let found = try { await load(Url.build("https://example.com/users", [("q", "a b")]))? } catch { why => { print("failed: $${why}")
         [] } }
     print(Json.text(found))
 }
@@ -96,10 +97,17 @@ export async fn main() needs { Http } {
 `Json.parse` checks everything against the type and fails with a `str` that says what is wrong where, so no JavaScript is needed for that. A
 field may be missing only if it has a default, and `T?` is the value or `null`. Where JSON uses
 other names, write `@json("name")` before the field or the variant. Limits such as "not negative" are yours to check. `i64` is not allowed in JSON.
+`Url.parse(raw)` returns `Result<Url, str>` with decoded `pathname`, `query`, `hash`, `u.segments()`, `u.param(name)` (`Option<str>`), and
+`u.params(name)` (`List<str>`); `Url.build(path, query, hash)` encodes a query.
 
 ## Services
-Input and output go through services: `Clock`, `Http`, and `Random` from `"std/shared"`; also `Dom` from `"std/web"`, and `Db` and `Fs` from
-`"std/server"`. Whoever calls a function lists its services too, up to `main`. Tests replace them:
+Input and output go through services: `Clock`, `Http`, `Log`, `Random`, and `Task` from `"std/shared"`; also `Dom` from `"std/web"`, and `Crypto`, `Db`, `Env`, `Fs`,
+`Server`, and `Sqlite` from `"std/server"` (focused modules `"std/http"`, `"std/sql"`, `"std/crypto"`, `"std/json"`, `"std/url"`, `"std/time"`, and `"std/regex"` are also available).
+`Http` has `get`, `post`, `request`, and `send`; `Response.header(name)` reads a header case-insensitively, and a layer for `Http` may omit `request`
+(it then forwards `GET`/`POST` to `get`/`post`). To change the address without loading a page use `Dom.push_url` or `Dom.replace_url`, with `Dom.on_url(fn(url) { .. })`
+in an `effect` for Back and Forward. `Server.serve(handler, options)` runs an HTTP server (`async Fn(Request) -> HttpResponse` with `Method`, `Url`, `Headers`, `await req.text(...)`/`req.json<T>(...)`,
+and `HttpResponse.json`/`HttpResponse.text`/`HttpResponse.empty`/`.with_header`) for `/api/` routes, SSR pages, and `public/` files. `Db.query`/`Db.execute` take `List<DbValue>` and return
+`List<DbRow>`/`ExecResult`; `Crypto.hash_password` and `Crypto.verify_password` fail with `CryptoError`. Whoever calls a function lists its services too, up to `main`. Tests replace them:
 
 ```bls
 import { Clock } from "std/shared"
@@ -198,7 +206,7 @@ is a server that cannot be reached.
 ## Files
 - `main.bls` exports `main` and runs on Node and Bun. `app.blsx` exports a view `App`. Each `pages/*.blsx` exports a view `App` and becomes
   an HTML file without JavaScript, except for views inside `<Island>`.
-- Import with the extension: `import { total } from "./cart.bls"`. There are no default exports and no `import *`.
+- Import with the extension: `import { total } from "./cart.bls"`, or rename with `as`: `import { Page as TaskPage } from "./model.bls"`. There are no default exports and no `import *`.
 - `extern module "./tools.js" { fn size(x: str) -> i32 }` imports JavaScript, or an npm package by name. Values coming in are checked.
 - `@wasm` before a function compiles it to WebAssembly. Use it for long calculations with numbers, not for searching or filtering lists.
 
@@ -219,7 +227,7 @@ is a server that cannot be reached.
 fn guide_text(topic: str) -> Option<str> {
     match topic {
         "" => .Some(GUIDE),
-        "std" => .Some("// Everything built in. Import services and their types from \"std/shared\", \"std/web\", or \"std/server\"; the rest needs no import.\n${types.prelude_source()}"),
+        "std" => .Some("// Everything built in. Import services, their types, and Event from \"std/shared\", \"std/web\", \"std/server\", or focused \"std/*\" modules; the rest needs no import.\n${types.prelude_source()}"),
         _ => .None,
     }
 }

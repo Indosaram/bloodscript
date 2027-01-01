@@ -1,18 +1,175 @@
-/// `bls dev`, `bls _watch-daemon`, `bls preview`, `bls trace`, and `bls fmt`.
+/// `bls dev`, `bls preview`, `bls trace`, and `bls fmt`.
 namespace cli
 
-priv fn find_runtime_entry(name: str) -> Option<str> {
-    for (p, text) in runtime_files() {
-        if p == name { return .Some(text.clone()) }
+priv const DEV_SERVER_DIR: str = ".bls/dev/server"
+
+priv struct DevOptions { file: str, host: str, port: str }
+
+pub fn dev_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let o = DevOptions { file: "", host: "127.0.0.1", port: "" }
+    let problem = dev_options(args, mut o)
+    if !problem.is_empty() { return main_failed(problem) }
+
+    let check = std.sys.command("bun")
+    std.sys.arg(mut check, "--version")
+    let has_bun = try { Option.Some(run_program(check)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    if has_bun.is_none() { return main_failed(BUN_MISSING) }
+
+    write_dev_server_files()?
+    let script = "$DEV_SERVER_DIR/dev_server.js"
+    if !std.sys.Fs.exists(script)? { return main_failed("dev server is not available in this build") }
+
+    let bls_path = std.sys.Process.self_path()?
+    let root_dir = std.sys.Fs.resolve(".")?
+
+    let cmd = std.sys.command("bun")
+    for a in [script, "--bls", bls_path, "--root", root_dir, "--host", o.host] { std.sys.arg(mut cmd, a) }
+    if !o.port.is_empty() {
+        std.sys.arg(mut cmd, "--port")
+        std.sys.arg(mut cmd, o.port)
     }
-    .None
+    if !o.file.is_empty() { std.sys.arg(mut cmd, o.file) }
+
+    run_inherited(cmd)?
+}
+
+/// Read what follows `bls dev`. Returns what is wrong, or "".
+priv fn dev_options(args: Vec<str>, mut o: DevOptions) -> str {
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("-") {
+            if !o.file.is_empty() { return "only one file can be named" }
+            if !(a.ends_with(".bls") || a.ends_with(".blsx")) { return "`$a` is not a .bls or .blsx file" }
+            o.file = a
+            continue
+        }
+        if a != "--port" && a != "--host" { return "unknown option `$a`" }
+        if i == args.len() { return "`$a` needs a value" }
+        let v = args[i].clone()
+        i += 1
+        if a == "--port" {
+            if !valid_port(v) { return "`--port` needs a number from 1 to 65535" }
+            o.port = v
+        } else {
+            if v.is_empty() { return "`--host` needs a host" }
+            o.host = v
+        }
+    }
+    ""
+}
+
+priv fn valid_port(s: str) -> bool {
+    if s.is_empty() || s.len() > 5 { return false }
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) {
+        if b < 48 || b > 57 { return false }
+        n = n * 10 + (b - 48).to_u64()
+    }
+    n >= 1 && n <= 65535
+}
+
+priv fn write_dev_server_files() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(DEV_SERVER_DIR)?
+    write_if_changed("package.json", "{ \"type\": \"module\" }\n")?
+    for (name, text) in tool_files() {
+        write_if_changed(name, text)?
+    }
+}
+
+priv fn write_if_changed(rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$DEV_SERVER_DIR/$rel"
+    let bytes = std.bytes.of_str(text)
+    if std.sys.Fs.exists(path)? {
+        let same = try { std.sys.Fs.read(path)? == bytes } catch { std.sys.IoError { .. } => false }
+        if same { return }
+    }
+    build_write(DEV_SERVER_DIR, driver.OutFile { path: rel.clone(), text: text.clone() })?
+}
+
+/// Start `cmd`, on Windows also when it is a `.cmd` or `.bat` file, as `run_program` does.
+priv fn spawn_program(cmd: std.sys.Command, opts: std.sys.SpawnOptions) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        err => {
+            if !(std.os.target() is .Windows) || !(err.kind is .NotFound || err.kind is .Invalid) { fail err }
+            let .Some(shell) = win_shim(cmd)? else { fail err }
+            std.sys.spawn_io(shell, opts)?
+        }
+    }
+}
+
+/// Run `cmd` with inherited stdio, forwarding SIGINT/SIGTERM/SIGHUP and the exit code, leaving no child process behind.
+fn run_inherited(cmd: std.sys.Command) -> u8 needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    provide { std.sys.Signals.Live } {
+        let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+        let opts = std.sys.SpawnOptions {
+            stdin: .Inherit,
+            stdout: .Inherit,
+            stderr: .Inherit,
+            own_group: true,
+            reset_sigpipe: false,
+        }
+        let started = try { Option.Some(spawn_program(cmd, opts)?) } catch { std.sys.IoError { .. } => Option<std.sys.IoChild>.None }
+        let .Some(child) = move started else {
+            watcher.close()?
+            return main_failed("cannot start bun")
+        }
+        let exit: Option<std.sys.Exit> = .None
+        let signaled: Option<std.sys.Signal> = .None
+        let grace_steps: u64 = 0
+        while exit.is_none() {
+            let sig = try { std.sys.Signals.try_recv(watcher)? } catch { std.sys.IoError { .. } => Option<std.sys.Signal>.None }
+            if sig is .Some(s) {
+                if signaled.is_some() { break }
+                signaled = .Some(s)
+                let pid = child.pid()
+                if pid > 0 {
+                    let _ = try { std.sys.Process.kill(pid.to_u64(), s.number())?; true } catch { std.os.Errno { .. } => false }
+                }
+            }
+            let wait_res = try {
+                Option.Some(child.wait_within(25_000_000)?)
+            } catch {
+                e => if e.is_interrupted() { Option.Some(Option<std.sys.Exit>.None) } else { Option<Option<std.sys.Exit>>.None }
+            }
+            match wait_res {
+                .Some(.Some(e)) => {
+                    exit = .Some(e)
+                    break
+                }
+                .Some(.None) => {}
+                .None => { break }
+            }
+            if signaled.is_some() {
+                grace_steps += 1
+                if grace_steps >= 80 { break }
+            }
+        }
+        child.abort()
+        watcher.close()?
+        match exit {
+            .Some(std.sys.Exit.Code { code }) => code,
+            .Some(std.sys.Exit.Signal { number }) => if number < 128 { 128 + number } else { 1 },
+            .Some(std.sys.Exit.Unknown) => 1,
+            .None => match signaled {
+                .Some(s) => {
+                    let n = s.number()
+                    if n > 0 && n < 128 { (128 + n).to_u8() } else { 130 }
+                }
+                .None => 1,
+            }
+        }
+    }
 }
 
 priv fn find_js_engine() -> str needs { std.sys.Process } {
     let cmd = std.sys.command("node")
     std.sys.arg(mut cmd, "--version")
     let ok = try {
-        let r = std.sys.Process.run_status(cmd)?
+        let r = run_program(cmd)?
         r.status is std.sys.Exit.Code { code: 0 }
     } catch { std.sys.IoError { .. } => false }
     if ok { "node" } else { "bun" }
@@ -26,133 +183,6 @@ priv fn dev_valid_port(p: str) -> bool {
         std.Overflow { .. } => Option<u64>.None,
     }
     if parsed is .Some(n) { n <= 65535 } else { false }
-}
-
-pub fn dev_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    let (cfg, cerr) = load_config(".")?
-    if !cerr.is_empty() { return main_failed("bls.toml: $cerr") }
-    let port = "3000"
-    let out_dir = cfg.out.clone()
-    let bls_bin = "bls"
-    let i: u64 = 1
-    while i < args.len() {
-        let a = args[i].clone()
-        if a == "--port" && i + 1 < args.len() { port = args[i + 1].clone(); i += 2 }
-        else if a.starts_with("--port=") { port = a[7..a.len()].clone(); i += 1 }
-        else if a == "--out" && i + 1 < args.len() { out_dir = args[i + 1].clone(); i += 2 }
-        else if a.starts_with("--out=") { out_dir = a[6..a.len()].clone(); i += 1 }
-        else if a == "--bls" && i + 1 < args.len() { bls_bin = args[i + 1].clone(); i += 2 }
-        else if a.starts_with("--bls=") { bls_bin = a[6..a.len()].clone(); i += 1 }
-        else { return main_failed("unknown option `$a` for bls dev") }
-    }
-    if !dev_valid_port(port) { return main_failed("invalid --port value `$port`") }
-    if bls_bin == "bls" {
-        if std.sys.Fs.exists("out/bls")? { bls_bin = "out/bls" }
-        else if std.sys.Fs.exists("out/test-bls")? { bls_bin = "out/test-bls" }
-    }
-    let dev_dir = ".bls/dev"
-    std.sys.Fs.make_dir_all(dev_dir)?
-    build_write(dev_dir, driver.OutFile { path: "package.json", text: "{ \"type\": \"module\" }\n" })?
-    let .Some(srv_js) = find_runtime_entry("dev_server.js") else { return main_failed("embedded dev_server.js is missing") }
-    let .Some(cli_js) = find_runtime_entry("dev_client.js") else { return main_failed("embedded dev_client.js is missing") }
-    build_write(dev_dir, driver.OutFile { path: "dev_server.js", text: srv_js })?
-    build_write(dev_dir, driver.OutFile { path: "dev_client.js", text: cli_js })?
-    let rt = find_js_engine()
-    let cmd = std.sys.command(rt)
-    cmd.stdout = std.sys.Stream.Inherit
-    cmd.stderr = std.sys.Stream.Inherit
-    for a in ["$dev_dir/dev_server.js", "--port", port, "--bls", bls_bin, "--root", ".", "--out", out_dir] {
-        std.sys.arg(mut cmd, a)
-    }
-    let r = std.sys.Process.run_status(cmd)?
-    if r.status is std.sys.Exit.Code { code: 0 } { 0 } else { 1 }
-}
-
-/// Persistent warm-cache rebuild daemon driven by `runtime/dev_server.js` over stdin/stdout JSON lines.
-pub fn watch_daemon_command() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    let buf = std.bytes.Bytes.new()
-    while true {
-        while daemon_take_line(mut buf) is .Some(line) {
-            let trimmed = line.trim().clone()
-            if trimmed.is_empty() { continue }
-            let id_str = daemon_extract_id(trimmed)
-            let (cfg, cerr) = load_config(".")?
-            if !cerr.is_empty() {
-                std.sys.Stdio.write_out("{\"id\":$id_str,\"ok\":false,\"diagnostics\":[{\"file\":\"bls.toml\",\"line\":1,\"col\":1,\"code\":\"E_CONFIG\",\"message\":${json_text(cerr)}}],\"written\":[],\"durationMs\":0}\n")?
-                continue
-            }
-            let o = default_options()
-            o.json = true
-            o.out = cfg.out.clone()
-            o.sourcemap = "linked"
-            o.cfg = cfg.clone()
-            let route_err = populate_default_files(mut o)?
-            if !route_err.is_empty() {
-                std.sys.Stdio.write_out("{\"id\":$id_str,\"ok\":false,\"diagnostics\":[{\"file\":\"routes\",\"line\":1,\"col\":1,\"code\":\"E_ROUTE\",\"message\":${json_text(route_err)}}],\"written\":[],\"durationMs\":0}\n")?
-                continue
-            }
-            let (ok, report_json_str) = daemon_build_once(o)?
-            std.sys.Stdio.write_out("{\"id\":$id_str,\"ok\":${if ok { "true" } else { "false" }},${report_json_str}}\n")?
-        }
-        if std.sys.Stdio.read_in(mut buf)? == 0 { return 0 }
-    }
-    0
-}
-
-priv fn daemon_take_line(mut buf: std.bytes.Bytes) -> Option<str> {
-    let view = buf.view_of()
-    for i in 0..view.len() {
-        if view[i] == 10 {
-            let line = std.text.from_utf8_lossy(view[0..i])
-            buf.consume(i + 1)
-            return .Some(line)
-        }
-    }
-    .None
-}
-
-priv fn daemon_extract_id(line: str) -> str {
-    let c = std.json.Cursor.new(std.bytes.of_str(line))
-    let parsed = try { Option.Some(c.field("id")?.as_u64()?) } catch { std.json.Bad { .. } => Option<u64>.None }
-    if parsed is .Some(n) { "$n" } else { "0" }
-}
-
-priv fn daemon_format_diags(r: Report) -> Vec<str> {
-    let diags: Vec<str> = []
-    for d in r.diags {
-        let src = r.sources.get(d.module) ?? ""
-        let at = place_of(src, d.diag.span.start)
-        diags.push("{\"file\":${json_text(d.module)},\"line\":${at.line},\"col\":${at.column},\"code\":${json_text(d.diag.code)},\"message\":${json_text(d.diag.message)}}")
-    }
-    diags
-}
-
-priv fn daemon_build_result(r: Report, written: Vec<str>) -> (bool, str) {
-    let diags = daemon_format_diags(r)
-    if written.is_empty() && !r.warning.is_empty() {
-        diags.push("{\"file\":\"\",\"line\":1,\"col\":1,\"code\":\"E_BUILD\",\"message\":${json_text(r.warning)}}")
-    }
-    let ok = diags.is_empty()
-    (ok, "\"diagnostics\":[${std.text.join(diags, ",")}],\"written\":${json_list(written)},\"durationMs\":0")
-}
-
-priv fn daemon_build_once(o: Options) -> (bool, str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
-    let graphs: Vec<hir.Graph> = []
-    let wasm_map: Map<str, driver.PrebuiltWasm> = Map.new()
-    for f in o.files {
-        let (g, wb) = check_entry_full(o, f, mut r)?
-        build_find_start(g, mut r)
-        wasm_map.insert(f.clone(), wb)
-        graphs.push(g)
-    }
-    let site = if r.diags.is_empty() { site_plan(graphs, mut r) } else { Option<Site>.None }
-    if !r.diags.is_empty() {
-        let diags = daemon_format_diags(r)
-        return (false, "\"diagnostics\":[${std.text.join(diags, ",")}],\"written\":[],\"durationMs\":0")
-    }
-    let written = build_emit_and_write(o, graphs, wasm_map, site, mut r)?
-    daemon_build_result(r, written)
 }
 
 priv fn preview_runtime_cmd(adapter: str, entry: str, default_rt: str) -> (str, Vec<str>) {
@@ -200,7 +230,7 @@ await import(pathToFileURL(path.resolve(${json_text("$out_dir/server.js")})).hre
         cmd.stdout = std.sys.Stream.Inherit
         cmd.stderr = std.sys.Stream.Inherit
         for a in rt_args { std.sys.arg(mut cmd, a) }
-        let r = std.sys.Process.run_status(cmd)?
+        let r = run_program(cmd)?
         return if r.status is std.sys.Exit.Code { code: 0 } { 0 } else { 1 }
     }
     let rt = find_js_engine()
@@ -245,7 +275,7 @@ http.createServer((req, res) => {
     cmd.stdout = std.sys.Stream.Inherit
     cmd.stderr = std.sys.Stream.Inherit
     std.sys.arg(mut cmd, "$dev_dir/preview.mjs")
-    let r = std.sys.Process.run_status(cmd)?
+    let r = run_program(cmd)?
     if r.status is std.sys.Exit.Code { code: 0 } { 0 } else { 1 }
 }
 
@@ -289,7 +319,7 @@ for (const line of trace.split(/\\r?\\n/)) {
     build_write(dev_dir, driver.OutFile { path: "trace_decode.mjs", text: decoder })?
     let cmd = std.sys.command(find_js_engine())
     std.sys.arg(mut cmd, "$dev_dir/trace_decode.mjs")
-    let r = std.sys.Process.run_status(cmd)?
+    let r = run_program(cmd)?
     if !r.stdout.is_empty() { std.sys.Stdio.write_out(r.stdout)? }
     if !r.stderr.is_empty() { std.sys.Stdio.write_err_bytes(std.bytes.of_str(r.stderr))? }
     if r.status is std.sys.Exit.Code { code: 0 } { 0 } else { 1 }
@@ -332,23 +362,29 @@ pub fn fmt_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fai
     0
 }
 
-test "t10_dev_daemon_build_result_and_preview_runtime" {
-    let r_warn = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "bundle failed", site: "" }
-    let (ok_w, json_w) = daemon_build_result(r_warn, [])
-    assert !ok_w && json_w.contains("\"code\":\"E_BUILD\"") && json_w.contains("bundle failed")
-    let (ok_w2, json_w2) = daemon_build_result(r_warn, ["out/server.js"])
-    assert ok_w2 && json_w2.contains("\"diagnostics\":[]") && json_w2.contains("out/server.js")
-    let r_diag = Report {
-        diags: [hir.ModuleDiag { module: "app.bls", diag: syntax.Diag { code: "E_EMIT", span: syntax.Span { start: 0, end: 1 }, message: "emit failed" } }],
-        sources: Map.new(),
-        checked: [],
-        reused: 0,
-        warning: "",
-        site: "",
-    }
-    let (ok_d, json_d) = daemon_build_result(r_diag, [])
-    assert !ok_d && json_d.contains("\"code\":\"E_EMIT\"") && json_d.contains("emit failed")
+test "t22_dev_options" {
+    let o = DevOptions { file: "", host: "127.0.0.1", port: "" }
+    assert dev_options(["dev"], mut o) == ""
+    assert o.file == "" && o.host == "127.0.0.1" && o.port == ""
 
+    let o2 = DevOptions { file: "", host: "127.0.0.1", port: "" }
+    assert dev_options(["dev", "app.blsx", "--port", "3000", "--host", "0.0.0.0"], mut o2) == ""
+    assert o2.file == "app.blsx" && o2.host == "0.0.0.0" && o2.port == "3000"
+
+    let o3 = DevOptions { file: "", host: "127.0.0.1", port: "" }
+    assert dev_options(["dev", "--port", "0"], mut o3) == "`--port` needs a number from 1 to 65535"
+    assert dev_options(["dev", "--port", "70000"], mut o3) == "`--port` needs a number from 1 to 65535"
+    assert dev_options(["dev", "--port", "abc"], mut o3) == "`--port` needs a number from 1 to 65535"
+    assert dev_options(["dev", "--port"], mut o3) == "`--port` needs a value"
+    assert dev_options(["dev", "--host"], mut o3) == "`--host` needs a value"
+    assert dev_options(["dev", "--host", ""], mut o3) == "`--host` needs a host"
+    assert dev_options(["dev", "--out", "dist"], mut o3) == "unknown option `--out`"
+    assert dev_options(["dev", "foo.js"], mut o3) == "`foo.js` is not a .bls or .blsx file"
+    let o4 = DevOptions { file: "", host: "127.0.0.1", port: "" }
+    assert dev_options(["dev", "a.blsx", "b.blsx"], mut o4) == "only one file can be named"
+}
+
+test "t10_preview_runtime" {
     let (bun_bin, bun_args) = preview_runtime_cmd("bun", "entry.mjs", "node")
     assert bun_bin == "bun" && bun_args == ["run", "entry.mjs"]
     let (deno_bin, deno_args) = preview_runtime_cmd("deno", "entry.mjs", "node")

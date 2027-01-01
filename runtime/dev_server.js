@@ -1,26 +1,24 @@
-import http from "node:http";
-import fs from "node:fs";
-import fsp from "node:fs/promises";
-import path from "node:path";
+// BloodScript development server: HTTP, module versioning, import rewriting,
+// WebSocket events, OS-native file watching, and compiler child management.
 import { spawn } from "node:child_process";
-import { createInterface } from "node:readline";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
+import { watch } from "node:fs";
+import { readdir, readFile, realpath, stat, lstat } from "node:fs/promises";
+import { createServer } from "node:http";
+import { dirname, extname, join, posix, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createAppServerManager } from "./dev_app_server.js";
+import { OVERLAY_CSS } from "./dev_client.js";
+import { createDevPages, injectDevClient } from "./dev_pages.js";
+import { proxyHttp } from "./proxy.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-const DEV_CLIENT_PATH = path.join(__dirname, "dev_client.js");
-const DEV_CLIENT_SCRIPT = `<script type="module" src="/__bls_dev_client.js"></script>`;
-const DEFAULT_IGNORES = new Set([".git", ".bls", "out", "node_modules"]);
-const DEBOUNCE_MS = 25;
-const SSE_HEARTBEAT_MS = 25_000;
-
-const MIME_TYPES = {
+const MIME = {
   ".html": "text/html; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".mjs": "application/javascript; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -30,1019 +28,1897 @@ const MIME_TYPES = {
   ".ico": "image/x-icon",
   ".wasm": "application/wasm",
   ".txt": "text/plain; charset=utf-8",
-  ".map": "application/json; charset=utf-8",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
 };
 
-export function parseArgs(argv = process.argv.slice(2)) {
-  const opts = {
-    port: 3000,
-    bls: "bls",
-    root: process.cwd(),
-    out: "out",
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const WS_MAX_INCOMING = 65536;
+
+// Encode a single unmasked server-to-client RFC 6455 WebSocket frame.
+export function wsFrame(opcode, payload) {
+  const data = typeof payload === "string"
+    ? Buffer.from(payload, "utf8")
+    : (payload ? Buffer.from(payload) : Buffer.alloc(0));
+  const len = data.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.allocUnsafe(2);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = len;
+  } else if (len < 65536) {
+    header = Buffer.allocUnsafe(4);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.allocUnsafe(10);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return len === 0 ? header : Buffer.concat([header, data]);
+}
+
+// Verify Origin matches Host so other websites cannot connect to the dev WebSocket.
+// Non-browser clients (no Origin header) are allowed; browsers always send Origin.
+export function isAllowedWsOrigin(origin, hostHeader) {
+  if (!hostHeader || typeof hostHeader !== "string") return false;
+  if (origin === undefined) return true;
+  if (typeof origin !== "string") return false;
+  let originUrl;
+  try { originUrl = new URL(origin); } catch { return false; }
+  if (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") return false;
+  let expected;
+  try { expected = new URL(`${originUrl.protocol}//${hostHeader}`); } catch { return false; }
+  if (expected.pathname !== "/" || expected.search !== "" || expected.hash !== "" || expected.username !== "" || expected.password !== "") {
+    return false;
+  }
+  return originUrl.host === expected.host;
+}
+
+function rejectUpgrade(socket, status, reason) {
+  try {
+    socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  } catch {
+    socket.destroy();
+  }
+}
+
+const IGNORED_DIRS = new Set([".bls", ".git", "node_modules"]);
+const REGEX_PREV = new Set(["return", "typeof", "in", "of", "case", "throw", "new", "void", "delete", "yield", "await"]);
+const ONLY_VIEWS_RE = /\$hot\.module\s*\([^,]+,\s*\{\s*onlyViews\s*:\s*(true|false)\s*\}\s*\)/;
+const clientTag = (build) => `<script type="module" src="/@bls/client.js?build=${build}"></script>`;
+
+const isIdentStart = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+const isIdentPart = (c) => isIdentStart(c) || (c >= 48 && c <= 57);
+
+// Scans ES module import / export-from specifiers without being fooled by strings, comments, or templates.
+export function scanImports(code) {
+  const n = code.length;
+  const specs = [];
+  const tokens = [];
+  let i = 0;
+  let prevKind = "punct";
+  let prevVal = ";";
+
+  const skipString = (quote) => {
+    const start = i++;
+    while (i < n) {
+      const ch = code[i++];
+      if (ch === "\\") { i++; continue; }
+      if (ch === quote) break;
+    }
+    return { kind: "str", start, end: i, quote, value: code.slice(start + 1, i - 1) };
   };
 
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    let key = arg;
-    let val;
-    const eq = arg.indexOf("=");
-    if (eq !== -1) {
-      key = arg.slice(0, eq);
-      val = arg.slice(eq + 1);
-    }
-
-    const next = () => (val !== undefined ? val : argv[++i]);
-
-    switch (key) {
-      case "--port": {
-        const parsed = Number.parseInt(next(), 10);
-        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 65535) {
-          throw new Error(`Invalid --port value: ${val ?? argv[i]}`);
+  const skipTemplate = () => {
+    i++; // opening `
+    while (i < n) {
+      const ch = code[i++];
+      if (ch === "\\") { i++; continue; }
+      if (ch === "`") return;
+      if (ch === "$" && code[i] === "{") {
+        i++;
+        let depth = 1;
+        while (i < n && depth > 0) {
+          const c = code[i];
+          if (c === "'" || c === "\"") skipString(c);
+          else if (c === "`") skipTemplate();
+          else if (c === "/" && code[i + 1] === "/") { i += 2; while (i < n && code[i] !== "\n") i++; }
+          else if (c === "/" && code[i + 1] === "*") { i += 2; while (i < n && !(code[i] === "*" && code[i + 1] === "/")) i++; i += 2; }
+          else {
+            if (c === "{") depth++;
+            else if (c === "}") depth--;
+            i++;
+          }
         }
-        opts.port = parsed;
-        break;
       }
-      case "--bls":
-        opts.bls = next();
-        break;
-      case "--root":
-        opts.root = path.resolve(next());
-        break;
-      case "--out":
-        opts.out = next();
-        break;
-      default:
-        break;
     }
-  }
+  };
 
-  opts.root = path.resolve(opts.root);
-  opts.outDir = path.isAbsolute(opts.out)
-    ? opts.out
-    : path.resolve(opts.root, opts.out);
-  return opts;
-}
-
-class WatchDaemonClient {
-  constructor(blsPath, rootDir) {
-    this.blsPath = blsPath;
-    this.rootDir = rootDir;
-    this.proc = null;
-    this.rl = null;
-    this.nextId = 1;
-    this.pending = new Map();
-    this.closed = false;
-  }
-
-  start() {
-    if (this.proc || this.closed) return;
-
-    const proc = spawn(this.blsPath, ["_watch-daemon"], {
-      cwd: this.rootDir,
-      stdio: ["pipe", "pipe", "inherit"],
-    });
-    this.proc = proc;
-
-    const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity });
-    this.rl = rl;
-
-    rl.on("line", (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      let msg;
-      try {
-        msg = JSON.parse(trimmed);
-      } catch {
-        return;
-      }
-      const entry = this.pending.get(msg.id);
-      if (!entry) return;
-      this.pending.delete(msg.id);
-      entry.resolve(msg);
-    });
-
-    const rejectAll = (err) => {
-      for (const [, entry] of this.pending) {
-        entry.reject(err);
-      }
-      this.pending.clear();
-    };
-
-    proc.on("error", (err) => {
-      this.proc = null;
-      this.rl = null;
-      rejectAll(err);
-    });
-
-    proc.on("exit", (code, signal) => {
-      this.proc = null;
-      this.rl = null;
-      if (!this.closed) {
-        rejectAll(
-          new Error(
-            `bls _watch-daemon exited unexpectedly (code=${code}, signal=${signal})`
-          )
-        );
-      } else {
-        rejectAll(new Error("bls _watch-daemon closed"));
-      }
-    });
-  }
-
-  rebuild(changed = []) {
-    if (this.closed) {
-      return Promise.reject(new Error("Daemon client is closed"));
-    }
-    if (!this.proc) {
-      this.start();
-    }
-
-    const id = this.nextId++;
-    const payload = JSON.stringify({ id, method: "rebuild", changed }) + "\n";
-
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.proc.stdin.write(payload, (err) => {
-        if (err) {
-          this.pending.delete(id);
-          reject(err);
-        }
-      });
-    });
-  }
-
-  async close() {
-    this.closed = true;
-    const proc = this.proc;
-    this.proc = null;
-    if (this.rl) {
-      this.rl.close();
-      this.rl = null;
-    }
-    if (!proc) return;
-
-    try {
-      proc.stdin.end();
-    } catch {
-      // ignore
-    }
-
-    await new Promise((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(killTimer);
-        resolve();
-      };
-      const killTimer = setTimeout(() => {
-        try {
-          proc.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-        done();
-      }, 1500);
-      killTimer.unref?.();
-
-      proc.once("exit", done);
-      try {
-        proc.kill("SIGTERM");
-      } catch {
-        done();
-      }
-    });
-  }
-}
-
-function createIgnoreChecker(rootDir, outDir) {
-  const relOut = path.relative(rootDir, outDir);
-  const outFirstSeg =
-    relOut && !relOut.startsWith("..") && !path.isAbsolute(relOut)
-      ? relOut.split(path.sep)[0]
-      : null;
-
-  return function isIgnored(filePath) {
-    const rel = path.isAbsolute(filePath)
-      ? path.relative(rootDir, filePath)
-      : filePath;
-    if (!rel || rel.startsWith("..")) return false;
-    const parts = rel.split(/[\\/]+/);
-    for (const part of parts) {
-      if (!part) continue;
-      if (DEFAULT_IGNORES.has(part)) return true;
-      if (outFirstSeg && part === outFirstSeg) return true;
-    }
+  const canPrecedeRegex = () => {
+    if (prevKind === "ident") return REGEX_PREV.has(prevVal);
+    if (prevKind === "punct") return prevVal !== ")" && prevVal !== "]" && prevVal !== "++" && prevVal !== "--";
     return false;
   };
+
+  while (i < n) {
+    const ch = code[i];
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v") { i++; continue; }
+    if (ch === "/" && code[i + 1] === "/") { i += 2; while (i < n && code[i] !== "\n") i++; continue; }
+    if (ch === "/" && code[i + 1] === "*") { i += 2; while (i < n && !(code[i] === "*" && code[i + 1] === "/")) i++; i += 2; continue; }
+    if (ch === "'" || ch === "\"") {
+      const tok = skipString(ch);
+      tokens.push(tok);
+      prevKind = "str"; prevVal = "";
+      continue;
+    }
+    if (ch === "`") {
+      skipTemplate();
+      tokens.push({ kind: "tpl", start: i, end: i, value: "" });
+      prevKind = "str"; prevVal = "";
+      continue;
+    }
+    if (ch === "/" && canPrecedeRegex()) {
+      i++;
+      let inClass = false;
+      while (i < n) {
+        const c = code[i++];
+        if (c === "\\") { i++; continue; }
+        if (c === "[") inClass = true;
+        else if (c === "]") inClass = false;
+        else if (c === "/" && !inClass) break;
+        else if (c === "\n") break;
+      }
+      while (i < n && isIdentPart(code.charCodeAt(i))) i++;
+      tokens.push({ kind: "regex", start: i, end: i, value: "" });
+      prevKind = "str"; prevVal = "";
+      continue;
+    }
+    const cc = code.charCodeAt(i);
+    if (isIdentStart(cc)) {
+      const start = i++;
+      while (i < n && isIdentPart(code.charCodeAt(i))) i++;
+      const value = code.slice(start, i);
+      tokens.push({ kind: "ident", start, end: i, value });
+      prevKind = "ident"; prevVal = value;
+      continue;
+    }
+    if (cc >= 48 && cc <= 57) {
+      const start = i++;
+      while (i < n && (isIdentPart(code.charCodeAt(i)) || code[i] === ".")) i++;
+      tokens.push({ kind: "num", start, end: i, value: code.slice(start, i) });
+      prevKind = "num"; prevVal = "";
+      continue;
+    }
+    const two = code.slice(i, i + 2);
+    if (two === "++" || two === "--") {
+      tokens.push({ kind: "punct", start: i, end: i + 2, value: two });
+      prevKind = "punct"; prevVal = two;
+      i += 2;
+      continue;
+    }
+    tokens.push({ kind: "punct", start: i, end: i + 1, value: ch });
+    prevKind = "punct"; prevVal = ch;
+    i++;
+  }
+
+  for (let t = 0; t < tokens.length; t++) {
+    const tok = tokens[t];
+    if (tok.kind !== "ident") continue;
+    const prev = t > 0 ? tokens[t - 1] : null;
+    if (prev && prev.kind === "punct" && prev.value === ".") continue;
+
+    if (tok.value === "import") {
+      const next = tokens[t + 1];
+      if (!next) continue;
+      if (next.kind === "str") {
+        specs.push(next);
+        t++;
+      } else if (next.kind === "punct" && next.value === "(") {
+        const arg = tokens[t + 2];
+        const after = tokens[t + 3];
+        if (arg && arg.kind === "str" && after && after.kind === "punct" && (after.value === ")" || after.value === ",")) {
+          specs.push(arg);
+          t += 2;
+        }
+      } else if (next.kind === "punct" && next.value === ".") {
+        continue; // import.meta
+      } else {
+        // import ... from "spec"
+        let j = t + 1;
+        let braceDepth = 0;
+        while (j < tokens.length) {
+          const cur = tokens[j];
+          if (cur.kind === "punct" && cur.value === "{") braceDepth++;
+          else if (cur.kind === "punct" && cur.value === "}") braceDepth = Math.max(0, braceDepth - 1);
+          else if (braceDepth === 0 && cur.kind === "punct" && cur.value === ";") break;
+          else if (braceDepth === 0 && cur.kind === "ident" && cur.value === "from") {
+            const spec = tokens[j + 1];
+            if (spec && spec.kind === "str") { specs.push(spec); t = j + 1; }
+            break;
+          }
+          j++;
+        }
+      }
+    } else if (tok.value === "export") {
+      const next = tokens[t + 1];
+      if (!next) continue;
+      if (next.kind === "punct" && next.value === "*") {
+        let j = t + 2;
+        if (tokens[j]?.kind === "ident" && tokens[j].value === "as") j += 2;
+        if (tokens[j]?.kind === "ident" && tokens[j].value === "from" && tokens[j + 1]?.kind === "str") {
+          specs.push(tokens[j + 1]);
+          t = j + 1;
+        }
+      } else if (next.kind === "punct" && next.value === "{") {
+        let j = t + 2;
+        let depth = 1;
+        while (j < tokens.length && depth > 0) {
+          if (tokens[j].kind === "punct" && tokens[j].value === "{") depth++;
+          else if (tokens[j].kind === "punct" && tokens[j].value === "}") depth--;
+          j++;
+        }
+        if (tokens[j]?.kind === "ident" && tokens[j].value === "from" && tokens[j + 1]?.kind === "str") {
+          specs.push(tokens[j + 1]);
+          t = j + 1;
+        }
+      }
+    }
+  }
+  return specs;
 }
 
-function watchProjectRoot(rootDir, isIgnored, onChange) {
-  const watchers = new Map();
-  let closed = false;
+function splitSpec(spec) {
+  let hashIdx = spec.indexOf("#");
+  const hash = hashIdx >= 0 ? spec.slice(hashIdx) : "";
+  const noHash = hashIdx >= 0 ? spec.slice(0, hashIdx) : spec;
+  let qIdx = noHash.indexOf("?");
+  const base = qIdx >= 0 ? noHash.slice(0, qIdx) : noHash;
+  return { base, hash };
+}
 
-  const emitChange = (relPath) => {
-    if (closed || !relPath) return;
-    const normalized = relPath.split(path.sep).join("/");
-    if (isIgnored(normalized)) return;
-    onChange(normalized);
+function resolveImportUrl(moduleUrl, spec) {
+  if (!spec.startsWith("./") && !spec.startsWith("../")) return null;
+  const { base } = splitSpec(spec);
+  return posix.normalize(posix.join(posix.dirname(moduleUrl), base));
+}
+
+export function parseModuleMeta(code, moduleUrl) {
+  const m = ONLY_VIEWS_RE.exec(code);
+  const onlyViews = m ? m[1] === "true" : false;
+  const imports = new Set();
+  const specs = [];
+  for (const tok of scanImports(code)) {
+    const target = resolveImportUrl(moduleUrl, tok.value);
+    if (target && target.startsWith("/modules/")) imports.add(target);
+    if (target && !target.startsWith("/runtime/")) {
+      const { base, hash } = splitSpec(tok.value);
+      specs.push({ start: tok.start, end: tok.end, quote: tok.quote, base, hash, target });
+    }
+  }
+  return { onlyViews, imports, code, specs };
+}
+
+function rewriteFromSpecs(code, specs, versions) {
+  if (specs.length === 0) return code;
+  let out = "";
+  let pos = 0;
+  let changed = false;
+  for (const s of specs) {
+    const v = versions.get(s.target) || 0;
+    if (v <= 0) continue;
+    out += code.slice(pos, s.start) + s.quote + s.base + "?v=" + v + s.hash + s.quote;
+    pos = s.end;
+    changed = true;
+  }
+  return changed ? out + code.slice(pos) : code;
+}
+
+export function rewriteImports(code, moduleUrl, versions) {
+  return rewriteFromSpecs(code, parseModuleMeta(code, moduleUrl).specs, versions);
+}
+
+function toModuleUrl(relPath) {
+  const norm = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  return "/" + norm;
+}
+
+async function runPool(items, limit, fn) {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const idx = next++;
+      await fn(items[idx], idx);
+    }
   };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
 
-  try {
-    const rootWatcher = fs.watch(
-      rootDir,
-      { recursive: true },
-      (_eventType, filename) => {
-        if (!filename) return;
-        emitChange(String(filename));
+export function createModuleGraph() {
+  const modules = new Map();   // url -> { onlyViews, imports: Set<string> }
+  const importers = new Map(); // url -> Set<string>
+  const versions = new Map();  // url -> number
+  let entry = null;
+
+  function setEdges(url, newImports) {
+    const prev = modules.get(url);
+    if (prev) {
+      for (const dep of prev.imports) {
+        const set = importers.get(dep);
+        if (set) { set.delete(url); if (set.size === 0) importers.delete(dep); }
       }
-    );
-    watchers.set(rootDir, rootWatcher);
-    return {
-      close() {
-        closed = true;
-        for (const w of watchers.values()) {
-          try {
-            w.close();
-          } catch {
-            // ignore
-          }
-        }
-        watchers.clear();
-      },
-    };
-  } catch (err) {
-    if (
-      err?.code !== "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM" &&
-      err?.code !== "ENOSYS" &&
-      err?.code !== "EINVAL"
-    ) {
-      throw err;
+    }
+    for (const dep of newImports) {
+      let set = importers.get(dep);
+      if (!set) { set = new Set(); importers.set(dep, set); }
+      set.add(url);
     }
   }
 
-  // Linux fallback: walk subdirectories and attach non-recursive fs.watch instances
-  const watchDir = (dir) => {
-    if (closed || watchers.has(dir)) return;
-    if (dir !== rootDir && isIgnored(dir)) return;
-
-    let watcher;
-    try {
-      watcher = fs.watch(dir, (_eventType, filename) => {
-        if (!filename) return;
-        const full = path.join(dir, String(filename));
-        const rel = path.relative(rootDir, full);
-        if (isIgnored(rel)) return;
-
-        // If a new subdirectory appeared, start watching it too
-        try {
-          if (fs.existsSync(full) && fs.statSync(full).isDirectory()) {
-            walkAndWatch(full);
-          }
-        } catch {
-          // ignore transient races
-        }
-
-        emitChange(rel);
-      });
-    } catch {
-      return;
-    }
-
-    watcher.on("error", () => {
-      try {
-        watcher.close();
-      } catch {
-        // ignore
+  function removeModule(url) {
+    const prev = modules.get(url);
+    if (prev) {
+      for (const dep of prev.imports) {
+        const set = importers.get(dep);
+        if (set) { set.delete(url); if (set.size === 0) importers.delete(dep); }
       }
-      watchers.delete(dir);
-    });
-
-    watchers.set(dir, watcher);
-  };
-
-  const walkAndWatch = (dir) => {
-    if (closed) return;
-    if (dir !== rootDir && isIgnored(dir)) return;
-    watchDir(dir);
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
+      modules.delete(url);
     }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const child = path.join(dir, entry.name);
-      if (isIgnored(child)) continue;
-      walkAndWatch(child);
-    }
-  };
+    versions.delete(url);
+  }
 
-  walkAndWatch(rootDir);
+  async function applyCompile(outDir, msg, isInitial) {
+    if (msg.entry !== undefined) entry = msg.entry ? toModuleUrl(msg.entry) : null;
+    const writtenUrls = (msg.written || []).map(toModuleUrl);
+    const removedUrls = (msg.removed || []).map(toModuleUrl);
+
+    const browserWritten = writtenUrls.filter((u) => u.startsWith("/modules/"));
+    const browserRemoved = removedUrls.filter((u) => u.startsWith("/modules/"));
+    const serverWritten = writtenUrls.filter((u) => u.startsWith("/server/"));
+    const serverRemoved = removedUrls.filter((u) => u.startsWith("/server/"));
+    const serverChanged = serverWritten.length > 0 || serverRemoved.length > 0;
+
+    const affectedByRemoval = new Set();
+    let fullReload = false;
+    for (const url of browserRemoved) {
+      if (url === entry || url === "/modules/islands_start.js") fullReload = true;
+      const parents = importers.get(url);
+      if (parents) for (const p of parents) affectedByRemoval.add(p);
+      removeModule(url);
+    }
+
+    const jsWritten = browserWritten.filter((u) => u.endsWith(".js") || u.endsWith(".mjs"));
+    const learn = async (url) => {
+      try {
+        const code = await readFile(join(outDir, url.slice(1)), "utf8");
+        const meta = parseModuleMeta(code, url);
+        setEdges(url, meta.imports);
+        modules.set(url, meta);
+        if (!versions.has(url)) versions.set(url, 0);
+      } catch {
+        // File might have been deleted right after compile; ignore.
+      }
+    };
+    await runPool(jsWritten, 32, learn);
+    // The compiler names only what it wrote; what an earlier run left on the disk is found from the entry.
+    let reached = [];
+    if (entry) reached.push(entry);
+    if (Array.isArray(msg.pages) && msg.pages.length > 0) reached.push("/modules/islands_start.js");
+    const seen = new Set(reached);
+    while (reached.length > 0) {
+      await runPool(reached.filter((u) => !modules.has(u)), 32, learn);
+      const next = [];
+      for (const u of reached) for (const d of modules.get(u)?.imports ?? []) if (!seen.has(d)) { seen.add(d); next.push(d); }
+      reached = next;
+    }
+
+    if (isInitial) return { action: "initial", serverChanged };
+    if (writtenUrls.length === 0 && removedUrls.length === 0) return { action: "ok", serverChanged: false };
+
+    const browserWrittenSet = new Set(browserWritten);
+    // Non-JS browser outputs (e.g. wasm) or islands_start.js changes trigger reload.
+    for (const url of browserWritten) {
+      if (url === "/modules/islands_start.js" || (!url.endsWith(".js") && !url.endsWith(".mjs"))) {
+        fullReload = true;
+      }
+    }
+    // Server page/component removals or server-only module changes trigger reload;
+    // server mirrors of hot-updatable browser modules (and app.server.js) do not force reload on their own.
+    if (serverRemoved.length > 0) fullReload = true;
+    for (const url of serverWritten) {
+      if (url.startsWith("/server/runtime/")) continue;
+      if (url === "/server/app.server.js" && browserWritten.length > 0) continue;
+      if (url.startsWith("/server/modules/")) {
+        const browserMirror = "/modules/" + url.slice("/server/modules/".length);
+        const mirrorMeta = modules.get(browserMirror);
+        if (!browserWrittenSet.has(browserMirror) || (msg.serverEntry && !mirrorMeta?.onlyViews)) {
+          fullReload = true;
+        }
+      } else {
+        fullReload = true;
+      }
+    }
+    for (const url of writtenUrls) {
+      if (!url.startsWith("/modules/") && !url.startsWith("/server/") && !url.startsWith("/runtime/")) {
+        fullReload = true;
+      }
+    }
+
+    const queue = [...jsWritten, ...affectedByRemoval];
+    const visited = new Set();
+    const bumped = new Set();
+    const boundaries = new Set();
+
+    for (let qi = 0; qi < queue.length; qi++) {
+      const url = queue[qi];
+      if (visited.has(url)) continue;
+      visited.add(url);
+      bumped.add(url);
+
+      const meta = modules.get(url);
+      if (meta && meta.onlyViews) {
+        boundaries.add(url);
+        continue;
+      }
+      if (url === entry || url === "/modules/islands_start.js") {
+        fullReload = true;
+        continue;
+      }
+      const parents = importers.get(url);
+      if (parents && parents.size > 0) {
+        for (const p of parents) {
+          if (!visited.has(p)) queue.push(p);
+        }
+      } else if (url.startsWith("/modules/pages/")) {
+        fullReload = true;
+      }
+    }
+
+    for (const url of bumped) {
+      versions.set(url, (versions.get(url) || 0) + 1);
+    }
+
+    if (fullReload || boundaries.size === 0) {
+      return { action: "reload", serverChanged };
+    }
+
+    const updateModules = [...boundaries].map((u) => `${u}?v=${versions.get(u)}`);
+    return { action: "update", modules: updateModules, serverChanged };
+  }
+
+  function getRewritten(url) {
+    const meta = modules.get(url);
+    if (!meta || meta.code === undefined) return null;
+    return rewriteFromSpecs(meta.code, meta.specs, versions);
+  }
 
   return {
-    close() {
-      closed = true;
-      for (const w of watchers.values()) {
-        try {
-          w.close();
-        } catch {
-          // ignore
-        }
-      }
-      watchers.clear();
-    },
+    modules,
+    importers,
+    versions,
+    get entry() { return entry; },
+    set entry(v) { entry = v; },
+    applyCompile,
+    getRewritten,
   };
 }
 
-function escapeHtml(str) {
-  return String(str ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
+function makeEtag(buf) {
+  return `"${createHash("sha256").update(buf).digest("hex").slice(0, 16)}"`;
 }
 
-function injectDevClient(html) {
-  if (html.includes("/__bls_dev_client.js")) return html;
-  const bodyClose = /<\/body>/i;
-  if (bodyClose.test(html)) {
-    return html.replace(bodyClose, `${DEV_CLIENT_SCRIPT}</body>`);
-  }
-  return `${html}\n${DEV_CLIENT_SCRIPT}`;
-}
-
-function renderErrorPage(diagnostics, title = "BloodScript Compile Error") {
-  const items = (diagnostics || [])
-    .map((d) => {
-      const loc = [d.file || "<unknown>", d.line, d.col ?? d.column]
-        .filter((v) => v !== undefined && v !== null && v !== "")
-        .join(":");
-      const code = d.code ? `<span class="code">${escapeHtml(d.code)}</span>` : "";
-      const msg = escapeHtml(d.message || String(d));
-      return `<li class="diag">
-        <div class="meta">${code}<span class="loc">${escapeHtml(loc)}</span></div>
-        <pre class="msg">${msg}</pre>
-      </li>`;
-    })
-    .join("\n");
-
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escapeHtml(title)}</title>
-  <style>
-    :root { color-scheme: dark; }
-    body {
-      margin: 0;
-      padding: 32px;
-      background: #0e1015;
-      color: #f3f4f6;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    }
-    h1 { color: #f87171; font-size: 20px; margin: 0 0 16px; }
-    ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 12px; }
-    .diag {
-      background: #171a22;
-      border: 1px solid #3f2027;
-      border-left: 4px solid #ef4444;
-      border-radius: 6px;
-      padding: 14px 16px;
-    }
-    .meta { display: flex; gap: 10px; align-items: center; margin-bottom: 8px; font-size: 13px; }
-    .code { background: #3f2027; color: #fca5a5; padding: 2px 6px; border-radius: 4px; font-weight: 600; }
-    .loc { color: #93c5fd; }
-    .msg { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 14px; line-height: 1.5; }
-  </style>
-</head>
-<body>
-  <h1>${escapeHtml(title)}</h1>
-  <ul>${items}</ul>
-  ${DEV_CLIENT_SCRIPT}
-</body>
-</html>`;
-}
-
-function findServerEntry(outDir) {
-  const candidates = ["server.js", "server.mjs", "index.js", "index.mjs"];
-  for (const name of candidates) {
-    const full = path.join(outDir, name);
-    if (fs.existsSync(full)) return full;
-  }
-  return null;
-}
-
-function resolveFetchHandler(mod) {
-  if (!mod) return null;
-  if (typeof mod.webFetch === "function") return mod.webFetch;
-  if (typeof mod.default === "function") return mod.default;
-  if (mod.default && typeof mod.default.fetch === "function") {
-    return mod.default.fetch.bind(mod.default);
-  }
-  if (typeof mod.fetch === "function") return mod.fetch.bind(mod);
-  if (typeof mod.fetchHandler === "function") return mod.fetchHandler;
-  if (typeof mod.handler === "function") return mod.handler;
-  return null;
-}
-
-function toWebResponse(result) {
-  if (result instanceof Response) return result;
-  if (!result || typeof result !== "object" || typeof result.status !== "number") return null;
-  const headers = new Headers();
-  const h = result.headers;
-  if (h instanceof Headers) {
-    for (const [k, v] of h.entries()) headers.append(k, v);
-  } else if (h && typeof h.entries === "function") {
-    for (const [k, v] of h.entries()) headers.append(String(k), String(v));
-  } else if (h && typeof h === "object") {
-    for (const [k, v] of Object.entries(h)) {
-      if (v !== undefined && v !== null) headers.append(k, String(v));
-    }
-  }
-  const b = result.body;
-  let body = null;
-  if (b == null) body = null;
-  else if (typeof b === "string" || b instanceof Uint8Array || b instanceof ReadableStream) body = b;
-  else if (typeof b === "object") {
-    const tag = b.tag;
-    if (tag === 0 || tag === "Empty") body = null;
-    else if (tag === 1 || tag === "Text") body = String(b._0 ?? b.value ?? "");
-    else if (tag === 2 || tag === "Bytes") body = b._0 ?? b.value ?? new Uint8Array(0);
-    else if (tag === 3 || tag === "Stream") body = b._0 ?? b.value ?? null;
-  }
-  if (result.status === 204 || result.status === 205 || result.status === 304) body = null;
-  return new Response(body, { status: result.status, headers });
-}
-
-async function nodeReqToWebRequest(req, port, signal) {
-  const host = req.headers.host || `localhost:${port}`;
-  const url = `http://${host}${req.url || "/"}`;
-  const headers = new Headers();
-  for (const [k, v] of Object.entries(req.headers)) {
-    if (v === undefined) continue;
-    if (Array.isArray(v)) {
-      for (const item of v) headers.append(k, item);
-    } else {
-      headers.set(k, v);
-    }
-  }
-
-  const method = req.method || "GET";
-  const hasBody = method !== "GET" && method !== "HEAD";
-  let body;
-  if (hasBody) {
-    const chunks = [];
-    for await (const chunk of req) {
-      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-    }
-    body = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
-  }
-
-  return new Request(url, signal ? { method, headers, body, signal } : { method, headers, body });
-}
-
-async function sendWebResponse(res, webRes, signal) {
-  const contentType = webRes.headers.get("content-type") || "";
-  const isHtml = contentType.toLowerCase().includes("text/html");
-
-  const headersObj = {};
-  const setCookies =
-    typeof webRes.headers.getSetCookie === "function"
-      ? webRes.headers.getSetCookie()
-      : [];
-
-  for (const [k, v] of webRes.headers.entries()) {
-    if (k.toLowerCase() === "set-cookie") continue;
-    if (isHtml && k.toLowerCase() === "content-length") continue;
-    headersObj[k] = v;
-  }
-  if (setCookies.length > 0) {
-    headersObj["set-cookie"] = setCookies;
-  }
-
-  if (webRes.status === 204 || webRes.status === 205 || webRes.status === 304 || !webRes.body) {
-    res.writeHead(webRes.status, headersObj);
+function sendWithEtag(req, res, status, contentType, body) {
+  const buf = typeof body === "string" ? Buffer.from(body, "utf8") : body;
+  const etag = makeEtag(buf);
+  const headers = {
+    "content-type": contentType,
+    "cache-control": "no-cache",
+    etag,
+  };
+  if (status === 200 && req.headers["if-none-match"] === etag) {
+    res.writeHead(304, headers);
     res.end();
     return;
   }
-
-  if (isHtml) {
-    const rawHtml = await webRes.text();
-    const injected = injectDevClient(rawHtml);
-    const buf = Buffer.from(injected, "utf8");
-    headersObj["content-length"] = String(buf.byteLength);
-    res.writeHead(webRes.status, headersObj);
-    res.end(buf);
-    return;
-  }
-
-  if (typeof webRes.body.getReader === "function") {
-    res.writeHead(webRes.status, headersObj);
-    res.flushHeaders?.();
-    const reader = webRes.body.getReader();
-    const onClose = () => {
-      reader.cancel().catch(() => {});
-    };
-    res.once("close", onClose);
-    if (signal) {
-      if (signal.aborted) onClose();
-      else signal.addEventListener("abort", onClose, { once: true });
-    }
-    try {
-      while (true) {
-        if (res.destroyed || res.writableEnded) {
-          await reader.cancel().catch(() => {});
-          break;
-        }
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value === undefined || value === null) continue;
-        const ok = res.write(value);
-        if (!ok && !res.destroyed && !res.writableEnded) {
-          await new Promise((resolve) => {
-            const onDone = () => {
-              res.off("drain", onDone);
-              res.off("close", onDone);
-              res.off("error", onDone);
-              resolve();
-            };
-            res.once("drain", onDone);
-            res.once("close", onDone);
-            res.once("error", onDone);
-          });
-        }
-      }
-    } catch (err) {
-      if (!signal?.aborted && !res.destroyed) {
-        throw err;
-      }
-    } finally {
-      res.off("close", onClose);
-      if (signal) signal.removeEventListener("abort", onClose);
-      reader.releaseLock();
-      if (!res.destroyed && !res.writableEnded) {
-        res.end();
-      }
-    }
-    return;
-  }
-
-  const buf = Buffer.from(await webRes.arrayBuffer());
-  res.writeHead(webRes.status, headersObj);
-  res.end(buf);
+  headers["content-length"] = buf.length;
+  res.writeHead(status, headers);
+  if (req.method === "HEAD") res.end();
+  else res.end(buf);
 }
 
-async function tryServeFromRoot(rootDir, pathname, res) {
-  let realRoot;
+function sendError(req, res, status, message) {
+  sendWithEtag(req, res, status, "text/plain; charset=utf-8", message);
+}
+
+function decodeSafePath(rawPathname) {
+  let decoded;
   try {
-    realRoot = await fsp.realpath(rootDir);
+    decoded = decodeURIComponent(rawPathname);
   } catch {
-    return false;
+    return { status: 400, error: "bad request" };
   }
-  const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
-  const rel = pathname.replace(/^\/+/, "");
-  let candidate = path.resolve(realRoot, rel || "index.html");
+  if (decoded.includes("\0") || decoded.includes("\\")) {
+    return { status: 403, error: "forbidden" };
+  }
+  const parts = decoded.split("/");
+  for (const part of parts) {
+    if (part === "..") return { status: 403, error: "forbidden" };
+  }
+  return { pathname: decoded };
+}
 
-  if (candidate !== realRoot && !candidate.startsWith(rootPrefix)) return false;
-
+async function resolveSafeFile(baseDir, relPath) {
+  let realBase;
   try {
-    let realPath = await fsp.realpath(candidate);
-    if (realPath !== realRoot && !realPath.startsWith(rootPrefix)) return false;
-    let st = await fsp.stat(realPath);
-    if (st.isDirectory()) {
-      candidate = path.join(realPath, "index.html");
-      realPath = await fsp.realpath(candidate);
-      if (realPath !== realRoot && !realPath.startsWith(rootPrefix)) return false;
-      st = await fsp.stat(realPath);
-    }
-    if (!st.isFile()) return false;
-    const ext = path.extname(realPath).toLowerCase();
-    const mime = MIME_TYPES[ext] || "application/octet-stream";
-    const data = await fsp.readFile(realPath);
-    if (ext === ".html") {
-      const injected = injectDevClient(data.toString("utf8"));
-      const buf = Buffer.from(injected, "utf8");
-      res.writeHead(200, {
-        "content-type": mime,
-        "content-length": String(buf.byteLength),
-        "cache-control": "no-store",
-      });
-      res.end(buf);
-    } else {
-      res.writeHead(200, {
-        "content-type": mime,
-        "content-length": String(data.byteLength),
-        "cache-control": "no-store",
-      });
-      res.end(data);
-    }
-    return true;
+    realBase = await realpath(baseDir);
   } catch {
-    return false;
+    return { status: 404 };
+  }
+  const candidate = resolve(realBase, relPath);
+  if (candidate !== realBase && !candidate.startsWith(realBase + sep)) {
+    return { status: 403 };
+  }
+  let realTarget;
+  try {
+    realTarget = await realpath(candidate);
+  } catch (e) {
+    if (e?.code === "ENOENT" || e?.code === "ENOTDIR") return { status: 404 };
+    return { status: 403 };
+  }
+  if (realTarget !== realBase && !realTarget.startsWith(realBase + sep)) {
+    return { status: 403 };
+  }
+  try {
+    const st = await stat(realTarget);
+    if (!st.isFile()) return { status: 404 };
+    return { status: 200, path: realTarget };
+  } catch {
+    return { status: 404 };
   }
 }
 
-async function tryServeStatic(outDir, reqUrl, res) {
-  let pathname;
-  try {
-    pathname = decodeURIComponent((reqUrl || "/").split("?")[0]);
-  } catch {
-    return false;
-  }
-  if (pathname.includes("\0") || pathname.includes("\\")) return false;
+// Starts what the entry exports.
+const START = `import { browserServices, hydrate, renderTo } from "/runtime/index.js";
+if ($entry.App) {
+  if (document.getElementById("app-state")) hydrate($entry.App, browserServices());
+  else renderTo(document.getElementById("app"), $entry.App, browserServices(), $entry.App.takesUrl ? { url: location.pathname + location.search } : undefined);
+} else if ($entry.main) {
+  $entry.main(browserServices());
+}
+`;
 
-  const roots = [path.join(outDir, "site"), path.join(outDir, "public"), outDir];
-  for (const root of roots) {
-    if (await tryServeFromRoot(root, pathname, res)) {
-      return true;
-    }
+function buildAppHtml(entryUrl, build) {
+  const stem = entryUrl ? posix.basename(entryUrl, posix.extname(entryUrl)) : "app";
+  const boot = entryUrl
+    ? `<script type="module">
+import * as $entry from ${JSON.stringify(entryUrl)};
+${START}</script>\n`
+    : "";
+  return `<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>${stem}</title>
+<div id="app"></div>
+${clientTag(build)}
+${boot}`;
+}
+
+function buildVirtualEntryShim(entryUrl, versions, build) {
+  const v = versions.get(entryUrl) || 0;
+  const spec = v > 0 ? `${entryUrl}?v=${v}` : entryUrl;
+  return `import "/@bls/client.js?build=${build}";
+import * as $entry from ${JSON.stringify(spec)};
+${START}`;
+}
+
+function isIgnoredRelPath(rel, outRelPrefix) {
+  if (!rel) return true;
+  if (outRelPrefix && (rel === outRelPrefix || rel.startsWith(outRelPrefix + "/"))) return true;
+  for (const part of rel.split("/")) {
+    if (IGNORED_DIRS.has(part)) return true;
   }
   return false;
 }
 
-export async function startDevServer(rawOpts = {}) {
-  const opts = {
-    port: rawOpts.port ?? 3000,
-    bls: rawOpts.bls ?? "bls",
-    root: path.resolve(rawOpts.root ?? process.cwd()),
-    out: rawOpts.out ?? "out",
-  };
-  opts.outDir = path.isAbsolute(opts.out)
-    ? opts.out
-    : path.resolve(opts.root, opts.out);
+function isTempFilename(rel) {
+  const base = posix.basename(rel);
+  return base === "4913" || base.startsWith(".#") || base.startsWith(".~") ||
+    base.endsWith("~") || base.endsWith(".swp") || base.endsWith(".swo") ||
+    base.endsWith(".swx") || base.endsWith(".swn") || base.endsWith(".swm") ||
+    base.endsWith(".tmp") || base.includes(".tmp.") || base.endsWith(".part") ||
+    base.endsWith(".crdownload") || base.endsWith("___jb_tmp___") ||
+    base.endsWith("___jb_old___") || base.endsWith("___jb_bak___");
+}
 
-  const daemon = new WatchDaemonClient(opts.bls, opts.root);
-  daemon.start();
+function hashBytes(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
 
-  const sseClients = new Set();
-  let version = 1;
-  let lastDiagnostics = [];
-  let cachedHandler = null;
-  let cachedMod = null;
-  let cachedVersion = -1;
-  let devClientSource = null;
-
-  const closeCachedModule = async () => {
-    const prevHandler = cachedHandler;
-    const prevMod = cachedMod;
-    cachedHandler = null;
-    cachedMod = null;
-    cachedVersion = -1;
-    const shutdownFn =
-      typeof prevHandler?.shutdown === "function"
-        ? () => prevHandler.shutdown()
-        : typeof prevMod?.default?.shutdown === "function"
-          ? () => prevMod.default.shutdown()
-          : typeof prevMod?.default?.fetch?.shutdown === "function"
-            ? () => prevMod.default.fetch.shutdown()
-            : typeof prevMod?.shutdown === "function"
-              ? () => prevMod.shutdown()
-              : null;
-    if (shutdownFn) {
-      try {
-        await shutdownFn();
-      } catch {
-        // ignore shutdown errors during reload/exit
-      }
-    }
-    if (typeof prevMod?.closeDb === "function") {
-      try {
-        await prevMod.closeDb();
-      } catch {
-        // ignore closeDb errors during reload/exit
-      }
-    }
-  };
-
-  const broadcast = (event, data) => {
-    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const client of sseClients) {
-      try {
-        client.write(frame);
-      } catch {
-        sseClients.delete(client);
-      }
-    }
-  };
-
-  const heartbeatTimer = setInterval(() => {
-    for (const client of sseClients) {
-      try {
-        client.write(": ping\n\n");
-      } catch {
-        sseClients.delete(client);
-      }
-    }
-  }, SSE_HEARTBEAT_MS);
-  heartbeatTimer.unref?.();
-
-  // Coalesced rebuild queue
-  let pendingChanged = new Set();
-  let debounceTimer = null;
-  let rebuilding = false;
-  let rebuildAgain = false;
-
-  const isCssOnlyChange = (changed, written) => {
-    const list = written && written.length > 0 ? written : changed;
-    return list.length > 0 && list.every((f) => String(f).toLowerCase().endsWith(".css"));
-  };
-
-  const runRebuild = async (changedList) => {
-    rebuilding = true;
-    const hadErrors = lastDiagnostics.length > 0;
+async function listenWithPortFallback(server, host, port, strictPort) {
+  const maxTries = strictPort || port === 0 ? 1 : 100;
+  for (let attempt = 0; attempt < maxTries; attempt++) {
+    const tryPort = port === 0 ? 0 : port + attempt;
     try {
-      const result = await daemon.rebuild(changedList);
-      const diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics : [];
-      const hasErrors =
-        result.ok === false ||
-        diagnostics.some((d) => (d.severity ?? "error") === "error");
+      await new Promise((res, rej) => {
+        const onErr = (e) => { server.off("listening", onOk); rej(e); };
+        const onOk = () => { server.off("error", onErr); res(); };
+        server.once("error", onErr);
+        server.once("listening", onOk);
+        server.listen(tryPort, host);
+      });
+      return server.address().port;
+    } catch (e) {
+      if (e?.code === "EADDRINUSE") {
+        if (!strictPort && port !== 0 && attempt + 1 < maxTries) continue;
+        const err = new Error(`port ${tryPort} is already in use`);
+        err.code = "EADDRINUSE";
+        throw err;
+      }
+      throw e;
+    }
+  }
+  throw new Error(`no free port found starting at ${port}`);
+}
 
-      if (hasErrors) {
-        lastDiagnostics = diagnostics.length
-          ? diagnostics
-          : [{ file: "", line: 0, col: 0, code: "BLS_BUILD", message: "Build failed" }];
-        broadcast("error", {
-          diagnostics: lastDiagnostics,
-          durationMs: result.durationMs ?? 0,
-        });
-      } else {
-        lastDiagnostics = [];
-        const written = Array.isArray(result.written) ? result.written : [];
-        version += 1;
+export async function startDevServer(options = {}) {
+  const rootDir = resolve(options.rootDir || process.cwd());
+  const realRoot = await realpath(rootDir);
+  const rootBase = posix.basename(realRoot.split(sep).join("/"));
+  const outDir = resolve(realRoot, options.outDir ? relative(rootDir, resolve(rootDir, options.outDir)) : ".bls/dev/out");
+  const outRel = relative(realRoot, outDir).split(sep).join("/");
+  const outRelPrefix = outRel && !outRel.startsWith("..") ? outRel : null;
+  const host = options.host || "127.0.0.1";
+  const hasExplicitPort = options.port !== undefined && options.port !== null;
+  const requestedPort = hasExplicitPort ? Number(options.port) : 5173;
+  const strictPort = options.strictPort !== undefined ? Boolean(options.strictPort) : hasExplicitPort;
+  const debounceMs = options.debounceMs ?? 0;
+  const emptyGraceMs = options.emptyGraceMs ?? 250;
+  const missingGraceMs = options.missingGraceMs ?? 25;
+  const keepaliveMs = options.keepaliveMs ?? 15000;
+  const restartDelayMs = options.restartDelayMs ?? 50;
+  const compilerCmd = options.compilerCmd || process.env.BLS_BIN || "bls";
+  const compilerArgs = options.compilerArgs || (options.entry ? ["dev-compile", options.entry] : ["dev-compile"]);
+  const serverRuntimeCmd = options.serverRuntimeCmd || process.execPath;
+  const stdoutStream = options.stdout || process.stdout;
+  const stderrStream = options.stderr || process.stderr;
 
-        if (hadErrors) {
-          broadcast("ok", { durationMs: result.durationMs ?? 0, version });
+  const graph = createModuleGraph();
+  const wsClients = new Set();
+  // Counts up from the time of the start, so that a page from before a restart sees another number.
+  let build = Date.now();
+  let lastErrors = null;
+  let closing = false;
+  let lastServerEntry = "";
+
+  // Compiler child & compile queue state
+  let child = null;
+  let childGeneration = 0;
+  let nextReqId = 1;
+  let inflight = null; // { id, resolve, reject }
+  let compiling = false;
+  let hasCompletedInitial = false;
+  let needsFullCompile = false;
+  let consecutiveCrashes = 0;
+  let restartTimer = null;
+  let debounceTimer = null;
+  let settleTimer = null;
+  let lateTimer = null;
+  let publicReloadTimer = null;
+  let staticReloadTimer = null;
+  const pendingChanged = new Set();
+  let pendingFull = false;
+  const watchedSources = new Set();
+  const fileDigests = new Map(); // relPath -> { size, hash }
+  const deferredEmpty = new Map(); // relPath -> deadlineMs
+  const deferredMissing = new Map(); // relPath -> deadlineMs
+  let currentPages = [];
+  let devPages = null;
+
+  function ensureDevPages() {
+    if (!devPages) {
+      devPages = createDevPages({
+        serverDir: join(outDir, "server"),
+        cwd: realRoot,
+        pages: currentPages,
+        clientScript: null,
+        islandScript: "/islands/start.js",
+      });
+    }
+    return devPages;
+  }
+
+  // Watcher state
+  const watchers = new Map(); // dirPath -> { watcher, ino, dev }
+  let recursiveWatch = false;
+
+  // What the terminal says after a save: how long it took, or what is wrong.
+  let sentAt = 0;
+  function report({ type, errors }) {
+    if (!options.log) return;
+    if (type !== "error") { options.log(`${type === "update" ? "updated" : type === "reload" ? "reloaded" : "no mistakes"} in ${Date.now() - sentAt} ms`); return; }
+    for (const e of errors) {
+      const at = e.file ? e.file + (e.line ? `:${e.line}:${e.column}` : "") + ": " : "";
+      options.log(`${at}${e.code} ${e.message}${e.frame ? "\n" + e.frame : ""}`);
+    }
+  }
+
+  function broadcast(payload) {
+    report(payload);
+    const frame = wsFrame(0x1, JSON.stringify(payload));
+    for (const socket of wsClients) {
+      try { socket.write(frame); } catch { wsClients.delete(socket); }
+    }
+  }
+
+  const appServer = createAppServerManager({
+    cwd: realRoot,
+    runtimeCmd: serverRuntimeCmd,
+    readyTimeoutMs: options.appServerReadyTimeoutMs,
+    stopGraceMs: options.appServerStopGraceMs,
+    stdout: stdoutStream,
+    stderr: stderrStream,
+    onCrash(errObj) {
+      if (closing) return;
+      build++;
+      lastErrors = [{ file: "main.bls", line: 0, column: 0, ...errObj }];
+      broadcast({ type: "error", build, errors: lastErrors });
+    },
+  });
+
+  function spawnCompiler() {
+    if (closing || child) return;
+    const gen = ++childGeneration;
+    const recentStderr = [];
+    let stdoutBuf = "";
+
+    const proc = spawn(compilerCmd, compilerArgs, {
+      cwd: realRoot,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    child = proc;
+
+    proc.stdout.setEncoding("utf8");
+    proc.stdout.on("data", (chunk) => {
+      if (gen !== childGeneration) return;
+      stdoutBuf += chunk;
+      let nl;
+      while ((nl = stdoutBuf.indexOf("\n")) >= 0) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          stderrStream.write(`[dev_server] invalid compiler JSON: ${line}\n`);
+          continue;
         }
-
-        if (!hadErrors && isCssOnlyChange(changedList, written)) {
-          broadcast("css", {
-            files: written.length > 0 ? written : changedList,
-            version,
-            durationMs: result.durationMs ?? 0,
-          });
-        } else {
-          await closeCachedModule();
-          broadcast("reload", {
-            written,
-            version,
-            durationMs: result.durationMs ?? 0,
-          });
+        if (inflight && msg.id === inflight.id) {
+          const cur = inflight;
+          inflight = null;
+          cur.resolve(msg);
         }
       }
-    } catch (err) {
-      lastDiagnostics = [
-        {
-          file: "",
-          line: 0,
-          col: 0,
-          code: "BLS_DAEMON",
-          message: err?.message || String(err),
-        },
-      ];
-      broadcast("error", { diagnostics: lastDiagnostics, durationMs: 0 });
-    } finally {
-      rebuilding = false;
-      if (rebuildAgain) {
-        rebuildAgain = false;
-        const nextChanged = Array.from(pendingChanged);
-        pendingChanged.clear();
-        void runRebuild(nextChanged);
+    });
+
+    proc.stderr.setEncoding("utf8");
+    proc.stderr.on("data", (chunk) => {
+      stderrStream.write(chunk);
+      for (const l of chunk.split("\n")) {
+        if (l) {
+          recentStderr.push(l);
+          if (recentStderr.length > 20) recentStderr.shift();
+        }
+      }
+    });
+
+    const onDead = (reason) => {
+      if (gen !== childGeneration) return;
+      child = null;
+      if (closing) {
+        if (inflight) {
+          const cur = inflight;
+          inflight = null;
+          cur.reject(new Error("server closing"));
+        }
+        return;
+      }
+      const errObj = {
+        file: "",
+        line: 0,
+        column: 0,
+        code: "E_COMPILER_EXIT",
+        message: `compiler exited (${reason})`,
+        frame: recentStderr.join("\n"),
+      };
+      if (inflight) {
+        const cur = inflight;
+        inflight = null;
+        cur.reject(Object.assign(new Error(errObj.message), { compilerError: errObj }));
+      } else {
+        build++;
+        lastErrors = [errObj];
+        broadcast({ type: "error", build, errors: lastErrors });
+      }
+      needsFullCompile = true;
+      consecutiveCrashes++;
+      if (consecutiveCrashes >= 5) return;
+      const delay = Math.min(2000, restartDelayMs * Math.pow(2, Math.min(6, consecutiveCrashes - 1)));
+      if (restartTimer) clearTimeout(restartTimer);
+      restartTimer = setTimeout(() => {
+        restartTimer = null;
+        if (closing) return;
+        spawnCompiler();
+        // The request that was lost is sent again, unless the compiler dies from it every time.
+        if (!compiling && (consecutiveCrashes < 3 || pendingFull || pendingChanged.size > 0)) {
+          if (needsFullCompile) pendingFull = true;
+          runCompileLoop();
+        }
+      }, delay);
+      restartTimer.unref?.();
+    };
+
+    proc.on("error", (err) => onDead(err.message));
+    proc.on("exit", (code, signal) => onDead(signal ? `signal ${signal}` : `code ${code}`));
+  }
+
+  function sendCompileRequest(changed) {
+    return new Promise((resolveReq, rejectReq) => {
+      if (closing) { rejectReq(new Error("server closing")); return; }
+      if (!child || !child.stdin || child.stdin.destroyed) {
+        spawnCompiler();
+      }
+      if (!child || !child.stdin || child.stdin.destroyed) {
+        rejectReq(new Error("compiler process unavailable"));
+        return;
+      }
+      const id = nextReqId++;
+      inflight = { id, resolve: resolveReq, reject: rejectReq };
+      try {
+        child.stdin.write(JSON.stringify({ id, changed }) + "\n");
+      } catch (e) {
+        inflight = null;
+        rejectReq(e);
+      }
+    });
+  }
+
+  function updateWatchedSources(sources) {
+    if (!Array.isArray(sources)) return;
+    watchedSources.clear();
+    for (const s of sources) {
+      if (typeof s === "string" && s.length > 0) {
+        watchedSources.add(s.replace(/\\/g, "/").replace(/^\.\//, ""));
       }
     }
-  };
+    for (const k of [...fileDigests.keys()]) {
+      if (!watchedSources.has(k)) fileDigests.delete(k);
+    }
+  }
 
-  const scheduleRebuild = (relPath) => {
-    if (relPath) pendingChanged.add(relPath);
+  // With `since`, a file saved after that time gets a digest without a hash and is compiled again: the compiler may have read it before the save.
+  async function syncFileDigests(refreshAll = false, since = Infinity) {
+    const targets = [];
+    for (const rel of watchedSources) {
+      if (refreshAll || !fileDigests.has(rel)) targets.push(rel);
+    }
+    if (targets.length === 0) return;
+    await runPool(targets, 32, async (rel) => {
+      try {
+        const path = join(realRoot, rel);
+        const { ctimeMs } = await stat(path);
+        const buf = await readFile(path);
+        // The clock of the file system can be some milliseconds behind.
+        const late = ctimeMs >= since - 20;
+        fileDigests.set(rel, { size: buf.length, hash: late ? null : hashBytes(buf), ctimeMs });
+        if (late && !isIgnoredRelPath(rel, outRelPrefix)) pendingChanged.add(rel);
+      } catch {
+        fileDigests.delete(rel);
+      }
+    });
+  }
+
+  // A file saved between its digest and the end of the compile may have been read by the compiler in another state than
+  // the digest names, so its hash goes and the file is compiled again. There may be no event for it: on Linux, Bun
+  // drops an event that comes about 1 ms after another one of the same file.
+  // With `readByCompiler`, the compile that the digests belong to was over before the save, so they are still right.
+  async function queueFilesSavedSince(files, readByCompiler = false) {
+    await runPool(files, 32, async (rel) => {
+      const known = fileDigests.get(rel);
+      if (!known || isIgnoredRelPath(rel, outRelPrefix)) return;
+      const now = await stat(join(realRoot, rel)).catch(() => null);
+      if (now?.ctimeMs === known.ctimeMs) return;
+      // The size stays, so that a file that is empty in the middle of a save is still waited for.
+      if (now && !readByCompiler) fileDigests.set(rel, { ...known, hash: null });
+      pendingChanged.add(rel);
+    });
+  }
+
+  // The same dropped event can also belong to a save that comes just after the compile, so its files are looked at once
+  // more when such an event would long have come.
+  function scheduleLateCheck(files) {
+    if (closing) return;
+    if (lateTimer) clearTimeout(lateTimer.id);
+    const all = new Set([...(lateTimer?.files ?? []), ...files]);
+    const id = setTimeout(async () => {
+      lateTimer = null;
+      await queueFilesSavedSince([...all], true);
+      if (!closing && pendingChanged.size > 0) runCompileLoop();
+    }, 30);
+    id.unref?.();
+    lateTimer = { id, files: all };
+  }
+
+  function scheduleSettleRecheck(delayMs) {
+    if (closing || settleTimer) return;
+    settleTimer = setTimeout(() => {
+      settleTimer = null;
+      if (closing) return;
+      for (const rel of deferredEmpty.keys()) pendingChanged.add(rel);
+      for (const rel of deferredMissing.keys()) pendingChanged.add(rel);
+      if (pendingChanged.size > 0 && !compiling) runCompileLoop();
+    }, Math.max(5, delayMs));
+    settleTimer.unref?.();
+  }
+
+  async function resolvePendingChanges(candidates) {
+    // Bulk bursts (e.g. git checkout / stash changing hundreds of files) can overflow OS watcher queues
+    // and silently drop individual file events; escalate to a full incremental scan so nothing is missed.
+    if (candidates.length >= 32) {
+      deferredEmpty.clear();
+      deferredMissing.clear();
+      return { mode: "full" };
+    }
+    const lowerWatched = new Map();
+    for (const s of watchedSources) lowerWatched.set(s.toLowerCase(), s);
+    const seenLower = new Map();
+    for (const rel of candidates) {
+      const low = rel.toLowerCase();
+      if ((seenLower.has(low) && seenLower.get(low) !== rel) ||
+          (!watchedSources.has(rel) && lowerWatched.has(low) && lowerWatched.get(low) !== rel)) {
+        deferredEmpty.clear();
+        deferredMissing.clear();
+        return { mode: "full" };
+      }
+      seenLower.set(low, rel);
+    }
+
+    const now = Date.now();
+    const effective = [];
+    let nextRecheck = Infinity;
+
+    await runPool(candidates, 32, async (rel) => {
+      try {
+        const path = join(realRoot, rel);
+        const { ctimeMs } = await stat(path);
+        const buf = await readFile(path);
+        deferredMissing.delete(rel);
+        const prev = fileDigests.get(rel);
+        if (buf.length === 0 && prev && prev.size > 0 && emptyGraceMs > 0) {
+          let deadline = deferredEmpty.get(rel);
+          if (deadline === undefined) {
+            deadline = now + emptyGraceMs;
+            deferredEmpty.set(rel, deadline);
+          }
+          if (now < deadline) {
+            nextRecheck = Math.min(nextRecheck, Math.min(30, deadline - now));
+            return;
+          }
+        }
+        deferredEmpty.delete(rel);
+        const hash = hashBytes(buf);
+        if (prev && prev.size === buf.length && prev.hash === hash) return;
+        fileDigests.set(rel, { size: buf.length, hash, ctimeMs });
+        effective.push(rel);
+      } catch (e) {
+        if (e?.code === "ENOENT" || e?.code === "ENOTDIR") {
+          const wasKnown = watchedSources.has(rel) || fileDigests.has(rel);
+          if (!wasKnown) {
+            deferredEmpty.delete(rel);
+            deferredMissing.delete(rel);
+            return;
+          }
+          if (missingGraceMs > 0) {
+            let deadline = deferredMissing.get(rel);
+            if (deadline === undefined) {
+              deadline = now + missingGraceMs;
+              deferredMissing.set(rel, deadline);
+            }
+            if (now < deadline) {
+              nextRecheck = Math.min(nextRecheck, deadline - now);
+              return;
+            }
+          }
+          deferredMissing.delete(rel);
+          deferredEmpty.delete(rel);
+          fileDigests.delete(rel);
+          effective.push(rel);
+        } else {
+          effective.push(rel);
+        }
+      }
+    });
+
+    if (nextRecheck < Infinity) scheduleSettleRecheck(nextRecheck);
+    if (effective.length === 0) return { mode: "skip" };
+    return { mode: "changed", changed: effective };
+  }
+
+  async function runCompileLoop() {
+    if (compiling || closing) return;
+    compiling = true;
+    try {
+      while (!closing && (pendingFull || pendingChanged.size > 0 || !hasCompletedInitial)) {
+        const isInitial = !hasCompletedInitial;
+        let useFull = isInitial || pendingFull || needsFullCompile;
+        const rawCandidates = useFull ? [] : [...pendingChanged];
+        pendingFull = false;
+        pendingChanged.clear();
+        needsFullCompile = false;
+
+        let changed = [];
+        if (!useFull) {
+          const resolved = await resolvePendingChanges(rawCandidates);
+          if (closing) break;
+          if (resolved.mode === "skip") continue;
+          if (resolved.mode === "full") {
+            useFull = true;
+            changed = [];
+          } else {
+            changed = resolved.changed;
+          }
+        } else {
+          deferredEmpty.clear();
+          deferredMissing.clear();
+          if (!isInitial) {
+            // Snapshot digests BEFORE sending a full compile so edits arriving during compile
+            // can never be overwritten as "already compiled".
+            await syncFileDigests(true);
+            if (closing) break;
+          }
+        }
+
+        let msg;
+        sentAt = Date.now();
+        try {
+          msg = await sendCompileRequest(changed);
+        } catch (err) {
+          if (closing) break;
+          hasCompletedInitial = true;
+          build++;
+          const errObj = err.compilerError || {
+            file: "", line: 0, column: 0, code: "E_COMPILER_EXIT",
+            message: err.message || "compiler failed", frame: "",
+          };
+          lastErrors = [errObj];
+          broadcast({ type: "error", build, errors: lastErrors });
+          // Wait for restartTimer to respawn compiler before retrying any subsequent changes.
+          break;
+        }
+
+        if (closing) break;
+        consecutiveCrashes = 0;
+        updateWatchedSources(msg.sources);
+        const digestTargets = useFull ? [...fileDigests.keys()] : changed;
+        const finishDigests = async () => {
+          if (!isInitial) await queueFilesSavedSince(digestTargets);
+          await syncFileDigests(isInitial, sentAt);
+          scheduleLateCheck(digestTargets);
+        };
+
+        if (msg.ok) {
+          const hadError = lastErrors !== null;
+          lastErrors = null;
+          const res = await graph.applyCompile(outDir, msg, isInitial);
+          const nextPages = Array.isArray(msg.pages) ? msg.pages : currentPages;
+          const pagesListChanged = nextPages.length !== currentPages.length || nextPages.some((p, i) => p !== currentPages[i]);
+          currentPages = nextPages;
+          if (currentPages.length > 0) {
+            if (devPages && (pagesListChanged || res.serverChanged)) {
+              await devPages.reload(currentPages);
+            }
+          } else if (devPages) {
+            await devPages.close();
+            devPages = null;
+          }
+
+          const tellBrowsers = () => {
+            hasCompletedInitial = true;
+            if (isInitial) {
+              build++;
+              if (wsClients.size > 0) broadcast({ type: "reload", build });
+            } else if (res.action === "update") {
+              build++;
+              broadcast({ type: "update", build, modules: res.modules });
+            } else if (res.action === "reload" || pagesListChanged) {
+              build++;
+              broadcast({ type: "reload", build });
+            } else if (hadError) {
+              build++;
+              broadcast({ type: "ok", build });
+            }
+          };
+          const nextServerEntry = typeof msg.serverEntry === "string" ? msg.serverEntry : "";
+          if (!nextServerEntry) {
+            if (lastServerEntry) {
+              lastServerEntry = "";
+              await appServer.stop();
+            }
+            tellBrowsers();
+            await finishDigests();
+          } else {
+            lastServerEntry = nextServerEntry;
+            const serverChanged = msg.serverChanged !== undefined ? Boolean(msg.serverChanged) : res.serverChanged;
+            const needsRestart = isInitial || serverChanged || appServer.state === "crashed" || appServer.state === "idle";
+            if (needsRestart) {
+              const scriptPath = join(outDir, nextServerEntry);
+              if (!isInitial && res.action === "update" && appServer.state === "ready") {
+                // View-only edit: hot-refresh browser now and restart app server in the background for fresh SSR.
+                hasCompletedInitial = true;
+                build++;
+                broadcast({ type: "update", build, modules: res.modules });
+                await finishDigests();
+                appServer.restart(scriptPath).then((st) => {
+                  if (st.status === "crashed" && !closing && appServer.state === "crashed") {
+                    build++;
+                    lastErrors = [{ file: "main.bls", line: 0, column: 0, ...st.error }];
+                    broadcast({ type: "error", build, errors: lastErrors });
+                  }
+                });
+              } else {
+                await finishDigests();
+                const st = await appServer.restart(scriptPath);
+                if (closing) break;
+                hasCompletedInitial = true;
+                if (st.status === "crashed") {
+                  build++;
+                  lastErrors = [{ file: "main.bls", line: 0, column: 0, ...st.error }];
+                  broadcast({ type: "error", build, errors: lastErrors });
+                } else if (st.status === "ready") {
+                  build++;
+                  if (isInitial) {
+                    if (wsClients.size > 0) broadcast({ type: "reload", build });
+                  } else if (hadError && !serverChanged && res.action === "ok") {
+                    broadcast({ type: "ok", build });
+                  } else {
+                    broadcast({ type: "reload", build });
+                  }
+                }
+              }
+            } else {
+              tellBrowsers();
+              await finishDigests();
+            }
+          }
+        } else {
+          await finishDigests();
+          if (typeof msg.serverEntry === "string" && msg.serverEntry) {
+            lastServerEntry = msg.serverEntry;
+          }
+          hasCompletedInitial = true;
+          build++;
+          lastErrors = Array.isArray(msg.errors) ? msg.errors : [];
+          broadcast({ type: "error", build, errors: lastErrors });
+        }
+      }
+    } finally {
+      compiling = false;
+    }
+  }
+
+  function scheduleCompile(relPath) {
+    if (closing) return;
+    if (relPath === null) pendingFull = true;
+    else pendingChanged.add(relPath);
+
+    if (compiling) return; // Will be joined into the next compile as soon as current one finishes.
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
-      if (rebuilding) {
-        rebuildAgain = true;
+      runCompileLoop();
+    }, debounceMs);
+    debounceTimer.unref?.();
+  }
+
+  function schedulePublicReload() {
+    if (closing) return;
+    if (publicReloadTimer) clearTimeout(publicReloadTimer);
+    publicReloadTimer = setTimeout(() => {
+      publicReloadTimer = null;
+      if (closing) return;
+      sentAt = Date.now();
+      build++;
+      broadcast({ type: "reload", build });
+    }, debounceMs);
+    publicReloadTimer.unref?.();
+  }
+
+  function detachDirWatcherTree(absDir) {
+    const prefix = absDir + sep;
+    for (const [dirPath, entry] of watchers) {
+      if (dirPath === absDir || dirPath.startsWith(prefix)) {
+        try { entry.watcher.close(); } catch {}
+        watchers.delete(dirPath);
+      }
+    }
+  }
+
+  function scheduleStaticReload() {
+    if (closing || currentPages.length === 0) return;
+    if (staticReloadTimer) clearTimeout(staticReloadTimer);
+    staticReloadTimer = setTimeout(async () => {
+      staticReloadTimer = null;
+      sentAt = Date.now();
+      if (closing || currentPages.length === 0) return;
+      if (devPages) await devPages.reload(currentPages);
+      if (closing) return;
+      build++;
+      broadcast({ type: "reload", build });
+    }, debounceMs);
+    staticReloadTimer.unref?.();
+  }
+
+  async function scanDirForSources(absDir, relDir) {
+    try {
+      const entries = await readdir(absDir, { withFileTypes: true });
+      for (const ent of entries) {
+        const childRel = relDir ? `${relDir}/${ent.name}` : ent.name;
+        if (isIgnoredRelPath(childRel, outRelPrefix)) continue;
+        const childAbs = join(absDir, ent.name);
+        if (ent.isDirectory()) {
+          if (!recursiveWatch) await attachDirWatcher(childAbs);
+          await scanDirForSources(childAbs, childRel);
+        } else if (watchedSources.has(childRel) || childRel.endsWith(".bls") || childRel.endsWith(".blsx")) {
+          scheduleCompile(childRel);
+        }
+      }
+    } catch {
+      // Directory may have been removed concurrently.
+    }
+  }
+
+  function isAncestorOfWatched(rel) {
+    const prefix = rel + "/";
+    for (const s of watchedSources) {
+      if (s.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  function handleFsEvent(baseRel, filename) {
+    if (closing) return;
+    if (!filename) {
+      scheduleCompile(null);
+      return;
+    }
+    const raw = String(filename).split(sep).join("/").replace(/^\.\//, "");
+    const rel = baseRel ? `${baseRel}/${raw}` : raw;
+    if (isIgnoredRelPath(rel, outRelPrefix)) return;
+
+    if (rel === "public" || rel.startsWith("public/")) {
+      schedulePublicReload();
+      if (!recursiveWatch) {
+        const abs = join(realRoot, rel);
+        stat(abs).then((st) => {
+          if (!closing && st.isDirectory()) attachDirWatcher(abs);
+        }).catch(() => {
+          if (!closing) detachDirWatcherTree(abs);
+        });
+      }
+      return;
+    }
+
+    if (watchedSources.has(rel)) {
+      scheduleCompile(rel);
+      return;
+    }
+
+    if (isTempFilename(rel)) return;
+
+    if (rel.endsWith(".bls") || rel.endsWith(".blsx")) {
+      scheduleCompile(rel);
+      return;
+    }
+
+    const abs = join(realRoot, rel);
+    if (isAncestorOfWatched(rel)) {
+      scheduleCompile(null);
+      if (!recursiveWatch) {
+        stat(abs).then((st) => {
+          if (!closing && st.isDirectory()) attachDirWatcher(abs);
+        }).catch(() => {
+          if (!closing) detachDirWatcherTree(abs);
+        });
+      }
+      return;
+    }
+
+    // Check if a new directory was created (and watch / scan it), or macOS libuv root-dir coalesced event.
+    const isHidden = posix.basename(rel).startsWith(".");
+    stat(abs).then(async (st) => {
+      if (closing) return;
+      if (st.isDirectory()) {
+        if (!recursiveWatch) await attachDirWatcher(abs);
+        await scanDirForSources(abs, rel);
+      }
+      if (currentPages.length > 0 && hasCompletedInitial && !isHidden) scheduleStaticReload();
+    }).catch(() => {
+      if (closing) return;
+      if (!recursiveWatch) detachDirWatcherTree(abs);
+      if (baseRel === "" && rel === rootBase) {
+        scheduleCompile(null);
+      } else if (currentPages.length > 0 && hasCompletedInitial && !isHidden) {
+        scheduleStaticReload();
+      }
+    });
+  }
+
+  async function attachDirWatcher(absDir) {
+    if (closing) return;
+    const relDir = relative(realRoot, absDir).split(sep).join("/");
+    if (relDir && isIgnoredRelPath(relDir, outRelPrefix)) return;
+    let st;
+    try {
+      st = await stat(absDir);
+      if (!st.isDirectory()) return;
+    } catch {
+      detachDirWatcherTree(absDir);
+      return;
+    }
+    const existing = watchers.get(absDir);
+    if (existing) {
+      if (existing.ino === st.ino && existing.dev === st.dev) return;
+      detachDirWatcherTree(absDir);
+    }
+    try {
+      const w = watch(absDir, { recursive: false }, (_ev, fname) => handleFsEvent(relDir, fname));
+      w.on("error", () => {
+        const cur = watchers.get(absDir);
+        if (cur && cur.watcher === w) watchers.delete(absDir);
+        try { w.close(); } catch {}
+      });
+      watchers.set(absDir, { watcher: w, ino: st.ino, dev: st.dev });
+      const entries = await readdir(absDir, { withFileTypes: true });
+      const subDirs = [];
+      for (const ent of entries) {
+        if (ent.isDirectory()) {
+          const subRel = relDir ? `${relDir}/${ent.name}` : ent.name;
+          if (!isIgnoredRelPath(subRel, outRelPrefix)) {
+            subDirs.push(join(absDir, ent.name));
+          }
+        }
+      }
+      if (subDirs.length > 0) {
+        await runPool(subDirs, 32, (sub) => attachDirWatcher(sub));
+      }
+    } catch {
+      // Directory vanished before watching.
+    }
+  }
+
+  async function startWatcher() {
+    // Only use recursive: true on macOS/Windows (OS-native FSEvents/ReadDirectoryChangesW).
+    // On Linux, recursive: true walks every subdirectory including node_modules (50k+ files).
+    const wantRecursive = options.recursiveWatch !== undefined
+      ? Boolean(options.recursiveWatch)
+      : (process.platform === "darwin" || process.platform === "win32");
+    if (wantRecursive) {
+      try {
+        const st = await stat(realRoot);
+        const w = watch(realRoot, { recursive: true }, (_ev, fname) => handleFsEvent("", fname));
+        w.on("error", () => {});
+        watchers.set(realRoot, { watcher: w, ino: st.ino, dev: st.dev });
+        recursiveWatch = true;
+        return;
+      } catch {
+        // Fall back to per-directory watching.
+      }
+    }
+    recursiveWatch = false;
+    await attachDirWatcher(realRoot);
+  }
+
+  async function renderStaticPage(pathname) {
+    if (currentPages.length === 0) return null;
+    return await ensureDevPages().render(pathname);
+  }
+
+  function sendStaticPage(req, res, pageRes) {
+    const html = injectDevClient(pageRes.html, `/@bls/client.js?build=${build}`);
+    sendWithEtag(req, res, pageRes.status, MIME[".html"], html);
+  }
+
+  // Requests wait for the first compile; a page from before it would have nothing to show and load twice.
+  let firstDone;
+  const first = new Promise((r) => { firstDone = r; });
+  const server = createServer(async (req, res) => {
+    try {
+      await first;
+      const isReadMethod = req.method === "GET" || req.method === "HEAD";
+
+      const rawUrl = req.url || "/";
+      const qIdx = rawUrl.indexOf("?");
+      const rawPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+      const safe = decodeSafePath(rawPath);
+      if (safe.error) {
+        sendError(req, res, safe.status, safe.error);
         return;
       }
-      const batch = Array.from(pendingChanged);
-      pendingChanged.clear();
-      void runRebuild(batch);
-    }, DEBOUNCE_MS);
-  };
+      const pathname = safe.pathname;
 
-  const isIgnored = createIgnoreChecker(opts.root, opts.outDir);
-  const watcher = watchProjectRoot(opts.root, isIgnored, (relPath) => {
-    scheduleRebuild(relPath);
-  });
-
-  const loadHandler = async () => {
-    if (cachedHandler && cachedVersion === version) {
-      return cachedHandler;
-    }
-    await closeCachedModule();
-    const entry = findServerEntry(opts.outDir);
-    if (!entry) return null;
-    process.env.BLS_DEV_NO_LISTEN = "1";
-    const loadVersion = version;
-    const modUrl = `${pathToFileURL(entry).href}?t=${loadVersion}`;
-    const mod = await import(modUrl);
-    const handler = resolveFetchHandler(mod);
-    if (handler) {
-      cachedHandler = handler;
-      cachedMod = mod;
-      cachedVersion = loadVersion;
-    } else if (typeof mod?.closeDb === "function") {
-      try {
-        await mod.closeDb();
-      } catch {
-        // ignore
-      }
-    }
-    return handler;
-  };
-
-  const server = http.createServer(async (req, res) => {
-    const reqPath = (req.url || "/").split("?")[0];
-
-    if (reqPath === "/__bls_dev") {
-      res.writeHead(200, {
-        "content-type": "text/event-stream; charset=utf-8",
-        "cache-control": "no-cache, no-transform",
-        connection: "keep-alive",
-        "x-accel-buffering": "no",
-      });
-      res.write(": connected\n\n");
-      sseClients.add(res);
-
-      if (lastDiagnostics.length > 0) {
-        res.write(
-          `event: error\ndata: ${JSON.stringify({ diagnostics: lastDiagnostics })}\n\n`
-        );
-      }
-
-      req.on("close", () => {
-        sseClients.delete(res);
-      });
-      return;
-    }
-
-    if (reqPath === "/__bls_dev_client.js") {
-      try {
-        if (!devClientSource) {
-          devClientSource = await fsp.readFile(DEV_CLIENT_PATH, "utf8");
+      // Dev client script
+      if (pathname === "/@bls/client.js") {
+        if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
+        const candidates = [
+          options.clientFile,
+          join(outDir, "runtime", "dev_client.js"),
+          fileURLToPath(new URL("./dev_client.js", import.meta.url)),
+        ].filter(Boolean);
+        for (const p of candidates) {
+          try {
+            const body = await readFile(p);
+            sendWithEtag(req, res, 200, MIME[".js"], body);
+            return;
+          } catch {}
         }
-        const buf = Buffer.from(devClientSource, "utf8");
-        res.writeHead(200, {
-          "content-type": "application/javascript; charset=utf-8",
-          "content-length": String(buf.byteLength),
-          "cache-control": "no-store",
-        });
-        res.end(buf);
-      } catch (err) {
-        res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
-        res.end(`Failed to load dev client: ${err.message}`);
+        sendError(req, res, 404, "dev_client.js not found");
+        return;
       }
-      return;
-    }
 
-    if (lastDiagnostics.length > 0) {
-      const html = renderErrorPage(lastDiagnostics);
-      const buf = Buffer.from(html, "utf8");
-      res.writeHead(500, {
-        "content-type": "text/html; charset=utf-8",
-        "content-length": String(buf.byteLength),
-        "cache-control": "no-store",
-      });
-      res.end(buf);
-      return;
-    }
-
-    const ac = new AbortController();
-    const onDisconnect = () => {
-      if (!res.writableEnded && !ac.signal.aborted) {
-        ac.abort(new Error("Client disconnected"));
+      // Overlay stylesheet served from same origin so strict style-src 'self' CSP allows it
+      if (pathname === "/@bls/overlay.css") {
+        if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
+        sendWithEtag(req, res, 200, MIME[".css"], OVERLAY_CSS);
+        return;
       }
-    };
-    const onReqClose = () => {
-      if (!req.complete) onDisconnect();
-    };
-    res.on("close", onDisconnect);
-    req.on("aborted", onDisconnect);
-    req.on("close", onReqClose);
 
-    try {
-      const handler = await loadHandler();
-      if (handler) {
-        const webReq = await nodeReqToWebRequest(req, opts.port, ac.signal);
-        const rawRes = await handler(webReq, process.env);
-        const webRes = toWebResponse(rawRes);
-        if (webRes) {
-          await sendWebResponse(res, webRes, ac.signal);
+      // Island bootstrap script served at /islands/start.js from .bls/dev/out/modules/islands_start.js
+      if (pathname === "/islands/start.js") {
+        if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
+        const found = await resolveSafeFile(join(outDir, "modules"), "islands_start.js");
+        if (found.status !== 200) {
+          sendError(req, res, found.status, found.status === 403 ? "forbidden" : "not found");
+          return;
+        }
+        const rawCode = await readFile(found.path, "utf8");
+        const rewritten = rewriteImports(rawCode, pathname, graph.versions);
+        sendWithEtag(req, res, 200, MIME[".js"], rewritten);
+        return;
+      }
+
+      // Compiled modules from .bls/dev/out/modules
+      if (pathname.startsWith("/modules/")) {
+        if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
+        const rel = pathname.slice("/modules/".length);
+        if (!rel) { sendError(req, res, 404, "not found"); return; }
+        const ext = extname(pathname).toLowerCase();
+        if (ext === ".js" || ext === ".mjs") {
+          const cached = graph.getRewritten(pathname);
+          if (cached !== null) {
+            const st = await lstat(join(outDir, "modules", rel)).catch(() => null);
+            if (!st) { sendError(req, res, 404, "not found"); return; }
+            if (st.isFile()) {
+              sendWithEtag(req, res, 200, MIME[ext], cached);
+              return;
+            }
+          }
+        }
+        const found = await resolveSafeFile(join(outDir, "modules"), rel);
+        if (found.status !== 200) {
+          sendError(req, res, found.status, found.status === 403 ? "forbidden" : "not found");
+          return;
+        }
+        const fileExt = extname(found.path).toLowerCase();
+        const ct = MIME[fileExt] || "application/octet-stream";
+        if (fileExt === ".js" || fileExt === ".mjs") {
+          const rawCode = await readFile(found.path, "utf8");
+          const rewritten = rewriteImports(rawCode, pathname, graph.versions);
+          sendWithEtag(req, res, 200, ct, rewritten);
+        } else {
+          const data = await readFile(found.path);
+          sendWithEtag(req, res, 200, ct, data);
+        }
+        return;
+      }
+
+      // Runtime files from .bls/dev/out/runtime (never versioned)
+      if (pathname.startsWith("/runtime/")) {
+        if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
+        const rel = pathname.slice("/runtime/".length);
+        if (!rel) { sendError(req, res, 404, "not found"); return; }
+        const found = await resolveSafeFile(join(outDir, "runtime"), rel);
+        if (found.status !== 200) {
+          sendError(req, res, found.status, found.status === 403 ? "forbidden" : "not found");
+          return;
+        }
+        const ext = extname(found.path).toLowerCase();
+        const data = await readFile(found.path);
+        sendWithEtag(req, res, 200, MIME[ext] || "application/octet-stream", data);
+        return;
+      }
+
+      // Virtual browser entry shim (e.g. /app.js) for SSR pages served by the managed app server
+      const entryStem = graph.entry ? posix.basename(graph.entry, posix.extname(graph.entry)) : null;
+      if (lastServerEntry && entryStem && pathname === `/${entryStem}.js` && isReadMethod) {
+        const shim = buildVirtualEntryShim(graph.entry, graph.versions, build);
+        sendWithEtag(req, res, 200, MIME[".js"], shim);
+        return;
+      }
+
+      // Managed app server mode: serve project public/ live (never hiding built files or /api/), proxy everything else
+      if (lastServerEntry) {
+        if (isReadMethod && pathname !== "/" && pathname !== "/index.html" && pathname !== "/api" && !pathname.startsWith("/api/")) {
+          const pubFound = await resolveSafeFile(join(realRoot, "public"), pathname.slice(1));
+          if (pubFound.status === 200) {
+            const ext = extname(pubFound.path).toLowerCase();
+            const data = await readFile(pubFound.path);
+            sendWithEtag(req, res, 200, MIME[ext] || "application/octet-stream", data);
+            return;
+          }
+          if (pubFound.status === 403) {
+            sendError(req, res, 403, "forbidden");
+            return;
+          }
+        }
+
+        const isApiOrMutation = pathname === "/api" || pathname.startsWith("/api/") || !isReadMethod;
+        if (lastErrors && appServer.state !== "ready" && appServer.state !== "starting" && appServer.state !== "crashed") {
+          if (isApiOrMutation) {
+            sendError(req, res, 503, `Compile error: ${lastErrors[0]?.message || "unavailable"}\n`);
+          } else {
+            sendWithEtag(req, res, 500, MIME[".html"], buildAppHtml(null, build));
+          }
+          return;
+        }
+
+        const up = await appServer.waitForTarget();
+        if (res.writableEnded || res.destroyed || req.destroyed) return;
+        if (up.ok) {
+          await proxyHttp(req, res, up.target, {
+            onError(err, _req, _res) {
+              if (!_res.headersSent) {
+                if (isApiOrMutation) {
+                  sendError(req, _res, 502, `App server unavailable: ${err.message}\n`);
+                } else {
+                  sendWithEtag(req, _res, 502, MIME[".html"], buildAppHtml(null, build));
+                }
+              }
+            },
+          });
+          return;
+        }
+        if (up.reason === "crashed") {
+          if (isApiOrMutation) {
+            sendError(req, res, 502, `${up.error?.message || "app server crashed"}\n`);
+          } else {
+            sendWithEtag(req, res, 502, MIME[".html"], buildAppHtml(null, build));
+          }
+          return;
+        }
+        if (up.reason === "stopped") {
+          sendError(req, res, 503, "server stopping\n");
           return;
         }
       }
 
-      if (await tryServeStatic(opts.outDir, req.url, res)) {
+      if (!isReadMethod) {
+        sendError(req, res, 405, "method not allowed");
         return;
       }
 
-      res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
-      res.end("Not Found");
-    } catch (err) {
-      if (res.headersSent || res.destroyed) {
-        if (!res.destroyed && !res.writableEnded) {
-          res.end();
+      // Root HTML page (static page if matched, else app entry, else public/index.html)
+      if (pathname === "/" || pathname === "/index.html") {
+        const pageRes = await renderStaticPage(pathname);
+        if (pageRes && pageRes.status !== 404) {
+          sendStaticPage(req, res, pageRes);
+          return;
         }
+        if (graph.entry) {
+          const html = buildAppHtml(graph.entry, build);
+          sendWithEtag(req, res, 200, MIME[".html"], html);
+          return;
+        }
+        const pubIndex = await resolveSafeFile(join(realRoot, "public"), "index.html");
+        if (pubIndex.status === 200) {
+          const data = await readFile(pubIndex.path);
+          sendWithEtag(req, res, 200, MIME[".html"], data);
+          return;
+        }
+        if (pageRes) {
+          sendStaticPage(req, res, pageRes);
+          return;
+        }
+        if (lastErrors) {
+          const html = buildAppHtml(null, build);
+          sendWithEtag(req, res, 200, MIME[".html"], html);
+          return;
+        }
+        sendError(req, res, 404, "not found");
         return;
       }
-      const diag = [
-        {
-          file: err?.fileName || "",
-          line: err?.lineNumber || 0,
-          col: err?.columnNumber || 0,
-          code: "RUNTIME_ERROR",
-          message: err?.stack || err?.message || String(err),
-        },
-      ];
-      const html = renderErrorPage(diag, "BloodScript Runtime Error");
-      const buf = Buffer.from(html, "utf8");
-      res.writeHead(500, {
-        "content-type": "text/html; charset=utf-8",
-        "content-length": String(buf.byteLength),
-        "cache-control": "no-store",
-      });
-      res.end(buf);
-    } finally {
-      res.off("close", onDisconnect);
-      req.off("aborted", onDisconnect);
-      req.off("close", onReqClose);
+
+      // public/ files at /
+      const pubRel = pathname.slice(1);
+      const pubFound = await resolveSafeFile(join(realRoot, "public"), pubRel);
+      if (pubFound.status === 200) {
+        const ext = extname(pubFound.path).toLowerCase();
+        const data = await readFile(pubFound.path);
+        sendWithEtag(req, res, 200, MIME[ext] || "application/octet-stream", data);
+        return;
+      }
+      if (pubFound.status === 403) {
+        sendError(req, res, 403, "forbidden");
+        return;
+      }
+
+      // App HTML entry when both app.blsx and pages/index.blsx exist
+      if (pathname === "/app.html" && graph.entry) {
+        const html = buildAppHtml(graph.entry, build);
+        sendWithEtag(req, res, 200, MIME[".html"], html);
+        return;
+      }
+
+      // Static page route fallback
+      const pageRes = await renderStaticPage(pathname);
+      if (pageRes) {
+        sendStaticPage(req, res, pageRes);
+        return;
+      }
+
+      sendError(req, res, 404, "not found");
+    } catch (e) {
+      sendError(req, res, 500, e?.message || "internal error");
     }
   });
 
-  // Trigger initial warm build before accepting traffic
-  await runRebuild([]);
+  server.on("upgrade", (req, socket, head) => {
+    const rawUrl = req.url || "/";
+    const qIdx = rawUrl.indexOf("?");
+    const rawPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+    const safe = decodeSafePath(rawPath);
+    if (safe.error || safe.pathname !== "/@bls/ws") {
+      // Nothing else here takes a WebSocket, and without an answer the caller would wait forever.
+      rejectUpgrade(socket, 404, "Not Found");
+      return;
+    }
 
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(opts.port, () => {
-      server.off("error", reject);
-      resolve();
+    const cleanup = () => { wsClients.delete(socket); };
+    socket.on("error", () => { cleanup(); socket.destroy(); });
+
+    const upgrade = String(req.headers.upgrade || "").toLowerCase();
+    const connTokens = String(req.headers.connection || "").toLowerCase().split(",").map((s) => s.trim());
+    const version = req.headers["sec-websocket-version"];
+    const key = req.headers["sec-websocket-key"];
+    if (req.method !== "GET" || upgrade !== "websocket" || !connTokens.includes("upgrade") || version !== "13" || typeof key !== "string" || !key) {
+      rejectUpgrade(socket, 400, "Bad Request");
+      return;
+    }
+    if (!isAllowedWsOrigin(req.headers.origin, req.headers.host)) {
+      rejectUpgrade(socket, 403, "Forbidden");
+      return;
+    }
+
+    first.then(() => {
+      if (closing || socket.destroyed) { socket.destroy(); return; }
+      const accept = createHash("sha1").update(key + WS_GUID).digest("base64");
+      socket.setNoDelay?.(true);
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      wsClients.add(socket);
+      socket.write(wsFrame(0x1, JSON.stringify({ type: "hello", build })));
+      if (lastErrors) {
+        socket.write(wsFrame(0x1, JSON.stringify({ type: "error", build, errors: lastErrors })));
+      }
+
+      let buf = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+      const onData = (chunk) => {
+        if (chunk && chunk.length) buf = buf.length ? Buffer.concat([buf, chunk]) : Buffer.from(chunk);
+        while (buf.length >= 2) {
+          const opcode = buf[0] & 0x0f;
+          const masked = (buf[1] & 0x80) !== 0;
+          let payloadLen = buf[1] & 0x7f;
+          let offset = 2;
+          if (payloadLen === 126) {
+            if (buf.length < 4) break;
+            payloadLen = buf.readUInt16BE(2);
+            offset = 4;
+          } else if (payloadLen === 127) {
+            if (buf.length < 10) break;
+            const big = buf.readBigUInt64BE(2);
+            if (big > BigInt(WS_MAX_INCOMING)) {
+              cleanup();
+              try { socket.end(wsFrame(0x8, Buffer.from([0x03, 0xf1]))); } catch {}
+              socket.destroy();
+              return;
+            }
+            payloadLen = Number(big);
+            offset = 10;
+          }
+          if ((opcode >= 0x8 && payloadLen > 125) || payloadLen > WS_MAX_INCOMING) {
+            cleanup();
+            try { socket.end(wsFrame(0x8, Buffer.from([0x03, 0xea]))); } catch {}
+            socket.destroy();
+            return;
+          }
+          const maskOffset = offset;
+          if (masked) offset += 4;
+          const frameEnd = offset + payloadLen;
+          if (buf.length < frameEnd) break;
+          let payload = buf.subarray(offset, frameEnd);
+          if (masked) {
+            const unmasked = Buffer.allocUnsafe(payloadLen);
+            for (let i = 0; i < payloadLen; i++) {
+              unmasked[i] = payload[i] ^ buf[maskOffset + (i & 3)];
+            }
+            payload = unmasked;
+          }
+          buf = buf.subarray(frameEnd);
+          if (opcode === 0x8) {
+            cleanup();
+            const reply = payload.length >= 2 ? payload.subarray(0, 2) : Buffer.alloc(0);
+            try { socket.end(wsFrame(0x8, reply)); } catch { socket.destroy(); }
+            return;
+          }
+          if (opcode === 0x9) {
+            try { socket.write(wsFrame(0xa, payload)); } catch { cleanup(); socket.destroy(); return; }
+          }
+        }
+      };
+      socket.on("data", onData);
+      socket.on("end", cleanup);
+      socket.on("close", cleanup);
+      if (buf.length) onData(null);
+    }).catch(() => {
+      cleanup();
+      socket.destroy();
     });
   });
 
-  let shuttingDown = false;
-  const close = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
+  const pingFrame = wsFrame(0x9, Buffer.alloc(0));
+  const keepaliveTimer = setInterval(() => {
+    for (const socket of wsClients) {
+      try { socket.write(pingFrame); } catch { wsClients.delete(socket); }
     }
-    clearInterval(heartbeatTimer);
-    watcher.close();
+  }, keepaliveMs);
+  keepaliveTimer.unref?.();
 
-    for (const client of sseClients) {
-      try {
-        client.end();
-      } catch {
-        // ignore
-      }
+  const port = await listenWithPortFallback(server, host, requestedPort, strictPort);
+
+  spawnCompiler();
+  // Watching comes first, so that a save during the first compile is not lost.
+  await startWatcher();
+  await runCompileLoop();
+  firstDone();
+
+  async function close() {
+    if (closing) return;
+    closing = true;
+    firstDone();
+    clearInterval(keepaliveTimer);
+    if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+    if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
+    if (lateTimer) { clearTimeout(lateTimer.id); lateTimer = null; }
+    if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
+    if (publicReloadTimer) { clearTimeout(publicReloadTimer); publicReloadTimer = null; }
+    if (staticReloadTimer) { clearTimeout(staticReloadTimer); staticReloadTimer = null; }
+
+    if (devPages) {
+      const dp = devPages;
+      devPages = null;
+      await dp.close();
     }
-    sseClients.clear();
 
-    await Promise.all([
-      new Promise((resolve) => {
-        server.close(() => resolve());
-        server.closeAllConnections?.();
-      }),
-      daemon.close(),
-    ]);
-    await closeCachedModule();
-  };
+    for (const entry of watchers.values()) {
+      try { entry.watcher.close(); } catch {}
+    }
+    watchers.clear();
+
+    const closeFrame = wsFrame(0x8, Buffer.alloc(0));
+    for (const socket of wsClients) {
+      try { socket.end(closeFrame); } catch {}
+      try { socket.destroy(); } catch {}
+    }
+    wsClients.clear();
+
+    await appServer.close();
+
+    const proc = child;
+    child = null;
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      await new Promise((done) => {
+        let finished = false;
+        const finish = () => { if (!finished) { finished = true; clearTimeout(t1); clearTimeout(t2); done(); } };
+        proc.once("exit", finish);
+        proc.once("error", finish);
+        try { proc.stdin?.end(); } catch {}
+        const t1 = setTimeout(() => { try { proc.kill("SIGTERM"); } catch {} }, 150);
+        const t2 = setTimeout(() => { try { proc.kill("SIGKILL"); } catch {}; finish(); }, 500);
+        t1.unref?.();
+        t2.unref?.();
+      });
+    }
+
+    await new Promise((done) => {
+      server.closeAllConnections?.();
+      server.close(() => done());
+    });
+  }
 
   return {
     server,
-    port: server.address()?.port ?? opts.port,
+    host,
+    port,
+    url: `http://${host}:${port}`,
+    graph,
+    appServer,
+    get build() { return build; },
+    get compilerPid() { return child?.pid ?? null; },
+    get serverPid() { return appServer.pid; },
     close,
   };
 }
 
-const isMain =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(__filename);
+function parseCliArgs(argv) {
+  const opts = {};
+  let entry = null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--port" && i + 1 < argv.length) { opts.port = Number(argv[++i]); opts.strictPort = true; }
+    else if (a === "--host" && i + 1 < argv.length) opts.host = argv[++i];
+    else if (a === "--root" && i + 1 < argv.length) opts.rootDir = argv[++i];
+    else if (a === "--out" && i + 1 < argv.length) opts.outDir = argv[++i];
+    else if ((a === "--bls" || a === "--compiler") && i + 1 < argv.length) opts.compilerCmd = argv[++i];
+    else if (a === "--compiler-args" && i + 1 < argv.length) opts.compilerArgs = JSON.parse(argv[++i]);
+    else if (a === "--client-file" && i + 1 < argv.length) opts.clientFile = argv[++i];
+    else if (a === "--debounce-ms" && i + 1 < argv.length) opts.debounceMs = Number(argv[++i]);
+    else if (a === "--keepalive-ms" && i + 1 < argv.length) opts.keepaliveMs = Number(argv[++i]);
+    else if (!a.startsWith("-") && !entry) entry = a;
+  }
+  if (!opts.rootDir && process.env.BLS_DEV_ROOT) opts.rootDir = process.env.BLS_DEV_ROOT;
+  if (!opts.outDir && process.env.BLS_DEV_OUT) opts.outDir = process.env.BLS_DEV_OUT;
+  if (!opts.host && process.env.BLS_DEV_HOST) opts.host = process.env.BLS_DEV_HOST;
+  if (opts.port === undefined && process.env.BLS_DEV_PORT) {
+    opts.port = Number(process.env.BLS_DEV_PORT);
+    opts.strictPort = true;
+  }
+  if (!entry && process.env.BLS_DEV_ENTRY) entry = process.env.BLS_DEV_ENTRY;
+  if (entry) opts.entry = entry;
+  return opts;
+}
 
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const opts = parseArgs(process.argv.slice(2));
-  const instance = await startDevServer(opts);
-  console.log(`[bls dev] listening on http://localhost:${instance.port}`);
-
-  const handleSignal = async (signal) => {
-    console.log(`\n[bls dev] received ${signal}, shutting down...`);
-    await instance.close();
+  let srv = null;
+  let stopping = false;
+  const shutdown = async () => {
+    if (stopping) { process.exit(130); return; }
+    stopping = true;
+    try { if (srv) await srv.close(); } catch {}
     process.exit(0);
   };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  process.on("SIGHUP", shutdown);
+  // No signal arrives when `bls dev` is killed at once.
+  const parent = process.ppid;
+  setInterval(() => {
+    if (process.ppid !== parent) { shutdown(); return; }
+    try { process.kill(parent, 0); } catch { shutdown(); }
+  }, 200).unref();
 
-  process.once("SIGINT", () => void handleSignal("SIGINT"));
-  process.once("SIGTERM", () => void handleSignal("SIGTERM"));
+  const opts = parseCliArgs(process.argv.slice(2));
+  opts.log = (text) => process.stdout.write(text + "\n");
+  try {
+    srv = await startDevServer(opts);
+  } catch (e) {
+    process.stderr.write(`bls dev: ${e?.message || e}\n`);
+    process.exit(2);
+  }
+  process.stdout.write(`BloodScript dev server listening on ${srv.url}\n`);
 }

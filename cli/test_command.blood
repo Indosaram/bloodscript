@@ -84,7 +84,7 @@ priv fn test_run_once(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     if files.is_empty() { return main_failed("there are no .bls or .blsx files here") }
     let version = std.sys.command(o.engine)
     std.sys.arg(mut version, "--version")
-    let ran = try { Option.Some(std.sys.Process.run_status(version)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    let ran = try { Option.Some(run_program(version)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
     let .Some(engine) = ran else { return main_failed("`${o.engine}` is not installed") }
     let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
     let graphs: Vec<hir.Graph> = []
@@ -93,7 +93,7 @@ priv fn test_run_once(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     while i > 0 {
         i -= 1
         if r.sources.get_view(files[i]).is_some() { continue }
-        graphs.push(check_entry(o, files[i], mut r)?)
+        graphs.push(check_entry(o, files[i], mut r)?.graph.clone())
     }
     if !r.diags.is_empty() { return print_report(o, r, [])? }
     let store = cache.Store.open(".bls/cache.db")?
@@ -226,7 +226,7 @@ priv fn test_run(
     let uses_unsafe = false
     for g in graphs {
         if graph_uses_unsafe_js(g) { uses_unsafe = true }
-        for f in driver.emit_all(g, "modules", "../runtime/index.js", js.Mode.Test).files { build_write(stage, f)? }
+        for f in driver.emit_all(g, "modules", "../runtime/index.js", js.Mode.Test, false).files { build_write(stage, f)? }
         for x in extern_files(g)? {
             if extern_is_js_source(x) {
                 build_write(stage, driver.OutFile { path: "modules/$x", text: std.sys.Fs.read_text(x)? })?
@@ -263,7 +263,7 @@ process.exit();
     let cmd = std.sys.command(o.engine)
     std.sys.arg(mut cmd, "$stage/run.js")
     cmd.timeout_ns = 600_000_000_000
-    let r = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    let r = try { Option.Some(run_program(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
     let results = if std.sys.Fs.exists("$stage/results")? { std.sys.Fs.read_text("$stage/results")? } else { "" }
     if r is .Some(x) { (.Some(x.stdout.clone()), x.stderr.clone(), results) } else { (.Some(""), "the tests took more than 10 minutes\n", results) }
 }

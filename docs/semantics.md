@@ -24,10 +24,12 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - `f64` never traps. NaN is not equal to itself and signed zero is preserved. Converting `f64` to an integer truncates and traps on NaN or out-of-range values.
 
 ## Text
-- `len()` and positions count UTF-16 code units, the native unit of both JavaScript strings and `wasm:js-string`. Slicing through a surrogate pair traps. Text entering from JavaScript is made well-formed.
-- `<` on text compares code units. Interpolation needs `Show`.
-
+- `len()` and positions count UTF-16 code units, the native unit of both JavaScript strings and `wasm:js-string`. `code_unit(at)` and `slice(start, end)` trap with `index` out of range, and slicing through a surrogate pair traps with `surrogate`. Text entering from JavaScript is made well-formed.
+- `<` on text compares code units. Interpolation needs `Show`. `var` strings support `s += part` (binary `+` on `str` is a compile error; join text with interpolation instead).
 - `encode_url()` writes text as one part of a URL, like `encodeURIComponent`: spaces, `&`, `/`, and all but letters, digits, and `-_.!~*'()` are escaped.
+- `decode_url()` reverses `encode_url()` and returns `Option<str>`: `None` for broken percent codes or bytes that are not valid UTF-8. It does not turn `+` into a space.
+- `Url.parse(raw)` parses a relative or full URL into `Url { path: str, segments: List<str>, query: List<(str, str)>, hash: str }`: `path` is the decoded pathname, `segments` are its decoded non-empty `/`-separated parts, `query` holds all decoded `(name, value)` pairs in order, and `hash` is the fragment without `#`. `+` means a space in a query only; malformed percent codes stay literal and invalid UTF-8 bytes become U+FFFD, so `Url.parse` never crashes. `u.param(name)` returns the first matching value as `Option<str>`, and `u.params(name)` returns all values for `name` as `List<str>`.
+- `Url.build(path, query = [], hash = "")` returns `path` with `query` percent-encoded (omitted when empty) and `#hash` when `hash` is non-empty.
 
 ## JSON
 - `Json.parse(text)` fails with a `str` that names the place, such as `JSON[0].cents: expected i32, got string`. The type wanted must be known, from the context or as `Json.parse<List<Todo>>(text)`. `Json.text(value)` writes.
@@ -37,12 +39,15 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 
 ## Binding and mutation
 - `let` cannot be reassigned; `var` can. A `signal` is assigned with the same syntax and read by name. `derived` and `resource` are read-only.
-- Struct, tuple, and enum fields never change; build a new value with `Name { x: 1, ..old }`. Collections change through methods and `xs[i] = v`. An out-of-range index traps.
+- Struct, tuple, and enum fields never change; build a new value with `Name { x: 1, ..old }`. Tuple fields are read with `t.0`, `t.1`, and so on. Collections and buffers change through methods and `xs[i] = v` (`+=`, `-=`, `*=`, `/=`, `%=` also work on numeric elements). An out-of-range index traps with `index`.
+- `Bytes` supports `b[i]` (element type `u32`, `i: i32`) and `b[i] = v`; an out-of-range index traps with `index`, writing a value above `255` traps with `convert`, and a negative length in `Bytes.new(len)` traps with `length`.
+- `F64Array` supports `a[i]` (element type `f64`, `i: i32`) and `a[i] = v`; an out-of-range index traps with `index`, and a negative length in `F64Array.new(len)` traps with `length`.
+- `for` iterates over `List<T>`, `Range<T>` (`a..b` exclusive and `a..=b` inclusive on integers), `Set<T>`, and `Map<K, V>` (yielding `(K, V)`). `Bytes` and `F64Array` are iterated by index (`for i in 0..b.len()`).
 - Collections are shared: two names may refer to one list. Changing a collection held in a signal does not notify; assign a new value to the signal.
 - Closures capture variables, not copies.
 
 ## Equality and order
-- `==` needs `Eq` and compares structs, enums, tuples, and lists by content. Functions, signals, and external objects have no `Eq`. A type with only `Eq` fields gets `Eq` and `Show` automatically; `Ord` is written by hand except for numbers and `str`.
+- `==` needs `Eq` and compares structs, enums, tuples, lists, maps, sets, `Bytes`, and `F64Array` by content. Functions, signals, and external objects have no `Eq`. A type with only `Eq` fields gets `Eq` and `Show` automatically; `Ord` is written by hand except for numbers and `str`.
 - Map and set keys need `Key`: `bool`, integers, `str`, and structs, tuples, or enums made only of those.
 
 ## Evaluation
@@ -52,7 +57,7 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - A trap stops the current task and cannot be caught by `try`. It reports a code and source position.
 - `await` is allowed only in async functions and closures. An async call starts immediately; dropping it without `await` or `spawn(...)` is an error, also with `let _ =` or inside a list, tuple, or `Option` that is never read.
 
-- Parameter and field defaults are literals, `None`, `()`, or `[]`.
+- Parameter, prop, and field defaults may be any expression that needs no service, is not async, cannot fail, does not use `return`, and does not refer to other parameters, fields, or itself (`E_DEFAULT`). A default is evaluated anew each time it is used (including for a missing field in `Json.parse`), with names resolved in the module where it is written.
 - `?` on a call to an async function that `fails` must be directly under `await`, where the failure appears. `spawn` takes only calls that cannot fail.
 - Inside `try`, `?` and `fail` go to its `catch`, whose arms must cover the one error type raised in the body.
 
@@ -66,10 +71,17 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 ## Services
 - A function lists the services it uses in `needs`. A closure needs what its body uses. Calling, passing, or storing a function never hides a service: it must be listed by the caller or given with `provide`.
 - A view's `needs` cover rendering, which cannot use `Dom` or `Random`. Event handlers, `effect`, bindings, and portal contents run only in the browser and use `client needs`. A view must list what the views inside it list.
-- Browser builds provide `Clock Dom Http Random UnsafeJs`, server builds `Clock Db Fs Http Random UnsafeJs`, shared builds `Clock Http Random`, and `@wasm` functions none. Only the entry's `main` and exported views are compared with this. A browser build cannot contain a module that imports `std/server`.
+- Browser builds provide `Clock Dom Http Random UnsafeJs`, server builds `Clock Crypto Db Env Fs Http Random Server Sqlite UnsafeJs`, shared builds `Clock Http Random`, and `@wasm` functions none. Only the entry's `main` and exported views are compared with this. A browser build cannot contain a module that imports `std/server`.
+- `Sqlite.open(path)` opens a file or `":memory:"`, and `Db` then uses it too. Both `Db` and `Sqlite` take `List<Option<str>>` parameters (`None` binds SQL `NULL`) and return `List<Map<str, Option<str>>>` rows (`None` for SQL `NULL`, `Some("")` for empty text). All requests share this one connection, so a transaction must be one `Sqlite.exec` call: between two awaited calls another request can run its own SQL. `Crypto.hash_password` stores its settings in its result, so later versions can raise them and still verify old passwords.
+- `Dom.push_url(url)` and `Dom.replace_url(url)` change the address and leave the page as it is, and `Dom.on_url(f)` calls `f` with the new path and query on Back and Forward until the view or effect that called it ends. `Dom.navigate(url)` loads a page. A `provide` layer for `Dom` may omit these three; they then do nothing.
+- `Http` provides `get(url)`, `post(url, body)`, and `request(method, url, headers = [], body = "")`, all returning `Response { status, body, headers: List<(str, str)> = [], status_text: str = "" }` and failing with `HttpError`. `r.header(name)` returns the first header matching `name` ASCII case-insensitively, or `None`.
+- A `provide` layer for `Http` may omit `request`. When omitted, `Http.request` forwards `"GET"` (case-insensitive) to the layer's `get(url)` and `"POST"` to `post(url, body)` (ignoring `headers`), and fails with `HttpError.Network("Http.request not implemented by layer")` for any other method.
+- `Server` (from `std/server`, server builds only) provides `Server.serve<effect e>(handler: async Fn(Request) -> Response needs e, options: Option<ServeOptions> = None) needs e fails ServerError`. `Request` carries `method`, `path`, `query: Map<str, str>`, `headers: Map<str, str>`, `cookies: Map<str, str>`, and `body`. `ServeOptions` fields all have defaults: `port: Option<i32> = None`, `host = "127.0.0.1"`, `max_body_bytes = 65536`, `request_timeout_ms = 30000`, `page_routes: List<str> = []` (defaults to `["/"]`), `title = ""`, `description = ""`, `lang = "en"`, `styles: List<str> = []`, `icon = ""`, and `portals: List<str> = []`.
+- `Server.serve` routes `/api/` paths to `handler` (a `HEAD` on `/api/` calls `handler` with method `"GET"` and drops the body), enforces same-origin CSRF checks on unsafe methods, serves static files from `public/` beside the entry (never shadowing built client assets or `/api/`), logs and returns `500` if a handler returns a disallowed header name or value, and forwards the incoming `Cookie` header during SSR only to the app's own `/api/`.
 
 ## Views
 - A view shows the last expression of its body. Markup before that is `E_MARKUP_DROPPED`; put several elements in one, or in a list. The statements before it run once. A `let` keeps the value from that moment; `signal`, `derived`, `resource`, and props read in markup, in `derived`, and in `effect` stay current.
+- An app's entry view may be `export view App()` or `export view App(url: str)` (path with query, such as `"/tasks/5?tab=text"`, without host or hash). Any other prop on an app entry view is `E_START`. During server rendering, `Page.not_found()` sets the HTTP status to `404` and `Page.redirect(url, allow_external = false)` sends HTTP `302` with `Location` when called before streaming begins; once headers have been sent, both are no-ops for HTTP status. In the browser (including after hydration), `Page.not_found()` is a no-op and `Page.redirect` calls `location.replace(url)`. Redirect URLs reject control characters (`\r`, `\n`, `\0`, `\x00-\x1f`, `\x7f`) to prevent header splitting, and reject anything not starting with `/` (or starting with `//` or `/\`) unless `allow_external` is `true` (where `javascript:`, `data:`, and `vbscript:` are still refused).
 - Changes made in one event handler are shown together. Rendering goes from parents to children, then `effect` blocks run. One that keeps changing what it reads is stopped with a `reactive_cycle` trap.
 - One listener on the document serves every `on:click`, so JavaScript that stops a click before the document also stops these. Other events are listened to on the element.
 - `<For>` keeps the nodes of an item whose key stays. A new item with the same key updates just what differs. A row given as a named function or a function value is made again.
@@ -120,8 +132,7 @@ There is no null, no `any`, and no implicit conversion. `Option<T>` and `Result<
 - Something thrown becomes the declared failure if it has that form; `fails str` takes any error's message. Everything else is a `js_error` trap. Constructors and properties need a small JavaScript helper.
 
 ## Names
-The prelude provides `Option Some None Result Ok Err List Map Set Json Eq Ord Show Key print assert spawn`. A variant is written `Enum.Name`, or just `Name` where the type is already known: from a declared type, a parameter, or the value being matched. Service modules come from `std/web` and `std/server`. A local name may shadow an outer local but not a parameter of the same function, an item, or an import.
-
+The prelude provides `Option Some None Result Ok Err List Map Set Json Url Eq Ord Show Key print assert spawn`. A variant is written `Enum.Name`, or just `Name` where the type is already known: from a declared type, a parameter, or the value being matched. Service modules come from `std/web` and `std/server`. A local name may shadow an outer local but not a parameter of the same function, an item, or an import.
 
 ## 0.2.0 Semantics Additions
 

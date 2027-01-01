@@ -3,7 +3,15 @@ namespace js
 
 /// `built` keeps values in memory and has every function. `gc` is the same with the engine's objects, without the functions
 /// that ask for `mode = "linear"` and without loops. `path` is the output path of the file that loads them.
-pub struct WasmCode { pub built: wasm.Built, pub gc: Option<wasm.Built>, pub linear: Set<str>, pub path: str }
+/// `auto_ops` and `linear_ops` list the codec/helper names used by each kit so the loader imports only what is needed.
+pub struct WasmCode {
+    pub built: wasm.Built,
+    pub gc: Option<wasm.Built>,
+    pub linear: Set<str>,
+    pub auto_ops: Vec<str>,
+    pub linear_ops: Vec<str>,
+    pub path: str,
+}
 
 /// The WebAssembly of a program, as files beside its other output, and None when it has none.
 pub fn wasm_code(g: hir.Graph, stem: str) -> Option<WasmCode> {
@@ -16,8 +24,79 @@ pub fn wasm_code_from(g: hir.Graph, stem: str, prebuilt: Option<wasm.Built>) -> 
     let .Some(built) = built_opt else { return .None }
     let linear: Set<str> = Set.new()
     for m in g.modules { for d in m.defs { if wasm.is_linear(m, d) { let _ = linear.insert(types.def_key(d.id)) } } }
-    .Some(WasmCode { built, gc: wasm.build_module(g, true), linear, path: "$stem.wasm.js" })
+    let gc = wasm.build_module(g, true)
+    let env = types.Env.build(g)
+    let auto_set: Set<str> = Set.new()
+    let linear_set: Set<str> = Set.new()
+    let auto_seen: Set<str> = Set.new()
+    let linear_seen: Set<str> = Set.new()
+    for m in g.modules {
+        for d in m.defs {
+            let key = types.def_key(d.id)
+            if built.exports.lookup(key).is_none() { continue }
+            let .Some(meaning) = env.meanings.get_view(key) else { continue }
+            let .Fn { info } = meaning.to_owned() else { continue }
+            if linear.contains(key) || gc.is_none() {
+                let _ = linear_set.insert("wrap")
+                for p in info.sig.params { wasm_ops_for_ty(env, p, mut linear_set, mut linear_seen) }
+                wasm_ops_for_ty(env, info.sig.ret, mut linear_set, mut linear_seen)
+                if info.sig.fails is .Some(e) { wasm_ops_for_ty(env, e, mut linear_set, mut linear_seen) }
+            } else {
+                let _ = auto_set.insert("wrap")
+                for p in info.sig.params { wasm_ops_for_ty(env, p, mut auto_set, mut auto_seen) }
+                wasm_ops_for_ty(env, info.sig.ret, mut auto_set, mut auto_seen)
+                if info.sig.fails is .Some(e) { wasm_ops_for_ty(env, e, mut auto_set, mut auto_seen) }
+            }
+        }
+    }
+    for (_, l) in built.lifts.entries() {
+        let _ = linear_set.insert("wrap")
+        let _ = linear_set.insert("tried")
+        for p in l.params { wasm_ops_for_ty(env, p, mut linear_set, mut linear_seen) }
+        wasm_ops_for_ty(env, l.ret, mut linear_set, mut linear_seen)
+    }
+    .Some(WasmCode { built, gc, linear, auto_ops: wasm_sorted_ops(auto_set), linear_ops: wasm_sorted_ops(linear_set), path: "$stem.wasm.js" })
 }
+
+priv fn wasm_sorted_ops(s: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in ["bool", "bytes", "choice", "f64", "floats", "i32", "i64", "list", "map", "record", "set", "str", "tried", "tuple", "u32", "u64", "unit", "wrap"] {
+        if s.contains(k) { out.push(k.clone()) }
+    }
+    out
+}
+
+priv fn wasm_ops_for_ty(env: types.Env, ty: types.Ty, mut ops: Set<str>, mut seen: Set<str>) {
+    match ty {
+        .Bool | .I32 | .U32 | .I64 | .U64 | .F64 | .Str => { let _ = ops.insert(types.show_ty(ty)); return }
+        .Unit | .Never => { let _ = ops.insert("unit"); return }
+        _ => {}
+    }
+    if !seen.insert("$ty") { return }
+    let args = wasm.type_args(ty)
+    match wasm.builtin_name(ty) {
+        "List" => { let _ = ops.insert("list"); wasm_ops_for_ty(env, args[0], mut ops, mut seen) }
+        "Bytes" => { let _ = ops.insert("bytes") }
+        "F64Array" => { let _ = ops.insert("floats") }
+        "Map" => { let _ = ops.insert("map"); wasm_ops_for_ty(env, types.std_ty("List", [.Tuple { items: args.clone() }]), mut ops, mut seen) }
+        "Set" => { let _ = ops.insert("set"); wasm_ops_for_ty(env, types.std_ty("List", [args[0].clone()]), mut ops, mut seen) }
+        _ => {
+            let variants = wasm.enum_variants(env, ty)
+            if variants.is_empty() {
+                let _ = ops.insert(if ty is .Tuple { .. } { "tuple" } else { "record" })
+                for s in wasm.record_shape(env, ty).slots { wasm_ops_for_ty(env, s.ty, mut ops, mut seen) }
+            } else {
+                let _ = ops.insert("choice")
+                for v in variants { for s in v.shape.slots { wasm_ops_for_ty(env, s.ty, mut ops, mut seen) } }
+            }
+        }
+    }
+}
+
+priv fn wasm_is_shared_op(op: str) -> bool {
+    op is "bool" | "f64" | "i32" | "i64" | "u32" | "u64" | "unit" | "wrap"
+}
+
 /// The modules' names and contents.
 pub fn wasm_files(code: WasmCode, stem: str) -> Vec<(str, Vec<u8>)> {
     let out: Vec<(str, Vec<u8>)> = [("$stem.wasm", code.built.bytes.clone())]
@@ -26,7 +105,7 @@ pub fn wasm_files(code: WasmCode, stem: str) -> Vec<(str, Vec<u8>)> {
 }
 
 /// The file that loads the modules, which are beside it. `runtime` is the runtime's `index.js`. An engine without GC gets
-/// the module that does not need it.
+/// the module that does not need it. Uses explicit named imports so bundlers drop unused codecs from wasm.js and wasm_gc.js.
 pub fn wasm_loader(code: WasmCode, runtime: str, stem: str) -> str {
     wasm_loader_opts(code, runtime, stem, false)
 }
@@ -41,50 +120,67 @@ pub fn wasm_loader_used(code: WasmCode, runtime: str, stem: str, static_wasm: bo
     let from = json_quote(runtime.replace("index.js", "wasm.js"))
     let lin_src = if static_wasm { "linearMod" } else { "new URL(${json_quote("./$stem.wasm")}, import.meta.url)" }
     let lin_imp = if static_wasm { "import linearMod from ${json_quote("./$stem.wasm")};\n" } else { "" }
-    if used_lin.is_empty() && used_gc.is_empty() {
-        let linear = "{ ...linearKit, io: await linearKit.load($lin_src, ${glue_texts(code.built.sites)}) }"
-        let .Some(b) = code.gc else { return "${lin_imp}import * as linearKit from $from;\nexport const linear = $linear;\n" }
-        let from_gc = json_quote(runtime.replace("index.js", "wasm_gc.js"))
-        let gc_src = if static_wasm { "gcMod" } else { "new URL(${json_quote("./$stem.gc.wasm")}, import.meta.url)" }
-        let gc_imp = if static_wasm { "import gcMod from ${json_quote("./$stem.gc.wasm")};\n" } else { "" }
-        let gc = "{ ...gcKit, io: await gcKit.load($gc_src, ${glue_texts(b.sites)}, ${glue_texts(b.texts)}) }"
-        let head = "${lin_imp}${gc_imp}import * as linearKit from $from;\nimport * as gcKit from $from_gc;\nconst makeLinear = async () => ($linear);\n"
-        let last = if code.linear.is_empty() && code.built.lifts.is_empty() { "" } else { "export const linear = auto.supported ? await makeLinear() : auto;\n" }
-        return "${head}export const auto = gcKit.supported() ? $gc : await makeLinear();\n$last"
-    }
-    let l_imps: Vec<str> = ["load as l_load", "wrap"]
-    let l_props: Vec<str> = ["wrap"]
-    for c in used_lin {
-        if c is "bool" | "i32" | "u32" | "i64" | "u64" | "f64" | "unit" {
-            l_imps.push(c.clone())
-            l_props.push(c.clone())
-        } else {
-            l_imps.push("$c as l_$c")
-            l_props.push("$c: l_$c")
+    let has_used = !used_lin.is_empty() || !used_gc.is_empty()
+    let gc_set: Set<str> = Set.new()
+    let lin_set: Set<str> = Set.new()
+    if has_used {
+        let _ = lin_set.insert("wrap")
+        for c in used_lin { let _ = lin_set.insert(c.clone()) }
+        if code.gc.is_some() {
+            let _ = gc_set.insert("wrap")
+            for c in used_gc {
+                if c == "tried" { continue }
+                let _ = gc_set.insert(c.clone())
+                let _ = lin_set.insert(c.clone())
+            }
+        }
+    } else {
+        for op in code.linear_ops { let _ = lin_set.insert(op.clone()) }
+        if code.gc.is_some() {
+            for op in code.auto_ops {
+                let _ = gc_set.insert(op.clone())
+                let _ = lin_set.insert(op.clone())
+            }
         }
     }
-    let linear = "{ ${std.text.join(l_props, ", ")}, io: await l_load($lin_src, ${glue_sites(code.built.sites)}) }"
-    let l_line = "import { ${std.text.join(l_imps, ", ")} } from $from;\n"
-    let .Some(b) = code.gc else { return "$lin_imp${l_line}export const linear = $linear;\n" }
+    let lin_ops = wasm_sorted_ops(lin_set)
+    let lin_load = if code.built.extra_host { "load" } else { "loadMin" }
+    let .Some(b) = code.gc else {
+        let imps: Vec<str> = [lin_load.clone()]
+        let fields: Vec<str> = ["io: await $lin_load($lin_src, ${glue_sites(code.built.sites)})"]
+        for op in lin_ops { imps.push(op.clone()); fields.push(op.clone()) }
+        return "${lin_imp}import { ${std.text.join(imps, ", ")} } from $from;\nexport const linear = { ${std.text.join(fields, ", ")} };\n"
+    }
+    let gc_ops = wasm_sorted_ops(gc_set)
     let from_gc = json_quote(runtime.replace("index.js", "wasm_gc.js"))
     let gc_src = if static_wasm { "gcMod" } else { "new URL(${json_quote("./$stem.gc.wasm")}, import.meta.url)" }
     let gc_imp = if static_wasm { "import gcMod from ${json_quote("./$stem.gc.wasm")};\n" } else { "" }
-    let g_imps: Vec<str> = ["supported as g_supported", "load as g_load"]
-    let g_props: Vec<str> = ["wrap"]
-    for c in used_gc {
-        if c == "tried" { continue }
-        if c is "bool" | "i32" | "u32" | "i64" | "u64" | "f64" | "unit" && used_lin.contains(c) {
-            g_props.push(c.clone())
+    let lin_imps: Vec<str> = ["$lin_load as l_load"]
+    let lin_fields: Vec<str> = ["io: await l_load($lin_src, ${glue_sites(code.built.sites)})"]
+    for op in lin_ops {
+        if wasm_is_shared_op(op) || !gc_ops.contains(op) {
+            lin_imps.push(op.clone())
+            lin_fields.push(op.clone())
         } else {
-            g_imps.push("$c as g_$c")
-            g_props.push("$c: g_$c")
+            lin_imps.push("$op as l_$op")
+            lin_fields.push("$op: l_$op")
         }
     }
-    let gc = "{ ${std.text.join(g_props, ", ")}, io: await g_load($gc_src, ${glue_sites(b.sites)}, ${glue_texts(b.texts)}) }"
-    let g_line = "import { ${std.text.join(g_imps, ", ")} } from $from_gc;\n"
-    let head = "$lin_imp$gc_imp$l_line${g_line}const makeLinear = async () => ($linear);\nconst useGc = g_supported();\n"
-    let last = if code.linear.is_empty() && code.built.lifts.is_empty() { "" } else { "export const linear = useGc ? await makeLinear() : auto;\n" }
-    "${head}export const auto = useGc ? $gc : await makeLinear();\n$last"
+    let gc_load = if b.extra_host { "load" } else { "loadMin" }
+    let gc_imps: Vec<str> = ["$gc_load as g_load", "supported"]
+    let gc_fields: Vec<str> = [if b.extra_host { "io: await g_load($gc_src, ${glue_sites(b.sites)}, ${glue_texts(b.texts)})" } else { "io: await g_load($gc_src, ${glue_sites(b.sites)})" }]
+    for op in gc_ops {
+        if wasm_is_shared_op(op) {
+            gc_fields.push(op.clone())
+        } else {
+            gc_imps.push("$op as g_$op")
+            gc_fields.push("$op: g_$op")
+        }
+    }
+    let head = "${lin_imp}${gc_imp}import { ${std.text.join(lin_imps, ", ")} } from $from;\nimport { ${std.text.join(gc_imps, ", ")} } from $from_gc;\nconst makeLinear = async () => ({ ${std.text.join(lin_fields, ", ")} });\nconst gc = supported();\n"
+    let auto_decl = "export const auto = gc ? { ${std.text.join(gc_fields, ", ")} } : await makeLinear();\n"
+    let last = if code.linear.is_empty() && code.built.lifts.is_empty() { "" } else { "export const linear = gc ? await makeLinear() : auto;\n" }
+    "${head}${auto_decl}$last"
 }
 priv fn glue_sites(sites: Vec<str>) -> str {
     if sites.is_empty() { return "[]" }

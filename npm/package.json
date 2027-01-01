@@ -1,21 +1,16 @@
 {
   "name": "bloodscript",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A fast, type-safe language for the web that compiles to JavaScript and WebAssembly",
   "keywords": ["language", "compiler", "javascript", "webassembly", "typescript", "reactive"],
   "license": "MIT",
-  "homepage": "https://indosaram.github.io/bloodscript/",
+  "homepage": "https://blsx.dev/",
   "repository": { "type": "git", "url": "git+https://github.com/Indosaram/bloodscript.git" },
   "bugs": "https://github.com/Indosaram/bloodscript/issues",
   "type": "module",
   "bin": { "bls": "bls.js" },
-  "files": ["bls.js", "bin"],
-  "optionalDependencies": {
-    "@bloodscript/darwin-arm64": "0.1.0",
-    "@bloodscript/darwin-x64": "0.1.0",
-    "@bloodscript/linux-arm64": "0.1.0",
-    "@bloodscript/linux-x64": "0.1.0",
-    "@bloodscript/win32-x64": "0.1.0"
-  },
+  "files": ["bls.js"],
+  "os": ["darwin", "linux", "win32"],
+  "cpu": ["arm64", "x64"],
   "engines": { "node": ">=18" }
 }

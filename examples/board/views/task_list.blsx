@@ -1,0 +1,196 @@
+import { Dom, Event, Http } from "std/web"
+import { State, Task } from "../model.bls"
+
+export view TaskListView(
+    tasks: List<Task>,
+    total: i32,
+    loading: bool,
+    loading_more: bool,
+    filter_state: str,
+    search_q: str,
+    error_msg: str,
+    on_filter: Fn(str) -> () needs { Dom, Http },
+    on_search: Fn(str) -> () needs { Dom, Http },
+    on_open: Fn(Task) -> () needs { Dom, Http },
+    on_new: Fn() -> () needs { Dom },
+    on_change_state: Fn(Task, State) -> () needs { Dom, Http },
+    on_load_more: Fn() -> () needs { Http },
+    on_dismiss_error: Fn() -> (),
+) client needs { Dom, Http } {
+    signal q_input = search_q
+    signal last_prop_q = search_q
+
+    effect {
+        if search_q != last_prop_q {
+            last_prop_q = search_q
+            q_input = search_q
+        }
+    }
+
+    let state_value = fn(s: State) -> str {
+        match s {
+            State.Todo => "todo"
+            State.Doing => "doing"
+            State.Done => "done"
+        }
+    }
+    let state_label = fn(s: State) -> str {
+        match s {
+            State.Todo => "Todo"
+            State.Doing => "Doing"
+            State.Done => "Done"
+        }
+    }
+    let parse_state = fn(v: str) -> State {
+        match v {
+            "doing" => State.Doing
+            "done" => State.Done
+            _ => State.Todo
+        }
+    }
+    let assignee_name = fn(t: Task) -> str {
+        match t.assignee {
+            Some(u) => u.name
+            None => "Unassigned"
+        }
+    }
+
+    <section class="board-view" aria-labelledby="board-heading">
+        <div class="board-top">
+            <div>
+                <h1 id="board-heading">Tasks</h1>
+                <p class="board-meta" role="status" aria-live="polite">
+                    {if loading { "Loading tasks…" } else { "${tasks.len()} of ${total} tasks shown" }}
+                </p>
+            </div>
+            <button id="new-task-btn" class="btn primary" type="button" on:click={fn() { on_new() }}>
+                New task
+            </button>
+        </div>
+
+        <Show when={error_msg != ""}>
+            <div class="alert error alert-row" role="alert">
+                <span>{error_msg}</span>
+                <button class="btn small quiet-btn" type="button" aria-label="Dismiss error" on:click={fn() { on_dismiss_error() }}>Dismiss</button>
+            </div>
+        </Show>
+
+        <div class="toolbar">
+            <div class="filter-group" role="group" aria-label="Filter tasks by state">
+                <button
+                    type="button"
+                    class="filter-pill"
+                    class:active={filter_state == ""}
+                    aria-pressed={filter_state == ""}
+                    on:click={fn() { on_filter("") }}
+                >All</button>
+                <button
+                    type="button"
+                    class="filter-pill"
+                    class:active={filter_state == "todo"}
+                    aria-pressed={filter_state == "todo"}
+                    on:click={fn() { on_filter("todo") }}
+                >Todo</button>
+                <button
+                    type="button"
+                    class="filter-pill"
+                    class:active={filter_state == "doing"}
+                    aria-pressed={filter_state == "doing"}
+                    on:click={fn() { on_filter("doing") }}
+                >Doing</button>
+                <button
+                    type="button"
+                    class="filter-pill"
+                    class:active={filter_state == "done"}
+                    aria-pressed={filter_state == "done"}
+                    on:click={fn() { on_filter("done") }}
+                >Done</button>
+            </div>
+
+            <form class="search-form" role="search" on:submit={fn(e: Event) {
+                e.prevent_default()
+                on_search(q_input.trim())
+            }}>
+                <label class="unseen" for="task-search">Search tasks</label>
+                <input
+                    id="task-search"
+                    type="search"
+                    placeholder="Search tasks…"
+                    autocomplete="off"
+                    bind:value={q_input}
+                />
+                <button class="btn small" type="submit">Search</button>
+            </form>
+        </div>
+
+        <Show when={!tasks.is_empty()} fallback={
+            <div class="empty-state">
+                <p>{if loading { "Loading tasks…" } else { "No tasks match the current filter." }}</p>
+            </div>
+        }>
+            <div class="table-wrap">
+                <table class="task-table" aria-label="Team tasks">
+                    <thead>
+                        <tr>
+                            <th scope="col" class="col-title">Task</th>
+                            <th scope="col" class="col-state">State</th>
+                            <th scope="col" class="col-assignee">Assignee</th>
+                            <th scope="col" class="col-comments">Comments</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <For each={tasks} key={fn(t: Task) -> i32 { t.id }} row_height={56}>{fn(t: Task) -> ViewNode {
+                            <tr class="task-row" data-task-id={t.id}>
+                                <td class="col-title">
+                                    <a
+                                        class="task-link"
+                                        href={"/tasks/${t.id}"}
+                                        on:click={fn(e: Event) {
+                                            e.prevent_default()
+                                            on_open(t)
+                                        }}
+                                    >
+                                        <span class="task-id">#{t.id}</span>
+                                        <span class="task-title-text">{t.title}</span>
+                                    </a>
+                                </td>
+                                <td class="col-state">
+                                    <label class="unseen" for={"state-${t.id}"}>State for {t.title}</label>
+                                    <select
+                                        id={"state-${t.id}"}
+                                        class={"state-select state-${state_value(t.state)}"}
+                                        value={state_value(t.state)}
+                                        aria-label={"Change state for ${t.title}, currently ${state_label(t.state)}"}
+                                        on:change={fn(e: Event) {
+                                            on_change_state(t, parse_state(e.value()))
+                                        }}
+                                    >
+                                        <option value="todo" selected={t.state == State.Todo}>Todo</option>
+                                        <option value="doing" selected={t.state == State.Doing}>Doing</option>
+                                        <option value="done" selected={t.state == State.Done}>Done</option>
+                                    </select>
+                                </td>
+                                <td class="col-assignee">{assignee_name(t)}</td>
+                                <td class="col-comments number">{t.comments}</td>
+                            </tr>
+                        }}</For>
+                    </tbody>
+                </table>
+            </div>
+        </Show>
+
+        <Show when={tasks.len() < total}>
+            <div class="load-more-wrap">
+                <button
+                    id="load-more-btn"
+                    class="btn"
+                    type="button"
+                    aria-disabled={loading_more}
+                    on:click={fn() { if !loading_more { on_load_more() } }}
+                >
+                    {if loading_more { "Loading more…" } else { "Load more (${total - tasks.len()} remaining)" }}
+                </button>
+            </div>
+        </Show>
+    </section>
+}

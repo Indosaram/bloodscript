@@ -606,20 +606,25 @@ fn find_in_string_or_markup(m: hir.Module, at: u64) -> bool {
 
 priv fn find_nowhere(text: str) -> Found { Found { text: text.clone(), docs: [], module: "", span: syntax.Span { start: 0, end: 0 } } }
 
-/// The bodies of the definition around `at`.
+/// The bodies (and checked default expressions) of the definition around `at`.
 priv fn find_bodies(p: Program, m: hir.Module, at: u64) -> Vec<types.TBody> {
     for d in m.defs {
-        if d.item < m.file.items.len() && types.span_has(m.file.items[d.item].span, at) { return types.check_def(p.env, m, d).bodies.clone() }
+        if d.item < m.file.items.len() && types.span_has(m.file.items[d.item].span, at) {
+            let t = types.check_def(p.env, m, d)
+            let out = t.bodies.clone()
+            for def_body in t.defaults { out.push(def_body.clone()) }
+            return out
+        }
     }
     []
 }
 
-priv fn find_struct_field(p: Program, id: hir.DefId, field: str) -> Option<Found> {
+priv fn find_struct_field(p: Program, module: str, id: hir.DefId, field: str) -> Option<Found> {
     let .Some(.Struct { info }) = p.env.meanings.lookup(types.def_key(id)) else { return .None }
     let ty_opt: Option<types.Ty> = .None
     for f in info.fields { if f.name == field { ty_opt = .Some(f.ty.clone()); break } }
     let .Some(ty) = ty_opt else { return .None }
-    let out = find_nowhere("$field: ${types.show_ty(ty)}")
+    let out = find_nowhere("$field: ${p.env.show_ty_in(module, ty)}")
     if find_module(p, id.module) is .Some(m) {
         for d in m.defs {
             if d.id.name == id.name && d.item < m.file.items.len() {
@@ -639,7 +644,7 @@ priv fn find_struct_field(p: Program, id: hir.DefId, field: str) -> Option<Found
     .Some(out)
 }
 
-priv fn find_variant_field(p: Program, id: hir.DefId, variant: str, field: str) -> Option<Found> {
+priv fn find_variant_field(p: Program, module: str, id: hir.DefId, variant: str, field: str) -> Option<Found> {
     let .Some(.Enum { info }) = p.env.meanings.lookup(types.def_key(id)) else { return .None }
     let ty_opt: Option<types.Ty> = .None
     for v in info.variants {
@@ -649,7 +654,7 @@ priv fn find_variant_field(p: Program, id: hir.DefId, variant: str, field: str) 
         }
     }
     let .Some(ty) = ty_opt else { return .None }
-    let out = find_nowhere("$field: ${types.show_ty(ty)}")
+    let out = find_nowhere("$field: ${p.env.show_ty_in(module, ty)}")
     if find_module(p, id.module) is .Some(m) {
         for d in m.defs {
             if d.id.name == id.name && d.item < m.file.items.len() {
@@ -675,7 +680,7 @@ priv fn find_variant_field(p: Program, id: hir.DefId, variant: str, field: str) 
 priv fn find_view_tag(p: Program, m: hir.Module, tag: str) -> Option<Found> {
     let cx = types.Cx.new(m.path)
     let .Some(.View { info }) = p.env.lookup(mut cx, tag) else { return .None }
-    let out = find_nowhere(types.describe(tag, .View { info: info.clone() }))
+    let out = find_nowhere(types.describe_in(p.env, m.path, tag, .View { info: info.clone() }))
     find_place(p, info.id, "", "", mut out)
     .Some(out)
 }
@@ -686,7 +691,7 @@ priv fn find_view_prop(p: Program, m: hir.Module, tag: str, prop: str) -> Option
     let ty_opt: Option<types.Ty> = .None
     for pr in info.params { if pr.name == prop { ty_opt = .Some(pr.ty.clone()); break } }
     let .Some(ty) = ty_opt else { return .None }
-    let out = find_nowhere("$prop: ${types.show_ty(ty)}")
+    let out = find_nowhere("$prop: ${p.env.show_ty_in(m.path, ty)}")
     if find_module(p, info.id.module) is .Some(vm) {
         for d in vm.defs {
             if d.id.name == info.id.name && d.item < vm.file.items.len() {
@@ -710,14 +715,14 @@ priv fn find_method_decl(p: Program, m: hir.Module, item_idx: u64, method: synta
         if d.item != item_idx || d.item >= m.file.items.len() { continue }
         match m.file.items[d.item].kind {
             .Trait { .. } => {
-                if find_trait_method(p, d.id, method.text) is .Some(f) {
+                if find_trait_method(p, m.path, d.id, method.text) is .Some(f) {
                     return .Some(Found { text: f.text, docs: f.docs, module: m.path.clone(), span: method.span })
                 }
             }
             .Impl { .. } => {
                 for im in p.env.impls {
                     if im.id == d.id {
-                        if find_method(p, d.id, im.methods, method.text) is .Some(f) {
+                        if find_method(p, m.path, d.id, im.methods, method.text) is .Some(f) {
                             return .Some(Found { text: f.text, docs: f.docs, module: m.path.clone(), span: method.span })
                         }
                     }
@@ -725,7 +730,7 @@ priv fn find_method_decl(p: Program, m: hir.Module, item_idx: u64, method: synta
             }
             .Layer { .. } => {
                 if p.env.meanings.lookup(types.def_key(d.id)) is .Some(.Layer { info }) {
-                    if find_method(p, d.id, info.methods, method.text) is .Some(f) {
+                    if find_method(p, m.path, d.id, info.methods, method.text) is .Some(f) {
                         return .Some(Found { text: f.text, docs: f.docs, module: m.path.clone(), span: method.span })
                     }
                 }
@@ -760,16 +765,17 @@ priv fn find_best_expr(p: Program, m: hir.Module, at: u64) -> (Option<types.TExp
 fn find_at(p: Program, m: hir.Module, at: u64) -> Option<Found> {
     let span = text_word(m.source, at)
     if span.start == span.end || find_in_comment(m, at) { return .None }
+    if find_import(p, m, span) is .Some(found) { return .Some(found) }
     let word = m.source[span.start..span.end].clone()
     match find_site_file(m.file, span, word) {
         .NonSymbol => return .None,
         .FieldDecl { owner, variant, field } => {
             let owner_id = hir.DefId { module: m.path.clone(), name: owner }
-            return if variant.is_empty() { find_struct_field(p, owner_id, field.text) } else { find_variant_field(p, owner_id, variant, field.text) }
+            return if variant.is_empty() { find_struct_field(p, m.path, owner_id, field.text) } else { find_variant_field(p, m.path, owner_id, variant, field.text) }
         }
         .VariantDecl { owner, variant } => {
             let owner_id = hir.DefId { module: m.path.clone(), name: owner }
-            let out = find_variant(p, owner_id, variant.text)
+            let out = find_variant(p, m.path, owner_id, variant.text)
             out.module = m.path.clone()
             out.span = variant.span
             return .Some(out)
@@ -782,8 +788,8 @@ fn find_at(p: Program, m: hir.Module, at: u64) -> Option<Found> {
                 let (best, _, _) = find_best_expr(p, m, at)
                 if best is .Some(e) {
                     match e.kind {
-                        .Struct { id, .. } => return find_struct_field(p, id, field.text),
-                        .Variant { id, name, .. } => return find_variant_field(p, id, name, field.text),
+                        .Struct { id, .. } => return find_struct_field(p, m.path, id, field.text),
+                        .Variant { id, name, .. } => return find_variant_field(p, m.path, id, name, field.text),
                         _ => {}
                     }
                 }
@@ -791,11 +797,11 @@ fn find_at(p: Program, m: hir.Module, at: u64) -> Option<Found> {
             let cx = types.Cx.new(m.path)
             if path.len() == 1 {
                 if p.env.lookup(mut cx, path[0].text) is .Some(.Struct { info }) {
-                    return find_struct_field(p, info.id, field.text)
+                    return find_struct_field(p, m.path, info.id, field.text)
                 }
             } else if path.len() == 2 {
                 if p.env.lookup(mut cx, path[0].text) is .Some(.Enum { info }) {
-                    return find_variant_field(p, info.id, path[1].text, field.text)
+                    return find_variant_field(p, m.path, info.id, path[1].text, field.text)
                 }
             }
             return .None
@@ -803,17 +809,17 @@ fn find_at(p: Program, m: hir.Module, at: u64) -> Option<Found> {
         .Normal => {}
     }
     let (best, inside, local_decl) = find_best_expr(p, m, at)
-    if local_decl is .Some(l) { return .Some(find_local(m, l)) }
+    if local_decl is .Some(l) { return .Some(find_local(p, m, l)) }
     if best is .Some(e) {
         match e.kind {
             .Str { .. } | .Interp { .. } | .Int { .. } | .Float { .. } => { return .None }
-            .Local { id } => { if inside is .Some(b) { if b.locals[id].name == word { return .Some(find_local(m, b.locals[id])) } } }
+            .Local { id } => { if inside is .Some(b) { if b.locals[id].name == word { return .Some(find_local(p, m, b.locals[id])) } } }
             .Field { target, name } => {
                 if name == word {
                     if e.ty == .Error { return .None }
-                    let out = find_nowhere("$name: ${types.show_ty(e.ty)}")
+                    let out = find_nowhere("$name: ${p.env.show_ty_in(m.path, e.ty)}")
                     if target.view().ty is .Named { id, .. } {
-                        if find_struct_field(p, id, name) is .Some(f) {
+                        if find_struct_field(p, m.path, id, name) is .Some(f) {
                             out.module = f.module
                             out.span = f.span
                         } else {
@@ -824,26 +830,54 @@ fn find_at(p: Program, m: hir.Module, at: u64) -> Option<Found> {
                 }
             }
             .Call { callee, .. } | .FnRef { callee } => {
-                if find_callee(p, callee, word) is .Some(f) { return .Some(f) }
+                if find_callee(p, m.path, callee, word) is .Some(f) { return .Some(f) }
                 if find_callee_member_matches(callee, word) { return .None }
             }
-            .Variant { id, name, .. } => { if name == word { return .Some(find_variant(p, id, name)) } }
+            .Variant { id, name, .. } => { if name == word { return .Some(find_variant(p, m.path, id, name)) } }
             _ => {}
         }
     }
     let cx = types.Cx.new(m.path)
     let .Some(meaning) = p.env.lookup(mut cx, word) else { return .None }
-    let out = find_nowhere(types.describe(word, meaning))
+    let out = find_nowhere(types.describe_in(p.env, m.path, word, meaning))
     find_place(p, find_id(m.path, word, meaning), "", "", mut out)
     .Some(out)
 }
 
-priv fn find_local(m: hir.Module, l: types.Local) -> Found { Found { text: types.describe_local(l), docs: [], module: m.path.clone(), span: l.span } }
+priv fn find_import(p: Program, m: hir.Module, span: syntax.Span) -> Option<Found> {
+    for imp in m.file.imports {
+        if !types.span_has(imp.span, span.start) { continue }
+        for entry in imp.names {
+            let on_orig = entry.name.span == span
+            let on_alias = entry.alias is .Some(a) && a.span == span
+            if !on_orig && !on_alias { continue }
+            let local = entry.local()
+            let target: Option<hir.DefId> = if imp.source.starts_with("std/") {
+                .Some(types.std_id(entry.name.text))
+            } else {
+                let found: Option<hir.DefId> = .None
+                for ri in m.imports {
+                    if ri.name.span == local.span { found = .Some(ri.target.clone()); break }
+                }
+                found
+            }
+            let .Some(id) = target else { return .None }
+            let .Some(meaning) = p.env.meanings.lookup(types.def_key(id)) else { return .None }
+            let label = if on_alias { local.text.clone() } else { entry.name.text.clone() }
+            let out = find_nowhere(types.describe_in(p.env, m.path, label, meaning))
+            find_place(p, id, "", "", mut out)
+            return .Some(out)
+        }
+    }
+    .None
+}
 
-priv fn find_variant(p: Program, id: hir.DefId, name: str) -> Found {
+priv fn find_local(p: Program, m: hir.Module, l: types.Local) -> Found { Found { text: types.describe_local_in(p.env, m.path, l), docs: [], module: m.path.clone(), span: l.span } }
+
+priv fn find_variant(p: Program, module: str, id: hir.DefId, name: str) -> Found {
     let out = find_nowhere(name)
     if p.env.meanings.lookup(types.def_key(id)) is .Some(.Enum { info }) {
-        for v in info.variants { if v.name == name { out.text = "${id.name}.${types.describe_variant(v)}" } }
+        for v in info.variants { if v.name == name { out.text = "${p.env.display_name(module, id)}.${types.describe_variant_in(p.env, module, v)}" } }
     }
     find_place(p, id, "", name, mut out)
     out
@@ -887,10 +921,10 @@ priv fn find_place(p: Program, id: hir.DefId, before: str, member: str, mut out:
     for i in m.imports { if i.name.text == id.name && i.target != id { find_place(p, i.target, before, member, mut out); return } }
 }
 
-priv fn find_method(p: Program, owner: hir.DefId, methods: Vec<types.FnInfo>, name: str) -> Option<Found> {
+priv fn find_method(p: Program, module: str, owner: hir.DefId, methods: Vec<types.FnInfo>, name: str) -> Option<Found> {
     for f in methods {
         if f.name == name {
-            let out = find_nowhere(types.describe_fn(f))
+            let out = find_nowhere(types.describe_fn_in(p.env, module, f.name, f))
             find_place(p, owner, "fn ", name, mut out)
             return .Some(out)
         }
@@ -898,46 +932,46 @@ priv fn find_method(p: Program, owner: hir.DefId, methods: Vec<types.FnInfo>, na
     .None
 }
 
-priv fn find_callee(p: Program, c: types.Callee, word: str) -> Option<Found> {
+priv fn find_callee(p: Program, module: str, c: types.Callee, word: str) -> Option<Found> {
     match c {
         .Fn { id, .. } => {
-            if id.name != word { return .None }
+            if id.name != word && p.env.resolve_local(module, word) != .Some(id.clone()) { return .None }
             let .Some(m) = p.env.meanings.lookup(types.def_key(id)) else { return .None }
-            let out = find_nowhere(types.describe(word, m))
+            let out = find_nowhere(types.describe_in(p.env, module, word, m))
             find_place(p, id, "", "", mut out)
             .Some(out)
         }
         .Extern { id, name } => {
-            if name != word { return .None }
             let key = hir.DefId { module: id.module.clone(), name: name.clone() }
+            if name != word && p.env.resolve_local(module, word) != .Some(key.clone()) { return .None }
             let .Some(m) = p.env.meanings.lookup(types.def_key(key)) else { return .None }
-            let out = find_nowhere(types.describe(word, m))
+            let out = find_nowhere(types.describe_in(p.env, module, word, m))
             find_place(p, key, "", "", mut out)
             .Some(out)
         }
         .Method { owner, name, .. } => {
             if name != word { return .None }
-            for i in p.env.impls { if i.id == owner { return find_method(p, owner, i.methods, name) } }
+            for i in p.env.impls { if i.id == owner { return find_method(p, module, owner, i.methods, name) } }
             .None
         }
         .Builtin { ty, name, .. } => {
             if name != word { return .None }
             for i in p.env.impls {
                 if i.id.module == "std" && types.show_ty(i.self_ty).split("<")[0] == ty {
-                    if find_method(p, i.id, i.methods, name) is .Some(f) { return .Some(f) }
+                    if find_method(p, module, i.id, i.methods, name) is .Some(f) { return .Some(f) }
                 }
             }
             .None
         }
-        .Bound { owner, name, .. } | .Dyn { owner, name } => if name == word { find_trait_method(p, owner, name) } else { .None },
-        .Service { service, name, .. } => if name == word { find_trait_method(p, service, name) } else { .None },
+        .Bound { owner, name, .. } | .Dyn { owner, name } => if name == word { find_trait_method(p, module, owner, name) } else { .None },
+        .Service { service, name, .. } => if name == word { find_trait_method(p, module, service, name) } else { .None },
         .Value { .. } => .None,
     }
 }
 
-priv fn find_trait_method(p: Program, id: hir.DefId, name: str) -> Option<Found> {
+priv fn find_trait_method(p: Program, module: str, id: hir.DefId, name: str) -> Option<Found> {
     let .Some(.Trait { info }) = p.env.meanings.lookup(types.def_key(id)) else { return .None }
-    find_method(p, id, info.methods, name)
+    find_method(p, module, id, info.methods, name)
 }
 
 // Kinds of the protocol.
@@ -961,13 +995,13 @@ fn suggest_members(p: Program, m: hir.Module, at: u64) -> Vec<Suggestion> {
         if e.ty == .Error { continue }
         if e.ty is .Named { id, .. } {
             match p.env.meanings.lookup(types.def_key(id)) {
-                .Some(.Struct { info }) => { for f in info.fields { suggest(mut out, f.name, KIND_FIELD, types.show_ty(f.ty)) } }
-                .Some(.Trait { info }) => suggest_methods(mut out, info.methods, true),
+                .Some(.Struct { info }) => { for f in info.fields { suggest(mut out, f.name, KIND_FIELD, p.env.show_ty_in(m.path, f.ty)) } }
+                .Some(.Trait { info }) => suggest_methods(p, m.path, mut out, info.methods, true),
                 _ => {}
             }
         }
         let head = types.show_ty(e.ty).split("<")[0].clone()
-        for i in p.env.impls { if suggest_same_type(i.self_ty, e.ty, head) { suggest_methods(mut out, i.methods, true) } }
+        for i in p.env.impls { if suggest_same_type(i.self_ty, e.ty, head) { suggest_methods(p, m.path, mut out, i.methods, true) } }
         return out
     }
     let span = text_word(m.source, at)
@@ -975,11 +1009,19 @@ fn suggest_members(p: Program, m: hir.Module, at: u64) -> Vec<Suggestion> {
     let cx = types.Cx.new(m.path)
     let name = m.source[span.start..span.end].clone()
     match p.env.lookup(mut cx, name) {
-        .Some(.Enum { info }) => { for v in info.variants { suggest(mut out, v.name, 20, types.describe_variant(v)) } }
-        .Some(.Trait { info }) => suggest_methods(mut out, info.methods, false),
+        .Some(.Enum { info }) => { for v in info.variants { suggest(mut out, v.name, 20, types.describe_variant_in(p.env, m.path, v)) } }
+        .Some(.Trait { info }) => suggest_methods(p, m.path, mut out, info.methods, false),
         _ => {}
     }
-    for i in p.env.impls { if types.show_ty(i.self_ty).split("<")[0] == name { suggest_methods(mut out, i.methods, false) } }
+    let target_id = p.env.resolve_local(m.path, name)
+    for i in p.env.impls {
+        let matched = if target_id is .Some(tid) && i.self_ty is .Named { id, .. } {
+            id == tid
+        } else {
+            types.show_ty(i.self_ty).split("<")[0] == name
+        }
+        if matched { suggest_methods(p, m.path, mut out, i.methods, false) }
+    }
     out
 }
 
@@ -988,8 +1030,8 @@ priv fn suggest_same_type(a: types.Ty, b: types.Ty, head: str) -> bool {
     types.show_ty(a) == head
 }
 
-priv fn suggest_methods(mut out: Vec<Suggestion>, methods: Vec<types.FnInfo>, on_value: bool) {
-    for f in methods { if f.has_self == on_value { suggest(mut out, f.name, KIND_METHOD, types.describe_fn(f)) } }
+priv fn suggest_methods(p: Program, module: str, mut out: Vec<Suggestion>, methods: Vec<types.FnInfo>, on_value: bool) {
+    for f in methods { if f.has_self == on_value { suggest(mut out, f.name, KIND_METHOD, types.describe_fn_in(p.env, module, f.name, f)) } }
 }
 
 /// Every name that can be written at `at`. Inner locals come first.
@@ -998,11 +1040,12 @@ fn suggest_names(p: Program, m: hir.Module, at: u64) -> Vec<Suggestion> {
     if find_in_comment(m, at) { return out }
     for b in find_bodies(p, m, at) {
         if types.expr_at(b, at, false) is .Some(e) { if e.kind is .Str { .. } && e.span.start < at && at < e.span.end { return out } }
+        if !types.span_has(b.body.span, at) { continue }
         let locals = types.locals_at(b, at)
         let i = locals.len()
         while i > 0 {
             i -= 1
-            suggest(mut out, locals[i].name, KIND_LOCAL, types.describe_local(locals[i]))
+            suggest(mut out, locals[i].name, KIND_LOCAL, types.describe_local_in(p.env, m.path, locals[i]))
         }
     }
     let names: Vec<str> = []
@@ -1015,7 +1058,7 @@ fn suggest_names(p: Program, m: hir.Module, at: u64) -> Vec<Suggestion> {
             }
         } else if d.kind != .Impl && d.kind != .Test { names.push(d.id.name.clone()) }
     }
-    for i in m.file.imports { for n in i.names { let nm = n.alias ?? n.name; names.push(nm.text.clone()) } }
+    for i in m.file.imports { for n in i.names { names.push(n.local().text.clone()) } }
     for n in types.prelude_names() { names.push(n.clone()) }
     for n in names {
         let cx = types.Cx.new(m.path)
@@ -1024,7 +1067,7 @@ fn suggest_names(p: Program, m: hir.Module, at: u64) -> Vec<Suggestion> {
                 .Fn { .. } | .ExternFn { .. } | .View { .. } => 3, .Struct { .. } => 22, .Enum { .. } => 13,
                 .Trait { .. } => 8, .Const { .. } => 21, .Alias { .. } | .Layer { .. } | .ExternType { .. } => 7,
             }
-            suggest(mut out, n, kind, types.describe(n, v).split("\n")[0])
+            suggest(mut out, n, kind, types.describe_in(p.env, m.path, n, v).split("\n")[0])
         }
     }
     for n in ["i32", "u32", "i64", "u64", "f64", "str", "bool"] { suggest(mut out, n, 25, "") }
@@ -1145,8 +1188,7 @@ fn find_workspace_symbols(programs: Vec<Program>, root: str, query: str) -> str 
                 let kind: u64 = match d.kind {
                     .Fn | .ExternFn | .View => 12, .Struct => 23, .Enum => 10, .Trait => 11, .Const => 14, _ => 7,
                 }
-                let full_path = if text_is_abs_path(m.path) { m.path } else if root == "/" { "/${m.path}" } else { "$root/${m.path}" }
-                let uri = "file://${text_encode_path(full_path)}"
+                let uri = path_to_uri(root, m.path, server_is_windows())
                 items.push("{\"name\":${js.json_quote(d.id.name)},\"kind\":$kind,\"location\":{\"uri\":${js.json_quote(uri)},\"range\":${text_range(m.source, m.file.items[d.item].span)}}}")
             }
         }

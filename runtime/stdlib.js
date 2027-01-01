@@ -138,24 +138,7 @@ export function Query_format(m) {
   return out.join("&");
 }
 
-export function Url_parse(s) {
-  let u;
-  try {
-    u = new URL(s);
-  } catch {
-    return Err("invalid url");
-  }
-  return Ok({
-    protocol: u.protocol,
-    host: u.host,
-    hostname: u.hostname,
-    port: u.port,
-    pathname: u.pathname,
-    search: u.search,
-    hash: u.hash,
-    query: Query_parse(u.search),
-  });
-}
+export { Url_parse, Url_build, Url_segments, Url_param, Url_params } from "./url.js";
 
 export function Url_format(u) {
   const proto = u.protocol

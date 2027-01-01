@@ -18,6 +18,9 @@ const server = createServer(async (req, res) => {
   } catch { res.writeHead(404, headers(".html")).end(await readFile("out/site/404.html")); }
 }).listen(0);
 
+// The test's own limit is 30 seconds and shows no output, so a wait that never ends is reported here.
+let at = "starting the browser";
+setTimeout(() => { console.log("stuck: " + at); process.exit(1); }, 20_000).unref();
 const browser = await launch();
 // Resolves when the page's document satisfies the test, which runs again after every change.
 const until = (page, test) => page.evaluate((test) => new Promise((done) => {
@@ -30,7 +33,9 @@ async function visit(path, f, options = {}) {
   asked = [];
   const page = await browser.newPage({ viewport: { width: 800, height: 600 }, ...options });
   page.on("pageerror", (e) => console.log("pageerror: " + e.message));
-  page.on("console", (m) => { if (m.type() === "error" && !m.text().includes("404")) console.log("console: " + m.text().split(": ")[0]); });
+  const said = new Promise((ok) => {
+    page.on("console", (m) => { if (m.type() === "error" && !m.text().includes("404")) { console.log("console: " + m.text().split(": ")[0]); ok(); } });
+  });
   // Counts changes that nobody asked for: taking over an island makes none. An island is live once it listens.
   await page.addInitScript(() => {
     globalThis.live = new Promise((ok) => {
@@ -46,9 +51,9 @@ async function visit(path, f, options = {}) {
       watch.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
     });
   });
-  console.log("== " + path);
+  console.log("== " + (at = path));
   await page.goto("http://localhost:" + server.address().port + path);
-  await f(page, (s) => page.locator(s).innerText());
+  await f(page, (s) => page.locator(s).innerText(), said);
   await page.close();
 }
 const loaded = () => asked.filter((p) => p.startsWith("/islands/")).sort().join(" ");
@@ -71,7 +76,8 @@ try {
     await until(page, () => document.querySelector("output").textContent === "9");
     console.log((await text(".amounts li:first-child")).replace("\n", " "));
   }, { viewport: { width: 800, height: 200 } });
-  await visit("/recipes/focaccia/?changed", async (page, text) => {
+  await visit("/recipes/focaccia/?changed", async (page, text, said) => {
+    await said;
     await page.evaluate(() => live);
     await page.click("text=+");
     await until(page, () => document.querySelector("output").textContent === "7");

@@ -7,128 +7,16 @@ pub struct OutFile { pub path: str, pub text: str, pub data: Vec<u8> = [] }
 /// `maps` is keyed by module output path, for `js.compose_bundle`.
 pub struct Emitted { pub files: Vec<OutFile>, pub maps: Map<str, js.ModuleMap>, pub diags: Vec<hir.ModuleDiag>, pub views: Vec<js.ViewUse> }
 
-/// Call only when `check_types` found nothing. Modules go below `dir`; `runtime` is relative to it.
-pub fn emit_all(g: hir.Graph, dir: str, runtime: str, mode: js.Mode) -> Emitted {
-    emit_all_opts(g, dir, runtime, mode, false, PrebuiltWasm.none())
-}
+@derive(Copy) pub struct EmitOpts { pub hot: bool, pub need_maps: bool, pub static_wasm: bool = false }
 
-/// Like `emit_all`, reusing a prebuilt linear Wasm module and optionally emitting static ES `.wasm` imports.
-pub fn emit_all_opts(g: hir.Graph, dir: str, runtime: str, mode: js.Mode, static_wasm: bool, prebuilt: PrebuiltWasm) -> Emitted {
-    let env = types.Env.build(g)
-    let out = Emitted { files: [], maps: Map.new(), diags: [], views: [] }
-    let code = emit_wasm(g, dir, runtime, static_wasm, prebuilt.inner, mut out)
-    let uses: Map<str, js.ViewUse> = Map.new()
-    for m in g.modules {
-        let defs: Vec<types.TypedDef> = []
-        for d in m.defs { defs.push(types.check_def(env, m, d)) }
-        let made = js.emit_module(env, m, defs, runtime, mode, code, mut uses)
-        for x in made.diags { out.diags.push(hir.ModuleDiag { module: m.path.clone(), diag: x.clone() }) }
-        for x in made.views { out.views.push(x.clone()) }
-        emit_push_module(m, dir, made.path, made.code, mut out)
-    }
-    emit_finalize_wasm(g, code, dir, runtime, static_wasm, mut out)
-    out
-}
-
-/// Like `emit_all_opts`, reusing per-module generated JS from `store` (`space: "codegen"`) when all inputs match.
-pub fn emit_all_cached(
-    g: hir.Graph,
-    dir: str,
-    runtime: str,
-    mode: js.Mode,
-    static_wasm: bool,
-    prebuilt: PrebuiltWasm,
-    mut store: cache.Store,
-    project: str,
-    compiler: str,
-    options: str,
-) -> Emitted needs { std.sys.Fs } {
-    let env = types.Env.build(g)
-    let out = Emitted { files: [], maps: Map.new(), diags: [], views: [] }
-    let code = emit_wasm(g, dir, runtime, static_wasm, prebuilt.inner, mut out)
-    let wasm_hash = emit_wasm_hash(code)
-    let impls_hash = emit_impls_hash(g)
-    let opts_hash = hir.hash_parts([runtime.clone(), if static_wasm { "1" } else { "0" }, options.clone(), wasm_hash, impls_hash])
-    let dep_hashes: Map<str, str> = Map.new()
-    let keys: Vec<cache.Key> = []
-    for m in g.modules {
-        let sig_parts: Vec<str> = [m.path.clone()]
-        let body_parts: Vec<str> = [m.path.clone()]
-        for d in m.defs {
-            sig_parts.push(d.sig_hash.clone())
-            body_parts.push(d.sig_hash.clone())
-            body_parts.push(d.body_hash.clone())
-        }
-        for fi in m.file.imports {
-            let tag = if fi.is_export { "exp:" } else { "imp:" }
-            let entries: Vec<str> = []
-            for en in fi.names {
-                if en.alias is .Some(al) { entries.push("${en.name.text}:${al.text}") } else { entries.push(en.name.text.clone()) }
-            }
-            let line = "$tag${fi.source}=${std.text.join(entries, ",")}"
-            sig_parts.push(line.clone())
-            body_parts.push(move line)
-        }
-        for imp in m.imports {
-            let resolved = "res:${imp.name.text}->${imp.target.module}#${imp.target.name}"
-            sig_parts.push(resolved.clone())
-            body_parts.push(move resolved)
-            if dep_hashes.get_view(imp.target.module) is .Some(h) {
-                body_parts.push(imp.target.module.clone())
-                body_parts.push(h.to_owned())
-            }
-        }
-        let sh = hir.hash_parts(sig_parts)
-        let bh = hir.hash_parts(body_parts)
-        dep_hashes.insert(m.path.clone(), bh.clone())
-        keys.push(cache.Key {
-            space: "codegen",
-            project: project.clone(),
-            compiler: compiler.clone(),
-            target: "$mode",
-            options: opts_hash.clone(),
-            module: m.path.clone(),
-            name: "module",
-            sig_hash: sh,
-            body_hash: bh,
-        })
-    }
-    let stored = store.get_all(keys)
-    let fresh: Vec<(cache.Key, cache.Entry)> = []
-    let uses: Map<str, js.ViewUse> = Map.new()
-    for i in 0..g.modules.len() {
-        let m = g.modules[i]
-        if stored[i] is .Some(entry) {
-            if emit_decode_cached(entry.value) is .Some((cached_views, cached_uses, cached_code)) {
-                for v in cached_views { out.views.push(v.clone()) }
-                if mode == .Server {
-                    for (k, u) in cached_uses { uses.insert(k.clone(), u.clone()) }
-                }
-                emit_push_module(m, dir, js.output_path(m.path), cached_code, mut out)
-                continue
-            }
-        }
-        let defs: Vec<types.TypedDef> = []
-        for d in m.defs { defs.push(types.check_def(env, m, d)) }
-        let made = js.emit_module(env, m, defs, runtime, mode, code, mut uses)
-        for x in made.diags { out.diags.push(hir.ModuleDiag { module: m.path.clone(), diag: x.clone() }) }
-        for x in made.views { out.views.push(x.clone()) }
-        if made.diags.is_empty() {
-            let mod_uses: Vec<(str, js.ViewUse)> = []
-            if mode == .Server {
-                let prefix = "${m.path}#"
-                for (k, v) in uses.entries() {
-                    if k.starts_with(prefix) { mod_uses.push((k.clone(), v.clone())) }
-                }
-            }
-            let packed = emit_encode_cached(made.views, mod_uses, made.code)
-            fresh.push((keys[i].clone(), cache.Entry { reads: [], value: packed }))
-        }
-        emit_push_module(m, dir, made.path, made.code, mut out)
-    }
-    if !fresh.is_empty() { let _ = store.put_all(fresh) }
-    emit_finalize_wasm(g, code, dir, runtime, static_wasm, mut out)
-    out
+priv struct RawEmitted {
+    out_path: str,
+    rendered_code: str,
+    map_text: str,
+    mappings: Vec<js.Mapping>,
+    diags: Vec<syntax.Diag>,
+    views: Vec<js.ViewUse>,
+    uses_entries: Vec<(str, js.ViewUse)>,
 }
 
 priv fn emit_wasm_stem(path: str) -> str {
@@ -140,6 +28,17 @@ priv fn emit_wasm_stem(path: str) -> str {
         path.clone()
     }
     base.replace("/", "_").replace(".", "_").replace("[", "").replace("]", "")
+}
+
+priv fn emit_wasm_header(g: hir.Graph, dir: str, runtime: str, static_wasm: bool, prebuilt: Option<wasm.Built>, mut out: Emitted) -> Option<js.WasmCode> {
+    if g.modules.is_empty() { return .None }
+    // Named after the entry, so that programs built side by side keep their own.
+    let entry = emit_wasm_stem(g.modules[g.modules.len() - 1].path)
+    let .Some(made) = js.wasm_code_from(g, entry, prebuilt) else { return .None }
+    for d in made.built.diags { out.diags.push(d.clone()) }
+    for (name, data) in js.wasm_files(made, entry) { out.files.push(OutFile { path: "$dir/$name", text: "", data: data.clone() }) }
+    out.files.push(OutFile { path: "$dir/${made.path}", text: js.wasm_loader_opts(made, runtime, entry, static_wasm) })
+    .Some(made)
 }
 
 priv fn emit_finalize_wasm(g: hir.Graph, code: Option<js.WasmCode>, dir: str, runtime: str, static_wasm: bool, mut out: Emitted) {
@@ -173,37 +72,6 @@ priv fn emit_finalize_wasm(g: hir.Graph, code: Option<js.WasmCode>, dir: str, ru
     }
 }
 
-priv fn emit_wasm(g: hir.Graph, dir: str, runtime: str, static_wasm: bool, prebuilt: Option<wasm.Built>, mut out: Emitted) -> Option<js.WasmCode> {
-    if g.modules.is_empty() { return .None }
-    // Named after the entry, so that programs built side by side keep their own.
-    let entry = emit_wasm_stem(g.modules[g.modules.len() - 1].path)
-    let .Some(made) = js.wasm_code_from(g, entry, prebuilt) else { return .None }
-    for d in made.built.diags { out.diags.push(d.clone()) }
-    for (name, data) in js.wasm_files(made, entry) { out.files.push(OutFile { path: "$dir/$name", text: "", data: data.clone() }) }
-    out.files.push(OutFile { path: "$dir/${made.path}", text: js.wasm_loader_opts(made, runtime, entry, static_wasm) })
-    .Some(made)
-}
-
-priv fn emit_push_module(m: hir.Module, dir: str, path: str, marked_code: str, mut out: Emitted) {
-    let rendered = js.render_marked(marked_code, m.source)
-    let name = build_file_name(path)
-    let source = js.MapSource { path: m.path.clone(), text: m.source.clone() }
-    let map = js.write_map(name, [js.MapSource { path: m.path.clone(), text: m.source.clone() }], rendered.mappings)
-    out.files.push(OutFile { path: "$dir/$path", text: "${rendered.code}\n//# sourceMappingURL=$name.map\n" })
-    out.files.push(OutFile { path: "$dir/$path.map", text: map })
-    out.maps.insert(path.clone(), js.ModuleMap { source, mappings: rendered.mappings })
-}
-
-priv fn emit_wasm_hash(code: Option<js.WasmCode>) -> str {
-    let .Some(c) = code else { return "none" }
-    let parts: Vec<str> = [c.path.clone()]
-    for (k, v) in c.built.exports.entries() { parts.push(k.clone()); parts.push(v.clone()) }
-    for (k, _) in c.built.lifts.entries() { parts.push("lift:$k") }
-    for s in c.built.changed.items() { parts.push("chg:$s") }
-    for s in c.linear.items() { parts.push("lin:$s") }
-    hir.hash_parts(parts)
-}
-
 priv fn emit_impls_hash(g: hir.Graph) -> str {
     let parts: Vec<str> = []
     for m in g.modules {
@@ -218,96 +86,237 @@ priv fn emit_impls_hash(g: hir.Graph) -> str {
     hir.hash_parts(parts)
 }
 
-priv fn emit_encode_view_use(v: js.ViewUse) -> str {
-    let shown: Vec<str> = []
-    for s in v.shown { shown.push("${s.module}#${s.name}") }
-    let islands: Vec<str> = []
-    for s in v.islands { islands.push("${s.module}#${s.name}") }
-    let bo = if v.browser_only is .Some(sp) { "${sp.start}:${sp.end}" } else { "" }
-    let dyn_s = if v.dynamic { "1" } else { "0" }
-    "${v.id.module}\t${v.id.name}\t${std.text.join(shown, "\u{1f}")}\t${std.text.join(islands, "\u{1f}")}\t${std.text.join(v.refs, "\u{1f}")}\t$bo\t$dyn_s"
+priv fn emit_one_module(
+    env: types.Env,
+    m: hir.Module,
+    runtime: str,
+    mode: js.Mode,
+    code: Option<js.WasmCode>,
+    hot: bool,
+    need_maps: bool,
+) -> RawEmitted {
+    let defs: Vec<types.TypedDef> = []
+    for d in m.defs { defs.push(types.check_def(env, m, d)) }
+    let body = js.emit_module_body(env, m, defs, runtime, mode, code, hot)
+    let made = body.module
+    let rendered = js.render_marked(made.code, m.source)
+    let name = build_file_name(made.path)
+    let map_text = js.write_map(name, [js.MapSource { path: m.path.clone(), text: m.source.clone() }], rendered.mappings)
+    let mappings: Vec<js.Mapping> = if need_maps { rendered.mappings } else { [] }
+    RawEmitted {
+        out_path: made.path,
+        rendered_code: rendered.code,
+        map_text,
+        mappings,
+        diags: made.diags,
+        views: made.views,
+        uses_entries: body.uses,
+    }
 }
 
-priv fn emit_decode_view_use(cols: Vec<str>, off: u64) -> Option<js.ViewUse> {
-    if cols.len() != off + 7 { return .None }
-    let shown = emit_decode_ids(cols[off + 2])
-    let islands = emit_decode_ids(cols[off + 3])
-    let refs: Vec<str> = if cols[off + 4].is_empty() { [] } else { cols[off + 4].split("\u{1f}") }
-    let bo: Option<syntax.Span> = if cols[off + 5].is_empty() { .None } else {
-        let sp = cols[off + 5].split(":")
-        if sp.len() == 2 { .Some(syntax.Span { start: emit_u64(sp[0]), end: emit_u64(sp[1]) }) } else { .None }
+priv fn push_emitted_module(
+    mut out: Emitted,
+    dir: str,
+    m: hir.Module,
+    out_path: str,
+    js_text: str,
+    map_text: str,
+    mappings: Vec<js.Mapping>,
+    diags: Vec<syntax.Diag>,
+    views: Vec<js.ViewUse>,
+    need_maps: bool,
+) {
+    for x in diags { out.diags.push(hir.ModuleDiag { module: m.path.clone(), diag: x.clone() }) }
+    for x in views { out.views.push(x.clone()) }
+    out.files.push(OutFile { path: "$dir/$out_path", text: js_text.clone() })
+    out.files.push(OutFile { path: "$dir/$out_path.map", text: map_text.clone() })
+    if need_maps {
+        let source = js.MapSource { path: m.path.clone(), text: m.source.clone() }
+        out.maps.insert(out_path.clone(), js.ModuleMap { source, mappings: mappings.clone() })
     }
-    .Some(js.ViewUse {
-        id: hir.DefId { module: cols[off].clone(), name: cols[off + 1].clone() },
-        shown,
-        islands,
-        refs,
-        browser_only: bo,
-        dynamic: cols[off + 6] == "1",
-    })
 }
 
-priv fn emit_encode_cached(views: Vec<js.ViewUse>, mod_uses: Vec<(str, js.ViewUse)>, code: str) -> str {
-    let lines: Vec<str> = ["v2\t${views.len()}\t${mod_uses.len()}"]
-    for v in views { lines.push(emit_encode_view_use(v)) }
-    for (k, u) in mod_uses { lines.push("$k\t${emit_encode_view_use(u)}") }
-    "${std.text.join(lines, "\n")}\n\u{3}$code"
+priv fn finish_module_js(env: types.Env, m: hir.Module, mode: js.Mode, raw: RawEmitted, mut uses: Map<str, js.ViewUse>) -> str {
+    let name = build_file_name(raw.out_path)
+    if mode != .Server {
+        return "${raw.rendered_code}\n//# sourceMappingURL=$name.map\n"
+    }
+    for (k, v) in raw.uses_entries { uses.insert(k.clone(), v.clone()) }
+    let static_lines = js.static_view_lines(env, m, uses)
+    "${raw.rendered_code}${static_lines}\n//# sourceMappingURL=$name.map\n"
 }
 
-priv fn emit_decode_cached(text: str) -> Option<(Vec<js.ViewUse>, Vec<(str, js.ViewUse)>, str)> {
-    let sep: Option<u64> = .None
-    let idx: u64 = 0
-    while idx + 1 < text.len() {
-        if text.byte(idx) == 10 && text.byte(idx + 1) == 3 {
-            sep = .Some(idx)
-            break
-        }
-        idx += 1
-    }
-    let .Some(at) = sep else { return .None }
-    let head = text[0..at].clone()
-    let code = text[at + 2..text.len()].clone()
-    let lines = head.split("\n")
-    if lines.is_empty() { return .None }
-    let hdr = lines[0].split("\t")
-    if hdr.len() != 3 || hdr[0] != "v2" { return .None }
-    let n_views = emit_u64(hdr[1])
-    let n_uses = emit_u64(hdr[2])
-    if lines.len() != 1 + n_views + n_uses { return .None }
-    let views: Vec<js.ViewUse> = []
-    for i in 1..1 + n_views {
-        let .Some(v) = emit_decode_view_use(lines[i].split("\t"), 0) else { return .None }
-        views.push(move v)
-    }
-    let mod_uses: Vec<(str, js.ViewUse)> = []
-    for i in 1 + n_views..lines.len() {
-        let cols = lines[i].split("\t")
-        let .Some(u) = emit_decode_view_use(cols, 1) else { return .None }
-        mod_uses.push((cols[0].clone(), move u))
-    }
-    .Some((views, mod_uses, code))
+/// Call only when `check_types` found nothing. Modules go below `dir`; `runtime` is relative to it.
+pub fn emit_all(g: hir.Graph, dir: str, runtime: str, mode: js.Mode, hot: bool) -> Emitted {
+    emit_all_opts(g, dir, runtime, mode, hot, false, PrebuiltWasm.none())
 }
 
-priv fn emit_decode_ids(s: str) -> Vec<hir.DefId> {
-    let out: Vec<hir.DefId> = []
-    if s.is_empty() { return out }
-    for part in s.split("\u{1f}") {
-        let ps = part.split("#")
-        if ps.len() == 2 { out.push(hir.DefId { module: ps[0].clone(), name: ps[1].clone() }) }
+/// Like `emit_all`, reusing a prebuilt linear Wasm module and optionally emitting static ES `.wasm` imports.
+pub fn emit_all_opts(g: hir.Graph, dir: str, runtime: str, mode: js.Mode, hot: bool, static_wasm: bool, prebuilt: PrebuiltWasm) -> Emitted {
+    let env = types.Env.build(g)
+    let out = Emitted { files: [], maps: Map.new(), diags: [], views: [] }
+    let code = emit_wasm_header(g, dir, runtime, static_wasm, prebuilt.inner, mut out)
+    let uses: Map<str, js.ViewUse> = Map.new()
+    for m in g.modules {
+        let raw = emit_one_module(env, m, runtime, mode, code, hot, true)
+        let js_text = finish_module_js(env, m, mode, raw, mut uses)
+        push_emitted_module(mut out, dir, m, raw.out_path, js_text, raw.map_text, raw.mappings, raw.diags, raw.views, true)
     }
+    emit_finalize_wasm(g, code, dir, runtime, static_wasm, mut out)
     out
 }
 
-priv fn emit_u64(s: str) -> u64 {
-    let n: u64 = 0
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 48 && b <= 57 { n = n * 10 + (b - 48).to_u64() }
+/// Emit all modules using a persistent per-module binary cache and parallel compilation for uncached modules.
+pub fn emit_all_cached(
+    g: hir.Graph,
+    env: types.Env,
+    dir: str,
+    runtime: str,
+    mode: js.Mode,
+    opts: EmitOpts,
+    compiler: str,
+    cache_path: str,
+) -> Emitted needs { std.sys.Fs, std.tasks.Tasks } {
+    emit_all_cached_opts(g, env, dir, runtime, mode, opts, PrebuiltWasm.none(), compiler, cache_path)
+}
+
+/// Like `emit_all_cached`, reusing an already-built linear Wasm module from `check_types`.
+pub fn emit_all_cached_opts(
+    g: hir.Graph,
+    env: types.Env,
+    dir: str,
+    runtime: str,
+    mode: js.Mode,
+    opts: EmitOpts,
+    prebuilt: PrebuiltWasm,
+    compiler: str,
+    cache_path: str,
+) -> Emitted needs { std.sys.Fs, std.tasks.Tasks } {
+    let hot = opts.hot
+    let need_maps = opts.need_maps
+    let static_wasm = opts.static_wasm
+    if mode == .Test {
+        return emit_all_opts(g, dir, runtime, mode, hot, static_wasm, prebuilt)
     }
-    n
+    let out = Emitted { files: [], maps: Map.new(), diags: [], views: [] }
+    let code = emit_wasm_header(g, dir, runtime, static_wasm, prebuilt.inner, mut out)
+    let wasm_h = hir.hash_parts([emit_wasm_hash(code), emit_impls_hash(g)])
+    let cache = EmitCache.load(cache_path, compiler)
+    let (mod_idx, _trans_sigs, dep_sigs) = emit_transitive_sig_hashes(g)
+    let n = g.modules.len()
+    let slots: Vec<str> = []
+    let base_keys: Vec<str> = []
+    let base_misses: Vec<u64> = []
+    for i in 0..n {
+        let m = g.modules[i]
+        let out_path = js.output_path(m.path)
+        let slot = emit_slot_key(out_path, runtime, hot)
+        let bk = emit_base_key_hash(compiler, mode, hot, runtime, m, dep_sigs[i], wasm_h)
+        let hit_base = if cache.entries.get_view(slot) is .Some(e) { e.base_key == bk } else { false }
+        if !hit_base { base_misses.push(i) }
+        slots.push(slot)
+        base_keys.push(bk)
+    }
+
+    let raw_by_idx: Map<u64, RawEmitted> = Map.new()
+    if base_misses.len() >= 4 {
+        let built = std.tasks.par_map(base_misses, |idx| {
+            emit_one_module(env, g.modules[idx], runtime, mode, code, hot, need_maps)
+        })
+        for k in 0..base_misses.len() {
+            raw_by_idx.insert(base_misses[k], built[k].clone())
+        }
+    } else {
+        for idx in base_misses {
+            raw_by_idx.insert(idx, emit_one_module(env, g.modules[idx], runtime, mode, code, hot, need_maps))
+        }
+    }
+
+    let uses: Map<str, js.ViewUse> = Map.new()
+    let trans_uses: Vec<str> = []
+    for i in 0..n {
+        let m = g.modules[i]
+        let slot = slots[i]
+        let bk = base_keys[i]
+        let dep_u_h = if mode == .Server { emit_dep_uses_hash(m, mod_idx, trans_uses) } else { "" }
+        let fk = if mode == .Server { emit_full_key_hash(bk, mode, dep_u_h) } else { bk.clone() }
+        let hit = if raw_by_idx.get_view(i).is_none() {
+            if cache.entries.get_view(slot) is .Some(e) { e.full_key == fk } else { false }
+        } else {
+            false
+        }
+        if hit {
+            if cache.entries.get_view(slot) is .Some(e) {
+                if mode == .Server {
+                    for (k, v) in e.uses_entries { uses.insert(k.clone(), v.clone()) }
+                    let self_u_h = emit_uses_entries_hash(e.uses_entries.clone())
+                    trans_uses.push(hir.hash_parts([m.path.clone(), dep_u_h, self_u_h]))
+                }
+                push_emitted_module(mut out, dir, m, e.out_path.clone(), e.js_text.clone(), e.map_text.clone(), e.mappings.clone(), e.diags.clone(), e.views.clone(), need_maps)
+            }
+        } else {
+            let raw = if raw_by_idx.lookup(i) is .Some(r) {
+                r
+            } else {
+                emit_one_module(env, m, runtime, mode, code, hot, need_maps)
+            }
+            let js_text = finish_module_js(env, m, mode, raw, mut uses)
+            let saved_uses: Vec<(str, js.ViewUse)> = if mode == .Server {
+                let self_u_h = emit_uses_entries_hash(raw.uses_entries)
+                trans_uses.push(hir.hash_parts([m.path.clone(), dep_u_h, self_u_h]))
+                raw.uses_entries
+            } else {
+                []
+            }
+            push_emitted_module(mut out, dir, m, raw.out_path.clone(), js_text.clone(), raw.map_text.clone(), raw.mappings.clone(), raw.diags.clone(), raw.views.clone(), need_maps)
+            cache.entries.insert(slot.clone(), CachedModule {
+                slot: slot.clone(),
+                base_key: bk.clone(),
+                full_key: fk,
+                out_path: raw.out_path,
+                js_text,
+                map_text: raw.map_text,
+                mappings: raw.mappings,
+                diags: raw.diags,
+                views: raw.views,
+                uses_entries: saved_uses,
+            })
+            cache.dirty = true
+        }
+    }
+    if cache.entries.len() > 16384 {
+        let kept: Map<str, CachedModule> = Map.new()
+        for s in slots {
+            if cache.entries.lookup(s) is .Some(e) { kept.insert(s.clone(), e) }
+        }
+        cache.entries = kept
+        cache.dirty = true
+    }
+    let _ = cache.save(cache_path, compiler)
+    emit_finalize_wasm(g, code, dir, runtime, static_wasm, mut out)
+    out
 }
 
 priv fn build_file_name(path: str) -> str {
     let parts = path.split("/")
     parts[parts.len() - 1].clone()
+}
+
+test "t10_emit_all_hot_flag" {
+    provide { std.sys.SystemFs } {
+        let g = hir.load("bench", "app.blsx")
+        let plain = emit_all(g, "modules", "../runtime/index.js", js.Mode.Browser, false)
+        let hot = emit_all(g, "modules", "../runtime/index.js", js.Mode.Browser, true)
+        assert plain.diags.is_empty() && hot.diags.is_empty()
+        let plain_js = ""
+        let hot_js = ""
+        for f in plain.files { if f.path == "modules/app.js" { plain_js = f.text.clone() } }
+        for f in hot.files { if f.path == "modules/app.js" { hot_js = f.text.clone() } }
+        assert !plain_js.is_empty() && !plain_js.contains("$$hot")
+        assert hot_js.contains("import * as $$hot from \"./../runtime/hot.js\";")
+        assert hot_js.contains("export const App = $$hot.view(\"app.blsx#App\",")
+        assert hot_js.contains("$$hot.signal(\"items\",")
+        assert hot_js.contains("$$hot.module(\"app.blsx\", { onlyViews: true });")
+        assert hot_js.contains("//# sourceMappingURL=app.js.map")
+    }
 }

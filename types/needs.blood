@@ -3,7 +3,7 @@ namespace types
 
 /// Solve the unknown needs of closures and effect parameters, then report E_NEEDS for each service that is used where
 /// nothing allows it. An unknown takes the smallest set that satisfies its uses.
-pub fn check_needs(mut cx: Cx) {
+pub fn check_needs(env: Env, mut cx: Cx) {
     let solved: Vec<Needs> = []
     for _ in 0..cx.infer.next_needs { solved.push(Needs.none()) }
     let changed = true
@@ -23,7 +23,7 @@ pub fn check_needs(mut cx: Cx) {
         if !u.allowed.vars.is_empty() { continue }
         let missing = needs_missing(needs_solve(u.actual, solved), u.allowed)
         for s in missing.services {
-            let name = service_name(s)
+            let name = env.display_service(cx.module, s)
             cx.error("E_NEEDS", u.span, "`$name` is used here but not allowed; add it to `needs` or `provide` it")
         }
         for p in missing.params { cx.error("E_NEEDS", u.span, "the services in `$p` are not allowed here; write `needs $p`") }
@@ -60,7 +60,7 @@ pub fn Target.services(t: Target) -> Vec<str> {
     let names: Vec<str> = ["Clock", "Http", "Random", "Log", "Crypto"]
     match t {
         .Browser => { names.push("Dom"); names.push("UnsafeJs") }
-        .Server => { names.push("Db"); names.push("Fs"); names.push("Env"); names.push("UnsafeJs") }
+        .Server => { for name in ["Db", "Env", "Fs", "Server", "Sqlite", "UnsafeJs"] { names.push(name.clone()) } }
         .Shared => {}
     }
     let out: Vec<str> = []
@@ -104,7 +104,7 @@ pub fn check_target(g: hir.Graph, env: Env, target: Target, entry: str) -> Vec<h
                 }
             }
             for s in needs_missing(used, offered).services {
-                let message = "`${d.id.name}` needs `${service_name(s)}`, which a ${needs_target_name(target)} build does not provide"
+                let message = "`${d.id.name}` needs `${env.display_service(m.path, s)}`, which a ${needs_target_name(target)} build does not provide"
                 out.push(needs_target_diag(m.path, m.file.items[d.item].span, message))
             }
         }

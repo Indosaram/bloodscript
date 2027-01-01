@@ -671,3 +671,265 @@ test "t4_views_in_tests" {
     assert check_test_codes("${head}test \"a\" { provide Clock { } }\n").contains("`Clock` is a service; write `provide Fake for Clock")
     assert check_test_codes("fn f() { fn g(x: i32) -> i32 { x } }\n").starts_with("E_NESTED_FN")
 }
+
+test "t4_lowercase_fn_and_foreign_types_single_error" {
+    let cases = [
+        ("fn f(raw: str, ok: fn(str) -> bool) -> bool { ok(raw) }\n", "Fn(str) -> bool"),
+        ("async fn f(cb: async fn(str) -> bool) -> bool { await cb(\"a\") }\n", "async Fn(str) -> bool"),
+        ("fn f() -> fn(str) -> bool { fn(s) { true } }\n", "Fn(str) -> bool"),
+        ("struct S { cb: fn(str) -> bool, x: i32 }\nfn f(s: S) -> bool { s.cb(\"a\") }\n", "Fn(str) -> bool"),
+        ("fn f(xs: List<fn(str) -> bool>) -> i32 { xs.len() }\n", "Fn(str) -> bool"),
+        ("fn f(x: i32[]) -> i32 { x.len() }\n", "List<i32>"),
+        ("fn f(x: &str) -> i32 { x.len() }\n", "`str`"),
+        ("fn f(x: &mut str) -> i32 { x.len() }\n", "`str`"),
+        ("fn f(cb: () => i32) -> i32 { cb() }\n", "Fn() -> i32"),
+        ("fn f(cb: (str) => bool) -> bool { cb(\"a\") }\n", "Fn(str) -> bool"),
+    ]
+    for c in cases {
+        let ds = check_test_diags(c.0)
+        assert ds.len() == 1
+        assert ds[0].message.contains(c.1)
+    }
+}
+
+test "t4_shadowed_builtin_static_method_hint" {
+    // Local declarations hiding built-in types.
+    let page_local = check_test_codes("struct Page { total: i32 }\nview App() { <p>hi</p> }\ntest \"open\" { let p = Page.open(<App/>) }\n")
+    assert page_local.contains("no static method `open` on `Page`")
+    assert page_local.contains("declared in this file")
+    assert page_local.contains("hides the built-in `Page`")
+
+    let json_local = check_test_codes("struct Json { raw: str }\nfn f() -> i32 fails str { Json.parse<i32>(\"1\") }\n")
+    assert json_local.contains("no static method `parse` on `Json`")
+    assert json_local.contains("declared in this file")
+    assert json_local.contains("hides the built-in `Json`")
+
+    // Unchanged when the type is not built-in or the method is not a built-in static method.
+    assert check_test_codes("struct Foo { total: i32 }\nfn f() { let _ = Foo.open() }\n") == "E_UNKNOWN_NAME: no static method `open` on `Foo`"
+    assert check_test_codes("struct Page { total: i32 }\nfn f() { let _ = Page.bogus() }\n") == "E_UNKNOWN_NAME: no static method `bogus` on `Page`"
+
+    // Imported type hiding built-in `Page`.
+    let m1_src = "export struct Page { total: i32 }\n"
+    let r1 = syntax.parse(m1_src, false)
+    let d1: Vec<hir.ModuleDiag> = []
+    let defs1 = hir.module_defs("model.bls", m1_src, r1.file, mut d1)
+    let m1 = hir.Module { path: "model.bls", source: m1_src, file: r1.file, imports: [], defs: defs1 }
+
+    let m2_src = "import { Page } from \"./model.bls\"\nview App() { <p>hi</p> }\ntest \"open\" { let p = Page.open(<App/>) }\n"
+    let r2 = syntax.parse(m2_src, true)
+    let d2: Vec<hir.ModuleDiag> = []
+    let defs2 = hir.module_defs("app.blsx", m2_src, r2.file, mut d2)
+    let imp_name = syntax.Name { text: "Page", span: syntax.Span { start: 9, end: 13 } }
+    let imp = hir.ResolvedImport { name: imp_name, target: hir.DefId { module: "model.bls", name: "Page" } }
+    let m2 = hir.Module { path: "app.blsx", source: m2_src, file: r2.file, imports: [imp], defs: defs2 }
+
+    let env = Env.build(hir.Graph { modules: [m1, m2.clone()], externs: [], diags: [] })
+    let out: Vec<str> = []
+    for d in m2.defs { for x in check_def(env, m2, d).diags { out.push("${x.code}: ${x.message}") } }
+    let joined = std.text.join(out, "; ")
+    assert joined.contains("no static method `open` on `Page`")
+    assert joined.contains("imported from `model.bls`")
+    assert joined.contains("hides the built-in `Page`")
+}
+
+test "t4_http_and_server_declarations" {
+    let ok = """
+import { Db, DbValue, ExecResult, Http, HttpError, HttpResponse, Request, Response, ServeOptions, Server, ServerError } from "std/server"
+import { Body, Headers, Method } from "std/http"
+
+fn make_res() -> Response {
+    let a = Response { status: 200, body: "ok" }
+    let _ = a.header("content-type")
+    Response { status: 201, body: a.body, headers: [("content-type", "text/plain")], status_text: "Created" }
+}
+
+async fn use_http() -> Response needs { Http } fails HttpError {
+    let _ = await Http.request("GET", "/a")?
+    let _ = await Http.request("POST", "/b", [("x", "1")])?
+    await Http.request("DELETE", "/c", [("x", "1")], "body")?
+}
+
+provide OldFake for Http {
+    async fn get(url: str) -> Response fails HttpError { Response { status: 200, body: url } }
+    async fn post(url: str, body: str) -> Response fails HttpError { Response { status: 200, body } }
+}
+
+provide FullFake for Http {
+    async fn get(url: str) -> Response fails HttpError { Response { status: 200, body: url } }
+    async fn post(url: str, body: str) -> Response fails HttpError { Response { status: 200, body } }
+    async fn request(method: str, url: str, headers: List<(str, str)>, body: str) -> Response fails HttpError {
+        Response { status: 200, body: "$${method} $${url} $${body}", headers }
+    }
+}
+
+async fn answer(req: Request) -> HttpResponse needs { Db } {
+    let _ = req.method
+    let _ = req.url.pathname
+    let _ = req.url.query.get("q")
+    let _ = req.headers.get("host")
+    let _ = req.client_ip
+    let text = try { await req.text(1024)? } catch { _ => "" }
+    let _: ExecResult = try { await Db.execute("x", [DbValue.Text(text), DbValue.Null])? } catch { _ => ExecResult { rows_affected: 0, last_insert_id: None } }
+    let rows = try { await Db.query("select a from t where b = ?", [DbValue.Null])? } catch { _ => [] }
+    let _: Option<str> = match rows.get(0) {
+        Some(r) => match r.opt_str("a") {
+            Ok(v) => v
+            Err(_) => None
+        }
+        None => None
+    }
+    let _ = make_res()
+    HttpResponse.text(200, "ok")
+}
+
+provide FakeServer for Server {
+    async fn serve<effect e>(handler: async Fn(Request) -> HttpResponse needs e, options: Option<ServeOptions>) needs e fails ServerError {
+        let u = match Url.parse("http://localhost/api/x") {
+            Ok(parsed) => parsed
+            Err(_) => Url { protocol: "http:", host: "localhost", hostname: "localhost", port: "", pathname: "/api/x", search: "", hash: "", query: Map.new() }
+        }
+        let req = Request { method: Method.Get, url: u, headers: Headers.new(), body: Body.Empty, client_ip: None }
+        let _ = await handler(req)
+    }
+}
+
+export async fn main() needs { Db, Server } fails ServerError {
+    await Server.serve(answer)?
+    await Server.serve(answer, Some(ServeOptions {
+        port: Some(8080),
+        host: "127.0.0.1",
+        max_body_bytes: 10000,
+        request_timeout_ms: 5000,
+        page_routes: ["/", "/tasks/*"],
+        title: "Board",
+        description: "Tasks",
+        lang: "en",
+        styles: ["/style.css"],
+        icon: "/icon.svg",
+        portals: ["dialog"],
+    }))?
+}
+"""
+    assert check_test_codes(ok) == ""
+    // Missing get or post in an Http layer is still an error.
+    let missing_post = "import { Http, HttpError, Response } from \"std/shared\"\nprovide Bad for Http { async fn get(url: str) -> Response fails HttpError { Response { status: 200, body: url } } }\n"
+    assert check_test_codes(missing_post) == "E_IMPL_MISSING: missing `post`"
+    // Wrong request signature in an Http layer is still an error.
+    let bad_req = "import { Http, HttpError, Response } from \"std/shared\"\nprovide Bad for Http {\n async fn get(url: str) -> Response fails HttpError { Response { status: 200, body: url } }\n async fn post(url: str, body: str) -> Response fails HttpError { Response { status: 200, body } }\n async fn request(url: str) -> Response fails HttpError { Response { status: 200, body: url } }\n}\n"
+    assert check_test_codes(bad_req).starts_with("E_IMPL_SIGNATURE")
+    // Dropped ServeOptions fields are rejected.
+    for dropped in ["csrf: false", "api_prefix: \"/x\"", "static_dir: \"pub\"", "files: []"] {
+        let src = "import { ServeOptions } from \"std/server\"\nfn f() -> ServeOptions { ServeOptions { $dropped } }\n"
+        assert check_test_codes(src).starts_with("E_FIELD_UNKNOWN")
+    }
+}
+
+test "t_url_type" {
+    let ok = """
+fn inspect(raw: str) -> str {
+    let u = match Url.parse(raw) {
+        Ok(parsed) => parsed
+        Err(_) => Url { protocol: "", host: "", hostname: "", port: "", pathname: "/", search: "", hash: "", query: Map.new() }
+    }
+    let one: Option<str> = u.param("tab")
+    let all: List<str> = u.params("x")
+    let segs: List<str> = u.segments()
+    let built1 = Url.build(u.pathname)
+    let built2 = Url.build(u.pathname, [("tab", "open")])
+    let built3 = Url.build(u.pathname, [("tab", "open")], u.hash)
+    let copy = Url { protocol: u.protocol, host: u.host, hostname: u.hostname, port: u.port, pathname: u.pathname, search: u.search, hash: u.hash, query: u.query }
+    assert_eq(u, copy)
+    "$${u.pathname}:$${segs.len()}:$${one ?? ""}:$${all.len()}:$${built1}:$${built2}:$${built3}:$${u}"
+}
+"""
+    assert check_test_codes(ok) == ""
+}
+
+test "t4_rich_defaults_allowed_and_rejected" {
+    let ok = """
+let BASE: i32 = 10
+fn make_num() -> i32 { BASE + 5 }
+fn may_fail() -> i32 fails str { fail "nope" }
+struct Point { x: i32 = -1, y: i32 = 0 }
+enum Shape { Dot, Rect { w: i32 = BASE, h: i32 = make_num() } }
+struct Bag<T> {
+    items: List<T> = [],
+    meta: Map<str, T> = Map.new(),
+    tags: Set<str> = Set.new(),
+    origin: Point = Point { x: 0, y: 0 },
+    shape: Shape = Shape.Rect { w: 2 },
+    nums: List<i32> = [1, 2, -3],
+    pair: (i32, str) = (-4, "ok"),
+    computed: i32 = {
+        let a = 2
+        a + BASE
+    },
+    caught: i32 = try { may_fail()? } catch { _ => 7 },
+}
+fn f(
+    m: Map<str, i32> = Map.new(),
+    s: Set<i32> = Set.new(),
+    p: Point = Point {},
+    n: i32 = -7,
+    xs: List<i32> = [1, 2],
+    pair: (i32, bool) = (1, true),
+) -> i32 { m.len() + s.len() + p.x + n + xs.len() + pair.0 }
+fn make_map<K: Key, V>(m: Map<K, V> = Map.new()) -> Map<K, V> { m }
+fn use_all() {
+    let _: Bag<i32> = Bag {}
+    let _ = f()
+    let _: Map<str, i32> = make_map()
+}
+"""
+    assert check_test_codes(ok) == ""
+
+    // View prop defaults in .blsx
+    let v_ok = """
+struct Point { x: i32 = -1, y: i32 = 0 }
+view Badge(p: Point = Point {}, tags: Set<str> = Set.new()) { <p>{p.x}</p> }
+view App() { <Badge /> }
+"""
+    assert check_test_codes(v_ok) == ""
+
+    // Service in default -> E_DEFAULT
+    let svc = "import { Clock } from \"std/shared\"\nfn f(t: f64 = Clock.now_ms()) -> f64 { t }\n"
+    assert check_test_codes(svc).starts_with("E_DEFAULT:")
+
+    // Async await in default -> E_DEFAULT
+    let aw = "async fn get_n() -> i32 { 1 }\nasync fn f(x: i32 = await get_n()) -> i32 { x }\n"
+    assert check_test_codes(aw).starts_with("E_DEFAULT:")
+
+    // Direct async call in default -> E_DEFAULT
+    let ac = "async fn get_n() -> i32 { 1 }\nfn f(p: Promise<i32> = get_n()) -> Promise<i32> { p }\n"
+    assert check_test_codes(ac).starts_with("E_DEFAULT:")
+
+    // Failure propagation in default -> E_DEFAULT
+    let fl = "fn bad() -> i32 fails str { fail \"x\" }\nfn f(x: i32 = bad()?) -> i32 fails str { x }\n"
+    assert check_test_codes(fl).starts_with("E_DEFAULT:")
+
+    // Explicit fail in default -> E_DEFAULT
+    let fl2 = "fn f(x: i32 = { fail \"x\" }) -> i32 fails str { x }\n"
+    assert check_test_codes(fl2).starts_with("E_DEFAULT:")
+
+    // Referring to another parameter -> E_DEFAULT
+    let rp = "fn f(a: i32, b: i32 = a + 1) -> i32 { b }\n"
+    assert check_test_codes(rp).starts_with("E_DEFAULT:")
+
+    // Referring to another struct field -> E_DEFAULT
+    let rf = "struct S { a: i32, b: i32 = a + 1 }\n"
+    assert check_test_codes(rf).starts_with("E_DEFAULT:")
+
+    // Referring to self in method default -> E_DEFAULT
+    let rs = "struct S { a: i32 }\nimpl S { fn m(self: S, x: i32 = self.a) -> i32 { x } }\n"
+    assert check_test_codes(rs).starts_with("E_DEFAULT:")
+
+    // Return inside default -> E_DEFAULT
+    let ret = "fn f(x: i32 = { return 1 }) -> i32 { x }\n"
+    assert check_test_codes(ret).starts_with("E_DEFAULT:")
+
+    // Self-referential default -> E_DEFAULT (must not loop)
+    let cyc = "fn f(x: i32 = f()) -> i32 { x }\n"
+    assert check_test_codes(cyc).starts_with("E_DEFAULT:")
+    let cyc2 = "struct Node { next: Option<Node> = Some(Node {}) }\n"
+    assert check_test_codes(cyc2).starts_with("E_DEFAULT:")
+}

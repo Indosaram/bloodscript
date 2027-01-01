@@ -1,15 +1,15 @@
 8
 200 text/html; charset=utf-8 /
 200 text/javascript; charset=utf-8 /app.js
-200 application/json /app.js.map
+200 application/json; charset=utf-8 /app.js.map
 200 application/wasm /app.wasm
 200 application/wasm /app.gc.wasm
 200 text/css; charset=utf-8 /style.css
 200 image/svg+xml /icon.svg
-200 application/json /api/runs
-404 text/plain /main.js
-404 text/plain /modules/memory_db.js
-404 text/plain /../package.json
+200 application/json; charset=utf-8 /api/runs
+403 text/plain; charset=utf-8 /main.js
+403 text/plain; charset=utf-8 /modules/memory_db.js
+403 text/plain; charset=utf-8 /../package.json
 400 The distance must be between 0.1 and 500 km.
 400 The run could not be read.
 413 

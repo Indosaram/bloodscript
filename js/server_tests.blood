@@ -16,7 +16,7 @@ priv fn server_compile_one(dir: str, file: str, out: str) -> str needs { std.sys
         }
         if !problems.is_empty() { continue }
         let uses: Map<str, ViewUse> = Map.new()
-        let js = emit_module(env, m, defs, "../../runtime/index.js", Mode.Server, .None, mut uses)
+        let js = emit_module(env, m, defs, "../../runtime/index.js", Mode.Server, .None, mut uses, false)
         for x in js.diags { problems.push("${m.path}@${x.span.start} ${x.code} ${x.message}") }
         let rendered = render_marked(js.code, m.source)
         std.sys.Fs.write("$out/${js.path}", std.bytes.of_str(rendered.code))?
@@ -133,6 +133,90 @@ test "t9_server_merges_output_and_skips_prim_escape" {
             "streamed += dec.decode();",
             "assert(streamed.includes('<b>OK</b>'));",
             "assert(streamed.includes('<b>err</b>'));",
+            "console.log(\"ok\");",
+        ], "\n")
+        std.sys.Fs.write("$out/run.mjs", std.bytes.of_str("$driver\n"))?
+        for tool in ["node", "bun"] {
+            assert server_run(tool, ["$out/run.mjs"])? == "ok\n"
+        }
+    }
+}
+
+/// Renamed imports work end-to-end across server HTML, browser views/islands, and both WebAssembly backends.
+test "t9_import_as_js_server_island_and_wasm" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = "out/test-import-as"
+        std.sys.Fs.make_dir_all("$out/src")?
+        std.sys.Fs.make_dir_all("$out/server")?
+        std.sys.Fs.make_dir_all("$out/browser")?
+        let model = std.text.join([
+            "import { Dom } from \"std/web\"",
+            "export struct Page { title: str, count: i32 }",
+            "export enum Status { Open, Done }",
+            "export let BASE: i32 = 10",
+            "@wasm",
+            "export fn add_gc(x: i32, y: i32) -> i32 { x + y }",
+            "@wasm(mode = \"linear\")",
+            "export fn add_lin(x: i32, y: i32) -> i32 { x + y + 1 }",
+            "export view Badge(p: Page, s: Status) {",
+            "    <span>{p.title}:{p.count}</span>",
+            "}",
+            "export view Counter(start: i32) client needs { Dom } {",
+            "    signal n = start",
+            "    <button on:click={fn() { n += 1 }}>{n}</button>",
+            "}",
+        ], "\n")
+        let app = std.text.join([
+            "import { Page as TaskPage, Status as JobStatus, BASE as START, add_gc as gc_sum, add_lin as lin_sum, Badge as Pill, Counter as Tally } from \"./model.blsx\"",
+            "import { Dom as BrowserDom } from \"std/web\"",
+            "@wasm",
+            "export fn calc_gc(p: TaskPage) -> i32 { gc_sum(p.count, START) }",
+            "@wasm(mode = \"linear\")",
+            "export fn calc_lin(n: i32) -> i32 { lin_sum(n, START) }",
+            "export view App(p: TaskPage) client needs { BrowserDom } {",
+            "    <main><Pill p={p} s={JobStatus.Open} /><Island><Tally start={p.count} /></Island></main>",
+            "}",
+        ], "\n")
+        std.sys.Fs.write("$out/src/model.blsx", std.bytes.of_str("$model\n"))?
+        std.sys.Fs.write("$out/src/app.blsx", std.bytes.of_str("$app\n"))?
+
+        let g = hir.load("$out/src", "app.blsx")
+        assert g.diags.is_empty()
+        let env = types.Env.build(g)
+        assert env.diags.is_empty()
+        let .Some(w) = wasm_code(g, "app") else { assert false; return }
+        assert w.built.diags.is_empty()
+        for (file, data) in wasm_files(w, "app") { std.sys.Fs.write("$out/browser/$file", data)? }
+        std.sys.Fs.write("$out/browser/app.wasm.js", std.bytes.of_str(wasm_loader(w, "../../../runtime/index.js", "app")))?
+        let uses_srv: Map<str, ViewUse> = Map.new()
+        let uses_br: Map<str, ViewUse> = Map.new()
+        for m in g.modules {
+            let defs: Vec<types.TypedDef> = []
+            for d in m.defs {
+                let t = types.check_def(env, m, d)
+                for x in t.diags { assert "${m.path}:${x.code}: ${x.message}" == "" }
+                defs.push(move t)
+            }
+            let s = emit_module(env, m, defs, "../../../runtime/index.js", Mode.Server, .None, mut uses_srv, false)
+            assert s.diags.is_empty()
+            if m.path == "app.blsx" { assert s.code.contains("model.blsx#Counter") }
+            std.sys.Fs.write("$out/server/${s.path}", std.bytes.of_str(render_marked(s.code, m.source).code))?
+            let b = emit_module(env, m, defs, "../../../runtime/index.js", Mode.Browser, .Some(w.clone()), mut uses_br, false)
+            assert b.diags.is_empty()
+            std.sys.Fs.write("$out/browser/${b.path}", std.bytes.of_str(render_marked(b.code, m.source).code))?
+        }
+
+        let driver = std.text.join([
+            "import assert from \"node:assert/strict\";",
+            "import { App } from \"./server/app.js\";",
+            "import { calc_gc, calc_lin } from \"./browser/app.js\";",
+            "import * as $$ from \"../../runtime/index.js\";",
+            "const html = $$.renderToString(App, { std$$Clock: { now_ms: () => 0 } }, { p: { title: \"Inbox\", count: 5 } });",
+            "const plain = html.replace(/<!--\\[-->|<!--\\]-->/g, \"\");",
+            "assert(plain.includes(\"<span>Inbox:5</span>\"));",
+            "assert(plain.includes(\"<button>5</button>\"));",
+            "assert.equal(calc_gc({ title: \"Inbox\", count: 5 }), 15);",
+            "assert.equal(calc_lin(5), 16);",
             "console.log(\"ok\");",
         ], "\n")
         std.sys.Fs.write("$out/run.mjs", std.bytes.of_str("$driver\n"))?

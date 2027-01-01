@@ -6,7 +6,7 @@ import { Fail, showF64, str_parse_f64, Trap } from "./core.js";
 // The numbers are those of `trap_number` in wasm/ops.blood.
 const TRAPS = "overflow divide_by_zero convert index surrogate length assert panic memory".split(" ");
 const VIEWS = { i32: Int32Array, u32: Uint32Array, i64: BigInt64Array, u64: BigUint64Array, f64: Float64Array };
-const utf16 = new TextDecoder("utf-16le", { ignoreBOM: true });
+const utf16 = /*#__PURE__*/ new TextDecoder("utf-16le", { ignoreBOM: true });
 
 export class Io {
   constructor(sites) {
@@ -60,8 +60,8 @@ export class Io {
   }
 }
 
-// `id` marks codecs whose JavaScript and Wasm values are already the same.
-const plain = (wasm, put, take, id = false, kind = "") => ({ wasm, put, take, plain: true, id, kind });
+// `id` marks codecs whose JavaScript and Wasm values are already the same; `kind` names the TypedArray view for bulk copies.
+const plain = (wasm, put, take, id = false, kind) => ({ wasm, put, take, plain: true, id, kind });
 export const bool = /*#__PURE__*/ plain("i32", (io, x) => (x ? 1 : 0), (io, r) => r !== 0);
 export const i32 = /*#__PURE__*/ plain("i32", (io, x) => x, (io, r) => r, true, "i32");
 export const u32 = /*#__PURE__*/ plain("i32", (io, x) => x | 0, (io, r) => r >>> 0, false, "u32");
@@ -257,14 +257,19 @@ export function wrap(io, name, params, ret, fail) {
   };
 }
 
-// `str` is how the module holds text.
-export const imports = (io, str) => ({
+export const trapImport = (io, take) => ({
   trap(code, message, site) {
-    const e = new Trap(TRAPS[code], message ? str.take(io, message) : undefined), where = io.sites[site], s = String(e.stack);
+    const e = new Trap(TRAPS[code], message ? take(io, message) : undefined), where = io.sites[site], s = String(e.stack);
     e.site = where;
     if (where) e.stack = e.name + ": " + e.message + "\n    at " + where + s.slice(s.indexOf("\n"));
     throw e;
   },
+});
+export const stub = (t) => new Proxy(t, { get: (o, k) => o[k] ?? (() => 0) });
+
+// `str` is how the module holds text.
+export const imports = (io, str) => ({
+  ...trapImport(io, str.take),
   print: (text) => { console.log(str.take(io, text)); },
   rem: (a, b) => a % b,
   f64_text: (x) => str.put(io, showF64.show(x)),
@@ -314,5 +319,10 @@ export async function instantiate(source, given, options) {
 export async function load(url, sites) {
   const io = new Io(sites);
   io.start(await instantiate(url, { bls: memoryImports(io) }));
+  return io;
+}
+export async function loadMin(url, sites) {
+  const io = new Io(sites);
+  io.start(await instantiate(url, { bls: stub(trapImport(io, str.take)) }));
   return io;
 }

@@ -115,3 +115,20 @@ test "t2_parse_markup_bls_file_error" {
     assert !p.diags.is_empty()
     assert p.diags[0].code == "E_VIEW_FILE"
 }
+
+/// Mistakes that are easy to make say what to write, once.
+test "t2_one_message_for_one_mistake" {
+    let cases = [
+        ("fn f() { var fails = 1 }", "`fails` is a keyword"),
+        ("fn f() { let match = 2 }\nstruct S { a: i32 }", "`match` is a keyword"),
+        ("struct S { type: i32 }", "`type` is a keyword"),
+        ("fn view(x: i32) { }", "`view` is a keyword"),
+        ("view V() { <div>{\n let x = 1\n x\n}</div> }", "{{ let ... }}"),
+        ("fn f(xs: List<str>) -> str { \"/?$${\\\"&\\\".join(xs)}\" }", "without `\\`"),
+    ]
+    for c in cases {
+        let r = parse(c.0, true)
+        assert r.diags.len() == 1
+        assert r.diags[0].message.contains(c.1)
+    }
+}

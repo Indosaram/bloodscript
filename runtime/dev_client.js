@@ -1,366 +1,420 @@
-(() => {
-  if (typeof window === "undefined" || window.__BLS_DEV_CLIENT_INSTALLED__) {
-    return;
+// Browser dev client served as /@bls/client.js: listens for build events, applies hot updates, and shows errors.
+
+const OVERLAY_ID = "bls-dev-overlay";
+export const OVERLAY_CSS = `
+:host{all:initial;position:fixed;inset:0;z-index:2147483647}
+.back{position:fixed;inset:0;z-index:2147483647;background:rgba(15,17,21,.78);display:flex;align-items:center;justify-content:center;padding:20px;box-sizing:border-box;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif}
+.panel{width:min(920px,100%);max-height:90vh;display:flex;flex-direction:column;background:#16181d;color:#f3f4f6;border:1px solid #ef4444;border-radius:10px;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.6)}
+.head{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;background:#231418;border-bottom:1px solid #3f1d24}
+.title{font-size:14px;font-weight:600;color:#fca5a5}
+.close{flex:0 0 auto;background:#3f1d24;color:#fee2e2;border:1px solid #7f1d1d;border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer}
+.close:hover{background:#522029}
+.list{flex:1 1 auto;overflow-y:auto;overflow-x:hidden;padding:14px 16px;display:flex;flex-direction:column;gap:12px}
+.item{background:#1d2027;border:1px solid #2e333f;border-radius:8px;padding:12px 14px;min-width:0}
+.meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#cbd5e1}
+.code{background:#3f1d24;color:#fca5a5;padding:1px 6px;border-radius:4px;font-weight:600}
+.loc{overflow-wrap:anywhere;word-break:break-word}
+.msg{font-size:13px;line-height:1.5;color:#f9fafb;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
+.frame{margin:8px 0 0;padding:10px 12px;background:#0d0f13;border-radius:6px;overflow-x:auto;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.5;color:#e5e7eb}
+`;
+
+function normalizeError(err) {
+  if (err == null) return { file: "", line: 0, column: 0, code: "", message: "Unknown error", frame: "" };
+  if (typeof err === "string") return { file: "", line: 0, column: 0, code: "", message: err, frame: "" };
+  if (err instanceof Error) {
+    return {
+      file: "",
+      line: 0,
+      column: 0,
+      code: err.name && err.name !== "Error" ? err.name : "",
+      message: err.message || String(err),
+      frame: err.stack || "",
+    };
   }
-  window.__BLS_DEV_CLIENT_INSTALLED__ = true;
+  const message = err.message != null ? String(err.message) : String(err);
+  return {
+    file: err.file != null ? String(err.file) : "",
+    line: Number(err.line) || 0,
+    column: Number(err.column) || 0,
+    code: err.code != null ? String(err.code) : "",
+    message,
+    frame: err.frame != null ? String(err.frame) : (err.stack != null ? String(err.stack) : ""),
+  };
+}
 
-  const OVERLAY_ID = "__bls-dev-overlay";
-  const SSE_URL = "/__bls_dev";
+function formatLocation(e) {
+  if (!e.file) return "";
+  if (e.line > 0 && e.column > 0) return `${e.file}:${e.line}:${e.column}`;
+  if (e.line > 0) return `${e.file}:${e.line}`;
+  return e.file;
+}
 
-  let eventSource = null;
-  let reconnectTimer = null;
-  let reconnectDelay = 250;
-  let overlayHost = null;
+function resolveWsUrl(raw, loc) {
+  if (/^wss?:\/\//i.test(raw)) return raw;
+  if (loc && loc.host) {
+    const proto = loc.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${loc.host}${raw.startsWith("/") ? raw : "/" + raw}`;
+  }
+  return raw;
+}
 
-  function ensureOverlay() {
-    if (overlayHost && overlayHost.isConnected) {
-      return overlayHost.shadowRoot;
+export function startDevClient(opts = {}) {
+  const wsUrl = opts.wsUrl ?? "/@bls/ws";
+  const hotUrl = opts.hotUrl ?? "/runtime/hot.js";
+  const overlayCssUrl = opts.overlayCssUrl === undefined ? "/@bls/overlay.css" : opts.overlayCssUrl;
+  const WebSocketCtor = opts.WebSocket === undefined ? globalThis.WebSocket : opts.WebSocket;
+  const importModule = opts.importModule ?? ((url) => import(url));
+  const reload = opts.reload ?? (() => globalThis.location.reload());
+  const win = opts.window ?? globalThis.window;
+  const doc = opts.document ?? globalThis.document;
+  const schedule = opts.setTimeout ?? globalThis.setTimeout;
+  const unschedule = opts.clearTimeout ?? globalThis.clearTimeout;
+  const initialDelay = opts.initialDelay ?? 100;
+  const maxDelay = opts.maxDelay ?? 2000;
+
+  let closed = false;
+  let reloading = false;
+  // The build the page was made from, so that a save before the WebSocket opens is noticed.
+  let lastBuild = opts.build ?? null;
+  let delay = initialDelay;
+  let socket = null;
+  let timer = null;
+  let hot = null;
+  let host = null;
+  let overlayKind = null;
+  let runtimeErrors = [];
+  let queue = [];
+  let processing = false;
+
+  function triggerReload() {
+    if (closed || reloading) return;
+    reloading = true;
+    cleanupConnection();
+    reload();
+  }
+
+  function cleanupConnection() {
+    if (timer !== null) {
+      unschedule(timer);
+      timer = null;
     }
-
-    const host = document.createElement("div");
-    host.id = OVERLAY_ID;
-    host.style.cssText =
-      "position:fixed;inset:0;z-index:2147483647;pointer-events:auto;";
-    const shadow = host.attachShadow({ mode: "open" });
-
-    shadow.innerHTML = `
-      <style>
-        :host {
-          all: initial;
-          position: fixed;
-          inset: 0;
-          z-index: 2147483647;
-          font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        }
-        .backdrop {
-          position: fixed;
-          inset: 0;
-          background: rgba(10, 12, 18, 0.88);
-          backdrop-filter: blur(4px);
-          display: flex;
-          align-items: flex-start;
-          justify-content: center;
-          padding: 32px 20px;
-          overflow: auto;
-          box-sizing: border-box;
-        }
-        .panel {
-          width: 100%;
-          max-width: 860px;
-          background: #141720;
-          color: #f3f4f6;
-          border: 1px solid #3f2027;
-          border-top: 4px solid #ef4444;
-          border-radius: 10px;
-          box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
-          overflow: hidden;
-        }
-        .header {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          padding: 14px 18px;
-          background: #1b1f2b;
-          border-bottom: 1px solid #2a2f3d;
-        }
-        .title {
-          font-size: 14px;
-          font-weight: 700;
-          color: #fca5a5;
-          letter-spacing: 0.02em;
-        }
-        .dismiss {
-          appearance: none;
-          background: #272c3a;
-          color: #e5e7eb;
-          border: 1px solid #3b4254;
-          border-radius: 6px;
-          padding: 5px 10px;
-          font: inherit;
-          font-size: 12px;
-          cursor: pointer;
-        }
-        .dismiss:hover {
-          background: #343b4e;
-        }
-        .list {
-          list-style: none;
-          margin: 0;
-          padding: 16px 18px;
-          display: grid;
-          gap: 12px;
-        }
-        .item {
-          background: #10131a;
-          border: 1px solid #2b2228;
-          border-left: 3px solid #ef4444;
-          border-radius: 6px;
-          padding: 12px 14px;
-        }
-        .meta {
-          display: flex;
-          flex-wrap: wrap;
-          gap: 8px;
-          align-items: center;
-          margin-bottom: 8px;
-          font-size: 12px;
-        }
-        .code {
-          background: #3f2027;
-          color: #fca5a5;
-          padding: 2px 6px;
-          border-radius: 4px;
-          font-weight: 700;
-        }
-        .loc {
-          color: #93c5fd;
-          word-break: break-all;
-        }
-        .msg {
-          margin: 0;
-          white-space: pre-wrap;
-          word-break: break-word;
-          font-size: 13px;
-          line-height: 1.5;
-          color: #f9fafb;
-        }
-      </style>
-      <div class="backdrop" role="dialog" aria-modal="true" aria-label="BloodScript Error Overlay">
-        <div class="panel">
-          <div class="header">
-            <span class="title"></span>
-            <button type="button" class="dismiss" title="Dismiss (Esc)">Dismiss (Esc)</button>
-          </div>
-          <ul class="list"></ul>
-        </div>
-      </div>
-    `;
-
-    shadow.querySelector(".dismiss").addEventListener("click", dismissOverlay);
-
-    const mountTarget = document.body || document.documentElement;
-    mountTarget.appendChild(host);
-    overlayHost = host;
-    return shadow;
-  }
-
-  function dismissOverlay() {
-    if (overlayHost) {
-      overlayHost.remove();
-      overlayHost = null;
+    if (socket) {
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onerror = null;
+      socket.onclose = null;
+      try { socket.close(); } catch {}
+      socket = null;
     }
   }
 
-  function showOverlay(diagnostics, heading = "BloodScript Compile Error") {
-    const list = Array.isArray(diagnostics) ? diagnostics : [diagnostics];
-    if (list.length === 0) return;
+  function clearOverlay() {
+    runtimeErrors = [];
+    overlayKind = null;
+    if (host) {
+      host.remove();
+      host = null;
+    }
+  }
 
-    const shadow = ensureOverlay();
-    shadow.querySelector(".title").textContent = heading;
+  function renderOverlay(title, items) {
+    if (!doc) return;
+    const parent = doc.body || doc.documentElement;
+    if (!parent) return;
+    if (host) host.remove();
 
-    const ul = shadow.querySelector(".list");
-    ul.textContent = "";
+    const el = doc.createElement("div");
+    el.id = OVERLAY_ID;
+    const shadow = el.attachShadow({ mode: "open" });
 
-    for (const d of list) {
-      const li = document.createElement("li");
-      li.className = "item";
+    if (overlayCssUrl) {
+      const link = doc.createElement("link");
+      link.rel = "stylesheet";
+      link.href = overlayCssUrl;
+      shadow.appendChild(link);
+    } else {
+      const style = doc.createElement("style");
+      style.textContent = OVERLAY_CSS;
+      shadow.appendChild(style);
+    }
 
-      const meta = document.createElement("div");
-      meta.className = "meta";
+    const back = doc.createElement("div");
+    back.className = "back";
 
-      if (d?.code) {
-        const codeEl = document.createElement("span");
-        codeEl.className = "code";
-        codeEl.textContent = String(d.code);
-        meta.appendChild(codeEl);
-      }
+    const panel = doc.createElement("div");
+    panel.className = "panel";
 
-      const file = d?.file || "";
-      const line = d?.line;
-      const col = d?.col ?? d?.column;
-      const locParts = [];
-      if (file) locParts.push(String(file));
-      if (line !== undefined && line !== null && line !== 0) {
-        locParts.push(String(line));
-        if (col !== undefined && col !== null && col !== 0) {
-          locParts.push(String(col));
+    const head = doc.createElement("div");
+    head.className = "head";
+
+    const heading = doc.createElement("span");
+    heading.className = "title";
+    heading.textContent = items.length > 1 ? `${title} (${items.length})` : title;
+    head.appendChild(heading);
+
+    const btn = doc.createElement("button");
+    btn.type = "button";
+    btn.className = "close";
+    btn.textContent = "Close (Esc)";
+    btn.addEventListener("click", clearOverlay);
+    head.appendChild(btn);
+
+    const list = doc.createElement("div");
+    list.className = "list";
+    const frag = doc.createDocumentFragment ? doc.createDocumentFragment() : list;
+
+    for (const raw of items) {
+      const e = normalizeError(raw);
+      const card = doc.createElement("article");
+      card.className = "item";
+
+      const loc = formatLocation(e);
+      if (e.code || loc) {
+        const meta = doc.createElement("div");
+        meta.className = "meta";
+        if (e.code) {
+          const code = doc.createElement("span");
+          code.className = "code";
+          code.textContent = e.code;
+          meta.appendChild(code);
         }
-      }
-      if (locParts.length > 0) {
-        const locEl = document.createElement("span");
-        locEl.className = "loc";
-        locEl.textContent = locParts.join(":");
-        meta.appendChild(locEl);
-      }
-
-      if (meta.childNodes.length > 0) {
-        li.appendChild(meta);
+        if (loc) {
+          const locEl = doc.createElement("span");
+          locEl.className = "loc";
+          locEl.textContent = loc;
+          meta.appendChild(locEl);
+        }
+        card.appendChild(meta);
       }
 
-      const msgEl = document.createElement("pre");
-      msgEl.className = "msg";
-      msgEl.textContent = String(d?.message ?? d ?? "Unknown error");
-      li.appendChild(msgEl);
+      const msg = doc.createElement("div");
+      msg.className = "msg";
+      msg.textContent = e.message;
+      card.appendChild(msg);
 
-      ul.appendChild(li);
+      if (e.frame) {
+        const pre = doc.createElement("pre");
+        pre.className = "frame";
+        pre.textContent = e.frame;
+        card.appendChild(pre);
+      }
+
+      frag.appendChild(card);
     }
+
+    if (frag !== list) list.appendChild(frag);
+    panel.appendChild(head);
+    panel.appendChild(list);
+    back.appendChild(panel);
+    shadow.appendChild(back);
+    parent.appendChild(el);
+    host = el;
   }
 
-  function hotSwapCss(payload) {
-    const token = String(payload?.version ?? Date.now());
-    const changedFiles = Array.isArray(payload?.files)
-      ? payload.files.map((f) => String(f).split("/").pop())
-      : [];
-
-    const links = Array.from(
-      document.querySelectorAll('link[rel="stylesheet"]')
-    );
-    if (links.length === 0) return;
-
-    const matching =
-      changedFiles.length > 0
-        ? links.filter((link) => {
-            const href = link.getAttribute("href") || "";
-            return changedFiles.some((name) => href.includes(name));
-          })
-        : links;
-
-    const targets = matching.length > 0 ? matching : links;
-
-    for (const oldLink of targets) {
-      const href = oldLink.getAttribute("href");
-      if (!href) continue;
-
-      let nextHref;
-      try {
-        const url = new URL(href, window.location.href);
-        url.searchParams.set("t", token);
-        nextHref = url.toString();
-      } catch {
-        const sep = href.includes("?") ? "&" : "?";
-        nextHref = `${href}${sep}t=${encodeURIComponent(token)}`;
-      }
-
-      const nextLink = oldLink.cloneNode(true);
-      nextLink.href = nextHref;
-
-      const cleanup = () => {
-        if (oldLink.isConnected) oldLink.remove();
-      };
-      nextLink.addEventListener("load", cleanup, { once: true });
-      nextLink.addEventListener("error", cleanup, { once: true });
-
-      oldLink.insertAdjacentElement("afterend", nextLink);
-    }
+  function showCompileErrors(errors) {
+    const items = Array.isArray(errors) && errors.length ? errors : [{ message: "Build failed" }];
+    runtimeErrors = [];
+    overlayKind = "compile";
+    renderOverlay("Compile error", items);
   }
 
-  function parseEventData(ev) {
-    if (!ev?.data) return {};
+  function showRuntimeErrors(errors) {
+    const items = Array.isArray(errors) && errors.length ? errors : [{ message: "Runtime error" }];
+    if (overlayKind === "runtime") runtimeErrors = runtimeErrors.concat(items);
+    else runtimeErrors = items.slice();
+    overlayKind = "runtime";
+    renderOverlay("Runtime error", runtimeErrors);
+  }
+
+  async function applyUpdate(modules) {
+    const list = Array.isArray(modules) ? modules : [];
+    if (!hot) {
+      const [, loadedHot] = await Promise.all([
+        Promise.all(list.map((url) => importModule(url))),
+        importModule(hotUrl),
+      ]);
+      if (closed || reloading) return;
+      hot = loadedHot;
+    } else {
+      await Promise.all(list.map((url) => importModule(url)));
+      if (closed || reloading) return;
+    }
+    if (!hot || typeof hot.apply !== "function") throw new Error("hot.apply is not available");
+    const result = await hot.apply();
+    if (closed || reloading) return;
+    const errs = Array.isArray(result) ? result : (result && Array.isArray(result.errors) ? result.errors : null);
+    if (errs && errs.length) {
+      runtimeErrors = [];
+      showRuntimeErrors(errs.map((e) => e?.error ?? e));
+      return;
+    }
+    if (result === false || (result && result.ok === false)) {
+      throw new Error("hot.apply failed");
+    }
+    clearOverlay();
+  }
+
+  async function drain() {
+    if (processing) return;
+    processing = true;
     try {
-      return JSON.parse(ev.data);
-    } catch {
-      return {};
+      while (queue.length && !closed && !reloading) {
+        const msg = queue.shift();
+        if (msg.type === "update") {
+          try {
+            await applyUpdate(msg.modules);
+          } catch (err) {
+            triggerReload();
+            return;
+          }
+        } else if (msg.type === "error") {
+          showCompileErrors(msg.errors);
+        } else if (msg.type === "ok") {
+          clearOverlay();
+        }
+      }
+    } finally {
+      processing = false;
     }
   }
 
-  function connect() {
-    if (eventSource) {
-      try {
-        eventSource.close();
-      } catch {
-        // ignore
+  function handleMessage(raw) {
+    if (closed || reloading) return;
+    let msg;
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "hello") {
+      delay = initialDelay;
+      if (typeof msg.build === "number") {
+        if (lastBuild === null) lastBuild = msg.build;
+        else if (msg.build !== lastBuild) {
+          triggerReload();
+          return;
+        }
       }
-      eventSource = null;
+      return;
     }
 
-    const es = new EventSource(SSE_URL);
-    eventSource = es;
+    if (msg.type === "reload") {
+      triggerReload();
+      return;
+    }
 
-    es.addEventListener("open", () => {
-      reconnectDelay = 250;
-    });
+    if (typeof msg.build === "number") lastBuild = msg.build;
 
-    es.addEventListener("css", (ev) => {
-      hotSwapCss(parseEventData(ev));
-    });
-
-    es.addEventListener("reload", () => {
-      window.location.reload();
-    });
-
-    es.addEventListener("error", (ev) => {
-      if (ev && typeof ev.data === "string" && ev.data.length > 0) {
-        const payload = parseEventData(ev);
-        showOverlay(
-          payload.diagnostics || [{ message: "Build failed" }],
-          "BloodScript Compile Error"
-        );
-        return;
-      }
-
-      // Connection-level EventSource error: reconnect with capped exponential backoff
-      if (es.readyState === EventSource.CLOSED) {
-        scheduleReconnect();
-      }
-    });
-
-    es.addEventListener("ok", () => {
-      dismissOverlay();
-    });
+    if (msg.type === "update" || msg.type === "error" || msg.type === "ok") {
+      queue.push(msg);
+      drain();
+    }
   }
 
   function scheduleReconnect() {
-    if (reconnectTimer !== null) return;
-    const delay = reconnectDelay;
-    reconnectDelay = Math.min(reconnectDelay * 2, 4000);
-    reconnectTimer = window.setTimeout(() => {
-      reconnectTimer = null;
-      connect();
-    }, delay);
+    if (closed || reloading || timer !== null) return;
+    const wait = delay;
+    delay = Math.min(delay * 2, maxDelay);
+    timer = schedule(() => {
+      timer = null;
+      if (!closed && !reloading) connect();
+    }, wait);
   }
 
-  window.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && overlayHost) {
-      dismissOverlay();
+  function connect() {
+    if (closed || reloading || !WebSocketCtor) return;
+    const url = resolveWsUrl(wsUrl, win?.location ?? globalThis.location);
+    const ws = new WebSocketCtor(url);
+    socket = ws;
+    ws.onopen = () => {
+      if (ws !== socket) return;
+      delay = initialDelay;
+    };
+    ws.onmessage = (e) => {
+      if (ws !== socket) return;
+      handleMessage(e.data);
+    };
+    const onDisconnect = () => {
+      if (ws !== socket) return;
+      cleanupConnection();
+      scheduleReconnect();
+    };
+    ws.onerror = onDisconnect;
+    ws.onclose = onDisconnect;
+  }
+
+  const onKeyDown = (e) => {
+    if (e && e.key === "Escape" && host) clearOverlay();
+  };
+
+  const onWindowError = (e) => {
+    if (closed || reloading) return;
+    const err = e && e.error;
+    if (err instanceof Error) {
+      showRuntimeErrors([{
+        file: e.filename || "",
+        line: e.lineno || 0,
+        column: e.colno || 0,
+        code: err.name && err.name !== "Error" ? err.name : "",
+        message: err.message || String(err),
+        frame: err.stack || "",
+      }]);
+    } else {
+      showRuntimeErrors([{
+        file: (e && e.filename) || "",
+        line: (e && e.lineno) || 0,
+        column: (e && e.colno) || 0,
+        code: "",
+        message: (e && e.message) || String(err ?? "Runtime error"),
+        frame: "",
+      }]);
     }
-  });
+  };
 
-  window.addEventListener("error", (ev) => {
-    const err = ev.error;
-    showOverlay(
-      [
-        {
-          file: ev.filename || "",
-          line: ev.lineno || 0,
-          col: ev.colno || 0,
-          code: err?.name || "RuntimeError",
-          message: err?.stack || ev.message || "Uncaught error",
-        },
-      ],
-      "Uncaught Runtime Error"
-    );
-  });
+  const onUnhandledRejection = (e) => {
+    if (closed || reloading) return;
+    showRuntimeErrors([e ? e.reason : "Unhandled promise rejection"]);
+  };
 
-  window.addEventListener("unhandledrejection", (ev) => {
-    const reason = ev.reason;
-    const isErr = reason instanceof Error;
-    showOverlay(
-      [
-        {
-          file: "",
-          line: 0,
-          col: 0,
-          code: isErr ? reason.name : "UnhandledRejection",
-          message: isErr
-            ? reason.stack || reason.message
-            : typeof reason === "string"
-              ? reason
-              : JSON.stringify(reason, null, 2),
-        },
-      ],
-      "Unhandled Promise Rejection"
-    );
-  });
+  if (win && typeof win.addEventListener === "function") {
+    win.addEventListener("keydown", onKeyDown);
+    win.addEventListener("error", onWindowError);
+    win.addEventListener("unhandledrejection", onUnhandledRejection);
+  }
 
   connect();
-})();
+
+  return {
+    close() {
+      if (closed) return;
+      closed = true;
+      queue = [];
+      cleanupConnection();
+      clearOverlay();
+      if (win && typeof win.removeEventListener === "function") {
+        win.removeEventListener("keydown", onKeyDown);
+        win.removeEventListener("error", onWindowError);
+        win.removeEventListener("unhandledrejection", onUnhandledRejection);
+      }
+    },
+    clearOverlay,
+    showCompileErrors,
+    showRuntimeErrors,
+    get overlay() { return host; },
+    get lastBuild() { return lastBuild; },
+  };
+}
+
+if (
+  typeof window !== "undefined" &&
+  typeof document !== "undefined" &&
+  typeof WebSocket !== "undefined" &&
+  typeof location !== "undefined" &&
+  (location.protocol === "http:" || location.protocol === "https:") &&
+  !window.__blsDevClientManual
+) {
+  const build = new URL(import.meta.url).searchParams.get("build");
+  startDevClient(build === null ? {} : { build: Number(build) });
+}

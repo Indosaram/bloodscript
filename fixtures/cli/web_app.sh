@@ -1,5 +1,5 @@
 # examples/web-app from nothing: checks, tests, builds, runs on Node and Bun, and does not build when the page reaches the database.
-cp "$root"/examples/web-app/* . 2>/dev/null
+cp -R "$root"/examples/web-app/. .
 "$bls" check
 "$bls" test | grep -v "ExperimentalWarning\|--trace-warnings"
 "$bls" build | grep -c wrote

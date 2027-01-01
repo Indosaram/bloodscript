@@ -1,5 +1,5 @@
 # examples/web-app in Chromium and WebKit, served by Node and Bun. What each prints is what the first does.
-cp "$root"/examples/web-app/* . 2>/dev/null
+cp -R "$root"/examples/web-app/. .
 "$bls" build | grep -c wrote
 use() { node "$root/fixtures/cli/web_app.mjs" "$1" 2>&1; }
 BLS_BROWSER=chromium use node | tee first

@@ -41,12 +41,128 @@ pub fn check_types_opts(
         if c.reused { out.reused += 1 } else { out.checked.push(c.id.clone()) }
     }
     // How views fit into each other is only known for the whole program too.
-    if out.diags.is_empty() { for d in js.check_nesting(g) { out.diags.push(d.clone()) } }
+    if out.diags.is_empty() {
+        for d in check_nesting_cached(g, mut store, project, compiler) { out.diags.push(d.clone()) }
+    }
     // What a `@wasm` function reaches is only known for the whole program.
     if out.diags.is_empty() {
         if wasm.build_module(g, false) is .Some(built) {
             for d in built.diags { out.diags.push(d.clone()) }
             out.wasm_built = PrebuiltWasm { inner: .Some(built) }
+        }
+    }
+    out
+}
+
+/// Cache per-module HTML nesting results keyed by the module's views, imports, and transitive dependency hashes.
+/// Modules in or depending on import cycles are checked directly without caching.
+pub fn check_nesting_cached(
+    g: hir.Graph,
+    mut store: cache.Store,
+    project: str,
+    compiler: str,
+) -> Vec<hir.ModuleDiag> needs { std.sys.Fs } {
+    let trans_by_path: Map<str, str> = Map.new()
+    let cycle_mods: Set<str> = Set.new()
+    let dirty: Set<str> = Set.new()
+    let keys: Vec<cache.Key> = []
+    let key_mods: Vec<str> = []
+    let view_mods: Vec<str> = []
+
+    for m in g.modules {
+        let self_parts: Vec<str> = [m.path.clone()]
+        for imp in m.imports {
+            self_parts.push("i:${imp.name.text}:${imp.target.module}:${imp.target.name}")
+        }
+        let has_views = false
+        for d in m.defs {
+            if d.kind == .View {
+                has_views = true
+                self_parts.push("v:${d.id.name}:${d.start}:${d.sig_hash}:${d.body_hash}")
+            }
+        }
+        let self_hash = hir.hash_parts(self_parts)
+        let in_cycle = false
+        let trans_parts: Vec<str> = [self_hash.clone()]
+        for imp in m.imports {
+            if cycle_mods.contains(imp.target.module) {
+                in_cycle = true
+            } else if trans_by_path.get_view(imp.target.module) is .Some(h) {
+                trans_parts.push(h.to_owned())
+            } else {
+                in_cycle = true
+            }
+        }
+        if in_cycle { let _ = cycle_mods.insert(m.path.clone()) }
+        let trans_hash = hir.hash_parts(trans_parts)
+        trans_by_path.insert(m.path.clone(), trans_hash.clone())
+        if !has_views { continue }
+        view_mods.push(m.path.clone())
+        if in_cycle {
+            let _ = dirty.insert(m.path.clone())
+        } else {
+            keys.push(cache.Key {
+                space: "nest",
+                project: project.clone(),
+                compiler: compiler.clone(),
+                target: "any",
+                options: "",
+                module: m.path.clone(),
+                name: "",
+                sig_hash: self_hash,
+                body_hash: trans_hash,
+            })
+            key_mods.push(m.path.clone())
+        }
+    }
+
+    if view_mods.is_empty() { return [] }
+
+    let stored = store.get_all(keys)
+    let by_mod: Map<str, Vec<syntax.Diag>> = Map.new()
+    let miss_indices: Vec<u64> = []
+    for i in 0..keys.len() {
+        if stored[i] is .Some(entry) {
+            if !entry.value.is_empty() {
+                by_mod.insert(key_mods[i].clone(), check_decode(entry.value, 0))
+            }
+        } else {
+            let _ = dirty.insert(key_mods[i].clone())
+            miss_indices.push(i)
+        }
+    }
+
+    if !dirty.is_empty() {
+        let fresh_by_mod: Map<str, Vec<syntax.Diag>> = Map.new()
+        for md in js.check_nesting_modules(g, dirty) {
+            let list = fresh_by_mod.lookup(md.module) ?? []
+            list.push(md.diag.clone())
+            fresh_by_mod.insert(md.module.clone(), list)
+        }
+        let fresh_entries: Vec<(cache.Key, cache.Entry)> = []
+        for idx in miss_indices {
+            let mod_path = key_mods[idx]
+            let encoded = if fresh_by_mod.get_view(mod_path) is .Some(ds) {
+                check_encode(ds.clone(), 0)
+            } else {
+                ""
+            }
+            fresh_entries.push((keys[idx].clone(), cache.Entry { reads: [], value: encoded }))
+        }
+        if !fresh_entries.is_empty() {
+            let _ = store.put_all(fresh_entries)
+        }
+        for (mod_path, ds) in fresh_by_mod.entries() {
+            by_mod.insert(mod_path.clone(), ds.clone())
+        }
+    }
+
+    let out: Vec<hir.ModuleDiag> = []
+    for mod_path in view_mods {
+        if by_mod.get_view(mod_path) is .Some(ds) {
+            for d in ds {
+                out.push(hir.ModuleDiag { module: mod_path.clone(), diag: d.clone() })
+            }
         }
     }
     out

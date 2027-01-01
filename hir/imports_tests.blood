@@ -12,3 +12,33 @@ test "t3_changed_import_changes_signature" {
     let two = imports_test_sig("import { Todo } from \"./two\"\nfn f(t: Todo) -> Todo { t }\n")
     assert one != two
 }
+
+test "t3_changed_import_alias_changes_signature" {
+    let one = imports_test_sig("import { Todo } from \"./one\"\nfn f(t: Todo) -> Todo { t }\n")
+    let two = imports_test_sig("import { Todo as Item } from \"./one\"\nfn f(t: Todo) -> Todo { t }\n")
+    assert one != two
+}
+
+test "t3_import_as_resolves_target" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/model.bls", std.bytes.of_str("export struct Page { title: str }\n"))?
+        std.sys.Fs.write("/p/app.bls", std.bytes.of_str("import { Page as TaskPage } from \"./model.bls\"\nfn title(p: TaskPage) -> str { p.title }\n"))?
+        let g = load("/p", "app.bls")
+        assert g.diags.is_empty()
+        let found = false
+        for m in g.modules {
+            if m.path == "app.bls" {
+                assert m.imports.len() == 1
+                assert m.imports[0].name.text == "TaskPage"
+                assert m.imports[0].target == DefId { module: "model.bls", name: "Page" }
+                found = true
+            }
+        }
+        assert found
+
+        std.sys.Fs.write("/p/bad.bls", std.bytes.of_str("import { Nope as TaskPage } from \"./model.bls\"\n"))?
+        let bad = load("/p", "bad.bls")
+        assert bad.diags.len() == 1 && bad.diags[0].diag.code == "E_IMPORT_NAME"
+    }
+}

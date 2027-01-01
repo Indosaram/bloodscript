@@ -1,0 +1,690 @@
+import { Dom, Http, HttpError, Response } from "std/web"
+import { Comment, NewComment, State, Task, TaskPage, User } from "./model.bls"
+import { AuthView } from "./views/auth.blsx"
+import { TaskDetailView } from "./views/task_detail.blsx"
+import { TaskFormView } from "./views/task_form.blsx"
+import { TaskListView } from "./views/task_list.blsx"
+
+enum AuthOverride {
+    FromServer,
+    SignedIn(User),
+    SignedOut,
+}
+
+fn state_param(s: State) -> str {
+    match s {
+        State.Todo => "todo"
+        State.Doing => "doing"
+        State.Done => "done"
+    }
+}
+
+fn normalize_state_filter(raw: str) -> str {
+    match raw.trim().to_lower() {
+        "todo" => "todo"
+        "doing" => "doing"
+        "done" => "done"
+        _ => ""
+    }
+}
+
+fn task_id_from_path(path: str) -> Option<i32> {
+    let segs = match Url.parse(path) { Ok(u) => u.segments(), Err(_) => [] }
+    if segs.len() != 2 || segs[0] != "tasks" { return None }
+    match segs[1].parse_i32() {
+        Some(id) if id > 0 => Some(id)
+        _ => None
+    }
+}
+
+fn route_from_url(raw: str) -> str {
+    let path = match Url.parse(raw) { Ok(u) => u.pathname, Err(_) => "/" }
+    if path == "/signup" { return "signup" }
+    if path == "/login" { return "login" }
+    if path == "/tasks/new" { return "new" }
+    if task_id_from_path(path).is_some() { return "detail" }
+    if path == "/" { "list" } else { "missing" }
+}
+
+fn authed_route_from_url(raw: str) -> str {
+    let r = route_from_url(raw)
+    if r == "login" || r == "signup" { "list" } else { r }
+}
+
+fn list_url(state: str, q: str) -> str {
+    let params: List<(str, str)> = []
+    if state != "" { params.push(("state", state)) }
+    if q != "" { params.push(("q", q)) }
+    Url.build("/", params)
+}
+
+fn tasks_api_url(state: str, q: str, before: str, count: i32) -> str {
+    let params: List<(str, str)> = []
+    if state != "" { params.push(("state", state)) }
+    if q != "" { params.push(("q", q)) }
+    if before != "" { params.push(("before", before)) }
+    params.push(("count", "${count}"))
+    Url.build("/api/tasks", params)
+}
+
+async fn fetch_me() -> Option<User> needs { Http } fails str {
+    let r = try { await Http.get("/api/me")? } catch {
+        Network(why) => { fail why }
+        Timeout => { fail "The server took too long." }
+    }
+    if r.status == 401 { return None }
+    if r.status != 200 { fail "Could not check your session." }
+    Some(Json.parse<User>(r.body)?)
+}
+
+async fn fetch_users() -> List<User> needs { Http } fails str {
+    let r = try { await Http.get("/api/users")? } catch {
+        Network(why) => { fail why }
+        Timeout => { fail "The server took too long." }
+    }
+    if r.status != 200 { fail "Could not load team members." }
+    Json.parse<List<User>>(r.body)?
+}
+
+async fn fetch_tasks(state: str, q: str, before: str, count: i32) -> TaskPage needs { Http } fails str {
+    let r = try { await Http.get(tasks_api_url(state, q, before, count))? } catch {
+        Network(why) => { fail why }
+        Timeout => { fail "The server took too long." }
+    }
+    if r.status != 200 {
+        fail if r.body.trim() != "" { r.body } else { "Could not load tasks." }
+    }
+    Json.parse<TaskPage>(r.body)?
+}
+
+async fn fetch_task(task_id: i32) -> Option<Task> needs { Http } fails str {
+    let r = try { await Http.get("/api/tasks/${task_id}")? } catch {
+        Network(why) => { fail why }
+        Timeout => { fail "The server took too long." }
+    }
+    if r.status == 404 { return None }
+    if r.status != 200 { fail "Could not load task." }
+    Some(Json.parse<Task>(r.body)?)
+}
+
+async fn fetch_comments(task_id: i32) -> List<Comment> needs { Http } fails str {
+    let r = try { await Http.get("/api/tasks/${task_id}/comments")? } catch {
+        Network(why) => { fail why }
+        Timeout => { fail "The server took too long." }
+    }
+    if r.status == 404 { return [] }
+    if r.status != 200 { fail "Could not load comments." }
+    Json.parse<List<Comment>>(r.body)?
+}
+
+async fn post_json(url: str, body: str) -> Result<str, str> needs { Http } {
+    let r = try { await Http.post(url, body)? } catch {
+        Network(_) => { return Err("Could not reach the server. Try again.") }
+        Timeout => { return Err("The server took too long to answer. Try again.") }
+    }
+    if r.status < 300 {
+        Ok(r.body)
+    } else {
+        Err(if r.body.trim() != "" { r.body } else { "The server refused that change." })
+    }
+}
+
+fn merge_unique(existing: List<Task>, incoming: List<Task>) -> List<Task> {
+    let seen: Set<i32> = Set.new()
+    for t in existing { let _ = seen.add(t.id) }
+    let extra: List<Task> = []
+    for t in incoming {
+        if !seen.has(t.id) {
+            let _ = seen.add(t.id)
+            extra.push(t)
+        }
+    }
+    existing.concat(extra)
+}
+
+view LoadingBar() {
+    <div class="loading-box" role="status" aria-live="polite">
+        <span class="unseen">Loading…</span>
+        <div class="skeleton"></div>
+        <div class="skeleton short"></div>
+    </div>
+}
+
+view BoardListPage(
+    filter_state: str,
+    search_q: str,
+    on_filter: Fn(str) -> () needs { Dom, Http },
+    on_search: Fn(str) -> () needs { Dom, Http },
+    on_open: Fn(Task) -> () needs { Dom, Http },
+    on_new: Fn() -> () needs { Dom },
+) needs { Http } client needs { Dom, Http } {
+    resource initial_page = fetch_tasks(filter_state, search_q, "", 100)
+    signal local_page: Option<TaskPage> = None
+    signal loading_more = false
+    signal reached_end = false
+    signal error_msg = ""
+    signal last_key = "${filter_state}\n${search_q}"
+
+    effect {
+        let k = "${filter_state}\n${search_q}"
+        if k != last_key {
+            last_key = k
+            local_page = None
+            reached_end = false
+            error_msg = ""
+        }
+    }
+
+    let current_page = fn() -> TaskPage {
+        match local_page {
+            Some(p) => p
+            None => initial_page.get() ?? TaskPage { tasks: [], total: 0 }
+        }
+    }
+
+    let load_more = async fn() {
+        let cur = current_page()
+        if loading_more || reached_end || cur.tasks.is_empty() { return }
+        let last = cur.tasks[cur.tasks.len() - 1]
+        let cursor = "${last.changed_ms}:${last.id}"
+        loading_more = true
+        let res = try {
+            let next_page = await fetch_tasks(filter_state, search_q, cursor, 100)?
+            Ok(next_page)
+        } catch {
+            why => Err(why)
+        }
+        loading_more = false
+        match res {
+            Ok(next_page) => {
+                if next_page.tasks.len() < 100 { reached_end = true }
+                let latest = current_page()
+                local_page = Some(TaskPage {
+                    tasks: merge_unique(latest.tasks, next_page.tasks),
+                    total: next_page.total,
+                })
+            }
+            Err(why) => {
+                error_msg = why
+            }
+        }
+    }
+
+    let change_state = fn(task: Task, next: State) {
+        let old_state = task.state
+        if old_state == next { return }
+        let cur = current_page()
+        let updated = Task { state: next, ..task }
+        local_page = Some(TaskPage {
+            tasks: cur.tasks.map(fn(t) { if t.id == task.id { updated } else { t } }),
+            total: cur.total,
+        })
+        error_msg = ""
+        spawn(async fn() {
+            let res = await post_json("/api/tasks/${task.id}/state", Json.text(next))
+            let latest = current_page()
+            match res {
+                Ok(body) => {
+                    let confirmed = try { Json.parse<Task>(body)? } catch { _ => updated }
+                    local_page = Some(TaskPage {
+                        tasks: latest.tasks.map(fn(t) { if t.id == task.id { confirmed } else { t } }),
+                        total: latest.total,
+                    })
+                }
+                Err(why) => {
+                    let reverted = Task { state: old_state, ..task }
+                    local_page = Some(TaskPage {
+                        tasks: latest.tasks.map(fn(t) { if t.id == task.id { reverted } else { t } }),
+                        total: latest.total,
+                    })
+                    error_msg = "Could not move \"${task.title}\" to ${state_param(next)}: ${why}"
+                }
+            }
+        }())
+    }
+
+    derived active_page = match local_page {
+        Some(p) => p
+        None => initial_page.get() ?? TaskPage { tasks: [], total: 0 }
+    }
+
+    <Suspense fallback={<LoadingBar/>} error={<p class="alert error" role="alert">Could not load tasks. Reload the page to try again.</p>}>
+        <TaskListView
+            tasks={active_page.tasks}
+            total={if reached_end { active_page.tasks.len() } else { active_page.total }}
+            loading={initial_page.is_loading() && local_page.is_none()}
+            loading_more={loading_more}
+            filter_state={filter_state}
+            search_q={search_q}
+            error_msg={error_msg}
+            on_filter={on_filter}
+            on_search={on_search}
+            on_open={on_open}
+            on_new={on_new}
+            on_change_state={change_state}
+            on_load_more={fn() { spawn(load_more()) }}
+            on_dismiss_error={fn() { error_msg = "" }}
+        />
+    </Suspense>
+}
+
+view NewTaskPage(
+    on_created: Fn(Task) -> () needs { Dom, Http },
+    on_cancel: Fn() -> () needs { Dom },
+) needs { Http } client needs { Dom, Http } {
+    resource initial_users = fetch_users()
+
+    <Suspense fallback={<LoadingBar/>} error={<p class="alert error" role="alert">Could not load team members.</p>}>
+        <TaskFormView
+            users={initial_users.get() ?? []}
+            on_created={on_created}
+            on_cancel={on_cancel}
+        />
+    </Suspense>
+}
+
+view DetailPage(
+    task_id: i32,
+    on_back: Fn() -> () needs { Dom },
+    on_deleted: Fn() -> () needs { Dom },
+) needs { Http } client needs { Dom, Http } {
+    resource initial_task = fetch_task(task_id)
+    resource initial_comments = fetch_comments(task_id)
+    signal local_task: Option<Task> = None
+    signal local_comments: Option<List<Comment>> = None
+    signal error_msg = ""
+    signal last_id = task_id
+
+    effect {
+        if task_id != last_id {
+            last_id = task_id
+            local_task = None
+            local_comments = None
+            error_msg = ""
+        }
+    }
+
+    let change_state = fn(task: Task, next: State) {
+        let old_state = task.state
+        if old_state == next { return }
+        let updated = Task { state: next, ..task }
+        local_task = Some(updated)
+        error_msg = ""
+        spawn(async fn() {
+            let res = await post_json("/api/tasks/${task.id}/state", Json.text(next))
+            match res {
+                Ok(body) => {
+                    let confirmed = try { Json.parse<Task>(body)? } catch { _ => updated }
+                    local_task = Some(confirmed)
+                }
+                Err(why) => {
+                    local_task = Some(Task { state: old_state, ..task })
+                    error_msg = "Could not move \"${task.title}\" to ${state_param(next)}: ${why}"
+                }
+            }
+        }())
+    }
+
+    let add_comment = async fn(task: Task, text: str) -> str needs { Http } {
+        let res = await post_json("/api/tasks/${task.id}/comments", Json.text(NewComment { text }))
+        match res {
+            Ok(body) => {
+                let created = try { Json.parse<Comment>(body)? } catch {
+                    _ => { return "The server returned an unreadable comment." }
+                }
+                let base_comments = match local_comments {
+                    Some(cs) => cs
+                    None => initial_comments.get() ?? []
+                }
+                local_comments = Some(base_comments.concat([created]))
+                local_task = Some(Task { comments: task.comments + 1, ..task })
+                ""
+            }
+            Err(why) => why
+        }
+    }
+
+    let delete_task = fn(task: Task) {
+        spawn(async fn() {
+            let res = await post_json("/api/tasks/${task.id}/delete", "")
+            match res {
+                Ok(_) => { on_deleted() }
+                Err(why) => { error_msg = "Could not delete task: ${why}" }
+            }
+        }())
+    }
+
+    derived active_task = match local_task {
+        Some(t) => Some(t)
+        None => initial_task.get() ?? None
+    }
+    derived active_comments = match local_comments {
+        Some(cs) => cs
+        None => initial_comments.get() ?? []
+    }
+
+    <Suspense fallback={<LoadingBar/>} error={<p class="alert error" role="alert">Could not load task.</p>}>
+        {match active_task {
+            Some(t) => <TaskDetailView
+                task={t}
+                comments={active_comments}
+                loading_comments={initial_comments.is_loading() && local_comments.is_none()}
+                error_msg={error_msg}
+                on_back={on_back}
+                on_change_state={change_state}
+                on_add_comment={add_comment}
+                on_delete={delete_task}
+            />
+            None => <section class="panel detail-panel">
+                <div class="section-head">
+                    <button class="back-link" type="button" on:click={fn() { on_back() }}>Back to tasks</button>
+                </div>
+                <h1>Task not found</h1>
+                <p class="muted">That task does not exist or has been deleted.</p>
+            </section>
+        }}
+    </Suspense>
+}
+
+view AuthedShell(
+    user: User,
+    initial_url: str,
+    on_logout: Fn() -> () needs { Dom },
+) needs { Http } client needs { Dom, Http } {
+    let initial = Url.parse(initial_url)
+    signal route = authed_route_from_url(initial_url)
+    signal filter_state = match initial { Ok(u) => normalize_state_filter(u.param("state") ?? ""), Err(_) => "" }
+    signal search_q = match initial { Ok(u) => u.param("q") ?? "", Err(_) => "" }
+    signal detail_id: Option<i32> = match initial { Ok(u) => task_id_from_path(u.pathname), Err(_) => None }
+
+    let sync_from_url = fn(raw: str) {
+        let next_route = authed_route_from_url(raw)
+        route = next_route
+        match Url.parse(raw) {
+            Ok(parsed) => {
+                if next_route == "list" {
+                    filter_state = normalize_state_filter(parsed.param("state") ?? "")
+                    search_q = parsed.param("q") ?? ""
+                    detail_id = None
+                } else if next_route == "detail" {
+                    detail_id = task_id_from_path(parsed.pathname)
+                } else {
+                    detail_id = None
+                }
+            }
+            Err(_) => {
+                if next_route == "list" {
+                    filter_state = ""
+                    search_q = ""
+                }
+                detail_id = None
+            }
+        }
+    }
+
+    effect {
+        let p = match Url.parse(Dom.location()) { Ok(u) => u.pathname, Err(_) => "/" }
+        if p == "/login" || p == "/signup" {
+            Dom.replace_url("/")
+        }
+        Dom.on_url(sync_from_url)
+    }
+
+    let go_list = fn() {
+        route = "list"
+        detail_id = None
+        Dom.push_url(list_url(filter_state, search_q))
+        Dom.set_title("Team board")
+    }
+
+    let go_new = fn() {
+        route = "new"
+        detail_id = None
+        Dom.push_url("/tasks/new")
+        Dom.set_title("New task — Team board")
+    }
+
+    let go_task = fn(t: Task) {
+        detail_id = Some(t.id)
+        route = "detail"
+        Dom.push_url("/tasks/${t.id}")
+        Dom.set_title("${t.title} — Team board")
+    }
+
+    let on_filter = fn(st: str) {
+        filter_state = st
+        Dom.push_url(list_url(st, search_q))
+    }
+
+    let on_search = fn(q: str) {
+        search_q = q
+        Dom.push_url(list_url(filter_state, q))
+    }
+
+    let logout = async fn() {
+        let _ = await post_json("/api/logout", "")
+        Dom.push_url("/login")
+        Dom.set_title("Sign in — Team board")
+        on_logout()
+    }
+
+    <div class="app-shell">
+        <a class="skip-link" href="#main-content">Skip to main content</a>
+        <header class="top-bar">
+            <div class="top-bar-inner">
+                <button class="brand-btn" type="button" on:click={fn() {
+                    filter_state = ""
+                    search_q = ""
+                    route = "list"
+                    detail_id = None
+                    Dom.push_url("/")
+                    Dom.set_title("Team board")
+                }}>
+                    <svg class="logo-mark" viewBox="0 0 24 24" aria-hidden="true">
+                        <rect x="3" y="4" width="5" height="16" rx="1.5"/>
+                        <rect x="10" y="4" width="5" height="11" rx="1.5"/>
+                        <rect x="17" y="4" width="4" height="7" rx="1.5"/>
+                    </svg>
+                    <span>Team board</span>
+                </button>
+                <nav class="top-nav" aria-label="Account">
+                    <span class="user-badge">{user.name}</span>
+                    <button class="btn small" type="button" on:click={fn() { spawn(logout()) }}>Log out</button>
+                </nav>
+            </div>
+        </header>
+
+        <main id="main-content" class="main-wrap" tabindex="-1">
+            {match route {
+                "missing" => <section class="panel">
+                    <h1>There is nothing here</h1>
+                    <p class="muted">Check the address, or go to the <a href="/">tasks</a>.</p>
+                </section>
+                "new" => <NewTaskPage on_created={go_task} on_cancel={go_list}/>
+                "detail" => match detail_id {
+                    Some(tid) => <DetailPage task_id={tid} on_back={go_list} on_deleted={go_list}/>
+                    None => <BoardListPage
+                        filter_state={filter_state}
+                        search_q={search_q}
+                        on_filter={on_filter}
+                        on_search={on_search}
+                        on_open={go_task}
+                        on_new={go_new}
+                    />
+                }
+                _ => <BoardListPage
+                    filter_state={filter_state}
+                    search_q={search_q}
+                    on_filter={on_filter}
+                    on_search={on_search}
+                    on_open={go_task}
+                    on_new={go_new}
+                />
+            }}
+        </main>
+    </div>
+}
+
+export view App(url: str) needs { Http } client needs { Dom, Http } {
+    if route_from_url(url) == "missing" { Page.not_found() }
+    resource initial_me = fetch_me()
+    signal auth_override: AuthOverride = AuthOverride.FromServer
+    signal auth_mode = if route_from_url(url) == "signup" { "signup" } else { "login" }
+    signal authed_start_url = url
+
+    effect {
+        Dom.on_url(fn(raw: str) {
+            let r = route_from_url(raw)
+            if r == "signup" { auth_mode = "signup" } else if r == "login" { auth_mode = "login" }
+        })
+    }
+
+    derived current_user = match auth_override {
+        FromServer => initial_me.get() ?? None
+        SignedIn(u) => Some(u)
+        SignedOut => None
+    }
+
+    <Suspense fallback={
+        <div class="app-shell">
+            <main id="main-content" class="main-wrap" tabindex="-1">
+                <LoadingBar/>
+            </main>
+        </div>
+    } error={
+        <div class="app-shell">
+            <main id="main-content" class="main-wrap" tabindex="-1">
+                <p class="alert error" role="alert">Could not reach the server. Reload the page to try again.</p>
+            </main>
+        </div>
+    }>
+        {match current_user {
+            Some(user) => <AuthedShell
+                user={user}
+                initial_url={authed_start_url}
+                on_logout={fn() {
+                    auth_mode = "login"
+                    auth_override = AuthOverride.SignedOut
+                }}
+            />
+            None => <div class="app-shell">
+                <a class="skip-link" href="#main-content">Skip to main content</a>
+                <main id="main-content" class="main-wrap" tabindex="-1">
+                    <AuthView
+                        mode={auth_mode}
+                        on_switch={fn(next) {
+                            auth_mode = next
+                            Dom.push_url("/${next}")
+                        }}
+                        on_authed={fn(user: User) {
+                            let cur_r = route_from_url(authed_start_url)
+                            if cur_r == "login" || cur_r == "signup" {
+                                authed_start_url = "/"
+                                Dom.push_url("/")
+                            } else {
+                                Dom.push_url(authed_start_url)
+                            }
+                            Dom.set_title("Team board")
+                            auth_override = AuthOverride.SignedIn(user)
+                        }}
+                    />
+                </main>
+            </div>
+        }}
+    </Suspense>
+}
+
+provide FakeDom for Dom {
+    fn set_title(title: str) { }
+    fn focus(id: str) { }
+    fn location() -> str { "/" }
+    fn navigate(url: str) { }
+}
+
+provide AuthedHttp for Http {
+    async fn get(url: str) -> Response fails HttpError {
+        if url == "/api/me" {
+            return Response { status: 200, body: "{\"id\":1,\"name\":\"Alice\"}" }
+        }
+        if url == "/api/users" {
+            return Response { status: 200, body: "[{\"id\":1,\"name\":\"Alice\"},{\"id\":2,\"name\":\"Bob\"}]" }
+        }
+        if url == "/api/tasks/1" {
+            return Response { status: 200, body: "{\"id\":1,\"title\":\"Ship board\",\"text\":\"Finish UI\",\"state\":\"Todo\",\"assignee\":{\"id\":1,\"name\":\"Alice\"},\"comments\":1,\"changed_ms\":1000}" }
+        }
+        if url == "/api/tasks/2" {
+            return Response { status: 200, body: "{\"id\":2,\"title\":\"Write tests\",\"text\":\"Cover flows\",\"state\":\"Todo\",\"assignee\":null,\"comments\":0,\"changed_ms\":2000}" }
+        }
+        if url.starts_with("/api/tasks/1/comments") {
+            return Response { status: 200, body: "[{\"id\":10,\"author\":{\"id\":2,\"name\":\"Bob\"},\"text\":\"Looks good\",\"at_ms\":1000}]" }
+        }
+        if url.starts_with("/api/tasks/2/comments") {
+            return Response { status: 200, body: "[]" }
+        }
+        if url.starts_with("/api/tasks") {
+            return Response { status: 200, body: "{\"tasks\":[{\"id\":1,\"title\":\"Ship board\",\"text\":\"Finish UI\",\"state\":\"Todo\",\"assignee\":{\"id\":1,\"name\":\"Alice\"},\"comments\":1,\"changed_ms\":1000}],\"total\":1}" }
+        }
+        Response { status: 404, body: "Not found" }
+    }
+    async fn post(url: str, body: str) -> Response fails HttpError {
+        if url == "/api/tasks/1/state" {
+            return Response { status: 500, body: "Database busy" }
+        }
+        if url == "/api/tasks/1/comments" {
+            return Response { status: 201, body: "{\"id\":11,\"author\":{\"id\":1,\"name\":\"Alice\"},\"text\":\"Added note\",\"at_ms\":2000}" }
+        }
+        if url == "/api/tasks" {
+            return Response { status: 201, body: "{\"id\":2,\"title\":\"Write tests\",\"text\":\"Cover flows\",\"state\":\"Todo\",\"assignee\":null,\"comments\":0,\"changed_ms\":2000}" }
+        }
+        Response { status: 200, body: "" }
+    }
+}
+
+provide UnauthedHttp for Http {
+    async fn get(url: str) -> Response fails HttpError {
+        if url == "/api/me" { return Response { status: 401, body: "Not signed in." } }
+        Response { status: 404, body: "Not found" }
+    }
+    async fn post(url: str, body: str) -> Response fails HttpError {
+        Response { status: 401, body: "Wrong name or password." }
+    }
+}
+
+test "unauthenticated visit shows login form and validates input" {
+    provide UnauthedHttp, FakeDom {
+        let p = Page.open(<App url="/"/>)
+        await p.settle()
+        assert_eq(p.text("#auth-title"), "Sign in")
+        p.click("button[type=\"submit\"]")
+        assert(p.text("#auth-error").len() > 0)
+        assert_eq(p.attr("#auth-name", "aria-invalid"), Some("true"))
+        p.click(".link-btn")
+        assert_eq(p.text("#auth-title"), "Create an account")
+    }
+}
+
+test "authenticated board loads total count from API" {
+    provide AuthedHttp, FakeDom {
+        let p = Page.open(<App url="/"/>)
+        await p.settle()
+        assert_eq(p.text("#board-heading"), "Tasks")
+        assert_eq(p.text(".board-meta"), "1 of 1 tasks shown")
+    }
+}
+
+test "new task form validates and submits to detail view" {
+    provide AuthedHttp, FakeDom {
+        let p = Page.open(<App url="/"/>)
+        await p.settle()
+        p.click("#new-task-btn")
+        await p.settle()
+        assert_eq(p.text("#new-task-heading"), "New task")
+        p.click(".task-form button[type=\"submit\"]")
+        assert(p.text("#task-form-error").len() > 0)
+        p.fill("#task-title", "Write tests")
+        p.fill("#task-text", "Cover flows")
+        p.click(".task-form button[type=\"submit\"]")
+        await p.settle()
+        assert_eq(p.text("#detail-title"), "Write tests")
+    }
+}

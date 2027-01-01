@@ -63,7 +63,7 @@ Lint rules can find some of these in TypeScript. BloodScript needs none.
 npm install -g bloodscript
 ```
 
-This installs `bls` for macOS and Linux, on ARM and x64. It is one program with no npm dependencies. Then make a project:
+This installs `bls` for macOS arm64, Linux x64, Linux arm64, and Windows x64. It is one program with no npm dependencies. Then make a project:
 
 ```
 bls new demo && cd demo
@@ -76,14 +76,17 @@ node out/main.js
 
 `bls guide` explains the language in one page, and `bls guide std` lists everything built in. A new project has an `AGENTS.md` that sends coding agents there first.
 
+For local development with hot refresh, run `bls dev` (default `http://127.0.0.1:5173`). To serve a finished build without compiling, run `bls serve` (default `out` on `http://127.0.0.1:4173`). Both need [Bun](https://bun.sh); see [docs/dev.md](docs/dev.md) for options and what hot refresh keeps.
+
 To build `bls` itself, use Blood 0.0.28: `blood build cli.main --release -o out/bls`.
 
 ## Examples
 
 - [examples/web-app](examples/web-app) is a whole application: a streamed page, a form, a dialog, arithmetic in WebAssembly, and a server for Node and Bun. Run it with `bls build && node out/main.js` in that directory.
+- [examples/board](examples/board) is a task board for a team: accounts, sessions, SQLite, 10,000 tasks in a list, and every page from the server, with no JavaScript of its own. `bls dev` in that directory runs all of it.
 - [examples/site](examples/site) is a static site: `bls build` turns every file below `pages/` into HTML, one page per recipe, and only the parts inside `<Island>` get JavaScript. Put `out/site` on any static host.
 - [site](site) is the landing page, made the same way. Its demos are islands.
 
 ## Documentation
 
-[docs/semantics.md](docs/semantics.md) describes the language, [docs/grammar.md](docs/grammar.md) its syntax, and [docs/js-abi.md](docs/js-abi.md) what the compiler writes.
+[docs/semantics.md](docs/semantics.md) describes the language, [docs/grammar.md](docs/grammar.md) its syntax, [docs/js-abi.md](docs/js-abi.md) what the compiler writes, and [docs/dev.md](docs/dev.md) covers `bls dev`, `bls serve`, and hot refresh.

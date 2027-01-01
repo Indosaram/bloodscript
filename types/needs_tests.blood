@@ -154,10 +154,28 @@ test "t5_wasm_has_no_services" {
 test "t5_targets_limit_entries" {
     let db = "import { Db } from \"std/server\"\nasync fn main() needs { Db } { }\n"
     assert needs_test_target(db, .Server) == "" && needs_test_target(db, .Browser) == "E_TARGET E_TARGET"
+    let crypto = "import { Crypto } from \"std/server\"\nasync fn main() needs { Crypto } { }\n"
+    assert needs_test_target(crypto, .Server) == "" && needs_test_target(crypto, .Browser) == "E_TARGET"
+    assert needs_test_target(crypto, .Shared) == "E_TARGET"
+    let env = "import { Env } from \"std/server\"\nfn main() needs { Env } { }\n"
+    assert needs_test_target(env, .Server) == "" && needs_test_target(env, .Browser) == "E_TARGET E_TARGET"
+    assert needs_test_target(env, .Shared) == "E_TARGET E_TARGET"
+    let sqlite = "import { Sqlite } from \"std/server\"\nasync fn main() needs { Sqlite } { }\n"
+    assert needs_test_target(sqlite, .Server) == "" && needs_test_target(sqlite, .Browser) == "E_TARGET E_TARGET"
+    assert needs_test_target(sqlite, .Shared) == "E_TARGET E_TARGET"
     let dom = "import { Dom } from \"std/web\"\nfn main() needs { Dom } { Dom.focus(\"a\") }\n"
     assert needs_test_target(dom, .Browser) == "" && needs_test_target(dom, .Server) == "E_TARGET"
     // A server may render a view whose handlers use the browser.
     let view = "import { Dom } from \"std/web\"\nexport view App() client needs { Dom } { <i/> }\n"
     assert needs_test_target(view, .Browser) == "" && needs_test_target(view, .Server) == ""
     assert needs_test_target(view, .Shared) == "E_TARGET E_TARGET"
+    // Server is available only on the Server target.
+    let srv = "import { HttpResponse, Request, Server, ServerError } from \"std/server\"\nasync fn answer(req: Request) -> HttpResponse { HttpResponse.text(200, req.url.pathname) }\nexport async fn main() needs { Server } fails ServerError { await Server.serve(answer)? }\n"
+    assert needs_test_target(srv, .Server) == "" && needs_test_target(srv, .Browser) == "E_TARGET E_TARGET"
+    assert needs_test_target(srv, .Shared) == "E_TARGET E_TARGET"
+    // Server.serve propagates handler needs through <effect e>.
+    let srv_db_ok = "import { Db, HttpResponse, Request, Server, ServerError } from \"std/server\"\nasync fn answer(req: Request) -> HttpResponse needs { Db } { try { let _ = await Db.execute(\"x\", [])? } catch { _ => {} }\n HttpResponse.text(200, \"\") }\nexport async fn main() needs { Db, Server } fails ServerError { await Server.serve(answer)? }\n"
+    assert needs_test_codes(srv_db_ok) == ""
+    let srv_db_missing = "import { Db, HttpResponse, Request, Server, ServerError } from \"std/server\"\nasync fn answer(req: Request) -> HttpResponse needs { Db } { try { let _ = await Db.execute(\"x\", [])? } catch { _ => {} }\n HttpResponse.text(200, \"\") }\nexport async fn main() needs { Server } fails ServerError { await Server.serve(answer)? }\n"
+    assert needs_test_codes(srv_db_missing).starts_with("E_NEEDS")
 }

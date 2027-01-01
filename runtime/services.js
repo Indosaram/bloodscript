@@ -1,19 +1,24 @@
+// Services that work wherever fetch and timers do, and the browser's own.
 import { Fail, None, trap } from "./core.js";
+import { adopt, batch } from "./ui.js";
 
 export const message = (e) => String(e?.message ?? e);
+// Internal symbols so renderToStream can abort open GET/HEAD requests without changing std$Http's shape.
 export const abortSignal = /*#__PURE__*/ Symbol("bls.abortSignal");
 export const aborted = /*#__PURE__*/ Symbol("bls.aborted");
 export const waitUntilSym = /*#__PURE__*/ Symbol("bls.waitUntil");
 
 const Some = (x) => ({ tag: 1, _0: x });
 
+// Browsers ignore control characters and spaces when they read a scheme.
 export const checkUrl = (url) => {
   const raw = String(url);
-  if (/^(?:javascript|vbscript|data):/i.test(raw.replace(/[\u0000-\u0020\u007f]+/g, ""))) trap("panic", "refused URL " + raw);
+  if (/^(?:javascript|vbscript|data):/i.test(raw.replace(/[\u0000-\u0020\u007f-\u00a0]+/g, ""))) trap("panic", "refused URL " + raw);
   return raw;
 };
 
-export const withUnsafeJs = (ctx) => Object.freeze({ ...ctx, std$UnsafeJs: { eval: (c) => String((0, eval)(c)).toWellFormed() } });
+export const stdUnsafeJs = () => ({ eval: (c) => String((0, eval)(c)).toWellFormed() });
+export const withUnsafeJs = (ctx) => Object.freeze({ ...ctx, std$UnsafeJs: stdUnsafeJs() });
 
 const isWebHeaders = (raw) =>
   raw !== null &&
@@ -214,6 +219,28 @@ export class BsHeaders {
   }
 }
 
+function readHeaders(h) {
+  const out = [];
+  if (!h) return out;
+  const sc = h.getSetCookie?.();
+  if (h.entries) for (const [k, v] of h.entries()) {
+    const l = k.toLowerCase();
+    if (!sc || l !== "set-cookie") out.push([l, String(v).toWellFormed()]);
+  }
+  if (sc) for (const c of sc) out.push(["set-cookie", String(c).toWellFormed()]);
+  return out;
+}
+
+export function Response_header(res, name) {
+  if (!res?.headers) return None;
+  if (res.headers instanceof BsHeaders) return res.headers.get(name);
+  const want = String(name).toLowerCase();
+  for (const [k, v] of res.headers) {
+    if (k.toLowerCase() === want) return Some(v);
+  }
+  return None;
+}
+
 const METHOD_NAMES = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
 const toMethodStr = (m) => {
@@ -276,36 +303,35 @@ const toHeaders = (h) => {
 };
 
 const makeHttpBase = (fetchImpl, ms, outer) => {
-  const run = async (url, init, timeoutMs = ms, read) => {
+  const run = async (url, init, timeoutMs = ms, read, sig) => {
     const to = timeoutMs > 0 && Number.isFinite(timeoutMs) ? AbortSignal.timeout(timeoutMs) : undefined;
-    const signal = outer && to ? AbortSignal.any([outer, to]) : (outer ?? to);
-    let res, onAbort;
+    const signal = sig && to ? AbortSignal.any([sig, to]) : (sig ?? to);
+    let res, off;
     try {
-      const work = Promise.resolve(fetchImpl(url, signal ? { ...init, signal } : (init ?? {}))).then((r) => (res = r, read ? read(r) : r));
-      if (!signal) return await work;
-      work.catch(() => {});
+      const w = Promise.resolve(fetchImpl(url, signal ? { ...init, signal } : (init ?? {}))).then((r) => (res = r, read ? read(r) : r));
+      if (!signal) return await w;
+      w.catch(() => {});
       if (signal.aborted) throw signal.reason;
-      return await Promise.race([work, new Promise((_, rej) => { onAbort = () => rej(signal.reason); signal.addEventListener("abort", onAbort, { once: true }); })]);
+      return await Promise.race([w, new Promise((_, rej) => { off = () => rej(signal.reason); signal.addEventListener("abort", off, { once: true }); })]);
     } catch (e) {
       if (signal?.aborted) res?.body?.cancel?.().catch?.(() => {});
       const err = new Fail(to?.aborted ? { tag: 1 } : { tag: 0, _0: message(e) });
-      if (outer?.aborted && !to?.aborted) err[aborted] = true;
+      if (sig?.aborted && !to?.aborted) err[aborted] = true;
       throw err;
     } finally {
-      if (onAbort) signal.removeEventListener("abort", onAbort);
+      if (off) signal.removeEventListener("abort", off);
     }
   };
-  const text = (url, init) =>
-    run(url, init, ms, async (r) => ({ status: r.status, body: (await r.text()).toWellFormed() }));
-  const post = (url, body) => text(url, { method: "POST", body });
-  return {
-    run,
-    svc: {
-      [abortSignal]: (next) => ({ get: makeHttpBase(fetchImpl, ms, next).svc.get, post }),
-      get: text,
-      post,
-    },
+  const readResp = async (r) => ({ status: r.status, body: (await r.text()).toWellFormed(), headers: readHeaders(r.headers), status_text: String(r.statusText ?? "").toWellFormed() });
+  const req = (m, url, headers, body, sig) => {
+    m = String(m || "GET").toUpperCase();
+    const init = { method: m };
+    if (body) init.body = body;
+    if (headers?.length) try { const h = new Headers(); for (const [k, v] of headers) h.append(k, v); init.headers = h; } catch (e) { return Promise.reject(new Fail({ tag: 0, _0: message(e) })); }
+    return run(url, init, ms, readResp, m === "GET" || m === "HEAD" ? sig : null);
   };
+  const mk = (sig) => ({ get: (u) => req("GET", u, 0, 0, sig), post: (u, b) => req("POST", u, 0, b), request: (m, u, h, b) => req(m, u, h, b, sig) });
+  return { run, svc: { [abortSignal]: mk, ...mk(outer) } };
 };
 
 const makeHttp = (fetchImpl, ms, outer) => {
@@ -313,7 +339,13 @@ const makeHttp = (fetchImpl, ms, outer) => {
   const send = async (req) => {
     const m = toMethodStr(req?.method);
     const init = { method: m };
-    if (req?.headers) init.headers = toHeaders(req.headers);
+    if (req?.headers) {
+      try {
+        init.headers = toHeaders(req.headers);
+      } catch (e) {
+        throw new Fail({ tag: 0, _0: message(e) });
+      }
+    }
     if (m !== "GET" && m !== "HEAD") {
       const { body, duplex } = toBodyInit(req?.body);
       if (body !== undefined) {
@@ -335,15 +367,23 @@ const makeHttp = (fetchImpl, ms, outer) => {
         headers: new BsHeaders(r.headers ?? null),
         body: { tag: 2, _0: bytes },
       };
-    });
+    }, outer);
   };
   return {
-    [abortSignal]: (next) => { const s = makeHttp(fetchImpl, ms, next); return { get: s.get, post: makeHttp(fetchImpl, ms).post, send: s.send }; },
+    [abortSignal]: (next) => {
+      const s = makeHttp(fetchImpl, ms, next);
+      return { get: s.get, post: svc.post, request: s.request, send: s.send };
+    },
     get: svc.get,
     post: svc.post,
+    request: svc.request,
     send,
   };
 };
+
+// A server gives its own "fetch" to answer requests to itself, which have no host, without the network.
+export const stdHttp = ({ httpTimeoutMs = 30000, fetch = (...a) => globalThis.fetch(...a) } = {}) =>
+  makeHttpBase(fetch, httpTimeoutMs).svc;
 
 const makeBrowserCrypto = () => {
   const cryptoFail = (msg) => new Fail({ tag: 0, _0: String(msg) });
@@ -477,18 +517,27 @@ const makeBrowserCrypto = () => {
   });
 };
 
-const baseClock = () => ({
+export const stdClock = () => ({
   now_ms: () => Date.now(),
   monotonic_ms: () => performance.now(),
   now_unix_ms: () => BigInt(Date.now()),
   sleep_ms: (ms) => new Promise((d) => setTimeout(d, ms)),
 });
-const baseDom = () => ({
-  set_title: (t) => { if (globalThis.document) document.title = String(t); },
-  focus: (id) => { const d = globalThis.document; (d?.getElementById?.(String(id)) ?? d?.querySelector?.(String(id)))?.focus?.(); },
-  location: () => String(globalThis.location?.href ?? ""),
-  navigate: (u) => { const s = checkUrl(u); if (globalThis.location) location.assign(s); },
-});
+
+export const stdRandom = () => ({ next_f64: () => Math.random() });
+
+export const stdDom = () => {
+  const g = globalThis;
+  return {
+    set_title: (t) => { if (g.document) document.title = String(t); },
+    focus: (id) => { const d = g.document; (d?.getElementById?.(String(id)) ?? d?.querySelector?.(String(id)))?.focus?.(); },
+    location: () => String(g.location?.href ?? ""),
+    navigate: (u) => { const s = checkUrl(u); if (g.location) location.assign(s); },
+    push_url: (u) => { const s = checkUrl(u); if (g.history && (!g.location?.href || new URL(s, location.href).href !== location.href)) history.pushState(null, "", s); },
+    replace_url: (u) => { const s = checkUrl(u); if (g.history) history.replaceState(null, "", s); },
+    on_url: (f) => { const go = () => batch(() => f(undefined, g.location ? location.pathname + location.search + location.hash : "")); addEventListener("popstate", go); adopt(() => removeEventListener("popstate", go)); },
+  };
+};
 
 const logFn = (m, l) => (msg, fields = []) => {
   const rec = Object.create(null);
@@ -513,8 +562,8 @@ const defaultLog = /*#__PURE__*/ Object.freeze({
 
 export const sharedServices = ({ httpTimeoutMs = 30000, fetch = (...a) => globalThis.fetch(...a), unsafeJs = false, log, crypto, waitUntil } = {}) => {
   const ctx = {
-    std$Clock: baseClock(),
-    std$Random: { next_f64: () => Math.random() },
+    std$Clock: stdClock(),
+    std$Random: stdRandom(),
     std$Http: makeHttp(fetch, httpTimeoutMs),
     std$Log: log ?? defaultLog,
   };
@@ -526,17 +575,12 @@ export const sharedServices = ({ httpTimeoutMs = 30000, fetch = (...a) => global
 export const browserServices = (options = {}) =>
   Object.freeze({
     ...sharedServices({ ...options, crypto: options.crypto ?? makeBrowserCrypto() }),
-    std$Dom: baseDom(),
+    std$Dom: stdDom(),
   });
 
 export const browserCoreServices = ({ httpTimeoutMs = 30000, fetch = (...a) => globalThis.fetch(...a) } = {}) => Object.freeze({
-  std$Clock: {
-    now_ms: Date.now,
-    monotonic_ms: () => performance.now(),
-    now_unix_ms: () => BigInt(Date.now()),
-    sleep_ms: (ms) => new Promise((d) => setTimeout(d, ms)),
-  },
-  std$Random: { next_f64: Math.random },
+  std$Clock: stdClock(),
+  std$Random: stdRandom(),
   std$Http: makeHttpBase(fetch, httpTimeoutMs).svc,
-  std$Dom: { set_title: (t) => { document.title = t; }, focus: (id) => document.getElementById(id)?.focus(), location: () => location.href, navigate: (u) => location.assign(checkUrl(u)) },
+  std$Dom: stdDom(),
 });

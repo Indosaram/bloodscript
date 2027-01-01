@@ -2,7 +2,7 @@ Package {
     name: "cli"
     version: "0.1.0"
     entry: "cli.main"
-    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Scheduler]
     deps: [
         Dep { name: "cache", caps: [.Clock, .Env, .Fs, .Random, .Stdio] },

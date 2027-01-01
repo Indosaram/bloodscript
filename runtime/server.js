@@ -1,11 +1,24 @@
+// Services for Node and Bun.
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { Fail, Trap } from "./core.js";
+import { Fail, Trap, trap } from "./core.js";
+import { openSqlite } from "./db_sqlite.js";
+import { createServerService } from "./http_server.js";
 import { serverServices as coreServerServices } from "./server_core.js";
 import { message } from "./services.js";
+import { createCryptoService } from "./stdlib.js";
 
 export { Fail, Trap };
+export { createRow } from "./server_core.js";
+export * from "./db_sqlite.js";
+export * from "./db_postgres.js";
+export * from "./db_d1.js";
+export * from "./http.js";
+export * from "./realtime.js";
+export * from "./server_http.js";
+export * from "./stdlib.js";
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -98,11 +111,82 @@ const nodeFs = Object.freeze({
   temp_dir: () => path.resolve(os.tmpdir()),
 });
 
-export const serverServices = (options = {}) =>
-  coreServerServices({
+const nodeCrypto = Object.freeze({
+  ...createCryptoService(),
+  random_token(bytes) {
+    if (!Number.isInteger(bytes) || bytes < 1) trap("panic", "random_token expects bytes >= 1");
+    return randomBytes(bytes).toString("hex");
+  },
+  sha256_hex(text) {
+    return createHash("sha256").update(String(text), "utf8").digest("hex");
+  },
+});
+
+const wrapDbErr = (e, defaultTag = 4) => {
+  if (e instanceof Fail || e instanceof Trap) return e;
+  return new Fail({ tag: defaultTag, _0: message(e) });
+};
+
+export const serverServices = (options = {}) => {
+  let sqlite = options.sqlite ? openSqlite(options.sqlite) : null;
+  sqlite?.catch(() => {}); // Reported by the first query.
+
+  const useSqlite = async (run) => {
+    if (!sqlite) throw new Fail({ tag: 3, _0: "no database is configured" });
+    const db = await sqlite.catch((e) => { throw wrapDbErr(e, 3); });
+    try {
+      return await run(db);
+    } catch (e) {
+      throw wrapDbErr(e, 4);
+    }
+  };
+
+  const core = coreServerServices({
     ...options,
     fs: options.fs ?? nodeFs,
+    crypto: options.crypto ?? nodeCrypto,
     env: options.env ?? process.env,
     args: options.args ?? process.argv.slice(2),
     cwd: options.cwd ?? process.cwd(),
   });
+
+  const sqliteFallbackDb = Object.freeze({
+    typed: true,
+    isBloodScriptDb: true,
+    query: (sql, args = []) => useSqlite((db) => db.query(sql, args)),
+    execute: (sql, args = []) => useSqlite((db) => db.execute(sql, args)),
+    transaction: (callerCtx, body) => useSqlite((db) => db.transaction(callerCtx, body)),
+  });
+
+  const stdSqlite = Object.freeze({
+    async open(dbPath) {
+      const prev = sqlite;
+      const next = await openSqlite(dbPath).catch((e) => { throw wrapDbErr(e, 3); });
+      sqlite = Promise.resolve(next);
+      if (prev) {
+        try {
+          await (await prev).close();
+        } catch {}
+      }
+    },
+    exec: (sql) => useSqlite((db) => db.exec(sql)),
+    query: (sql, args = []) => useSqlite((db) => db.query(sql, args)),
+    execute: (sql, args = []) => useSqlite((db) => db.execute(sql, args)),
+    async close() {
+      const prev = sqlite;
+      sqlite = null;
+      if (prev) {
+        try {
+          await (await prev).close();
+        } catch {}
+      }
+    },
+  });
+
+  return Object.freeze({
+    ...core,
+    std$Db: options.db ? core.std$Db : sqliteFallbackDb,
+    std$Sqlite: stdSqlite,
+    std$Server: createServerService(options),
+  });
+};

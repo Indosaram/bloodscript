@@ -13,7 +13,7 @@ pub fn prelude_exports(source: str) -> Option<Vec<str>> {
             .Some(shared)
         }
         "std/server" => {
-            for n in ["Db", "DbError", "DbRow", "DbValue", "ExecResult", "FromRow", "Fs", "FsError", "FsStat", "Path", "Env", "EnvError", "Sse", "Ssr", "WebSocket", "UnsafeJs"] {
+            for n in ["Crypto", "CryptoError", "Db", "DbError", "DbRow", "DbValue", "ExecResult", "FromRow", "Fs", "FsError", "FsStat", "Path", "Env", "EnvError", "Request", "HttpResponse", "ServeOptions", "Server", "ServerError", "Sqlite", "Sse", "Ssr", "WebSocket", "UnsafeJs"] {
                 shared.push(n.clone())
             }
             .Some(shared)
@@ -41,7 +41,7 @@ pub fn prelude_allowed_on(source: str, target: Target) -> bool {
 /// Names that need no import. Primitive type names are handled by the type resolver.
 pub fn prelude_names() -> Vec<str> {
     ["Option", "Result", "List", "Map", "Set", "Bytes", "F64Array", "Promise", "Signal", "Derived", "Resource", "ViewNode",
-     "Json", "JsonError", "FromRow", "Page", "Range", "Eq", "Ord", "Show", "Key", "ResourceError", "TrapInfo",
+     "Json", "JsonError", "FromRow", "Page", "Range", "Url", "Eq", "Ord", "Show", "Key", "ResourceError", "TrapInfo",
      "print", "panic", "assert", "assert_eq", "spawn"]
 }
 
@@ -173,6 +173,9 @@ impl f64 {
     fn is_nan(self: f64) -> bool
     fn is_finite(self: f64) -> bool
 }
+// Strings support s += part on var bindings (use interpolation, not +).
+// code_unit(at) and slice(start, end) trap with "index" out of range; slice traps with "surrogate" inside a surrogate pair.
+// encode_url() escapes like encodeURIComponent; decode_url() reverses it (None on broken % codes or invalid UTF-8; '+' stays '+').
 impl str {
     fn len(self: str) -> i32
     fn is_empty(self: str) -> bool
@@ -198,6 +201,7 @@ impl str {
     fn parse_u64(self: str) -> Option<u64>
     fn parse_f64(self: str) -> Option<f64>
     fn encode_url(self: str) -> str
+    fn decode_url(self: str) -> Option<str>
 }
 impl Json {
     fn encode<T: Json>(value: T) -> str
@@ -218,6 +222,8 @@ impl Page {
     fn is_disabled(self: Page, target: str) -> bool
     fn attr(self: Page, target: str, name: str) -> Option<str>
     async fn settle(self: Page)
+    fn not_found()
+    fn redirect(url: str, allow_external: bool = false)
 }
 impl<T> Option<T> {
     fn is_some(self: Option<T>) -> bool
@@ -235,6 +241,7 @@ impl<T, E> Result<T, E> {
     fn and_then<U, effect e>(self: Result<T, E>, f: Fn(T) -> Result<U, E> needs e) -> Result<U, E> needs e
     fn map_err<U, effect e>(self: Result<T, E>, f: Fn(E) -> U needs e) -> Result<T, U> needs e
 }
+// Index with xs[i] -> T and xs[i] = v (i: i32; out of range traps with "index"). Iterate with `for x in xs`.
 impl<T> List<T> {
     fn new() -> List<T>
     fn len(self: List<T>) -> i32
@@ -262,6 +269,7 @@ impl<T: Eq> List<T> {
     fn contains(self: List<T>, value: T) -> bool
     fn index_of(self: List<T>, value: T) -> Option<i32>
 }
+// Iterate in insertion order with `for (k, v) in m`.
 impl<K: Key, V> Map<K, V> {
     fn new() -> Map<K, V>
     fn len(self: Map<K, V>) -> i32
@@ -274,6 +282,7 @@ impl<K: Key, V> Map<K, V> {
     fn values(self: Map<K, V>) -> List<V>
     fn entries(self: Map<K, V>) -> List<(K, V)>
 }
+// Iterate in insertion order with `for x in s`.
 impl<T: Key> Set<T> {
     fn new() -> Set<T>
     fn len(self: Set<T>) -> i32
@@ -283,6 +292,9 @@ impl<T: Key> Set<T> {
     fn clear(self: Set<T>)
     fn values(self: Set<T>) -> List<T>
 }
+// Index with b[i] -> u32 and b[i] = v (i: i32, v: u32; += -= *= /= %= also work).
+// Out-of-range index traps with "index"; writing v > 255 traps with "convert"; negative len in Bytes.new traps with "length".
+// Implements Eq and Show. Iterate by index with `for i in 0..b.len()`.
 impl Bytes {
     fn new(len: i32) -> Bytes
     fn from_text(text: str) -> Bytes
@@ -299,6 +311,9 @@ impl Bytes {
     fn to_hex(self: Bytes) -> str
     fn from_hex(text: str) -> Result<Bytes, str>
 }
+// Index with a[i] -> f64 and a[i] = v (i: i32, v: f64; += -= *= /= %= also work).
+// Out-of-range index traps with "index"; negative len in F64Array.new traps with "length".
+// Implements Eq and Show. Iterate by index with `for i in 0..a.len()`.
 impl F64Array {
     fn new(len: i32) -> F64Array
     fn from_list(values: List<f64>) -> F64Array
@@ -323,6 +338,8 @@ impl<T> Derived<T> {
 impl<T: Eq> Derived<T> {
     fn new_eq<effect e>(f: Fn() -> T needs e) -> Derived<T> needs e
 }
+// Ranges: `a..b` (exclusive) and `a..=b` (inclusive) over integers (i32, u32, i64, u64), iterable with `for x in r`.
+// Tuples: access fields with `t.0`, `t.1`, etc.
 impl<T> Resource<T> {
     fn get(self: Resource<T>) -> Option<T>
     fn is_loading(self: Resource<T>) -> bool
@@ -382,10 +399,14 @@ impl Path {
     fn resolve_within(root: str, rel: str) -> Option<str>
 }
 impl Url {
-    fn parse(s: str) -> Result<Url, str>
+    fn parse(raw: str) -> Result<Url, str>
     fn format(self: Url) -> str
     fn encode_component(s: str) -> str
     fn decode_component(s: str) -> Result<str, str>
+    fn build(path: str, query: List<(str, str)> = [], hash: str = "") -> str
+    fn segments(self: Url) -> List<str>
+    fn param(self: Url, name: str) -> Option<str>
+    fn params(self: Url, name: str) -> List<str>
 }
 impl Query {
     fn parse(s: str) -> Map<str, str>
@@ -424,7 +445,28 @@ export struct MultipartPart { name: str, filename: Option<str>, content_type: Op
 export struct Request { method: Method, url: Url, headers: Headers, body: Body, client_ip: Option<str> }
 export struct HttpRequest { method: Method, url: str, headers: Headers, body: Body, timeout_ms: Option<i32> = None }
 export struct HttpResponse { status: i32, headers: Headers, body: Body }
-export struct Response { status: i32, body: str }
+export struct Response {
+    status: i32,
+    body: str,
+    headers: List<(str, str)> = [],
+    status_text: str = "",
+}
+impl Response {
+    fn header(self: Response, name: str) -> Option<str>
+}
+export struct ServeOptions {
+    port: Option<i32> = None,
+    host: str = "127.0.0.1",
+    max_body_bytes: i32 = 65536,
+    request_timeout_ms: i32 = 30000,
+    page_routes: List<str> = [],
+    title: str = "",
+    description: str = "",
+    lang: str = "en",
+    styles: List<str> = [],
+    icon: str = "",
+    portals: List<str> = [],
+}
 export enum HttpError { Network(str), Timeout }
 export enum EnvError { Missing(str) }
 export enum CryptoError { Failed(str) }
@@ -432,6 +474,7 @@ export enum DbValue { Null, Bool(bool), Int(i64), Float(f64), Text(str), Bytes(B
 export struct ExecResult { rows_affected: i64, last_insert_id: Option<i64> }
 export enum DbError { Constraint(str), Serialization, Timeout, Connection(str), Query(str), Decode(str), Failed(str) }
 export enum FsError { NotFound, PermissionDenied, AlreadyExists, IsDirectory, InvalidUtf8, Failed(str) }
+export enum ServerError { Failed(str) }
 
 impl Headers {
     fn new() -> Headers
@@ -522,6 +565,12 @@ export trait Log {
 export trait Http {
     async fn get(url: str) -> Response fails HttpError
     async fn post(url: str, body: str) -> Response fails HttpError
+    async fn request(
+        method: str,
+        url: str,
+        headers: List<(str, str)> = [],
+        body: str = "",
+    ) -> Response fails HttpError
 }
 impl Http {
     async fn send(req: HttpRequest) -> HttpResponse needs { Http } fails HttpError
@@ -531,6 +580,9 @@ export trait Dom {
     fn focus(id: str)
     fn location() -> str
     fn navigate(url: str)
+    fn push_url(url: str)
+    fn replace_url(url: str)
+    fn on_url(f: Fn(str) -> ())
 }
 impl Dom {
     fn store<T>(key: str, init: Fn() -> T) -> Signal<T> needs { Dom }
@@ -541,6 +593,12 @@ export trait Db {
     async fn query(sql: str, args: List<DbValue>) -> List<DbRow> fails DbError
     async fn execute(sql: str, args: List<DbValue>) -> ExecResult fails DbError
     async fn transaction<T, effect e>(body: async Fn() -> T needs e fails DbError) -> T needs e fails DbError
+}
+export trait Sqlite {
+    async fn open(path: str) fails DbError
+    async fn exec(sql: str) fails DbError
+    async fn query(sql: str, args: List<DbValue>) -> List<DbRow> fails DbError
+    async fn execute(sql: str, args: List<DbValue>) -> ExecResult fails DbError
 }
 export trait Fs {
     async fn read_text(path: str) -> str fails FsError
@@ -564,7 +622,9 @@ export trait Env {
 }
 export trait Crypto {
     fn random_bytes(len: i32) -> Bytes
+    fn random_token(bytes: i32) -> str
     fn uuid_v4() -> str
+    fn sha256_hex(text: str) -> str
     async fn sha256(data: Bytes) -> Bytes
     async fn sha512(data: Bytes) -> Bytes
     async fn hmac_sha256(key: Bytes, data: Bytes) -> Bytes
@@ -572,6 +632,12 @@ export trait Crypto {
     async fn aes_gcm_decrypt(key: Bytes, ciphertext: Bytes, aad: Option<Bytes> = None) -> Bytes fails CryptoError
     async fn hash_password(password: str) -> str fails CryptoError
     async fn verify_password(password: str, hash: str) -> bool fails CryptoError
+}
+export trait Server {
+    async fn serve<effect e>(
+        handler: async Fn(Request) -> HttpResponse needs e,
+        options: Option<ServeOptions> = None,
+    ) needs e fails ServerError
 }
 export trait UnsafeJs { fn eval(code: str) -> str }
 """

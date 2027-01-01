@@ -1,0 +1,11 @@
+import { format_tag } from "./format.bls"
+
+export view Leaf(title: str) {
+    signal count = 0
+    <div id="leaf">
+        <span id="leaf-text">Leaf v1</span>
+        <span id="leaf-fmt">{format_tag(title)}</span>
+        <span id="leaf-count">{count}</span>
+        <button id="leaf-inc" on:click={fn() { count = count + 1 }}>+leaf</button>
+    </div>
+}

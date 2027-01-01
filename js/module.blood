@@ -16,10 +16,43 @@ pub fn output_path(module: str) -> str {
 /// What the code is for. `Test` is server code that also exports the tests.
 @derive(Copy, Eq, Show) pub enum Mode { Browser, Server, Test }
 
-pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, mode: Mode, code: Option<WasmCode>, mut uses: Map<str, ViewUse>) -> JsModule {
+pub struct EmittedBody { pub module: JsModule, pub uses: Vec<(str, ViewUse)> }
+
+/// Emit a single module without resolving cross-module `view_is_static` flags in Server mode.
+/// Returns the emitted module and all `ViewUse` entries produced by this module's definitions.
+pub fn emit_module_body(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, mode: Mode, code: Option<WasmCode>, hot: bool) -> EmittedBody {
+    let mod_uses: Map<str, ViewUse> = Map.new()
+    let made = emit_module_impl(env, m, defs, runtime, mode, code, mut mod_uses, hot, false)
+    let keys: Vec<str> = []
+    for k in mod_uses.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let entries: Vec<(str, ViewUse)> = []
+    for k in keys {
+        if mod_uses.lookup(k) is .Some(v) { entries.push((k.clone(), v)) }
+    }
+    EmittedBody { module: made, uses: entries }
+}
+
+/// Trailing `.static = true;` lines for static views in Server mode, matching `emit_module`.
+pub fn static_view_lines(env: types.Env, m: hir.Module, uses: Map<str, ViewUse>) -> str {
+    let out = ""
+    for d in m.defs {
+        if d.kind == .View && view_is_static(env, uses, d.id) {
+            out.push("${gen_ident(d.id.name)}.static = true;\n")
+        }
+    }
+    out
+}
+
+pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, mode: Mode, code: Option<WasmCode>, mut uses: Map<str, ViewUse>, hot: bool) -> JsModule {
+    emit_module_impl(env, m, defs, runtime, mode, code, mut uses, hot, true)
+}
+
+priv fn emit_module_impl(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, runtime: str, mode: Mode, code: Option<WasmCode>, mut uses: Map<str, ViewUse>, hot: bool, emit_static: bool) -> JsModule {
     let g = Gen.new(m.path)
     // Tests show views the way a browser does.
     g.server = mode == .Server
+    g.hot = hot && mode == .Browser
     g.wasm = code.clone()
     if mode == .Test { g.tests = .Some([]) }
     // Constants run when the module loads, so what they may read comes first.
@@ -61,7 +94,7 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
         }
         module_def(env, mut g, module_kind(m, d), d, mut uses)
     }
-    if g.server {
+    if g.server && emit_static {
         for d in defs {
             if module_kind(m, d) == .View && view_is_static(env, uses, d.id) {
                 g.line("${gen_ident(d.id.name)}.static = true;")
@@ -69,9 +102,11 @@ pub fn emit_module(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef>, run
         }
     }
     if g.tests is .Some(list) { g.line("export const __bls_tests = [${std.text.join(list, ", ")}];") }
+    if g.hot { g.line("$$hot.module(${gen_quote(m.path)}, { onlyViews: ${module_only_views(env, m)} });") }
     let functions = g.close()
     let main = if mode == .Test { runtime.replace("index.js", "testing_index.js") } else { runtime.clone() }
     let head = "import * as $$ from ${gen_quote(module_relative(m.path, main))};\n"
+    if g.hot { head.push("import * as $$hot from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "hot.js")))};\n") }
     if g.uses_window { head.push("import * as $$win from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "window.js")))};\n") }
     if g.uses_std { head.push("import * as $$std from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "stdlib.js")))};\n") }
     if g.uses_react { head.push("import * as $$react from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "reactivity.js")))};\n") }
@@ -104,6 +139,74 @@ priv fn module_kind(m: hir.Module, d: types.TypedDef) -> hir.DefKind {
     .Test
 }
 
+/// True when the module exports at least one view and nothing else that importers can call or read at run time.
+priv fn module_only_views(env: types.Env, m: hir.Module) -> bool {
+    for imp in m.file.imports { if imp.is_export { return false } }
+    let visible: Set<str> = Set.new()
+    for d in m.defs {
+        if !d.exported { continue }
+        if d.kind is .Struct | .Enum | .Trait { let _ = visible.insert(d.id.name.clone()) }
+        if d.kind == .Alias {
+            if env.meanings.get_view(types.def_key(d.id)) is .Some(x) {
+                if x.to_owned() is .Alias { ty, .. } { module_collect_local_types(m.path, ty, mut visible) }
+            }
+        }
+    }
+    let has_view = false
+    for d in m.defs {
+        if d.kind == .Impl {
+            for imp in env.impls {
+                if imp.id != d.id { continue }
+                if imp.trait_ty.is_none() && imp.methods.is_empty() { continue }
+                if imp.self_ty is .Named { id, .. } && id.module == m.path && !visible.contains(id.name) { continue }
+                return false
+            }
+            continue
+        }
+        if !d.exported { continue }
+        match d.kind {
+            .View => has_view = true,
+            .Struct | .Alias => {}
+            .Enum => {
+                if env.meanings.get_view(types.def_key(d.id)) is .Some(x) {
+                    if x.to_owned() is .Enum { info } {
+                        for v in info.variants { if v.fields.is_empty() { return false } }
+                    }
+                }
+            }
+            .Trait => {
+                if env.meanings.get_view(types.def_key(d.id)) is .Some(x) {
+                    if x.to_owned() is .Trait { info } { if !info.is_service { return false } }
+                }
+            }
+            .Extern => {
+                if m.file.items[d.item].kind is .Extern { members, .. } {
+                    for mem in members { if mem is .Fn { .. } { return false } }
+                }
+            }
+            _ => return false,
+        }
+    }
+    has_view
+}
+
+priv fn module_collect_local_types(module: str, ty: types.Ty, mut out: Set<str>) {
+    match ty {
+        .Named { id, args } => {
+            if id.module == module { let _ = out.insert(id.name.clone()) }
+            for a in args { module_collect_local_types(module, a, mut out) }
+        }
+        .Tuple { items } => { for a in items { module_collect_local_types(module, a, mut out) } }
+        .Fn { sig } => {
+            let s = sig.view()
+            for p in s.params { module_collect_local_types(module, p, mut out) }
+            module_collect_local_types(module, s.ret, mut out)
+            if s.fails is .Some(f) { module_collect_local_types(module, f, mut out) }
+        }
+        _ => {}
+    }
+}
+
 /// The path of `to` as written in `from`; both are relative to the project.
 priv fn module_relative(from: str, to: str) -> str {
     let a = from.split("/")
@@ -134,19 +237,32 @@ priv fn module_types(env: types.Env, mut g: Gen, d: types.TypedDef) {
         .Trait { info } => { if !info.is_service { module_dyn(mut g, info) } }
         .Layer { info } => {
             let is_factory = !info.params.is_empty() || info.needs != types.Needs.none()
-            if !is_factory {
-                let parts: Vec<str> = []
-                for f in info.methods { parts.push("${gen_prop(f.name)}: ${info.id.name}$$${f.name}") }
-                g.line("export const ${gen_ident(info.id.name)} = /*#__PURE__*/ Object.freeze({ ${std.text.join(parts, ", ")} });")
-            } else {
-                let fparams: Vec<str> = ["__bls_outer"]
-                for i in 0..info.params.len() { fparams.push("$$lp$i") }
-                let parts: Vec<str> = []
-                for f in info.methods {
+            let written: Set<str> = Set.new()
+            let parts: Vec<str> = []
+            let fparams: Vec<str> = ["__bls_outer"]
+            for i in 0..info.params.len() { fparams.push("$$lp$i") }
+            for f in info.methods {
+                let _ = written.insert(f.name.clone())
+                if !is_factory {
+                    parts.push("${gen_prop(f.name)}: ${info.id.name}$$${f.name}")
+                } else {
                     let forward = fparams.clone()
                     forward.push("...$$a")
                     parts.push("${gen_prop(f.name)}: (...$$a) => ${info.id.name}$$${f.name}(${std.text.join(forward, ", ")})")
                 }
+            }
+            if info.service == types.std_id("Http") && !written.contains("request") {
+                let n = info.id.name
+                let get_call = if is_factory { "$n$$get(${std.text.join(fparams, ", ")}, url)" } else { "$n$$get(url)" }
+                let post_call = if is_factory { "$n$$post(${std.text.join(fparams, ", ")}, url, body)" } else { "$n$$post(url, body)" }
+                parts.push("request: async (method, url, headers, body) => { const m = method.toUpperCase(); if (m === \"GET\") return $get_call; if (m === \"POST\") return $post_call; throw new $$.Fail({ tag: 0, _0: \"Http.request not implemented by layer\" }); }")
+            }
+            if info.service == types.std_id("Dom") {
+                for name in ["push_url", "replace_url", "on_url"] { if !written.contains(name) { parts.push("$name: () => {}") } }
+            }
+            if !is_factory {
+                g.line("export const ${gen_ident(info.id.name)} = /*#__PURE__*/ Object.freeze({ ${std.text.join(parts, ", ")} });")
+            } else {
                 g.line("export const ${gen_ident(info.id.name)} = (${std.text.join(fparams, ", ")}) => Object.freeze({ ${std.text.join(parts, ", ")} });")
             }
         }
@@ -266,7 +382,14 @@ priv fn module_def(env: types.Env, mut g: Gen, kind: hir.DefKind, d: types.Typed
             g.tests = .Some(list)
         }
         .View => {
-            for b in d.bodies { view_fn(env, mut g, b, gen_ident(d.id.name)) }
+            for b in d.bodies { view_fn(env, mut g, b, d.id.name) }
+            if d.id.name == "App" && !types.is_static_page(g.module) {
+                for b in d.bodies {
+                    if b.params.len() == 1 && b.locals[b.params[0]].name == "url" && b.sig.params[0] == .Str {
+                        g.line("App.takesUrl = true;")
+                    }
+                }
+            }
             if g.server { uses.insert(types.def_key(d.id), g.uses.clone()) }
         }
         _ => {}

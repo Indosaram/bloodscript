@@ -1,13 +1,11 @@
 // The server: `bls build`, then `node out/main.js` or `bun out/main.js`. Only this file knows the database.
-import { Db, DbError, DbRow, DbValue, ExecResult, Response } from "std/server"
+import { Db, DbError, DbRow, DbValue, ExecResult, HttpResponse, Request, ServeOptions, Server, ServerError } from "std/server"
+import { Body, Headers, Method } from "std/http"
 import { Race, Run, races_json, read_run, runs_json } from "./model.bls"
 
 extern module "./memory_db.js" {
     async fn select(sql: str, args: List<DbValue>) -> List<DbRow> fails str
     async fn change(sql: str, args: List<DbValue>) -> ExecResult fails str
-}
-extern module "./host.js" {
-    async fn serve(answer: async Fn(str, str, str) -> Response needs { Db }) needs { Db }
 }
 
 provide MemoryDb for Db {
@@ -37,37 +35,55 @@ async fn all_races() -> List<Race> needs { Db } fails DbError {
     rows.map(fn(r) { Race { id: number(r, "id").to_i32(), name: text(r, "name"), day: text(r, "day"), km: number(r, "km") } })
 }
 
-fn reply(status: i32, body: str) -> Response { Response { status, body } }
+fn json(status: i32, body: str) -> HttpResponse {
+    HttpResponse.text(status, body).with_header("content-type", "application/json; charset=utf-8")
+}
+fn plain(status: i32, body: str) -> HttpResponse { HttpResponse.text(status, body) }
 
 /// Every request below /api/. Input is checked here again: a request need not come from the page.
-async fn answer(method: str, path: str, body: str) -> Response needs { Db } {
+async fn answer(req: Request) -> HttpResponse needs { Db } {
+    let body = try { await req.text(10000)? } catch {
+        TooLarge(_) => { return plain(413, "") }
+        _ => { return plain(400, "The run could not be read.") }
+    }
     try {
-        match "${method} ${path}" {
-            "GET /api/runs" => reply(200, runs_json(await all_runs()?))
-            "GET /api/races" => reply(200, races_json(await all_races()?))
+        match "${req.method.to_str()} ${req.url.pathname}" {
+            "GET /api/runs" => json(200, runs_json(await all_runs()?))
+            "GET /api/races" => json(200, races_json(await all_races()?))
             "POST /api/runs" => match read_run(body) {
-                Err(why) => reply(400, why)
+                Err(why) => plain(400, why)
                 Ok(run) => {
                     let _ = await Db.execute("insert into runs (day, km, minutes, note) values (?, ?, ?, ?)", [DbValue.Text(run.day), DbValue.Float(run.km), DbValue.Float(run.minutes), DbValue.Text(run.note)])?
-                    reply(201, "")
+                    plain(201, "")
                 }
             }
             "POST /api/runs/delete" => {
                 let gone = await Db.execute("delete from runs where id = ?", [DbValue.Text(body)])?
-                if gone.rows_affected == 1 { reply(200, "") } else { reply(404, "This run is already gone.") }
+                if gone.rows_affected == 1 { plain(200, "") } else { plain(404, "This run is already gone.") }
             }
-            _ => reply(404, "There is nothing here.")
+            _ => plain(404, "There is nothing here.")
         }
     } catch {
         Failed(why) => {
             print("database: ${why}")
-            reply(500, "The log could not be read or changed.")
+            plain(500, "The log could not be read or changed.")
         }
-        _ => reply(500, "The log could not be read or changed.")
+        _ => plain(500, "The log could not be read or changed.")
     }
 }
 
-export async fn main() { provide MemoryDb { await serve(answer) } }
+export async fn main() needs { Server } fails ServerError {
+    provide MemoryDb {
+        await Server.serve(answer, Some(ServeOptions {
+            max_body_bytes: 10000,
+            title: "Running log",
+            description: "Your runs, your weeks, and what they say about your next race.",
+            styles: ["/style.css"],
+            icon: "/icon.svg",
+            portals: ["dialog"],
+        }))?
+    }
+}
 
 provide Broken for Db {
     async fn query(sql: str, args: List<DbValue>) -> List<DbRow> fails DbError { fail DbError.Failed("secret") }
@@ -80,17 +96,29 @@ provide Empty for Db {
     async fn transaction<T, effect e>(body: async Fn() -> T needs e fails DbError) -> T needs e fails DbError { await body()? }
 }
 
+fn req(method: str, path: str, body: str) -> Request {
+    let url = match Url.parse("http://localhost${path}") {
+        Ok(u) => u
+        Err(why) => panic("bad test url: ${why}")
+    }
+    let b = if body == "" { Body.Empty } else { Body.Text(body) }
+    Request { method: Method.from_str(method), url, headers: Headers.new(), body: b, client_ip: None }
+}
+
 test "a broken database is a 500 that does not say why" {
-    let r = provide Broken { await answer("GET", "/api/runs", "") }
+    let r = provide Broken { await answer(req("GET", "/api/runs", "")) }
     assert_eq(r.status, 500)
-    assert(!r.body.contains("secret"))
+    let text = match r.body { Body.Text(s) => s, _ => "" }
+    assert(!text.contains("secret"))
 }
 
 test "unknown runs, unknown paths, and bad input are refused" {
     provide Empty {
-        assert_eq((await answer("POST", "/api/runs/delete", "7")).status, 404)
-        assert_eq((await answer("GET", "/api/secret", "")).status, 404)
-        assert_eq((await answer("POST", "/api/runs", "{")).status, 400)
-        assert_eq((await answer("GET", "/api/runs", "")).body, "[]")
+        assert_eq((await answer(req("POST", "/api/runs/delete", "7"))).status, 404)
+        assert_eq((await answer(req("GET", "/api/secret", ""))).status, 404)
+        assert_eq((await answer(req("POST", "/api/runs", "{"))).status, 400)
+        let r = await answer(req("GET", "/api/runs", ""))
+        let text = match r.body { Body.Text(s) => s, _ => "" }
+        assert_eq(text, "[]")
     }
 }

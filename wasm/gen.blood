@@ -258,7 +258,7 @@ fn Gen.site(mut w: Gen, p: Program, f: Fn, span: syntax.Span) -> u64 {
 fn Gen.def(mut w: Gen, p: Program, id: hir.DefId) -> types.TypedDef {
     let key = types.def_key(id)
     if w.typed.get_view(key) is .Some(t) { return t.to_owned() }
-    let t = if p.at.lookup(key) is .Some((m, d)) { types.check_def(p.env, p.modules[m], p.modules[m].defs[d]) } else { types.TypedDef { id: id.clone(), bodies: [], diags: [], asked: [] } }
+    let t = if p.at.lookup(key) is .Some((m, d)) { types.check_def(p.env, p.modules[m], p.modules[m].defs[d]) } else { types.TypedDef { id: id.clone(), bodies: [], defaults: [], diags: [], asked: [] } }
     w.typed.insert(key, t.clone())
     t
 }

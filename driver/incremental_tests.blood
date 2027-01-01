@@ -36,3 +36,39 @@ test "t3_projects_never_share" {
         assert incremental_round("two", "export fn callee() -> i32 { 1 }\n")? == "callee caller"
     }
 }
+
+priv fn incremental_alias_round(a_src: str, b_src: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/pa")?
+    std.sys.Fs.write("/pa/a.bls", std.bytes.of_str(a_src))?
+    std.sys.Fs.write("/pa/b.bls", std.bytes.of_str(b_src))?
+    let g = hir.load("/pa", "b.bls")
+    let facts = Facts.new(g)
+    let store = cache.Store.open("/ca/cache.db")?
+    let done = check_all(g, facts, mut store, "alias-proj", "build1", "js", |_m, d, rec| {
+        if d.id.name == "caller" {
+            rec.note("impls", "Show", facts.answer("impls", "Show"))
+            rec.note("impls", "Page", facts.answer("impls", "Page"))
+        }
+        "ok"
+    })
+    let ran: Vec<str> = []
+    for c in done { if !c.reused { ran.push(c.id.name.clone()) } }
+    std.text.join(ran, " ")
+}
+
+test "t3_import_as_invalidates_cache" {
+    provide { std.sys.MemFs } {
+        let a1 = "export struct Page { title: str }\nexport fn callee() -> i32 { 1 }\n"
+        let b1 = "import { callee, Page as TaskPage } from \"./a\"\nfn caller() -> i32 { callee() }\n"
+        assert incremental_alias_round(a1, b1)? == "Page callee caller"
+        // Re-running with no changes reuses everything.
+        assert incremental_alias_round(a1, b1)? == ""
+        // Renaming an import invalidates caller.
+        let b2 = "import { callee as run, Page as TaskPage } from \"./a\"\nfn caller() -> i32 { run() }\n"
+        assert incremental_alias_round(a1, b2)? == "caller"
+        assert incremental_alias_round(a1, b2)? == ""
+        // Adding an impl on the aliased type invalidates impls("Page") and impls("Show").
+        let b3 = "import { callee as run, Page as TaskPage } from \"./a\"\nimpl Show for TaskPage { fn show(self: TaskPage) -> str { self.title } }\nfn caller() -> i32 { run() }\n"
+        assert incremental_alias_round(a1, b3)? == "impl Show for TaskPage caller"
+    }
+}

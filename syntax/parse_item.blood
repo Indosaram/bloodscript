@@ -111,9 +111,19 @@ priv fn parse_item_import(mut p: Parser) -> Import {
     let names: Vec<ImportName> = []
     while !p.at_eof() && !p.at_punct("}") {
         if p.tok.kind is .Ident | .Upper {
-            let nm = p.expect_name()
-            let alias: Option<Name> = if p.eat_word("as") { .Some(p.expect_name()) } else { .None }
-            names.push(ImportName { name: move nm, alias: move alias })
+            let name = p.expect_name()
+            let alias: Option<Name> = if p.eat_word("as") {
+                if p.tok.kind is .Ident | .Upper {
+                    .Some(p.expect_name())
+                } else {
+                    let span = p.tok.span
+                    p.error("E_EXPECTED", span, "expected alias name after `as`")
+                    .None
+                }
+            } else {
+                .None
+            }
+            names.push(ImportName { name: move name, alias: move alias })
             if !p.eat_punct(",") {
                 break
             }
@@ -253,7 +263,7 @@ priv fn parse_item_fields(mut p: Parser) -> Vec<FieldDef> {
     while !p.at_eof() && !p.at_punct("}") {
         let before = p.tok.span.start
         let attrs = parse_item_attrs(mut p)
-        if p.tok.kind is .Ident | .Upper {
+        if p.tok.kind is .Ident | .Upper || p.at_keyword_name() {
             let fname = p.expect_name()
             let _ = p.expect_punct(":")
             let fty = parse_type(mut p)

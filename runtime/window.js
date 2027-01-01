@@ -9,9 +9,9 @@ export const SSR_ROWS = 40;
 const MIN_OVERSCAN = 6;
 
 // Reference-counted overflow-anchor: none so overlapping lists restore the prior value in any disposal order.
-const anchorRefs = new WeakMap();
+const anchorRefs = /*#__PURE__*/ new WeakMap();
 // Tracks windowed lists per table so aria-rowcount/aria-rowindex are omitted when >1 list shares a table.
-const tableLists = new WeakMap();
+const tableLists = /*#__PURE__*/ new WeakMap();
 
 function disableAnchor(el) {
   let rec = anchorRefs.get(el);
@@ -46,7 +46,8 @@ function spacerKind(tag) {
 function spacerHtml(kind, h) {
   if (kind === "tr") {
     const ht = h > 0 ? ' height="' + h + '"' : "";
-    return '<tr aria-hidden="true" role="presentation" data-bls-h="' + h + '"><td colspan="1000"' + ht + '></td></tr>';
+    // Empty row avoids forcing extra columns under table-layout: fixed; presentational height avoids inline style CSP.
+    return '<tr aria-hidden="true" role="presentation" data-bls-h="' + h + '"' + ht + '></tr>';
   }
   if (kind === "li") {
     return '<li aria-hidden="true" role="presentation" data-bls-h="' + h + '"></li>';
@@ -63,16 +64,6 @@ function initSpacerStyle(el, kind) {
   s.overflowAnchor = "none";
   if (kind === "tr") {
     s.display = "none";
-    const td = el.firstChild;
-    if (td && td.style) {
-      const ts = td.style;
-      ts.height = "0px";
-      ts.padding = "0";
-      ts.border = "0";
-      ts.margin = "0";
-      ts.lineHeight = "0";
-      ts.fontSize = "0";
-    }
   } else if (kind === "li") {
     s.listStyle = "none";
     s.overflow = "hidden";
@@ -84,14 +75,7 @@ function initSpacerStyle(el, kind) {
 function makeSpacer(kind) {
   const el = document.createElement(kind);
   el.setAttribute("aria-hidden", "true");
-  if (kind === "tr") {
-    el.setAttribute("role", "presentation");
-    const td = document.createElement("td");
-    td.colSpan = 1000;
-    el.appendChild(td);
-  } else if (kind === "li") {
-    el.setAttribute("role", "presentation");
-  }
+  if (kind === "tr" || kind === "li") el.setAttribute("role", "presentation");
   initSpacerStyle(el, kind);
   return el;
 }
@@ -102,11 +86,8 @@ function setSpacer(el, kind, h) {
   el._h = px;
   el.style.height = px;
   if (kind === "tr") {
+    el.removeAttribute("height");
     el.style.display = h > 0 ? "" : "none";
-    if (el.firstChild) {
-      el.firstChild.removeAttribute("height");
-      el.firstChild.style.height = px;
-    }
   }
 }
 

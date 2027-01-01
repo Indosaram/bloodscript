@@ -23,7 +23,7 @@ export const tn = (t) =>
 const I = ["i32", "u32", "i64", "u64"],
   eq = (a, b) => tn(a) === tn(b);
 export const hdr =
-  "export struct P { a: i32, b: str, c: Option<i64> }\nexport enum E { A, B(i32), C { x: str, y: f64 }, D(List<i32>) }\nexport struct W<T> { v: T, n: u32 }\nexport enum R { Leaf(str), Node(List<R>) }\n";
+  "let DEF_A: i32 = -3\nfn def_n() -> u32 { 2u32 }\nexport struct P { a: i32 = DEF_A, b: str = \"d\", c: Option<i64> = Some(-1i64) }\nexport enum E { A, B(i32), C { x: str = \"e\", y: f64 = -0.5 }, D(List<i32>) }\nexport struct W<T> { v: T, n: u32 = def_n() }\nexport enum R { Leaf(str), Node(List<R>) }\n";
 export function program(seed, nf = 8) {
   const r = rng(seed),
     pick = (a) => a[r(a.length)];
@@ -356,22 +356,31 @@ export function program(seed, nf = 8) {
       case "Tup":
         return "(" + t.a.map((x) => ex(x, d - 1, e)).join(", ") + ")";
       case "P":
-        return r(3) || d <= 0
-          ? "(P { a: " +
-              ex(T("i32"), d - 1, e) +
-              ", b: " +
-              ex(T("str"), d - 1, e) +
-              ", c: " +
-              ex(T("Option", T("i64")), d - 1, e) +
-              " })"
-          : "(P { a: " + g(T("i32")) + ", .." + g(t) + " })";
+        return d <= 0 && r(3) === 0
+          ? "(P {})"
+          : r(4) === 0
+            ? "(P { b: " + ex(T("str"), d - 1, e) + " })"
+            : r(3) || d <= 0
+              ? "(P { a: " +
+                  ex(T("i32"), d - 1, e) +
+                  ", b: " +
+                  ex(T("str"), d - 1, e) +
+                  ", c: " +
+                  ex(T("Option", T("i64")), d - 1, e) +
+                  " })"
+              : "(P { a: " + g(T("i32")) + ", .." + g(t) + " })";
       case "W":
-        return "(W { v: " + ex(t.a[0], d - 1, e) + ", n: " + ex(T("u32"), d - 1, e) + " })";
+        return r(3) === 0
+          ? "(W { v: " + ex(t.a[0], d - 1, e) + " })"
+          : "(W { v: " + ex(t.a[0], d - 1, e) + ", n: " + ex(T("u32"), d - 1, e) + " })";
       case "E":
         return pick([
           () => "E.A",
           () => "E.B(" + ex(T("i32"), d - 1, e) + ")",
-          () => "(E.C { x: " + ex(T("str"), d - 1, e) + ", y: " + ex(T("f64"), d - 1, e) + " })",
+          () =>
+            r(3) === 0
+              ? "(E.C { x: " + ex(T("str"), d - 1, e) + " })"
+              : "(E.C { x: " + ex(T("str"), d - 1, e) + ", y: " + ex(T("f64"), d - 1, e) + " })",
           () => "E.D(" + ex(T("List", T("i32")), d - 1, e) + ")",
         ])();
       case "R":
@@ -472,20 +481,20 @@ export function program(seed, nf = 8) {
             i +
             "(xs: List<(" +
             t.a.map(tn).join(", ") +
-            ")>) -> " +
+            ")>, m: " +
             tn(t) +
-            " {\nlet m: " +
+            " = Map.new()) -> " +
             tn(t) +
-            " = Map.new()\nfor (k, v) in xs { m.set(k, v) }\nm }\n"
+            " {\nfor (k, v) in xs { m.set(k, v) }\nm }\n"
           : "fn mk_set_" +
             i +
             "(xs: List<" +
             tn(t.a[0]) +
-            ">) -> " +
+            ">, m: " +
             tn(t) +
-            " {\nlet m: " +
+            " = Set.new()) -> " +
             tn(t) +
-            " = Set.new()\nfor k in xs { let _ = m.add(k) }\nm }\n";
+            " {\nfor k in xs { let _ = m.add(k) }\nm }\n";
   const text = (mark) =>
     src +
     fns

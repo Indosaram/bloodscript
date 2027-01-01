@@ -105,6 +105,7 @@ cd $$root && node scripts/dom.mjs out/test-cli/new/demo/out/page.js out/test-cli
         assert got == "created demo
 
   cd demo
+  bls dev
   bls build
   node out/main.js
 no mistakes in 3 definitions (0 unchanged)
@@ -207,8 +208,1224 @@ sed -i.bak 's/+ 1/+ 2/' m250.bls; $$bls check m499.bls --target shared --format 
 test "t10_embedded_runtime_is_current" {
     provide { std.sys.SystemFs } {
         for (name, text) in runtime_files() { assert text == std.sys.Fs.read_text("runtime/$name")? }
+        for (name, text) in tool_files() { assert text == std.sys.Fs.read_text("runtime/$name")? }
         let count: u64 = 0
         for e in std.sys.Fs.list("runtime")? { if !e.name.ends_with(".test.js") { count += 1 } }
-        assert count == runtime_files().len()
+        assert count == runtime_files().len() + tool_files().len()
+    }
+}
+
+/// `bls dev`: help, options, missing bun, embedded files, args, inherited stdio, exit code, Ctrl+C, no leaked child.
+test "t22_dev_command" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev", "$$bls --help | grep -E 'bls dev|--port|--host'
+$$bls dev --port 0; echo $$?
+$$bls dev --port abc; echo $$?
+$$bls dev --host; echo $$?
+$$bls dev --out dist; echo $$?
+$$bls dev a.blsx b.blsx; echo $$?
+$$bls dev foo.js; echo $$?
+PATH=/usr/bin:/bin $$bls dev; echo $$?
+# A stand-in for Bun shows what it is given; fixtures/cli/dev.mjs runs the real server.
+mkdir -p fake
+printf '#!/bin/sh\\nscript=$$1; shift\\n[ \"$$script\" -ef .bls/dev/server/dev_server.js ] || exit 9\\nexec %s fake/dev_server.mjs \"$$@\"\\n' \"$$(command -v bun)\" > fake/bun
+chmod +x fake/bun
+cat > fake/dev_server.mjs <<'EOF'
+import { existsSync, writeFileSync } from \"node:fs\";
+const args = process.argv.slice(2);
+const mode = process.env.DEV_MODE || \"args\";
+if (mode === \"args\") {
+  const bi = args.indexOf(\"--bls\");
+  const ri = args.indexOf(\"--root\");
+  const blsOk = bi >= 0 && args[bi + 1] === process.env.EXPECT_BLS;
+  const rootOk = ri >= 0 && args[ri + 1] === process.env.EXPECT_ROOT;
+  const rest = args.filter((_, i) => i !== bi && i !== bi + 1 && i !== ri && i !== ri + 1);
+  console.log(\"bls=\" + blsOk + \" root=\" + rootOk + \" pkg=\" + existsSync(\".bls/dev/server/package.json\") + \" hot=\" + existsSync(\".bls/dev/server/hot.js\") + \" rest=\" + rest.join(\" \"));
+  if (process.env.ERR_MSG) console.error(process.env.ERR_MSG);
+  process.exit(Number(process.env.EXIT_CODE || 0));
+} else if (mode === \"sigint\") {
+  const sub = Bun.spawn([\"sleep\", \"60\"]);
+  process.on(\"SIGINT\", () => { console.log(\"GOT_SIGINT\"); process.exit(0); });
+  writeFileSync(\"ready.fifo\", String(sub.pid) + \"\\n\");
+  setInterval(() => {}, 1000);
+} else if (mode === \"stubborn\") {
+  const sub = Bun.spawn([\"sleep\", \"60\"]);
+  process.on(\"SIGINT\", () => { writeFileSync(\"sig.fifo\", \"IGNORED\\n\"); });
+  writeFileSync(\"ready2.fifo\", String(sub.pid) + \"\\n\");
+  setInterval(() => {}, 1000);
+}
+EOF
+PATH=\"$$PWD/fake:$$PATH\"
+real_bls=\"$$(cd \"$$(dirname \"$$bls\")\" && pwd -P)/$$(basename \"$$bls\")\"
+real_pwd=\"$$(pwd -P)\"
+EXPECT_BLS=\"$$real_bls\" EXPECT_ROOT=\"$$real_pwd\" $$bls dev; echo $$?
+EXPECT_BLS=\"$$real_bls\" EXPECT_ROOT=\"$$real_pwd\" ERR_MSG=STDERR_OK EXIT_CODE=7 $$bls dev app.blsx --host 0.0.0.0 --port 4321; echo $$?
+# A killed process stays listed until init has taken it away, and nothing announces that.
+gone() { for _ in $$(seq 200); do kill -0 \"$$1\" 2>/dev/null || return 0; sleep 0.025; done; return 1; }
+mkfifo ready.fifo
+DEV_MODE=sigint $$bls dev > sig.out 2>&1 &
+dev_pid=$$!
+read -r sub_pid < ready.fifo
+kill -INT \"$$dev_pid\"
+wait \"$$dev_pid\"; echo \"sig_exit=$$?\"
+cat sig.out
+if gone \"$$sub_pid\"; then echo \"CLEAN_1\"; else echo \"LEAKED_1\"; kill -9 \"$$sub_pid\"; fi
+mkfifo ready2.fifo sig.fifo
+DEV_MODE=stubborn $$bls dev > stub.out 2>&1 &
+dev_pid=$$!
+read -r sub_pid2 < ready2.fifo
+kill -INT \"$$dev_pid\"
+read -r sig_ack < sig.fifo
+echo \"ack=$$sig_ack\"
+kill -INT \"$$dev_pid\"
+wait \"$$dev_pid\"; echo \"stub_exit=$$?\"
+if gone \"$$sub_pid2\"; then echo \"CLEAN_2\"; else echo \"LEAKED_2\"; kill -9 \"$$sub_pid2\"; fi")?
+        assert got == "  bls dev [FILE] [options]         run the development server
+  --port N                        where bls dev (default: 5173) and bls serve (default: 4173) listen
+  --host H                        the address they listen on (default: 127.0.0.1)
+2
+2
+2
+2
+2
+2
+2
+bls=true root=true pkg=true hot=true rest=--host 127.0.0.1
+0
+bls=true root=true pkg=true hot=true rest=--host 0.0.0.0 --port 4321 app.blsx
+7
+sig_exit=0
+GOT_SIGINT
+CLEAN_1
+ack=IGNORED
+stub_exit=130
+CLEAN_2
+bls: `--port` needs a number from 1 to 65535
+bls: `--port` needs a number from 1 to 65535
+bls: `--host` needs a value
+bls: unknown option `--out`
+bls: only one file can be named
+bls: `foo.js` is not a .bls or .blsx file
+bls: Bun is needed to build for the browser: https://bun.sh
+STDERR_OK
+"
+    }
+}
+
+/// `bls serve` serves static sites, page builds, and `--ssr`, reports missing builds and taken ports, and exits cleanly on SIGINT.
+test "t22_serve_command" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("serve", "$$bls --help | grep -c 'bls serve \\[DIR\\]'
+$$bls new demo >/dev/null
+cd demo
+$$bls serve 2>&1; echo $$?
+$$bls build >/dev/null
+mkdir -p pages
+printf 'export view App() { <h1>site-home</h1> }\n' > pages/index.blsx
+printf 'export view App() { <h1>site-about</h1> }\n' > pages/about.blsx
+printf 'export view App() { <h1>site-404</h1> }\n' > pages/404.blsx
+BLS=$$bls node -e '
+const { spawn } = require(\"node:child_process\");
+const http = require(\"node:http\");
+const bls = process.env.BLS;
+const req = (port, path) => new Promise((res, rej) => {
+  const r = http.request({ host: \"127.0.0.1\", port, path }, (m) => {
+    const bufs = [];
+    m.on(\"data\", (c) => bufs.push(c));
+    m.on(\"end\", () => res({ status: m.statusCode, ct: m.headers[\"content-type\"], body: Buffer.concat(bufs).toString() }));
+  });
+  r.on(\"error\", rej);
+  r.end();
+});
+const start = (args) => new Promise((res, rej) => {
+  const p = spawn(bls, [\"serve\", ...args], { stdio: [\"ignore\", \"pipe\", \"pipe\"] });
+  let out = \"\", err = \"\";
+  p.stderr.on(\"data\", (d) => err += d);
+  p.stdout.on(\"data\", (d) => {
+    out += d;
+    if (out.includes(\"\\n\")) {
+      const m = out.match(/http:\\/\\/127\\.0\\.0\\.1:(\\d+)/);
+      if (m) res({ p, port: Number(m[1]) });
+    }
+  });
+  p.on(\"exit\", (code) => rej(new Error(\"early exit \" + code + \" \" + err)));
+});
+const stop = async (p, port) => {
+  const done = new Promise((r) => p.once(\"exit\", (code, sig) => r({ code, sig })));
+  p.kill(\"SIGINT\");
+  await done;
+  // Wait until the port refuses connections (proving bun also exited).
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    try { await req(port, \"/\"); } catch { return true; }
+    await new Promise((r) => setImmediate(r));
+  }
+  return false;
+};
+(async () => {
+  // 1. Page build (out/app.html) + port-in-use error
+  const s1 = await start([\"--port\", \"0\"]);
+  const r1 = await req(s1.port, \"/\");
+  const r2 = await req(s1.port, \"/app.js\");
+  console.log(\"page\", r1.status, r1.body.includes(\"app.js\"), r2.status, r2.ct);
+  const taken = spawn(bls, [\"serve\", \"--port\", String(s1.port)], { stdio: [\"ignore\", \"pipe\", \"pipe\"] });
+  let takenErr = \"\";
+  taken.stderr.on(\"data\", (d) => takenErr += d);
+  const takenCode = await new Promise((r) => taken.once(\"exit\", r));
+  console.log(\"taken\", takenCode, takenErr.includes(\"already in use\"));
+  console.log(\"stopped1\", await stop(s1.p, s1.port));
+
+  // 2. SSR mode (--ssr with app.server.js)
+  const s2 = await start([\"--ssr\", \"--port\", \"0\"]);
+  const r3 = await req(s2.port, \"/\");
+  console.log(\"ssr\", r3.status, r3.body.includes(\"<h1>BloodScript</h1>\"));
+  console.log(\"stopped2\", await stop(s2.p, s2.port));
+})().catch((e) => { console.error(e); process.exit(1); });
+'
+$$bls build >/dev/null
+BLS=$$bls node -e '
+const { spawn } = require(\"node:child_process\");
+const http = require(\"node:http\");
+const bls = process.env.BLS;
+const req = (port, path) => new Promise((res, rej) => {
+  const r = http.request({ host: \"127.0.0.1\", port, path }, (m) => {
+    const bufs = [];
+    m.on(\"data\", (c) => bufs.push(c));
+    m.on(\"end\", () => res({ status: m.statusCode, body: Buffer.concat(bufs).toString() }));
+  });
+  r.on(\"error\", rej);
+  r.end();
+});
+const start = (args) => new Promise((res, rej) => {
+  const p = spawn(bls, [\"serve\", ...args], { stdio: [\"ignore\", \"pipe\", \"pipe\"] });
+  let out = \"\", err = \"\";
+  p.stderr.on(\"data\", (d) => err += d);
+  p.stdout.on(\"data\", (d) => {
+    out += d;
+    if (out.includes(\"\\n\")) {
+      const m = out.match(/http:\\/\\/127\\.0\\.0\\.1:(\\d+)/);
+      if (m) res({ p, port: Number(m[1]) });
+    }
+  });
+  p.on(\"exit\", (code) => rej(new Error(\"early exit \" + code + \" \" + err)));
+});
+(async () => {
+  const s = await start([\"--port\", \"0\"]);
+  const home = await req(s.port, \"/\");
+  const about1 = await req(s.port, \"/about\");
+  const about2 = await req(s.port, \"/about/\");
+  const nf = await req(s.port, \"/nope\");
+  const trav = await req(s.port, \"/%2e%2e/app.html\");
+  console.log(\"site\", home.status, home.body.includes(\"site-home\"), about1.status, about1.body.includes(\"site-about\"), about2.status, about2.body.includes(\"site-about\"), nf.status, nf.body.includes(\"site-404\"), trav.status);
+  const done = new Promise((r) => s.p.once(\"exit\", r));
+  s.p.kill(\"SIGINT\");
+  await done;
+  const deadline = Date.now() + 3000;
+  let closed = false;
+  while (Date.now() < deadline) {
+    try { await req(s.port, \"/\"); } catch { closed = true; break; }
+    await new Promise((r) => setImmediate(r));
+  }
+  console.log(\"stopped3\", closed);
+})().catch((e) => { console.error(e); process.exit(1); });
+'")?
+        assert got == "1
+bls: no build found in `out` (run `bls build` first)
+2
+page 200 true 200 text/javascript; charset=utf-8
+taken 2 true
+stopped1 true
+ssr 200 true
+stopped2 true
+site 200 true 200 true 200 true 404 true 403
+stopped3 true
+"
+    }
+}
+
+test "t22_dev_compile_incremental_and_errors" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev-compile-core", "node - $$bls <<'EOF'
+const { spawn } = require(\"node:child_process\");
+const fs = require(\"node:fs\");
+const readline = require(\"node:readline\");
+const assert = require(\"node:assert/strict\");
+
+const bls = process.argv[2];
+fs.mkdirSync(\"src\", { recursive: true });
+fs.writeFileSync(\"src/types.bls\", \"export enum Mode { A, B }\\nexport struct User { name: str }\\n\");
+fs.writeFileSync(\"src/user.blsx\", \"import { Mode, User } from \\\"./types.bls\\\"\\nexport view UserCard(m: Mode, u: User) { <div>{match m { Mode.A => u.name, Mode.B => \\\"b\\\" }}</div> }\\n\");
+fs.writeFileSync(\"src/leaf.blsx\", \"export view Leaf() { <p>v1</p> }\\n\");
+fs.writeFileSync(\"app.blsx\", \"import { Mode, User } from \\\"./src/types.bls\\\"\\nimport { UserCard } from \\\"./src/user.blsx\\\"\\nimport { Leaf } from \\\"./src/leaf.blsx\\\"\\nexport view App() { <main><UserCard m={Mode.A} u={User { name: \\\"ok\\\" }}/><Leaf/></main> }\\n\");
+
+(async () => {
+  const child = spawn(bls, [\"dev-compile\"], { stdio: [\"pipe\", \"pipe\", \"pipe\"] });
+  const rl = readline.createInterface({ input: child.stdout });
+  const nextLine = () => new Promise((res) => rl.once(\"line\", res));
+  let id = 0;
+  const req = async (changed) => {
+    const mine = ++id;
+    child.stdin.write(JSON.stringify({ id: mine, changed }) + \"\\n\");
+    const r = JSON.parse(await nextLine());
+    assert.equal(r.id, mine);
+    assert.equal(typeof r.ms, \"number\");
+    return r;
+  };
+
+  // 1. Initial full compile
+  let r = await req([]);
+  assert.equal(r.ok, true);
+  assert.equal(r.entry, \"modules/app.js\");
+  assert.deepEqual(r.removed, []);
+  assert.deepEqual(r.sources, [\"app.blsx\", \"src/leaf.blsx\", \"src/types.bls\", \"src/user.blsx\"]);
+  assert.ok(r.written.includes(\"modules/app.js\"));
+  assert.ok(r.written.includes(\"modules/src/leaf.js\"));
+  assert.ok(r.written.includes(\"runtime/index.js\"));
+  assert.ok(r.written.every((p) => !p.endsWith(\".map\")));
+  assert.ok(fs.existsSync(\".bls/dev/out/modules/src/leaf.js.map\"));
+
+  // 2. Leaf edit writes only leaf.js, leaving app.js untouched
+  const appBefore = fs.readFileSync(\".bls/dev/out/modules/app.js\", \"utf8\");
+  fs.writeFileSync(\"src/leaf.blsx\", \"export view Leaf() { <p>v2</p> }\\n\");
+  r = await req([\"src/leaf.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, [\"modules/src/leaf.js\"]);
+  assert.deepEqual(r.removed, []);
+  assert.ok(fs.readFileSync(\".bls/dev/out/modules/src/leaf.js\", \"utf8\").includes(\"v2\"));
+  assert.equal(fs.readFileSync(\".bls/dev/out/modules/app.js\", \"utf8\"), appBefore);
+
+  // 3. No-op edit writes nothing
+  r = await req([\"src/leaf.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, []);
+
+  // 4. Syntax error leaves output unchanged and reports sources + frame
+  const leafGood = fs.readFileSync(\".bls/dev/out/modules/src/leaf.js\", \"utf8\");
+  fs.writeFileSync(\"src/leaf.blsx\", \"export view Leaf( { <p>broken</p> }\\n\");
+  r = await req([\"src/leaf.blsx\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.length >= 1);
+  assert.equal(r.errors[0].file, \"src/leaf.blsx\");
+  assert.ok(r.errors[0].line >= 1 && r.errors[0].column >= 1);
+  assert.ok(r.errors[0].frame.includes(\"^\"));
+  assert.ok(r.sources.includes(\"src/leaf.blsx\"));
+  assert.equal(fs.readFileSync(\".bls/dev/out/modules/src/leaf.js\", \"utf8\"), leafGood);
+
+  // 5. Type error leaves output unchanged
+  fs.writeFileSync(\"src/leaf.blsx\", \"fn bad() -> i32 { \\\"nope\\\" }\\nexport view Leaf() { <p>{bad()}</p> }\\n\");
+  r = await req([\"src/leaf.blsx\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.file === \"src/leaf.blsx\" && e.code.startsWith(\"E_\") && e.frame.includes(\"^\")));
+  assert.equal(fs.readFileSync(\".bls/dev/out/modules/src/leaf.js\", \"utf8\"), leafGood);
+
+  // 6. Error fixed back to previous content writes nothing; fixed to new writes leaf.js
+  fs.writeFileSync(\"src/leaf.blsx\", \"export view Leaf() { <p>v2</p> }\\n\");
+  r = await req([\"src/leaf.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, []);
+  fs.writeFileSync(\"src/leaf.blsx\", \"export view Leaf() { <p>v3</p> }\\n\");
+  r = await req([\"src/leaf.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, [\"modules/src/leaf.js\"]);
+
+  // 7. Change of a type used by others re-emits dependents whose JS changes (enum tag reorder)
+  fs.writeFileSync(\"src/types.bls\", \"export enum Mode { B, A }\\nexport struct User { name: str }\\n\");
+  r = await req([\"src/types.bls\"]);
+  assert.equal(r.ok, true);
+  assert.ok(r.written.includes(\"modules/src/types.js\"));
+  assert.ok(r.written.includes(\"modules/src/user.js\"));
+  assert.ok(!r.written.includes(\"modules/src/leaf.js\"));
+
+  // Breaking type change reports error in dependent and leaves output untouched
+  const userBefore = fs.readFileSync(\".bls/dev/out/modules/src/user.js\", \"utf8\");
+  fs.writeFileSync(\"src/types.bls\", \"export enum Mode { B, A }\\nexport struct User { title: str }\\n\");
+  r = await req([\"src/types.bls\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.file === \"src/user.blsx\" || e.file === \"app.blsx\"));
+  assert.equal(fs.readFileSync(\".bls/dev/out/modules/src/user.js\", \"utf8\"), userBefore);
+  fs.writeFileSync(\"src/types.bls\", \"export enum Mode { B, A }\\nexport struct User { name: str }\\n\");
+  r = await req([\"src/types.bls\"]);
+  assert.equal(r.ok, true);
+
+  // 8. Missing import then the file appears (also tests module added)
+  fs.writeFileSync(\"app.blsx\", \"import { Mode, User } from \\\"./src/types.bls\\\"\\nimport { UserCard } from \\\"./src/user.blsx\\\"\\nimport { Leaf } from \\\"./src/leaf.blsx\\\"\\nimport { Extra } from \\\"./src/extra.blsx\\\"\\nexport view App() { <main><UserCard m={Mode.A} u={User { name: \\\"ok\\\" }}/><Leaf/><Extra/></main> }\\n\");
+  r = await req([\"app.blsx\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_IMPORT_MISSING\"));
+  assert.ok(r.sources.includes(\"src/extra.blsx\"));
+
+  fs.writeFileSync(\"src/extra.blsx\", \"export view Extra() { <span>extra</span> }\\n\");
+  r = await req([\"src/extra.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, [\"modules/app.js\", \"modules/src/extra.js\"]);
+  assert.ok(r.sources.includes(\"src/extra.blsx\"));
+
+  // 9. Deleted module: while still imported -> error, output untouched; once unimported -> removed
+  fs.unlinkSync(\"src/extra.blsx\");
+  r = await req([\"src/extra.blsx\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_IMPORT_MISSING\"));
+  assert.ok(r.sources.includes(\"src/extra.blsx\"));
+  assert.ok(fs.existsSync(\".bls/dev/out/modules/src/extra.js\"));
+
+  fs.writeFileSync(\"app.blsx\", \"import { Mode, User } from \\\"./src/types.bls\\\"\\nimport { UserCard } from \\\"./src/user.blsx\\\"\\nimport { Leaf } from \\\"./src/leaf.blsx\\\"\\nexport view App() { <main><UserCard m={Mode.A} u={User { name: \\\"ok\\\" }}/><Leaf/></main> }\\n\");
+  r = await req([\"app.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.removed, [\"modules/src/extra.js\"]);
+  assert.ok(!fs.existsSync(\".bls/dev/out/modules/src/extra.js\"));
+  assert.ok(!fs.existsSync(\".bls/dev/out/modules/src/extra.js.map\"));
+  assert.ok(!r.sources.includes(\"src/extra.blsx\"));
+
+  // 10. Import cycle -> error with both files watched, then recover
+  fs.writeFileSync(\"src/cyc_a.blsx\", \"import { CycB } from \\\"./cyc_b.blsx\\\"\\nexport view CycA() { <CycB/> }\\n\");
+  fs.writeFileSync(\"src/cyc_b.blsx\", \"import { CycA } from \\\"./cyc_a.blsx\\\"\\nexport view CycB() { <CycA/> }\\n\");
+  fs.writeFileSync(\"app.blsx\", \"import { CycA } from \\\"./src/cyc_a.blsx\\\"\\nexport view App() { <CycA/> }\\n\");
+  r = await req([\"app.blsx\", \"src/cyc_a.blsx\", \"src/cyc_b.blsx\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_IMPORT_CYCLE\"));
+  assert.ok(r.sources.includes(\"src/cyc_a.blsx\") && r.sources.includes(\"src/cyc_b.blsx\"));
+
+  fs.writeFileSync(\"src/cyc_b.blsx\", \"export view CycB() { <b>ok</b> }\\n\");
+  r = await req([\"src/cyc_b.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.ok(r.written.includes(\"modules/src/cyc_a.js\") && r.written.includes(\"modules/src/cyc_b.js\"));
+
+  // 11. Closing stdin ends child cleanly with code 0
+  child.stdin.end();
+  const code = await new Promise((res) => child.once(\"close\", res));
+  assert.equal(code, 0);
+  console.log(\"ok\");
+})();
+EOF")?
+        assert got == "ok\n"
+    }
+}
+
+test "t22_dev_compile_wasm_extern_and_no_app" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev-compile-extra", "node - $$bls <<'EOF'
+const { spawn } = require(\"node:child_process\");
+const fs = require(\"node:fs\");
+const readline = require(\"node:readline\");
+const assert = require(\"node:assert/strict\");
+
+const bls = process.argv[2];
+
+async function start(args, cwd) {
+  const child = spawn(bls, [\"dev-compile\", ...args], { cwd, stdio: [\"pipe\", \"pipe\", \"pipe\"] });
+  const rl = readline.createInterface({ input: child.stdout });
+  const nextLine = () => new Promise((res) => rl.once(\"line\", res));
+  let id = 0;
+  return {
+    req: async (changed) => {
+      const mine = ++id;
+      child.stdin.write(JSON.stringify({ id: mine, changed }) + \"\\n\");
+      const r = JSON.parse(await nextLine());
+      assert.equal(r.id, mine);
+      return r;
+    },
+    close: async () => {
+      child.stdin.end();
+      const code = await new Promise((res) => child.once(\"close\", res));
+      assert.equal(code, 0);
+    },
+  };
+}
+
+(async () => {
+  // 1. Project without app.blsx (no FILE arg) -> clean error, watches app.blsx, recovers when app.blsx appears
+  fs.mkdirSync(\"noapp\", { recursive: true });
+  let p = await start([], \"noapp\");
+  let r = await p.req([]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_IMPORT_MISSING\" && e.file === \"app.blsx\"));
+  assert.deepEqual(r.sources, [\"app.blsx\"]);
+  assert.ok(!fs.existsSync(\"noapp/.bls/dev/out\"));
+
+  fs.writeFileSync(\"noapp/app.blsx\", \"export view App() { <p>hello</p> }\\n\");
+  r = await p.req([\"app.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.equal(r.entry, \"modules/app.js\");
+  assert.ok(r.written.includes(\"modules/app.js\"));
+  await p.close();
+
+  // 2. Project without app.blsx with explicit FILE argument
+  fs.mkdirSync(\"custom\", { recursive: true });
+  fs.writeFileSync(\"custom/entry.blsx\", \"export view App() { <p>custom</p> }\\n\");
+  p = await start([\"entry.blsx\"], \"custom\");
+  r = await p.req([]);
+  assert.equal(r.ok, true);
+  assert.equal(r.entry, \"modules/entry.js\");
+  await p.close();
+
+  // 3. @wasm module and extern JS module
+  fs.mkdirSync(\"we\", { recursive: true });
+  fs.writeFileSync(\"we/helper.js\", \"export function greet(name) { return 'hi ' + name; }\\n\");
+  fs.writeFileSync(\"we/math.bls\", \"@wasm\\nexport fn add(a: i32, b: i32) -> i32 { a + b }\\n\");
+  fs.writeFileSync(\"we/app.blsx\", \"import { add } from \\\"./math.bls\\\"\\nextern module \\\"./helper.js\\\" { fn greet(name: str) -> str }\\nexport view App() { <p>{greet(\\\"dev\\\")} {add(1, 2)}</p> }\\n\");
+  p = await start([], \"we\");
+  r = await p.req([]);
+  assert.equal(r.ok, true);
+  assert.ok(r.sources.includes(\"helper.js\"));
+  assert.ok(r.sources.includes(\"math.bls\"));
+  assert.ok(r.written.includes(\"modules/helper.js\"));
+  assert.ok(r.written.includes(\"modules/app.wasm\"));
+  assert.ok(r.written.includes(\"modules/app.wasm.js\"));
+
+  // Edit extern JS -> only modules/helper.js written
+  fs.writeFileSync(\"we/helper.js\", \"export function greet(name) { return 'hey ' + name; }\\n\");
+  r = await p.req([\"helper.js\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, [\"modules/helper.js\"]);
+  assert.ok(fs.readFileSync(\"we/.bls/dev/out/modules/helper.js\", \"utf8\").includes(\"hey\"));
+
+  // Delete extern JS -> error, helper.js still in sources, output untouched; restore -> ok
+  fs.unlinkSync(\"we/helper.js\");
+  r = await p.req([\"helper.js\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_EXTERN_MISSING\"));
+  assert.ok(r.sources.includes(\"helper.js\"));
+  assert.ok(fs.existsSync(\"we/.bls/dev/out/modules/helper.js\"));
+  fs.writeFileSync(\"we/helper.js\", \"export function greet(name) { return 'hey ' + name; }\\n\");
+  r = await p.req([\"helper.js\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, []);
+
+  // Edit @wasm function -> app.wasm written
+  fs.writeFileSync(\"we/math.bls\", \"@wasm\\nexport fn add(a: i32, b: i32) -> i32 { a + b + 1 }\\n\");
+  r = await p.req([\"math.bls\"]);
+  assert.equal(r.ok, true);
+  assert.ok(r.written.includes(\"modules/app.wasm\"));
+
+  // Remove @wasm attribute -> wasm files removed
+  fs.writeFileSync(\"we/math.bls\", \"export fn add(a: i32, b: i32) -> i32 { a + b + 1 }\\n\");
+  r = await p.req([\"math.bls\"]);
+  assert.equal(r.ok, true);
+  assert.ok(r.removed.includes(\"modules/app.wasm\"));
+  assert.ok(r.removed.includes(\"modules/app.wasm.js\"));
+  assert.ok(!fs.existsSync(\"we/.bls/dev/out/modules/app.wasm\"));
+  await p.close();
+
+  console.log(\"ok\");
+})();
+EOF")?
+        assert got == "ok\n"
+    }
+}
+
+test "t22_dev_compile_pages" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev-compile-pages", "node - $$bls <<'EOF'
+const { spawn } = require(\"node:child_process\");
+const fs = require(\"node:fs\");
+const readline = require(\"node:readline\");
+const assert = require(\"node:assert/strict\");
+
+const bls = process.argv[2];
+
+async function start(cwd) {
+  const child = spawn(bls, [\"dev-compile\"], { cwd, stdio: [\"pipe\", \"pipe\", \"pipe\"] });
+  const rl = readline.createInterface({ input: child.stdout });
+  const nextLine = () => new Promise((res) => rl.once(\"line\", res));
+  let id = 0;
+  return {
+    req: async (changed) => {
+      const mine = ++id;
+      child.stdin.write(JSON.stringify({ id: mine, changed }) + \"\\n\");
+      const r = JSON.parse(await nextLine());
+      assert.equal(r.id, mine);
+      return r;
+    },
+    close: async () => {
+      child.stdin.end();
+      const code = await new Promise((res) => child.once(\"close\", res));
+      assert.equal(code, 0);
+    },
+  };
+}
+
+(async () => {
+  // 1. Pages-only project (no app.blsx) with an island
+  fs.mkdirSync(\"po/pages\", { recursive: true });
+  fs.writeFileSync(\"po/counter.blsx\", \"export view Counter() { signal n = 0\\n <button on:click={fn() { n = n + 1 }}>{n}</button> }\\n\");
+  fs.writeFileSync(\"po/pages/index.blsx\", \"import { Counter } from \\\"../counter.blsx\\\"\\nexport view App() { <main><h1>v1</h1><Island><Counter/></Island></main> }\\n\");
+  let p = await start(\"po\");
+  let r = await p.req([]);
+  assert.equal(r.ok, true);
+  assert.equal(r.entry, \"\");
+  assert.deepEqual(r.pages, [\"pages/index.blsx\"]);
+  assert.ok(r.written.includes(\"server/modules/pages/index.js\"));
+  assert.ok(r.written.includes(\"server/modules/counter.js\"));
+  assert.ok(r.written.includes(\"server/runtime/html.js\"));
+  assert.ok(r.written.includes(\"modules/counter.js\"));
+  assert.ok(r.written.includes(\"modules/islands_start.js\"));
+  assert.ok(r.written.includes(\"runtime/hot.js\"));
+  assert.ok(fs.readFileSync(\"po/.bls/dev/out/modules/islands_start.js\", \"utf8\").includes(\"../modules/counter.js\"));
+
+  // 2. Edit only the island -> writes modules/counter.js and server/modules/counter.js, not islands_start.js or pages/index.js
+  fs.writeFileSync(\"po/counter.blsx\", \"export view Counter() { signal n = 0\\n <button on:click={fn() { n = n + 1 }}>count {n}</button> }\\n\");
+  r = await p.req([\"counter.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, [\"modules/counter.js\", \"server/modules/counter.js\"]);
+
+  // 3. E_STATIC error -> fails, output untouched
+  const prevPage = fs.readFileSync(\"po/.bls/dev/out/server/modules/pages/index.js\", \"utf8\");
+  fs.writeFileSync(\"po/pages/index.blsx\", \"export view App() { <button on:click={fn() { }}>bad</button> }\\n\");
+  r = await p.req([\"pages/index.blsx\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_STATIC\"));
+  assert.equal(fs.readFileSync(\"po/.bls/dev/out/server/modules/pages/index.js\", \"utf8\"), prevPage);
+
+  // Restore page and add + delete a second page
+  fs.writeFileSync(\"po/pages/index.blsx\", \"import { Counter } from \\\"../counter.blsx\\\"\\nexport view App() { <main><h1>v1</h1><Island><Counter/></Island></main> }\\n\");
+  r = await p.req([\"pages/index.blsx\"]);
+  assert.equal(r.ok, true);
+
+  fs.writeFileSync(\"po/pages/about.blsx\", \"export view App() { <h1>about</h1> }\\n\");
+  r = await p.req([\"pages/about.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.pages, [\"pages/about.blsx\", \"pages/index.blsx\"]);
+  assert.ok(r.written.includes(\"server/modules/pages/about.js\"));
+
+  fs.unlinkSync(\"po/pages/about.blsx\");
+  r = await p.req([\"pages/about.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.pages, [\"pages/index.blsx\"]);
+  assert.ok(r.removed.includes(\"server/modules/pages/about.js\"));
+  assert.ok(!fs.existsSync(\"po/.bls/dev/out/server/modules/pages/about.js\"));
+  await p.close();
+
+  // 4. Both app.blsx and pages/ + 200 pages incremental edit writes only 1 server module
+  fs.mkdirSync(\"both/pages\", { recursive: true });
+  fs.writeFileSync(\"both/app.blsx\", \"export view App() { <p>app</p> }\\n\");
+  for (let i = 1; i <= 200; i++) {
+    const name = \"p\" + String(i).padStart(3, \"0\");
+    fs.writeFileSync(\"both/pages/\" + name + \".blsx\", \"export view App() { <h1>\" + name + \" v1</h1> }\\n\");
+  }
+  p = await start(\"both\");
+  r = await p.req([]);
+  assert.equal(r.ok, true);
+  assert.equal(r.entry, \"modules/app.js\");
+  assert.equal(r.pages.length, 200);
+
+  fs.writeFileSync(\"both/pages/p001.blsx\", \"export view App() { <h1>p001 v2</h1> }\\n\");
+  r = await p.req([\"pages/p001.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.written, [\"server/modules/pages/p001.js\"]);
+  assert.deepEqual(r.removed, []);
+  await p.close();
+
+  console.log(\"ok\");
+})();
+EOF")?
+        assert got == "ok\n"
+    }
+}
+
+/// Incremental writes: unchanged files are not rewritten, user edits/deletes in out/ are restored,
+/// untracked files in out/ stay untouched, removed/renamed modules leave no stale files,
+/// concurrent builds, dirty/killed index recovery, --out changes, target changes, and compiler version changes.
+test "t22_incremental_build" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let script = "cat > a.bls <<'E'
+export fn va() -> str { \"A1\" }
+E
+cat > b.bls <<'E'
+export fn vb() -> str { \"B1\" }
+E
+cat > app.blsx <<'E'
+import { va } from \"./a.bls\"
+import { vb } from \"./b.bls\"
+export view App() { <p>{va()}-{vb()}</p> }
+E
+cat > main.bls <<'E'
+import { va } from \"./a.bls\"
+export fn main() { print(va()) }
+E
+node - <<'JS'
+const fs = require(\"fs\");
+const cp = require(\"child_process\");
+const bls = process.env.BLS || process.argv[2];
+const run = (args) => {
+  const r = cp.spawnSync(bls, args, { encoding: \"utf8\" });
+  if (r.status !== 0) throw new Error(args.join(\" \") + \" failed: \" + r.stdout + r.stderr);
+  return r.stdout;
+};
+const mtime = (p) => fs.statSync(p, { bigint: true }).mtimeNs;
+const assert = (c, m) => { if (!c) throw new Error(\"FAIL: \" + m); };
+
+// 1. Cold build + unchanged build does not rewrite unchanged files.
+run([\"build\"]);
+const a1 = mtime(\"out/modules/a.js\");
+const b1 = mtime(\"out/modules/b.js\");
+const app1 = mtime(\"out/app.js\");
+const stageDir = \".bls/stage/\" + fs.readdirSync(\".bls/stage\").find((n) => !n.endsWith(\".idx\"));
+const stA1 = mtime(stageDir + \"/modules/a.js\");
+const stB1 = mtime(stageDir + \"/modules/b.js\");
+fs.writeFileSync(\"out/keep.txt\", \"user-file\");
+run([\"build\"]);
+assert(mtime(\"out/modules/a.js\") === a1, \"unchanged out/modules/a.js rewritten\");
+assert(mtime(\"out/modules/b.js\") === b1, \"unchanged out/modules/b.js rewritten\");
+assert(mtime(\"out/app.js\") === app1, \"unchanged out/app.js rewritten\");
+assert(mtime(stageDir + \"/modules/a.js\") === stA1, \"unchanged stage a.js rewritten\");
+assert(fs.readFileSync(\"out/keep.txt\", \"utf8\") === \"user-file\", \"untracked out file lost\");
+
+// 2. Edit one module: only edited module + dependents rewrite, b.js untouched.
+fs.writeFileSync(\"a.bls\", 'export fn va() -> str { \"A2\" }\\n');
+run([\"build\"]);
+assert(mtime(\"out/modules/a.js\") !== a1, \"edited out/modules/a.js not updated\");
+assert(mtime(\"out/modules/b.js\") === b1, \"untouched out/modules/b.js rewritten\");
+assert(mtime(stageDir + \"/modules/b.js\") === stB1, \"untouched stage b.js rewritten\");
+assert(cp.execFileSync(\"node\", [\"out/main.js\"], { encoding: \"utf8\" }).trim() === \"A2\", \"main.js output wrong\");
+
+// 3. User edits (same-size and different-size), deletes, and replaces with dir/symlink in out/.
+const origA = fs.readFileSync(\"out/modules/a.js\", \"utf8\");
+fs.writeFileSync(\"out/modules/a.js\", origA.replace(\"A2\", \"XX\"));
+fs.unlinkSync(\"out/modules/b.js\");
+fs.unlinkSync(\"out/app.html\");
+fs.mkdirSync(\"out/app.html\");
+run([\"build\"]);
+assert(fs.readFileSync(\"out/modules/a.js\", \"utf8\") === origA, \"same-size edit in out/ not restored\");
+assert(fs.existsSync(\"out/modules/b.js\"), \"deleted file in out/ not restored\");
+assert(fs.statSync(\"out/app.html\").isFile(), \"dir replacing file in out/ not restored\");
+assert(fs.readFileSync(\"out/keep.txt\", \"utf8\") === \"user-file\", \"untracked out file lost after restore\");
+
+// 4. Module removed/renamed: no stale file left in out/ or stage.
+fs.renameSync(\"b.bls\", \"c.bls\");
+fs.writeFileSync(\"c.bls\", 'export fn vc() -> str { \"C1\" }\\n');
+fs.writeFileSync(\"app.blsx\", 'import { va } from \"./a.bls\"\\nimport { vc } from \"./c.bls\"\\nexport view App() { <p>{va()}-{vc()}</p> }\\n');
+run([\"build\"]);
+assert(!fs.existsSync(\"out/modules/b.js\"), \"stale out/modules/b.js remained\");
+assert(!fs.existsSync(\"out/modules/b.js.map\"), \"stale out/modules/b.js.map remained\");
+assert(!fs.existsSync(stageDir + \"/modules/b.js\"), \"stale stage b.js remained\");
+assert(fs.existsSync(\"out/modules/c.js\"), \"renamed c.js missing\");
+
+// 5. Concurrent builds succeed and leave valid output.
+const procs = [];
+for (let i = 0; i < 6; i++) procs.push(cp.spawn(bls, [\"build\"], { stdio: \"pipe\" }));
+Promise.all(procs.map((p) => new Promise((res, rej) => p.on(\"exit\", (c) => c === 0 ? res() : rej(new Error(\"exit \" + c)))))).then(() => {
+  assert(cp.execFileSync(\"node\", [\"out/main.js\"], { encoding: \"utf8\" }).trim() === \"A2\", \"concurrent build output wrong\");
+
+  // 6. Killed/dirty index recovery (simulate dirty=1 + corrupted file + stale tracked file).
+  const outIdx = \".bls/\" + fs.readdirSync(\".bls\").find((n) => n.startsWith(\"out-\") && n.endsWith(\".idx\"));
+  let idxText = fs.readFileSync(outIdx, \"utf8\").replace(\"\\t0\\t0\\n\", \"\\t1\\t0\\n\") + \"0\\t0\\t0\\t0\\t0\\t0\\tmodules/ghost.js\\n\";
+  fs.writeFileSync(outIdx, idxText);
+  fs.writeFileSync(\"out/modules/ghost.js\", \"stale\");
+  fs.writeFileSync(\"out/modules/a.js\", \"corrupted\");
+  run([\"build\"]);
+  assert(!fs.existsSync(\"out/modules/ghost.js\"), \"dirty index stale file not removed\");
+  assert(fs.readFileSync(\"out/modules/a.js\", \"utf8\") === origA, \"dirty index corrupted file not restored\");
+
+  // 7. --out changes.
+  const aBefore = mtime(\"out/modules/a.js\");
+  run([\"build\", \"--out\", \"out2\"]);
+  assert(fs.existsSync(\"out2/main.js\") && fs.existsSync(\"out2/app.js\"), \"--out out2 missing files\");
+  run([\"build\"]);
+  assert(mtime(\"out/modules/a.js\") === aBefore, \"returning to out/ unnecessarily rewrote a.js\");
+
+  // 8. Target changes on same --out.
+  run([\"build\", \"main.bls\", \"--target\", \"browser\", \"--out\", \"tgt\"]);
+  assert(fs.existsSync(\"tgt/main.html\") && !fs.existsSync(\"tgt/modules/main.js\"), \"browser target files wrong\");
+  run([\"build\", \"main.bls\", \"--target\", \"server\", \"--out\", \"tgt\"]);
+  assert(!fs.existsSync(\"tgt/main.html\") && fs.existsSync(\"tgt/modules/main.js\"), \"server target did not clean browser files\");
+  assert(cp.execFileSync(\"node\", [\"tgt/main.js\"], { encoding: \"utf8\" }).trim() === \"A2\", \"server target main.js wrong\");
+
+  // 9. Compiler version change invalidates index and rewrites.
+  const aVerBefore = mtime(\"out/modules/a.js\");
+  fs.writeFileSync(outIdx, fs.readFileSync(outIdx, \"utf8\").replace(/^v2\\t[^\\t]+/, \"v2\\told-compiler\"));
+  run([\"build\"]);
+  assert(mtime(\"out/modules/a.js\") !== aVerBefore, \"compiler version change did not rewrite out/modules/a.js\");
+  assert(!fs.readFileSync(outIdx, \"utf8\").includes(\"old-compiler\"), \"compiler version not updated in index\");
+
+  console.log(\"all incremental checks ok\");
+}).catch((e) => { console.error(e); process.exit(1); });
+JS
+"
+        let got = cli_run("incremental", "BLS=$$bls\nexport BLS\n$script")?
+        assert got == "all incremental checks ok\n"
+    }
+}
+
+/// JavaScript that a program uses can import a package, whose update must reach the next build.
+test "t22_updated_package_is_bundled" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("package", "mkdir -p node_modules/dep
+echo '{\"name\":\"dep\",\"type\":\"module\",\"main\":\"i.js\"}' > node_modules/dep/package.json
+echo 'export const v = () => \"first-one\";' > node_modules/dep/i.js
+echo 'export { v } from \"dep\";' > x.js
+printf 'extern module \"./x.js\" { fn v() -> str }\nexport view App() { <p>{v()}</p> }\n' > app.blsx
+$$bls build > /dev/null
+grep -o 'first-one\\|second-one' out/app.js
+echo 'export const v = () => \"second-one\";' > node_modules/dep/i.js
+$$bls build > /dev/null
+grep -o 'first-one\\|second-one' out/app.js
+")?
+        assert got == "first-one
+second-one
+"
+    }
+}
+
+/// Browser bundle skip with extern JS: skips when only server code changes, and re-bundles whenever
+/// any JS input (direct, relative, transitive, node_modules), config file (package.json, tsconfig.json,
+/// bunfig.toml), bundler version, options, compiler hash, or bundle output changes, is deleted/renamed,
+/// or after an interrupted (missing/dirty/corrupt manifest) build.
+test "t22_bundle_skip_soundness" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let script = "mkdir -p node_modules/dep
+cat > node_modules/dep/package.json <<'E'
+{\"name\":\"dep\",\"type\":\"module\",\"main\":\"index.js\"}
+E
+cat > node_modules/dep/index.js <<'E'
+export const pkg = () => \"PKG1\";
+E
+cat > node_modules/dep/alt.js <<'E'
+export const pkg = () => \"PKG_ALT\";
+E
+cat > leaf.js <<'E'
+export const leaf = () => \"LEAF1\";
+E
+cat > mid.js <<'E'
+export { leaf } from \"./leaf.js\";
+E
+cat > ext.js <<'E'
+import { pkg } from \"dep\";
+import { leaf } from \"./mid.js\";
+export const label = () => pkg() + \":\" + leaf();
+E
+cat > app.blsx <<'E'
+extern module \"./ext.js\" { fn label() -> str }
+export view App() { <p>{label()}</p> }
+E
+cat > main.bls <<'E'
+export fn main() { print(\"SRV1\") }
+E
+node - <<'JS'
+const fs = require(\"fs\");
+const cp = require(\"child_process\");
+const bls = process.env.BLS;
+const run = (args) => cp.spawnSync(bls, args, { encoding: \"utf8\" });
+const must = (args) => {
+  const r = run(args);
+  if (r.status !== 0) throw new Error(args.join(\" \") + \" failed: \" + r.stdout + r.stderr);
+  return r;
+};
+const mtime = (p) => fs.statSync(p, { bigint: true }).mtimeNs;
+const assert = (c, m) => { if (!c) throw new Error(\"FAIL: \" + m); };
+
+// 1. Cold build creates manifest and bundles everything.
+must([\"build\"]);
+const stageDir = \".bls/stage/\" + fs.readdirSync(\".bls/stage\").find((n) => !n.endsWith(\".idx\"));
+const manifestPath = stageDir + \"/bundle.manifest\";
+assert(fs.existsSync(manifestPath), \"bundle.manifest not created\");
+let appText = fs.readFileSync(\"out/app.js\", \"utf8\");
+assert(appText.includes(\"PKG1:LEAF1\") || (appText.includes(\"PKG1\") && appText.includes(\"LEAF1\")), \"initial bundle missing values\");
+const appM1 = mtime(\"out/app.js\");
+const mainM1 = mtime(\"out/main.js\");
+const modMainM1 = mtime(\"out/modules/main.js\");
+
+// 2. Unchanged build skips bundling.
+must([\"build\"]);
+assert(mtime(\"out/app.js\") === appM1, \"unchanged build rewrote out/app.js\");
+
+// 3. Server-only edit (main.bls) skips browser bundling.
+fs.writeFileSync(\"main.bls\", 'export fn main() { print(\"SRV2\") }\\n');
+must([\"build\"]);
+assert(mtime(\"out/app.js\") === appM1, \"server-only edit re-bundled out/app.js\");
+assert(mtime(\"out/modules/main.js\") !== modMainM1, \"server-only edit did not update out/modules/main.js\");
+
+// 4. Browser-only edit (app.blsx) leaves server main.js untouched.
+const modMainM2 = mtime(\"out/modules/main.js\");
+fs.writeFileSync(\"app.blsx\", 'extern module \"./ext.js\" { fn label() -> str }\\nexport view App() { <div>{label()}</div> }\\n');
+must([\"build\"]);
+assert(mtime(\"out/app.js\") !== appM1, \"browser edit did not re-bundle out/app.js\");
+assert(mtime(\"out/main.js\") === mainM1, \"browser-only edit rewrote out/main.js\");
+assert(mtime(\"out/modules/main.js\") === modMainM2, \"browser-only edit rewrote out/modules/main.js\");
+
+// 5. Transitive relative JS edit (leaf.js) re-bundles.
+fs.writeFileSync(\"leaf.js\", 'export const leaf = () => \"LEAF2\";\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"LEAF2\"), \"transitive leaf.js edit missed\");
+
+// 6. node_modules JS edit re-bundles.
+fs.writeFileSync(\"node_modules/dep/index.js\", 'export const pkg = () => \"PKG2\";\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"PKG2\"), \"node_modules JS edit missed\");
+
+// 7. node_modules package.json change (main -> alt.js) re-bundles.
+fs.writeFileSync(\"node_modules/dep/package.json\", '{\"name\":\"dep\",\"type\":\"module\",\"main\":\"alt.js\"}\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"PKG_ALT\"), \"package.json main change missed\");
+
+// 8. Project root package.json added -> re-bundles (check stage/bundle/app.js because output bytes match).
+const stBundlePath = stageDir + \"/bundle/app.js\";
+const stBeforePkg = mtime(stBundlePath);
+fs.writeFileSync(\"package.json\", '{\"name\":\"root-app\",\"type\":\"module\"}\\n');
+must([\"build\"]);
+assert(mtime(stBundlePath) !== stBeforePkg, \"root package.json creation did not re-bundle\");
+
+// 9. Deleting a tracked stage bundle output or composed map -> re-bundles.
+fs.unlinkSync(stBundlePath);
+must([\"build\"]);
+assert(fs.existsSync(stBundlePath), \"deleted stage bundle not rebuilt\");
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"PKG_ALT\"), \"rebuilt bundle wrong\");
+
+const origStageMap = fs.readFileSync(stageDir + \"/bundle/app.js.composed.map\", \"utf8\");
+fs.writeFileSync(stageDir + \"/bundle/app.js.composed.map\", origStageMap.replace(\"v\", \"x\"));
+must([\"build\"]);
+assert(fs.readFileSync(stageDir + \"/bundle/app.js.composed.map\", \"utf8\") === origStageMap, \"tampered composed map not rebuilt\");
+
+// 10. Manifest invalidation: bun version, options hash, compiler hash, corrupt/missing manifest.
+const goodManifest = fs.readFileSync(manifestPath, \"utf8\");
+const head = goodManifest.split(\"\\n\")[0].split(\"\\t\");
+const mutateHead = (idx, val, label) => {
+  const before = mtime(stBundlePath);
+  const lines = goodManifest.split(\"\\n\");
+  const h = head.slice();
+  h[idx] = val;
+  lines[0] = h.join(\"\\t\");
+  fs.writeFileSync(manifestPath, lines.join(\"\\n\"));
+  must([\"build\"]);
+  assert(mtime(stBundlePath) !== before, label + \" did not re-bundle\");
+};
+mutateHead(1, \"old-compiler\", \"compiler hash change\");
+mutateHead(2, \"0.0.0+fake\", \"bundler version change\");
+mutateHead(3, \"bad-options-hash\", \"options hash change\");
+
+const beforeCorrupt = mtime(stBundlePath);
+fs.writeFileSync(manifestPath, \"corrupt\\n\");
+must([\"build\"]);
+assert(mtime(stBundlePath) !== beforeCorrupt, \"corrupt manifest did not re-bundle\");
+
+const beforeMissing = mtime(stBundlePath);
+fs.unlinkSync(manifestPath);
+must([\"build\"]);
+assert(mtime(stBundlePath) !== beforeMissing, \"missing manifest did not re-bundle\");
+
+// 11. Deleted input (leaf.js) must re-bundle and fail rather than skip with stale bundle.
+fs.unlinkSync(\"leaf.js\");
+const delRes = run([\"build\"]);
+assert(delRes.status !== 0, \"deleted leaf.js should fail build, not skip with stale bundle\");
+
+// 12. Renamed input (leaf.js -> leaf2.js) updates bundle cleanly.
+fs.writeFileSync(\"leaf2.js\", 'export const leaf = () => \"LEAF_RENAMED\";\\n');
+fs.writeFileSync(\"mid.js\", 'export { leaf } from \"./leaf2.js\";\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"LEAF_RENAMED\"), \"renamed leaf2.js missed\");
+
+// 13. Extra stray file in stage/bundle triggers rebuild.
+fs.writeFileSync(stageDir + \"/bundle/stray.txt\", \"x\");
+must([\"build\"]);
+assert(!fs.existsSync(stageDir + \"/bundle/stray.txt\"), \"stray file in stage/bundle not cleaned by rebuild\");
+
+// 14. Shadowing inside node_modules/dep/lib/x: new file x.js wins over x/index.js.
+fs.mkdirSync(\"node_modules/dep/lib/x\", { recursive: true });
+fs.writeFileSync(\"node_modules/dep/lib/x/index.js\", 'export const g = () => \"OLD_X_DIR\";\\n');
+fs.writeFileSync(\"node_modules/dep/package.json\", '{\"name\":\"dep\",\"type\":\"module\",\"main\":\"index.js\"}\\n');
+fs.writeFileSync(\"node_modules/dep/index.js\", 'export { g } from \"./lib/x\";\\n');
+fs.writeFileSync(\"ext.js\", 'import { g } from \"dep\";\\nexport const label = () => g();\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"OLD_X_DIR\"), \"expected OLD_X_DIR\");
+fs.writeFileSync(\"node_modules/dep/lib/x.js\", 'export const g = () => \"NEW_X_FILE\";\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"NEW_X_FILE\"), \"new node_modules/dep/lib/x.js did not shadow x/index.js\");
+
+// 15. Nearer node_modules inside node_modules/outer shadows further-up root package.
+fs.mkdirSync(\"node_modules/outer\", { recursive: true });
+fs.writeFileSync(\"node_modules/outer/package.json\", '{\"name\":\"outer\",\"type\":\"module\",\"main\":\"index.js\"}\\n');
+fs.writeFileSync(\"node_modules/outer/index.js\", 'export { g } from \"dep\";\\n');
+fs.writeFileSync(\"ext.js\", 'import { g } from \"outer\";\\nexport const label = () => g();\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"NEW_X_FILE\"), \"expected root dep\");
+fs.mkdirSync(\"node_modules/outer/node_modules/dep\", { recursive: true });
+fs.writeFileSync(\"node_modules/outer/node_modules/dep/package.json\", '{\"name\":\"dep\",\"type\":\"module\",\"main\":\"index.js\"}\\n');
+fs.writeFileSync(\"node_modules/outer/node_modules/dep/index.js\", 'export const g = () => \"NEARER_DEP\";\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"NEARER_DEP\"), \"nearer node_modules/outer/node_modules/dep did not shadow root dep\");
+
+// 16. Editor temp files and main.bls edits do not trigger re-bundle.
+const stBeforeTmp = mtime(stBundlePath);
+fs.writeFileSync(\"main.bls\", 'export fn main() { print(\"SRV3\") }\\n');
+fs.writeFileSync(\"main.bls.swp\", \"swap\");
+fs.writeFileSync(\".#main.bls\", \"lock\");
+fs.writeFileSync(\"notes.tmp\", \"tmp\");
+must([\"build\"]);
+assert(mtime(stBundlePath) === stBeforeTmp, \"main.bls or editor temp file triggered re-bundle\");
+
+// 17. Deterministic mid-build race: bun wrapper modifies node_modules/outer/index.js right after real bun finishes.
+const realBun = cp.execFileSync(\"which\", [\"bun\"], { encoding: \"utf8\" }).trim();
+fs.mkdirSync(\"fakebin\", { recursive: true });
+const wrapper = \"fakebin/bun\";
+fs.writeFileSync(wrapper, \"#!/bin/sh\\n\\\"\" + realBun + \"\\\" \\\"$$@\\\"\\nstatus=$$?\\nif [ \\\"$$1\\\" = \\\"build\\\" ]; then\\n  printf 'import { g as rg } from \\\"dep\\\";\\\\nexport const g = () => \\\"RACE_NEW:\\\" + rg();\\\\n' > node_modules/outer/index.js\\nfi\\nexit $$status\\n\", { mode: 0o755 });
+fs.writeFileSync(\"node_modules/outer/index.js\", 'import { g as rg } from \"dep\";\\nexport const g = () => \"RACE_OLD:\" + rg();\\n');
+fs.unlinkSync(manifestPath);
+const raceEnv = Object.assign({}, process.env, { PATH: process.cwd() + \"/fakebin:\" + process.env.PATH });
+const raceRes = cp.spawnSync(bls, [\"build\"], { encoding: \"utf8\", env: raceEnv });
+assert(raceRes.status === 0, \"race build failed: \" + raceRes.stdout + raceRes.stderr);
+assert(!fs.existsSync(manifestPath), \"manifest was saved despite file changing during bun build\");
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"RACE_NEW:\"), \"next build did not pick up change made during bun build\");
+
+// 18. Custom --out directory is excluded from resolution dir snapshots like out/.
+fs.rmSync(\"custom_out\", { recursive: true, force: true });
+must([\"build\", \"--out\", \"custom_out\"]);
+const stBeforeCustomOut = mtime(stBundlePath);
+must([\"build\", \"--out\", \"custom_out\"]);
+assert(mtime(stBundlePath) === stBeforeCustomOut, \"custom --out dir creation triggered re-bundle\");
+
+// 19. Shadowing file removed again re-bundles and restores directory index.
+fs.writeFileSync(\"ext.js\", 'import { g } from \"dep\";\\nexport const label = () => g();\\n');
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"NEW_X_FILE\"), \"expected NEW_X_FILE before unlink\");
+fs.unlinkSync(\"node_modules/dep/lib/x.js\");
+must([\"build\"]);
+assert(fs.readFileSync(\"out/app.js\", \"utf8\").includes(\"OLD_X_DIR\"), \"removing shadowing x.js did not restore x/index.js\");
+
+console.log(\"all buildskip checks ok\");
+JS
+"
+        let got = cli_run("buildskip", "BLS=$$bls\nexport BLS\n$script")?
+        assert got == "all buildskip checks ok\n"
+    }
+}
+
+/// Regression tests for incremental `bls dev-compile` bugs found by differential fuzzing.
+test "t22_dev_compile_fuzz_regressions" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev-compile-reg", "node - $$bls <<'EOF'
+const { spawn } = require(\"node:child_process\");
+const fs = require(\"node:fs\");
+const readline = require(\"node:readline\");
+const assert = require(\"node:assert/strict\");
+
+const bls = process.argv[2];
+
+function start(args, cwd) {
+  const child = spawn(bls, [\"dev-compile\", ...args], { cwd, stdio: [\"pipe\", \"pipe\", \"pipe\"] });
+  const rl = readline.createInterface({ input: child.stdout });
+  const nextLine = () => new Promise((res) => rl.once(\"line\", res));
+  let id = 0;
+  return {
+    req: async (changed) => {
+      const mine = ++id;
+      child.stdin.write(JSON.stringify({ id: mine, changed }) + \"\\n\");
+      const r = JSON.parse(await nextLine());
+      assert.equal(r.id, mine);
+      return r;
+    },
+    close: async () => {
+      child.stdin.end();
+      const code = await new Promise((res) => child.once(\"close\", res));
+      assert.equal(code, 0);
+    },
+  };
+}
+
+(async () => {
+  // 1. Deleted file must not be resurrected from cache on a later edit to another file
+  fs.mkdirSync(\"r1/src\", { recursive: true });
+  fs.writeFileSync(\"r1/src/extra.bls\", \"export fn x() -> i32 { 1 }\\n\");
+  fs.writeFileSync(\"r1/app.blsx\", \"import { x } from \\\"./src/extra.bls\\\"\\nexport view App() { <p>{x()}</p> }\\n\");
+  let p = start([], \"r1\");
+  assert.equal((await p.req([])).ok, true);
+  fs.unlinkSync(\"r1/src/extra.bls\");
+  let r = await p.req([\"src/extra.bls\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_IMPORT_MISSING\"));
+  r = await p.req([\"app.blsx\"]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.code === \"E_IMPORT_MISSING\"));
+  await p.close();
+
+  // 2. Transitive extern JS edited while build is failing must be written on recovery
+  fs.mkdirSync(\"r2/src\", { recursive: true });
+  fs.writeFileSync(\"r2/src/ext_b.js\", \"export function suf() { return 'b1'; }\\n\");
+  fs.writeFileSync(\"r2/src/ext_a.js\", \"import { suf } from './ext_b.js';\\nexport function lab(s) { return s + suf(); }\\n\");
+  fs.writeFileSync(\"r2/app.blsx\", \"extern module \\\"./src/ext_a.js\\\" { fn lab(s: str) -> str }\\nexport view App() { <p>{lab(\\\"hi\\\")}</p> }\\n\");
+  p = start([], \"r2\");
+  assert.equal((await p.req([])).ok, true);
+  fs.writeFileSync(\"r2/app.blsx\", \"export view App( { <p>broken</p> }\\n\");
+  assert.equal((await p.req([\"app.blsx\"])).ok, false);
+  fs.writeFileSync(\"r2/src/ext_b.js\", \"export function suf() { return 'b2'; }\\n\");
+  assert.equal((await p.req([\"src/ext_b.js\"])).ok, false);
+  fs.writeFileSync(\"r2/app.blsx\", \"extern module \\\"./src/ext_a.js\\\" { fn lab(s: str) -> str }\\nexport view App() { <p>{lab(\\\"hi\\\")}</p> }\\n\");
+  r = await p.req([\"app.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.ok(r.written.includes(\"modules/src/ext_b.js\"));
+  assert.ok(fs.readFileSync(\"r2/.bls/dev/out/modules/src/ext_b.js\", \"utf8\").includes(\"b2\"));
+  await p.close();
+
+  // 3. Edits/renames during a failing !fast_graph build must not be lost when a fast_graph edit fixes it
+  fs.mkdirSync(\"r3/src\", { recursive: true });
+  fs.writeFileSync(\"r3/src/h1.bls\", \"export fn h() -> i32 { 1 }\\n\");
+  fs.writeFileSync(\"r3/src/c.blsx\", \"export view C() { <p>ok</p> }\\n\");
+  fs.writeFileSync(\"r3/app.blsx\", \"import { h } from \\\"./src/h1.bls\\\"\\nimport { C } from \\\"./src/c.blsx\\\"\\nexport view App() { <main data-v=\\\"1\\\">{h()}<C/></main> }\\n\");
+  p = start([], \"r3\");
+  assert.equal((await p.req([])).ok, true);
+  fs.writeFileSync(\"r3/src/c.blsx\", \"export view C() { <a href=\\\"javascript:alert(1)\\\">bad</a> }\\n\");
+  assert.equal((await p.req([\"src/c.blsx\"])).ok, false);
+  fs.unlinkSync(\"r3/src/h1.bls\");
+  fs.writeFileSync(\"r3/src/h2.bls\", \"export fn h() -> i32 { 2 }\\n\");
+  fs.writeFileSync(\"r3/app.blsx\", \"import { h } from \\\"./src/h2.bls\\\"\\nimport { C } from \\\"./src/c.blsx\\\"\\nexport view App() { <main data-v=\\\"2\\\">{h()}<C/></main> }\\n\");
+  assert.equal((await p.req([\"app.blsx\", \"src/h1.bls\", \"src/h2.bls\"])).ok, false);
+  fs.writeFileSync(\"r3/src/c.blsx\", \"export view C() { <p>ok</p> }\\n\");
+  r = await p.req([\"src/c.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.ok(fs.existsSync(\"r3/.bls/dev/out/modules/src/h2.js\"));
+  assert.ok(!fs.existsSync(\"r3/.bls/dev/out/modules/src/h1.js\"));
+  assert.ok(fs.readFileSync(\"r3/.bls/dev/out/modules/app.js\", \"utf8\").includes(\"h2.js\"));
+  await p.close();
+
+  // 4. Signature change + codegen error must not poison last_mod_sigs
+  fs.mkdirSync(\"r4/src\", { recursive: true });
+  fs.writeFileSync(\"r4/src/t.bls\", \"export enum Mode { A, B }\\n\");
+  fs.writeFileSync(\"r4/src/u.blsx\", \"import { Mode } from \\\"./t.bls\\\"\\nexport view U(m: Mode) { <span>{match m { Mode.A => 1, Mode.B => 2 }}</span> }\\n\");
+  fs.writeFileSync(\"r4/src/c.blsx\", \"export view C() { <span>ok</span> }\\n\");
+  fs.writeFileSync(\"r4/app.blsx\", \"import { Mode } from \\\"./src/t.bls\\\"\\nimport { U } from \\\"./src/u.blsx\\\"\\nimport { C } from \\\"./src/c.blsx\\\"\\nexport view App() { <main><U m={Mode.A}/><C/></main> }\\n\");
+  p = start([], \"r4\");
+  assert.equal((await p.req([])).ok, true);
+  const uBefore = fs.readFileSync(\"r4/.bls/dev/out/modules/src/u.js\", \"utf8\");
+  fs.writeFileSync(\"r4/src/t.bls\", \"export enum Mode { B, A }\\n\");
+  fs.writeFileSync(\"r4/src/c.blsx\", \"export view C() { <a href=\\\"javascript:alert(1)\\\">bad</a> }\\n\");
+  assert.equal((await p.req([\"src/t.bls\", \"src/c.blsx\"])).ok, false);
+  fs.writeFileSync(\"r4/src/c.blsx\", \"export view C() { <span>ok</span> }\\n\");
+  r = await p.req([\"src/c.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.ok(r.written.includes(\"modules/src/u.js\"));
+  assert.notEqual(fs.readFileSync(\"r4/.bls/dev/out/modules/src/u.js\", \"utf8\"), uBefore);
+  await p.close();
+
+  // 5. Server mode preserves ViewUse across incremental edits and propagates static <-> dynamic body edits
+  fs.mkdirSync(\"r5/pages\", { recursive: true });
+  fs.mkdirSync(\"r5/src\", { recursive: true });
+  fs.writeFileSync(\"r5/src/leaf.blsx\", \"export view Leaf() { <span>v1</span> }\\n\");
+  fs.writeFileSync(\"r5/pages/index.blsx\", \"import { Leaf } from \\\"../src/leaf.blsx\\\"\\nexport view App() { <main><Leaf/></main> }\\n\");
+  p = start([\"pages/index.blsx\"], \"r5\");
+  assert.equal((await p.req([])).ok, true);
+  assert.ok(fs.readFileSync(\"r5/.bls/dev/out/modules/pages/index.js\", \"utf8\").includes(\"App.static = true;\"));
+  fs.writeFileSync(\"r5/src/leaf.blsx\", \"export view Leaf() { signal c = 0\\n <button on:click={fn() { c = c + 1 }}>{c}</button> }\\n\");
+  r = await p.req([\"src/leaf.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.ok(!fs.readFileSync(\"r5/.bls/dev/out/modules/pages/index.js\", \"utf8\").includes(\"App.static = true;\"));
+  fs.writeFileSync(\"r5/src/leaf.blsx\", \"export view Leaf() { <span>v2</span> }\\n\");
+  r = await p.req([\"src/leaf.blsx\"]);
+  assert.equal(r.ok, true);
+  assert.ok(fs.readFileSync(\"r5/.bls/dev/out/modules/pages/index.js\", \"utf8\").includes(\"App.static = true;\"));
+  await p.close();
+
+  // 6. @wasm lifted loop caller re-emitted when @wasm is removed/restored
+  fs.mkdirSync(\"r6/src\", { recursive: true });
+  fs.writeFileSync(\"r6/src/w.bls\", \"@wasm\\nexport fn f(a: i32, b: i32) -> i32 { a + b }\\n\");
+  fs.writeFileSync(\"r6/src/u.bls\", \"import { f } from \\\"./w.bls\\\"\\nexport fn sum(n: i32) -> i32 { var s = 0\\n for i in 0..n { s = s + f(i, 1) }\\n s }\\n\");
+  fs.writeFileSync(\"r6/app.blsx\", \"import { sum } from \\\"./src/u.bls\\\"\\nexport view App() { <p>{sum(4)}</p> }\\n\");
+  p = start([], \"r6\");
+  assert.equal((await p.req([])).ok, true);
+  const uWasm = fs.readFileSync(\"r6/.bls/dev/out/modules/src/u.js\", \"utf8\");
+  assert.ok(uWasm.includes(\"wasm.js\"));
+  fs.writeFileSync(\"r6/src/w.bls\", \"export fn f(a: i32, b: i32) -> i32 { a + b }\\n\");
+  r = await p.req([\"src/w.bls\"]);
+  assert.equal(r.ok, true);
+  assert.ok(!fs.readFileSync(\"r6/.bls/dev/out/modules/src/u.js\", \"utf8\").includes(\"wasm.js\"));
+  await p.close();
+
+  // 7. Graph-wide impl Show added/removed updates consumer that does not import types directly
+  fs.mkdirSync(\"r7/src\", { recursive: true });
+  fs.writeFileSync(\"r7/src/t.bls\", \"export struct Item { id: i32 }\\nimpl Show for Item { fn show(self: Item) -> str { \\\"custom:$$\\{self.id}\\\" } }\\n\");
+  fs.writeFileSync(\"r7/src/p.bls\", \"import { Item } from \\\"./t.bls\\\"\\nexport fn mk(n: i32) -> Item { Item { id: n } }\\n\");
+  fs.writeFileSync(\"r7/app.blsx\", \"import { mk } from \\\"./src/p.bls\\\"\\nexport view App() { <p>{\\\"$$\\{mk(1)}\\\"}</p> }\\n\");
+  p = start([], \"r7\");
+  assert.equal((await p.req([])).ok, true);
+  const appCustom = fs.readFileSync(\"r7/.bls/dev/out/modules/app.js\", \"utf8\");
+  fs.writeFileSync(\"r7/src/t.bls\", \"export struct Item { id: i32 }\\n\");
+  r = await p.req([\"src/t.bls\"]);
+  assert.equal(r.ok, true);
+  assert.ok(r.written.includes(\"modules/app.js\"));
+  assert.notEqual(fs.readFileSync(\"r7/.bls/dev/out/modules/app.js\", \"utf8\"), appCustom);
+  await p.close();
+
+  // 8. Transitive ViewUse change (extern removed in helper -> shared -> page) propagates App.static = true
+  fs.mkdirSync(\"r8/src\", { recursive: true });
+  fs.mkdirSync(\"r8/pages\", { recursive: true });
+  fs.writeFileSync(\"r8/src/ext.js\", \"export function f(s) { return s + '!'; }\\n\");
+  fs.writeFileSync(\"r8/src/helper.bls\", \"extern module \\\"./ext.js\\\" { fn f(s: str) -> str }\\nexport fn h(s: str) -> str { f(s) }\\n\");
+  fs.writeFileSync(\"r8/src/shared.blsx\", \"import { h } from \\\"./helper.bls\\\"\\nexport view Card(t: str) { <p>{h(t)}</p> }\\n\");
+  fs.writeFileSync(\"r8/pages/index.blsx\", \"import { Card } from \\\"../src/shared.blsx\\\"\\nexport view App() { <main><Card t=\\\"hi\\\"/></main> }\\n\");
+  p = start([], \"r8\");
+  assert.equal((await p.req([])).ok, true);
+  assert.ok(!fs.readFileSync(\"r8/.bls/dev/out/server/modules/pages/index.js\", \"utf8\").includes(\"App.static = true;\"));
+  fs.writeFileSync(\"r8/src/helper.bls\", \"export fn h(s: str) -> str { s }\\n\");
+  r = await p.req([\"src/helper.bls\"]);
+  assert.equal(r.ok, true);
+  assert.ok(fs.readFileSync(\"r8/.bls/dev/out/server/modules/pages/index.js\", \"utf8\").includes(\"App.static = true;\"));
+  await p.close();
+
+  console.log(\"ok\");
+})();
+EOF")?
+        assert got == "ok\n"
+    }
+}
+
+/// Seeded differential fuzzer fixture: runs in a few seconds (<20 s) comparing lasting vs fresh `bls dev-compile`.
+test "t22_dev_compile_differential_fuzz" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev-compile-fuzz", "node $$root/fixtures/cli/dev_fuzz.mjs --bls $$bls --seed 1 --seeds 4 --edits 25 --entry-mode mixed --jobs 2")?
+        assert got.starts_with("ok seeds=4 steps=104 ")
+    }
+}
+
+/// `bls dev` with a real browser: `file` in fixtures/cli edits a project and looks at the page. Returns what was printed
+/// when something is wrong.
+priv fn dev_browser(file: str, browser: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let got = cli_run("dev-$file-$browser", "node $$root/fixtures/cli/$file.mjs --bls $$bls --browser $browser; echo $$?")?
+    if got.ends_with("ALL PASS ($browser)\n0\n") { "" } else { got }
+}
+
+test "t22_dev_in_chromium" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev", "chromium")? == "" } }
+
+test "t22_dev_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev", "webkit")? == "" } }
+
+test "t22_dev_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev", "firefox")? == "" } }
+
+test "t22_dev_keeps_state_in_chromium" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_hot_browser", "chromium")? == "" } }
+
+test "t22_dev_keeps_state_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_hot_browser", "webkit")? == "" } }
+
+test "t22_dev_keeps_state_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_hot_browser", "firefox")? == "" } }
+
+test "t22_dev_pages_in_chromium" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_pages_browser", "chromium")? == "" } }
+
+test "t22_dev_pages_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_pages_browser", "webkit")? == "" } }
+
+test "t22_dev_pages_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_pages_browser", "firefox")? == "" } }
+
+test "t22_dev_tabs_in_chromium" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_tabs", "chromium")? == "" } }
+
+test "t22_dev_tabs_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_tabs", "webkit")? == "" } }
+
+test "t22_dev_tabs_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_tabs", "firefox")? == "" } }
+
+/// The board: accounts, SQLite, and pages from the server, with nothing but BloodScript.
+test "t24_board" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("board", "cp -R \"$$root/examples/board/.\" .
+$$bls check | grep -v '^no mistakes'
+$$bls test --all 2>&1 | grep -v '^ok'
+$$bls test --all --engine bun 2>&1 | grep -v '^ok'")?
+        assert got == "database: sqlite internal secret\n16 passed, 0 failed, 0 unchanged\ndatabase: sqlite internal secret\n16 passed, 0 failed, 0 unchanged\n"
+    }
+}
+
+test "t24_dev_app_server_in_chromium" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_app_server", "chromium")? == "" } }
+
+test "t24_dev_app_server_in_webkit" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_app_server", "webkit")? == "" } }
+
+test "t24_dev_app_server_in_firefox" { provide { std.sys.SystemProcess, std.sys.SystemFs } { assert dev_browser("dev_app_server", "firefox")? == "" } }
+
+/// Seeded differential fuzzer for pages + islands + optional app.blsx projects.
+test "t22_dev_compile_site_differential_fuzz" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let got = cli_run("dev-compile-site-fuzz", "node $$root/fixtures/cli/dev_fuzz.mjs --bls $$bls --seed 1 --seeds 4 --edits 25 --entry-mode site --jobs 2")?
+        assert got.starts_with("ok seeds=4 steps=104 ")
     }
 }

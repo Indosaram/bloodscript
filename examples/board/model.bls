@@ -1,0 +1,380 @@
+// Data types, checks, and JSON tests shared by the board browser and server.
+export struct User { id: i32, name: str }
+export enum State { Todo, Doing, Done }
+export struct Task { id: i32, title: str, text: str, state: State, assignee: User?, comments: i32, changed_ms: f64 }
+export struct Comment { id: i32, author: User, text: str, at_ms: f64 }
+export struct TaskPage { tasks: List<Task>, total: i32 }
+export struct NewTask { title: str, text: str, assignee: i32? }
+export struct NewComment { text: str }
+export struct Login { name: str, password: str }
+
+let MAX_TITLE: i32 = 120
+let MAX_TEXT: i32 = 4000
+let MAX_COMMENT: i32 = 2000
+let MIN_NAME: i32 = 2
+let MAX_NAME: i32 = 40
+let MIN_PASSWORD: i32 = 8
+let MAX_PASSWORD: i32 = 200
+
+fn has_control(s: str, allow_multiline: bool) -> bool {
+    var i = 0
+    while i < s.len() {
+        let c = s.code_unit(i)
+        let allowed_ws = allow_multiline && (c == 9 || c == 10 || c == 13)
+        if (c < 32 && !allowed_ws) || c == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// What is wrong with a new task, or None.
+export fn check_task(t: NewTask) -> str? {
+    if has_control(t.title, false) { return Some("The title cannot contain control characters.") }
+    let title = t.title.trim()
+    if title.len() == 0 { return Some("Enter a title for the task.") }
+    if t.title.len() > MAX_TITLE { return Some("The title can have at most 120 characters.") }
+    if has_control(t.text, true) { return Some("The text cannot contain control characters.") }
+    if t.text.len() > MAX_TEXT { return Some("The text can have at most 4000 characters.") }
+    if let Some(id) = t.assignee {
+        if id <= 0 { return Some("The assignee id must be positive.") }
+    }
+    None
+}
+
+/// What is wrong with a signup or login request, or None.
+export fn check_login(l: Login) -> str? {
+    if has_control(l.name, false) { return Some("The name cannot contain control characters.") }
+    let name = l.name.trim()
+    if name.len() == 0 { return Some("Enter a name.") }
+    if name.len() < MIN_NAME { return Some("The name must have at least 2 characters.") }
+    if l.name.len() > MAX_NAME { return Some("The name can have at most 40 characters.") }
+    if has_control(l.password, false) { return Some("The password cannot contain control characters.") }
+    if l.password.len() < MIN_PASSWORD { return Some("The password must have at least 8 characters.") }
+    if l.password.len() > MAX_PASSWORD { return Some("The password can have at most 200 characters.") }
+    None
+}
+
+/// What is wrong with a comment, or None.
+export fn check_comment(text: str) -> str? {
+    if has_control(text, true) { return Some("The comment cannot contain control characters.") }
+    if text.trim().len() == 0 { return Some("Enter a comment.") }
+    if text.len() > MAX_COMMENT { return Some("The comment can have at most 2000 characters.") }
+    None
+}
+
+fn repeat(part: str, times: i32) -> str {
+    var out = ""
+    var n = times
+    var chunk = part
+    while n > 0 {
+        if n % 2 == 1 { out = "${out}${chunk}" }
+        n = n / 2
+        if n > 0 { chunk = "${chunk}${chunk}" }
+    }
+    out
+}
+
+test "contract types round-trip through JSON" {
+    let ann = User { id: 1, name: "Ann" }
+    let bo = User { id: 2, name: "Bo" }
+
+    assert_eq(Json.parse<User>(Json.text(ann)) ?? User { id: 0, name: "" }, ann)
+
+    for s in [State.Todo, State.Doing, State.Done] {
+        assert_eq(Json.parse<State>(Json.text(s)) ?? State.Todo, s)
+    }
+    assert_eq(Json.text(State.Todo), "\"Todo\"")
+    assert_eq(Json.text(State.Doing), "\"Doing\"")
+    assert_eq(Json.text(State.Done), "\"Done\"")
+
+    let assigned = Task {
+        id: 10,
+        title: "Write model",
+        text: "Define types\nand checks",
+        state: State.Doing,
+        assignee: Some(ann),
+        comments: 3,
+        changed_ms: 1735646400000.0
+    }
+    let unassigned = Task {
+        id: 11,
+        title: "Review \"quotes\"",
+        text: "",
+        state: State.Todo,
+        assignee: None,
+        comments: 0,
+        changed_ms: 1735646401250.5
+    }
+    let fallback_task = Task { id: 0, title: "", text: "", state: State.Todo, assignee: None, comments: 0, changed_ms: 0.0 }
+    assert_eq(Json.parse<Task>(Json.text(assigned)) ?? fallback_task, assigned)
+    assert_eq(Json.parse<Task>(Json.text(unassigned)) ?? fallback_task, unassigned)
+    assert(Json.text(unassigned).contains("\"assignee\":null"))
+
+    let comment = Comment { id: 7, author: bo, text: "Looks good", at_ms: 1735646500000.0 }
+    let fallback_comment = Comment { id: 0, author: ann, text: "", at_ms: 0.0 }
+    assert_eq(Json.parse<Comment>(Json.text(comment)) ?? fallback_comment, comment)
+
+    let page = TaskPage { tasks: [assigned, unassigned], total: 10000 }
+    let fallback_page = TaskPage { tasks: [], total: 0 }
+    assert_eq(Json.parse<TaskPage>(Json.text(page)) ?? fallback_page, page)
+
+    let nt_some = NewTask { title: "Ship it", text: "Today", assignee: Some(2) }
+    let nt_none = NewTask { title: "Triage", text: "", assignee: None }
+    let fallback_nt = NewTask { title: "", text: "", assignee: None }
+    assert_eq(Json.parse<NewTask>(Json.text(nt_some)) ?? fallback_nt, nt_some)
+    assert_eq(Json.parse<NewTask>(Json.text(nt_none)) ?? fallback_nt, nt_none)
+
+    let login = Login { name: "Ann", password: "correct-horse-battery" }
+    let fallback_login = Login { name: "", password: "" }
+    assert_eq(Json.parse<Login>(Json.text(login)) ?? fallback_login, login)
+
+    let nc = NewComment { text: "Looks good\nnext line" }
+    let fallback_nc = NewComment { text: "" }
+    assert_eq(Json.parse<NewComment>(Json.text(nc)) ?? fallback_nc, nc)
+}
+
+test "check_comment accepts valid input and rejects bad input" {
+    assert_eq(check_comment("Looks good"), None)
+    assert_eq(check_comment("Line 1\n\tLine 2"), None)
+    assert_eq(check_comment(repeat("c", 2000)), None)
+    assert(check_comment("").is_some())
+    assert(check_comment("   \n\t ").is_some())
+    assert(check_comment(repeat("c", 2001)).is_some())
+    assert(check_comment("bad\u{0000}char").is_some())
+    assert(check_comment("bad\u{001b}esc").is_some())
+    assert(check_comment("bad\u{007f}del").is_some())
+
+    let bad_new_comments = ["{}", "{\"text\":123}", "{\"text\":null}", "\"bare string\""]
+    for raw in bad_new_comments {
+        let rejected = try {
+            let _ = Json.parse<NewComment>(raw)?
+            false
+        } catch {
+            _ => true
+        }
+        assert(rejected)
+    }
+}
+
+test "check_task accepts valid input and rejects bad input" {
+    assert_eq(check_task(NewTask { title: "Plan sprint", text: "Line 1\n\tLine 2", assignee: None }), None)
+    assert_eq(check_task(NewTask { title: "Assign task", text: "", assignee: Some(42) }), None)
+    assert(check_task(NewTask { title: "", text: "", assignee: None }).is_some())
+    assert(check_task(NewTask { title: "   ", text: "", assignee: None }).is_some())
+    assert(check_task(NewTask { title: "a", text: "", assignee: Some(0) }).is_some())
+    assert(check_task(NewTask { title: "a", text: "", assignee: Some(-3) }).is_some())
+
+    // Exact boundary lengths pass; one over fails.
+    assert_eq(check_task(NewTask { title: repeat("t", 120), text: repeat("x", 4000), assignee: None }), None)
+    assert(check_task(NewTask { title: repeat("t", 121), text: "", assignee: None }).is_some())
+    assert(check_task(NewTask { title: "ok", text: repeat("x", 4001), assignee: None }).is_some())
+
+    // Control characters.
+    assert(check_task(NewTask { title: "bad\ntitle", text: "", assignee: None }).is_some())
+    assert(check_task(NewTask { title: "bad\ttitle", text: "", assignee: None }).is_some())
+    assert(check_task(NewTask { title: "bad\u{0000}title", text: "", assignee: None }).is_some())
+    assert(check_task(NewTask { title: "bad\u{007f}title", text: "", assignee: None }).is_some())
+    assert(check_task(NewTask { title: "ok", text: "nul\u{0000}here", assignee: None }).is_some())
+    assert(check_task(NewTask { title: "ok", text: "esc\u{001b}[31m", assignee: None }).is_some())
+    assert(check_task(NewTask { title: "ok", text: "del\u{007f}char", assignee: None }).is_some())
+}
+
+test "check_login accepts valid input and rejects bad input" {
+    assert_eq(check_login(Login { name: "Ann", password: "password1" }), None)
+    assert_eq(check_login(Login { name: repeat("n", 40), password: repeat("p", 200) }), None)
+
+    assert(check_login(Login { name: "", password: "password1" }).is_some())
+    assert(check_login(Login { name: "  ", password: "password1" }).is_some())
+    assert(check_login(Login { name: "a", password: "password1" }).is_some())
+    assert(check_login(Login { name: repeat("n", 41), password: "password1" }).is_some())
+    assert(check_login(Login { name: "Ann", password: "short" }).is_some())
+    assert(check_login(Login { name: "Ann", password: repeat("p", 201) }).is_some())
+
+    // Control characters.
+    assert(check_login(Login { name: "Ann\u{0000}", password: "password1" }).is_some())
+    assert(check_login(Login { name: "Ann\n", password: "password1" }).is_some())
+    assert(check_login(Login { name: "Ann\u{007f}", password: "password1" }).is_some())
+    assert(check_login(Login { name: "Ann", password: "pass\u{0000}word" }).is_some())
+    assert(check_login(Login { name: "Ann", password: "pass\nword" }).is_some())
+    assert(check_login(Login { name: "Ann", password: "pass\u{007f}word" }).is_some())
+}
+
+test "bad JSON input is rejected" {
+    let bad_tasks = [
+        "",
+        "{",
+        "null",
+        "[]",
+        "{}",
+        "{\"title\": \"ok\", \"text\": \"\"}",
+        "{\"title\": \"ok\", \"text\": \"\", \"assignee\": \"1\"}",
+        "{\"title\": \"ok\", \"text\": \"\", \"assignee\": 1.5}",
+        "{\"title\": 123, \"text\": \"\", \"assignee\": null}",
+        "{\"title\": \"ok\", \"text\": false, \"assignee\": null}",
+        "{\"title\": null, \"text\": \"\", \"assignee\": null}"
+    ]
+    for raw in bad_tasks {
+        let rejected = try {
+            let _ = Json.parse<NewTask>(raw)?
+            false
+        } catch {
+            _ => true
+        }
+        assert(rejected)
+    }
+
+    let bad_states = ["\"Donee\"", "\"todo\"", "0", "null", "{}"]
+    for raw in bad_states {
+        let rejected = try {
+            let _ = Json.parse<State>(raw)?
+            false
+        } catch {
+            _ => true
+        }
+        assert(rejected)
+    }
+
+    let bad_pages = [
+        "{}",
+        "{\"tasks\": \"nope\", \"total\": 0}",
+        "{\"tasks\": [{}], \"total\": 1}",
+        "{\"tasks\": [], \"total\": 1.5}",
+        "{\"tasks\": [{\"id\": 1, \"title\": \"a\", \"text\": \"b\", \"state\": \"Todo\", \"assignee\": {\"id\": \"bad\", \"name\": \"x\"}, \"comments\": 0, \"changed_ms\": 0}], \"total\": 1}"
+    ]
+    for raw in bad_pages {
+        let rejected = try {
+            let _ = Json.parse<TaskPage>(raw)?
+            false
+        } catch {
+            _ => true
+        }
+        assert(rejected)
+    }
+
+    let bad_logins = [
+        "{}",
+        "{\"name\": \"Ann\"}",
+        "{\"name\": \"Ann\", \"password\": 123}",
+        "{\"name\": null, \"password\": \"password1\"}"
+    ]
+    for raw in bad_logins {
+        let rejected = try {
+            let _ = Json.parse<Login>(raw)?
+            false
+        } catch {
+            _ => true
+        }
+        assert(rejected)
+    }
+
+    let bad_users = [
+        "{}",
+        "{\"id\": 1}",
+        "{\"id\": \"1\", \"name\": \"Ann\"}",
+        "{\"id\": 1.25, \"name\": \"Ann\"}",
+        "{\"id\": 1, \"name\": true}"
+    ]
+    for raw in bad_users {
+        let rejected = try {
+            let _ = Json.parse<User>(raw)?
+            false
+        } catch {
+            _ => true
+        }
+        assert(rejected)
+    }
+
+    let bad_comments = [
+        "{}",
+        "{\"id\": 1, \"text\": \"hi\", \"at_ms\": 0}",
+        "{\"id\": 1, \"author\": null, \"text\": \"hi\", \"at_ms\": 0}",
+        "{\"id\": 1, \"author\": {\"id\": 1, \"name\": 99}, \"text\": \"hi\", \"at_ms\": 0}",
+        "{\"id\": 1, \"author\": {\"id\": 1, \"name\": \"Ann\"}, \"text\": \"hi\", \"at_ms\": \"now\"}"
+    ]
+    for raw in bad_comments {
+        let rejected = try {
+            let _ = Json.parse<Comment>(raw)?
+            false
+        } catch {
+            _ => true
+        }
+        assert(rejected)
+    }
+
+    let bad_tasks_full = [
+        "{}",
+        "{\"id\": 1, \"title\": \"t\", \"text\": \"\", \"state\": \"Unknown\", \"assignee\": null, \"comments\": 0, \"changed_ms\": 0}",
+        "{\"id\": 1, \"title\": \"t\", \"text\": \"\", \"state\": \"Todo\", \"assignee\": 1, \"comments\": 0, \"changed_ms\": 0}",
+        "{\"id\": 1, \"title\": \"t\", \"text\": \"\", \"state\": \"Todo\", \"assignee\": null, \"comments\": \"0\", \"changed_ms\": 0}",
+        "{\"id\": 1, \"title\": \"t\", \"text\": \"\", \"state\": \"Todo\", \"assignee\": null, \"comments\": 0, \"changed_ms\": false}"
+    ]
+    for raw in bad_tasks_full {
+        let rejected = try {
+            let _ = Json.parse<Task>(raw)?
+            false
+        } catch {
+            _ => true
+        }
+        assert(rejected)
+    }
+
+    // Extra fields are ignored by Json.parse.
+    let extra = try {
+        let u = Json.parse<User>("{\"id\": 5, \"name\": \"Eve\", \"extra\": true}")?
+        u == User { id: 5, name: "Eve" }
+    } catch {
+        _ => false
+    }
+    assert(extra)
+}
+
+test "unicode, CRLF, and vertical tab edge cases" {
+    let unicode_task = Task {
+        id: 99,
+        title: "서울 보드 정리",
+        text: "Line 1\r\n\tLine 2 ✅",
+        state: State.Done,
+        assignee: Some(User { id: 3, name: "민지" }),
+        comments: 1,
+        changed_ms: 1735646600000.0
+    }
+    let fallback_task = Task { id: 0, title: "", text: "", state: State.Todo, assignee: None, comments: 0, changed_ms: 0.0 }
+    assert_eq(Json.parse<Task>(Json.text(unicode_task)) ?? fallback_task, unicode_task)
+    assert_eq(check_task(NewTask { title: "서울 보드 정리", text: "Line 1\r\n\tLine 2 ✅", assignee: Some(3) }), None)
+    assert(check_task(NewTask { title: "ok", text: "vt\u{000b}char", assignee: None }).is_some())
+    assert(check_task(NewTask { title: "ok", text: "ff\u{000c}char", assignee: None }).is_some())
+}
+
+test "huge text and control characters through JSON" {
+    let huge = repeat("a", 50000)
+    let raw_huge = Json.text(NewTask { title: "ok", text: huge, assignee: None })
+    let parsed = try {
+        Json.parse<NewTask>(raw_huge)?
+    } catch {
+        _ => NewTask { title: "", text: "", assignee: None }
+    }
+    assert_eq(parsed.text.len(), 50000)
+    assert(check_task(parsed).is_some())
+
+    let with_ctrl = NewTask { title: "ok", text: "a\u{0000}b\u{001f}c\u{007f}d", assignee: None }
+    let raw_ctrl = Json.text(with_ctrl)
+    let parsed_ctrl = try {
+        Json.parse<NewTask>(raw_ctrl)?
+    } catch {
+        _ => NewTask { title: "", text: "", assignee: None }
+    }
+    assert_eq(parsed_ctrl, with_ctrl)
+    assert(check_task(parsed_ctrl).is_some())
+
+    // Raw unescaped control character in JSON must fail to parse.
+    let raw_unescaped = "{\"title\": \"a\u{0001}b\", \"text\": \"\", \"assignee\": null}"
+    let rejected = try {
+        let _ = Json.parse<NewTask>(raw_unescaped)?
+        false
+    } catch {
+        _ => true
+    }
+    assert(rejected)
+}

@@ -158,14 +158,15 @@ const eqItems = (a, b) => {
   for (let i = 0; i < n; i++) if (a[i] !== b[i]) return false;
   return true;
 };
+let bufCompare = null;
 const eqByteArrays = (a, b) => {
   if (a === b) return true;
   const n = a.length;
   if (n !== b.length) return false;
   if (n >= 64) {
     if (a[0] !== b[0]) return false;
-    const cmp = globalThis.Buffer?.compare;
-    if (cmp) return cmp(a, b) === 0;
+    if (bufCompare === null) bufCompare = globalThis.Buffer?.compare;
+    if (bufCompare) return bufCompare(a, b) === 0;
     if (((a.byteOffset | b.byteOffset) & 7) === 0) {
       const n64 = n >>> 3;
       const a64 = new BigUint64Array(a.buffer, a.byteOffset, n64);

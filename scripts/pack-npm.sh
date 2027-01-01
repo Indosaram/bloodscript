@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
-# Builds `bls` per platform and packs the thin `bloodscript` npm launcher plus optional per-platform packages into out/npm.
+# Builds `bls` for macOS arm64 and Linux on a Mac, takes a ready out/bls.exe for Windows x64, and packs into out/npm the package `bloodscript` and one package for each platform with its program.
+# Publish the platforms first: `for p in out/npm/bloodscript-*-*-*.tgz out/npm/bloodscript-[0-9]*.tgz; do npm publish "$p"; done`.
+# Linking for Linux needs `brew install lld@22`.
 set -euo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)"
+hash="$(scripts/source-hash.sh)"
+[ -f out/bls.exe ] || { echo "missing out/bls.exe; run scripts/remote.sh build first" >&2; exit 1; }
+LC_ALL=C grep -aFq -- "$hash" out/bls.exe || { echo "stale out/bls.exe: does not contain source hash $hash; run scripts/remote.sh build first" >&2; exit 1; }
 alpine="https://dl-cdn.alpinelinux.org/alpine/v3.22/main"
 work="$(mktemp -d)"; cp cli/build_info.blood "$work/build_info"
 trap 'cp "$work/build_info" cli/build_info.blood; rm -rf "$work"' EXIT
@@ -21,55 +26,47 @@ for arch in x86_64 aarch64; do
 done
 export BLOOD_MUSL_SYSROOT="$work/sysroot"
 
-hash="$(scripts/source-hash.sh)"
-ver="$(node -p 'require("./npm/package.json").version')"
 printf 'namespace cli\n\npub const SOURCE_HASH: str = "%s"\n' "$hash" > cli/build_info.blood
-rm -rf out/npm; mkdir -p out/npm/package
-
-built_slugs=()
-for pair in darwin-arm64:aarch64-apple-darwin:darwin:arm64 darwin-x64:x86_64-apple-darwin:darwin:x64 linux-arm64:aarch64-unknown-linux-musl:linux:arm64 linux-x64:x86_64-unknown-linux-musl:linux:x64; do
-  IFS=: read -r slug target os cpu <<< "$pair"
-  built_slugs+=("$slug")
-  pkgdir="out/npm/$slug"
-  mkdir -p "$pkgdir/bin"
-  blood build cli.main --release --target "$target" -o "$pkgdir/bin/bls"
-  cat > "$pkgdir/package.json" <<EOF
-{
-  "name": "@bloodscript/$slug",
-  "version": "$ver",
-  "description": "BloodScript ($slug native binary)",
-  "license": "MIT",
-  "os": ["$os"],
-  "cpu": ["$cpu"],
-  "files": ["bin"]
-}
-EOF
-  cp LICENSE "$pkgdir/"
-  npm pack "./$pkgdir" --pack-destination out/npm
+# Laid out as npm installs them, so that the launcher can be tried.
+modules=out/npm/node_modules
+rm -rf out/npm; mkdir -p "$modules/bloodscript"
+platforms=(darwin-arm64 linux-arm64 linux-x64 win32-x64)
+built_platforms=()
+for platform in "${platforms[@]}"; do
+  dir="$modules/@bloodscript/$platform"; mkdir -p "$dir/bin"
+  case "$platform" in
+    darwin-arm64) target=aarch64-apple-darwin ;;
+    linux-arm64) target=aarch64-unknown-linux-musl ;;
+    linux-x64) target=x86_64-unknown-linux-musl ;;
+    win32-x64) target= ;;
+  esac
+  if [ -n "$target" ]; then blood build cli.main --release --target "$target" -o "$dir/bin/bls"; else cp out/bls.exe "$dir/bin/bls.exe"; chmod +x "$dir/bin/bls.exe"; fi
+  cp LICENSE "$dir/"
+  built_platforms+=("$platform")
 done
-
-cp npm/package.json npm/bls.js README.md LICENSE out/npm/package/
-VER="$ver" BUILT_SLUGS="${built_slugs[*]}" node -e '
-  const fs = require("node:fs");
-  const v = process.env.VER;
-  const slugs = (process.env.BUILT_SLUGS || "").split(/\s+/).filter(Boolean);
-  if (slugs.length === 0) throw new Error("No platform packages were built");
-  const builtPkgs = new Set(slugs.map((slug) => "@bloodscript/" + slug));
-  const pkgPath = "out/npm/package/package.json";
-  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-  pkg.version = v;
-  const alignedDeps = {};
-  for (const k of Object.keys(pkg.optionalDependencies || {})) {
-    if (builtPkgs.has(k)) alignedDeps[k] = v;
-  }
-  for (const k of builtPkgs) {
-    if (!(k in alignedDeps)) alignedDeps[k] = v;
-  }
-  pkg.optionalDependencies = alignedDeps;
-  fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
-'
-want="bls $ver $hash"
-host_slug="$(node -p 'process.platform + "-" + process.arch')"
-got="$("out/npm/$host_slug/bin/bls" --version)"
+cp npm/bls.js README.md LICENSE "$modules/bloodscript/"
+node - "$modules" "${built_platforms[@]}" <<'JS'
+const { writeFileSync } = require("node:fs");
+const [modules, ...platforms] = process.argv.slice(2), main = require("./npm/package.json");
+if (platforms.length === 0) throw new Error("No platform packages were built");
+const write = (p) => writeFileSync(`${modules}/${p.name}/package.json`, JSON.stringify(p, null, 2) + "\n");
+const { version, license, homepage, repository, bugs } = main;
+const builtPkgs = new Set();
+for (const platform of platforms) {
+  const [os, cpu] = platform.split("-");
+  const name = "@bloodscript/" + platform;
+  builtPkgs.add(name);
+  write({ name, version, description: `The bls program of bloodscript for ${platform}`, license, homepage, repository, bugs, files: ["bin"], os: [os], cpu: [cpu], publishConfig: { access: "public" } });
+}
+const alignedDeps = {};
+for (const k of Object.keys(main.optionalDependencies || {})) {
+  if (builtPkgs.has(k)) alignedDeps[k] = version;
+}
+for (const k of builtPkgs) {
+  if (!(k in alignedDeps)) alignedDeps[k] = version;
+}
+write({ ...main, optionalDependencies: alignedDeps });
+JS
+want="bls $(node -p 'require("./npm/package.json").version') $hash"; got="$(node "$modules/bloodscript/bls.js" --version)"
 [ "$want" = "$got" ] || { echo "the package is $want, but the program says $got" >&2; exit 1; }
-npm pack ./out/npm/package --pack-destination out/npm
+for dir in "$modules/bloodscript" "$modules"/@bloodscript/*; do npm pack "./$dir" --pack-destination out/npm; done

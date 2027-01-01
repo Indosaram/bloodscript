@@ -72,6 +72,7 @@ fn call(p: Program, mut w: Gen, mut f: Fn, callee: types.Callee, args: Vec<types
         }
         .Builtin { ty, name, type_args } => {
             if ty == "Json" { w.fail(f, "E_WASM_EXTERN", e.span, "WebAssembly code cannot read or write JSON"); f.op(0x00); return }
+            if ty == "Url" { w.fail(f, "E_WASM_EXTERN", e.span, "WebAssembly code cannot parse or build URLs"); f.op(0x00); return }
             match ty {
                 "i32" | "u32" | "i64" | "u64" | "f64" | "str" | "bool"
                 | "Option" | "Result" | "List" | "Map" | "Set" | "Bytes" | "F64Array" | "Range" => {}
@@ -333,7 +334,7 @@ fn method_of(p: Program, mut w: Gen, mut f: Fn, ty: types.Ty, trait_id: hir.DefI
                     let more: u8 = match ty { .F64 => 0x64, .I32 => 0x4A, .I64 => 0x55, .U64 => 0x56, _ => 0x4B }
                     f.get(a); f.get(b); f.op(more); f.get(b); f.get(a); f.op(more); f.op(0x6B)
                 }
-                _ => { w.fail(f, "E_WASM_TYPE", span, "`$name()` is only available for a type with its own `impl ${trait_id.name}`"); f.op(0x00) }
+                _ => { w.fail(f, "E_WASM_TYPE", span, "`$name()` is only available for a type with its own `impl ${p.env.display_name(f.module, trait_id)}`"); f.op(0x00) }
             }
         }
     }

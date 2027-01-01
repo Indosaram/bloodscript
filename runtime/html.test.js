@@ -2823,3 +2823,82 @@ test("nested ErrorBoundary catches inner fallback throws (sync & reactive) and e
   errorBoundaryOut(arrOut, (buf) => { buf.head.push("keep"); buf.push("ok"); }, () => () => {});
   assert.deepEqual(arrOut.head, ["base", "keep"]);
 });
+
+test("safeRedirectUrl blocks external, scheme-relative, control-char, and script URLs", () => {
+  assert.equal(html.safeRedirectUrl("/login"), "/login");
+  assert.equal(html.safeRedirectUrl("/tasks/5?tab=text"), "/tasks/5?tab=text");
+  assert.equal(html.safeRedirectUrl("/a%20b/%ED%95%9C%EA%B8%80"), "/a%20b/%ED%95%9C%EA%B8%80");
+  assert.throws(() => html.safeRedirectUrl("/tasks/5\r\nSet-Cookie: a=1"), { name: "Trap", code: "panic" });
+  assert.throws(() => html.safeRedirectUrl("/tasks/5\0x"), { name: "Trap", code: "panic" });
+  assert.throws(() => html.safeRedirectUrl("//evil.example/x"), { name: "Trap", code: "panic" });
+  assert.throws(() => html.safeRedirectUrl("/\\evil.example/x"), { name: "Trap", code: "panic" });
+  assert.throws(() => html.safeRedirectUrl("https://evil.example/x"), { name: "Trap", code: "panic" });
+  assert.throws(() => html.safeRedirectUrl("javascript:alert(1)"), { name: "Trap", code: "panic" });
+  assert.throws(() => html.safeRedirectUrl("data:text/html,hi"), { name: "Trap", code: "panic" });
+  assert.equal(html.safeRedirectUrl("https://example.com/ok", true), "https://example.com/ok");
+  assert.throws(() => html.safeRedirectUrl("https://example.com/ok\r\nX: 1", true), { name: "Trap", code: "panic" });
+  assert.throws(() => html.safeRedirectUrl("javascript:alert(1)", true), { name: "Trap", code: "panic" });
+});
+
+test("Page_not_found and Page_redirect report status via onHead before the first chunk", async () => {
+  const NotFound = () => (out) => { html.Page_not_found(); out.push("<p>missing</p>"); };
+  let head404 = null;
+  const body404 = await drain(renderToStream(NotFound, ctx, {}, { onHead: (h) => { head404 = h; } }));
+  assert.deepEqual(head404, { status: 404, location: null });
+  assert.ok(body404.includes("<p>missing</p>"));
+
+  const Redir = () => (out) => { html.Page_redirect("/login"); out.push("<p>secret</p>"); };
+  let head302 = null;
+  const body302 = await drain(renderToStream(Redir, ctx, {}, {
+    onHead: (h) => { head302 = h; return h.status < 300 || h.status >= 400; },
+  }));
+  assert.deepEqual(head302, { status: 302, location: "/login" });
+  assert.equal(body302, "");
+});
+
+test("Page_not_found and Page_redirect after streaming started do not change already-sent head", async () => {
+  const g = gate();
+  let head = null;
+  const view = () => (out) => {
+    $.suspenseOut(
+      out,
+      (o) => {
+        const r = $.resourceOut(() => g.wait);
+        const v = r.get();
+        if (v.tag) {
+          html.Page_not_found();
+          html.Page_redirect("/late");
+          o.push("<p>" + v._0 + "</p><!--]-->");
+        }
+      },
+      () => (o) => o.push("<i>wait</i><!--]-->"),
+    );
+  };
+  const reader = renderToStream(view, ctx, {}, { onHead: (h) => { head = h; } }).getReader();
+  const c0 = await reader.read();
+  assert.equal(c0.done, false);
+  assert.deepEqual(head, { status: 200, location: null });
+  g.open("done");
+  let rest = "";
+  const dec = new TextDecoder();
+  for (;;) {
+    const c = await reader.read();
+    if (c.done) break;
+    rest += dec.decode(c.value, { stream: true });
+  }
+  assert.deepEqual(head, { status: 200, location: null });
+  assert.ok(rest.includes("<p>done</p>"));
+});
+
+test("Page_redirect calls location.replace in browser mode", () => {
+  const calls = [];
+  const prevLoc = globalThis.location;
+  globalThis.location = { replace: (u) => calls.push(u) };
+  try {
+    html.Page_redirect("/after");
+    assert.deepEqual(calls, ["/after"]);
+  } finally {
+    if (prevLoc === undefined) delete globalThis.location;
+    else globalThis.location = prevLoc;
+  }
+});

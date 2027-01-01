@@ -60,6 +60,7 @@ fn expr(env: types.Env, mut g: Gen, e: types.TExpr) -> Val {
         .Variant { id, index, name, fields } => {
             if fields.is_empty() {
                 if id == types.std_id("Option") { return gen_stable("$$.None") }
+                if id.module == "std" { return gen_stable("({ tag: $index })") }
                 return gen_stable(g.item(id.module, "${id.name}$$$name"))
             }
             let out = "({ tag: $index"

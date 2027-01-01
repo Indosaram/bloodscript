@@ -1,0 +1,187 @@
+import { Dom, Event, Http } from "std/web"
+import { Comment, State, Task, check_comment } from "../model.bls"
+
+view ConfirmDelete(
+    task: Task,
+    wrong: str,
+    on_confirm: Fn() -> () needs { Dom, Http },
+    on_cancel: Fn() -> (),
+) client needs { Dom, Http } {
+    effect { Dom.focus("keep-task-btn") }
+    <div class="veil" on:keydown={fn(e: Event) {
+        if e.key() == "Escape" { on_cancel() }
+    }}>
+        <div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="delete-title" aria-describedby="delete-desc">
+            <h2 id="delete-title">Delete this task?</h2>
+            <p id="delete-desc">"{task.title}" and its comments will be removed permanently.</p>
+            <Show when={wrong != ""}>
+                <p class="alert error" role="alert">{wrong}</p>
+            </Show>
+            <div class="dialog-buttons">
+                <button id="keep-task-btn" class="btn" type="button" on:click={fn() { on_cancel() }}>Keep task</button>
+                <button id="confirm-delete-btn" class="btn danger" type="button" on:click={fn() { on_confirm() }}>Delete</button>
+            </div>
+        </div>
+    </div>
+}
+
+export view TaskDetailView(
+    task: Task,
+    comments: List<Comment>,
+    loading_comments: bool,
+    error_msg: str,
+    on_back: Fn() -> () needs { Dom },
+    on_change_state: Fn(Task, State) -> () needs { Dom, Http },
+    on_add_comment: async Fn(Task, str) -> str needs { Http },
+    on_delete: Fn(Task) -> () needs { Dom, Http },
+) client needs { Dom, Http } {
+    signal comment_text = ""
+    signal posting = false
+    signal comment_error = ""
+    signal confirming_delete = false
+
+    let state_value = fn(s: State) -> str {
+        match s {
+            State.Todo => "todo"
+            State.Doing => "doing"
+            State.Done => "done"
+        }
+    }
+    derived assignee_name = match task.assignee {
+        Some(u) => u.name
+        None => "Unassigned"
+    }
+
+    let submit_comment = async fn() {
+        match check_comment(comment_text) {
+            Some(msg) => {
+                comment_error = msg
+                return
+            }
+            None => {}
+        }
+        if posting { return }
+        comment_error = ""
+        posting = true
+        let err = await on_add_comment(task, comment_text.trim())
+        posting = false
+        if err != "" {
+            comment_error = err
+            return
+        }
+        comment_text = ""
+        Dom.focus("comment-input")
+    }
+
+    <section class="panel detail-panel" aria-labelledby="detail-title">
+        <div class="section-head">
+            <button class="back-link" type="button" on:click={fn() { on_back() }}>
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+                Back to tasks
+            </button>
+            <button class="btn small danger" type="button" on:click={fn() { confirming_delete = true }}>
+                Delete task
+            </button>
+        </div>
+
+        <Show when={error_msg != ""}>
+            <p class="alert error" role="alert">{error_msg}</p>
+        </Show>
+
+        <div class="detail-header">
+            <span class="detail-id">Task #{task.id}</span>
+            <h1 id="detail-title">{task.title}</h1>
+            <div class="detail-meta">
+                <span class="meta-item">Assignee: <b>{assignee_name}</b></span>
+                <span class="meta-item">Comments: <b>{task.comments}</b></span>
+            </div>
+        </div>
+
+        <div class="state-controls" role="group" aria-label="Task state">
+            <span class="control-label">State</span>
+            <div class="segmented">
+                <button
+                    type="button"
+                    class="seg-btn"
+                    class:active={task.state == State.Todo}
+                    aria-pressed={task.state == State.Todo}
+                    on:click={fn() { on_change_state(task, State.Todo) }}
+                >Todo</button>
+                <button
+                    type="button"
+                    class="seg-btn"
+                    class:active={task.state == State.Doing}
+                    aria-pressed={task.state == State.Doing}
+                    on:click={fn() { on_change_state(task, State.Doing) }}
+                >Doing</button>
+                <button
+                    type="button"
+                    class="seg-btn"
+                    class:active={task.state == State.Done}
+                    aria-pressed={task.state == State.Done}
+                    on:click={fn() { on_change_state(task, State.Done) }}
+                >Done</button>
+            </div>
+            <span class="unseen">Current state: {state_value(task.state)}</span>
+        </div>
+
+        <div class="detail-body">
+            <Show when={task.text.trim() != ""} fallback={<p class="muted">No description provided.</p>}>
+                <p class="detail-text">{task.text}</p>
+            </Show>
+        </div>
+
+        <div class="comments-section" aria-labelledby="comments-heading">
+            <h2 id="comments-heading">Comments ({comments.len()})</h2>
+            <Show when={!comments.is_empty()} fallback={
+                <p class="muted">{if loading_comments { "Loading comments…" } else { "No comments yet." }}</p>
+            }>
+                <ol class="comment-list">
+                    <For each={comments} key={fn(c) { c.id }}>{fn(c) {
+                        <li class="comment-item">
+                            <div class="comment-head">
+                                <span class="comment-author">{c.author.name}</span>
+                            </div>
+                            <p class="comment-text">{c.text}</p>
+                        </li>
+                    }}</For>
+                </ol>
+            </Show>
+
+            <form class="comment-form" novalidate={true} on:submit={fn(e: Event) {
+                e.prevent_default()
+                spawn(submit_comment())
+            }}>
+                <label for="comment-input">Add a comment</label>
+                <textarea
+                    id="comment-input"
+                    rows="3"
+                    maxlength="2000"
+                    placeholder="Share an update or ask a question…"
+                    aria-invalid={comment_error != ""}
+                    aria-describedby={if comment_error != "" { Some("comment-error") } else { None }}
+                    bind:value={comment_text}
+                ></textarea>
+                <Show when={comment_error != ""}>
+                    <p id="comment-error" class="alert error" role="alert">{comment_error}</p>
+                </Show>
+                <div class="form-actions">
+                    <button class="btn primary" type="submit" aria-disabled={posting}>
+                        {if posting { "Posting…" } else { "Post comment" }}
+                    </button>
+                </div>
+            </form>
+        </div>
+
+        <Show when={confirming_delete}>
+            <Portal target="#dialog">
+                <ConfirmDelete
+                    task={task}
+                    wrong={error_msg}
+                    on_confirm={fn() { on_delete(task) }}
+                    on_cancel={fn() { confirming_delete = false }}
+                />
+            </Portal>
+        </Show>
+    </section>
+}

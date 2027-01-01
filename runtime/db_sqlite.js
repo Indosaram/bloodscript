@@ -729,7 +729,17 @@ const SQLITE_WORKER_CODE = `"use strict";
 (async () => {
   const nodeMod = (m) => ["node", m].join(":");
   const { parentPort, workerData } = await import(nodeMod("worker_threads"));
-  const { DatabaseSync } = await import(nodeMod("sqlite"));
+  function loadSqlite() {
+    if (typeof process === "undefined" || typeof process.getBuiltinModule !== "function") return null;
+    const emit = process.emitWarning;
+    process.emitWarning = (warning, ...rest) => {
+      if (!String(warning?.message ?? warning).startsWith("SQLite is an experimental feature")) {
+        emit.call(process, warning, ...rest);
+      }
+    };
+    try { return process.getBuiltinModule(nodeMod("sqlite")); } finally { process.emitWarning = emit; }
+  }
+  const { DatabaseSync } = loadSqlite() ?? await import(nodeMod("sqlite"));
 
   function serializeError(err) {
     return {
@@ -1312,8 +1322,24 @@ async function openSqliteWorker(
   return db;
 }
 
+// Node 22 warns once that SQLite is experimental, which no user of a program can do anything about.
+function loadSqlite() {
+  if (typeof process === "undefined" || typeof process.getBuiltinModule !== "function") return null;
+  const emit = process.emitWarning;
+  process.emitWarning = (warning, ...rest) => {
+    if (!String(warning?.message ?? warning).startsWith("SQLite is an experimental feature")) {
+      emit.call(process, warning, ...rest);
+    }
+  };
+  try {
+    return process.getBuiltinModule(nodeMod("sqlite"));
+  } finally {
+    process.emitWarning = emit;
+  }
+}
+
 export async function openSqlite(
-  path,
+  path = ":memory:",
   {
     wal = true,
     busyTimeoutMs = 5000,
@@ -1327,7 +1353,7 @@ export async function openSqlite(
     return openSqliteWorker(path, { wal, busyTimeoutMs, cacheSize, beginSql });
   }
 
-  const { DatabaseSync } = await import(nodeMod("sqlite"));
+  const { DatabaseSync } = loadSqlite() ?? await import(nodeMod("sqlite"));
   const timeout = Number.isFinite(busyTimeoutMs)
     ? Math.max(0, Math.trunc(busyTimeoutMs))
     : 5000;

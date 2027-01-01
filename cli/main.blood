@@ -1,23 +1,24 @@
 namespace cli
 
-pub const BLS_VERSION: str = "0.1.0"
+pub const BLS_VERSION: str = "0.2.0"
 
 pub fn version_text() -> str {
     "bls $BLS_VERSION $SOURCE_HASH\n"
 }
 
 priv const USAGE: str = "usage:
-  bls new DIR [--template fullstack|site|api]   start a project
-  bls check [FILE] [options]                    report mistakes
-  bls build [FILE] [options]                    check, then write JavaScript
-  bls dev [--port N] [--out DIR]                start dev server with live reload
-  bls preview [--port N] [--out DIR]            serve production build locally
-  bls db <migrate|status> [--url URL]           run or inspect SQL migrations
-  bls test [FILE...] [options]                  run the tests that a change can affect
-  bls fmt [--check] [FILE...]                   format BloodScript files
-  bls trace <TRACE|FILE> [--maps DIR]           symbolicate a stack trace
-  bls guide [std]                               explain the language, or list everything built in
-  bls lsp                                       run the language server for an editor
+  bls new DIR [--template default|fullstack|site|api]   start a project
+  bls check [FILE] [options]       report mistakes
+  bls build [FILE] [options]       check, then write JavaScript
+  bls dev [FILE] [options]         run the development server
+  bls serve [DIR] [options]        serve a finished build (default: out)
+  bls preview [options]            serve production build locally
+  bls db <migrate|status> [options] run or inspect SQL migrations
+  bls test [FILE...] [options]     run the tests that a change can affect
+  bls fmt [--check] [FILE...]      format BloodScript files
+  bls trace <TRACE|FILE> [options] symbolicate a stack trace
+  bls guide [std]                  explain the language, or list everything built in
+  bls lsp                          run the language server for an editor
   bls --version
 
 Without FILE, main.bls, app.blsx, routes/, and pages/ are discovered automatically.
@@ -34,6 +35,9 @@ options:
   --browser                       enable DOM environment for .blsx component tests
   --watch                         re-run tests when files change
   --all                           also run tests that nothing has changed for
+  --port N                        where bls dev (default: 5173) and bls serve (default: 4173) listen
+  --host H                        the address they listen on (default: 127.0.0.1)
+  --ssr                           render / with app.server.js in bls serve
 "
 
 struct Options {
@@ -65,9 +69,11 @@ fn default_options() -> Options {
 /// Exit codes: 0 fine, 1 mistakes in the program, 2 the command could not run.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let args = std.os.args()
-    let result = try { main_run(args)? } catch {
-        std.sys.IoError { path, .. } => main_failed("cannot read or write `$path`"),
-        std.Malformed { .. } => main_failed("a file that must be text is not UTF-8"),
+    let result = provide { std.tasks.PoolTasks } {
+        try { main_run(args)? } catch {
+            std.sys.IoError { path, .. } => main_failed("cannot read or write `$path`"),
+            std.Malformed { .. } => main_failed("a file that must be text is not UTF-8"),
+        }
     }
     result
 }
@@ -77,7 +83,7 @@ priv fn main_failed(why: str) -> u8 needs { std.sys.Stdio } {
     2
 }
 
-priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     if args.is_empty() { return main_failed("no command\n${USAGE}") }
     match args[0] {
         "--version" => { std.sys.Stdio.write_out(version_text())?; return 0 }
@@ -90,18 +96,21 @@ priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
                 let a = args[i].clone()
                 if a == "--template" && i + 1 < args.len() { tmpl = args[i + 1].clone(); i += 2 }
                 else if !a.starts_with("-") && dir.is_empty() { dir = a; i += 1 }
-                else { return main_failed("bls new takes one directory and optional --template fullstack|site|api") }
+                else { return main_failed("bls new takes one directory and optional --template default|fullstack|site|api") }
             }
             if dir.is_empty() { return main_failed("bls new takes one directory") }
-            let problem = if tmpl.is_empty() { new_project(dir)? } else { new_project_template(dir, tmpl)? }
+            let slash_dir = hir.slash_path(dir)
+            let is_default = tmpl.is_empty() || tmpl == "default"
+            let problem = if is_default { new_project(slash_dir)? } else { new_project_template(slash_dir, tmpl)? }
             if !problem.is_empty() { return main_failed(problem) }
-            if tmpl.is_empty() {
-                std.sys.Stdio.write_out("created $dir\n\n  cd $dir\n  bls build\n  node out/main.js\n")?
+            if is_default {
+                std.sys.Stdio.write_out("created $dir\n\n  cd $dir\n  bls dev\n  bls build\n  node out/main.js\n")?
             } else {
                 std.sys.Stdio.write_out("created $dir (template: $tmpl)\n\n  cd $dir\n  bls dev\n")?
             }
             return 0
         }
+        "dev" => { return dev_command(args)? }
         "guide" => {
             if args.len() > 2 { return main_failed("bls guide takes one topic") }
             let topic = if args.len() == 2 { args[1].clone() } else { "" }
@@ -110,8 +119,8 @@ priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             return 0
         }
         "lsp" => { return lsp.serve(SOURCE_HASH)? }
-        "dev" => { return dev_command(args)? }
-        "_watch-daemon" => { return watch_daemon_command()? }
+        "serve" => { return serve_command(args)? }
+        "dev-compile" => { return dev_compile_command(args)? }
         "preview" => { return preview_command(args)? }
         "db" => { return db_command(args)? }
         "trace" => { return trace_command(args)? }
@@ -166,7 +175,7 @@ priv fn main_options(args: Vec<str>, mut o: Options) -> str {
         if !a.starts_with("-") {
             if !o.files.is_empty() && args[0] != "test" { return "only one file can be named" }
             if !(a.ends_with(".bls") || a.ends_with(".blsx")) { return "`$a` is not a .bls or .blsx file" }
-            o.files.push(a)
+            o.files.push(hir.slash_path(a))
             continue
         }
         if a is "--all" | "--engine" | "--seed" | "-k" | "--filter" | "--timeout" | "--watch" | "--browser" {
@@ -201,7 +210,7 @@ priv fn main_options(args: Vec<str>, mut o: Options) -> str {
             o.filter = v
         } else if a == "--out" {
             if v.is_empty() { return "`--out` needs a directory" }
-            o.out = v
+            o.out = hir.slash_path(v)
             o.out_set = true
         } else if a == "--format" {
             if v == "json" { o.json = true; o.junit = false }
@@ -221,5 +230,5 @@ priv fn main_options(args: Vec<str>, mut o: Options) -> str {
 }
 
 test "t1_version_names_the_tool" {
-    assert version_text().starts_with("bls 0.1.0 ")
+    assert version_text().starts_with("bls 0.2.0 ")
 }

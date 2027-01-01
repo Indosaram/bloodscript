@@ -1,7 +1,7 @@
 // Views as HTML on the server, whole or in parts, and the data the browser needs to take over the page.
 import { BsMap, BsSet } from "./collections.js";
 import { Fail, None, onTaskError, trap } from "./core.js";
-import { aborted, abortSignal } from "./services.js";
+import { aborted, abortSignal, checkUrl } from "./services.js";
 
 const codes = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "\r": "&#13;" };
 export const textOut = (v) => String(v).replace(/[&<>\r]/g, (c) => codes[c]);
@@ -132,7 +132,33 @@ const failDone = (b, e) => {
 };
 // Caps concurrent resource loads per render so large pages do not fan out unboundedly.
 const MAX_LOADS = 16;
-const newPart = (id, stream, boundary, catches) => ({ id, stream, boundary, catches, log: [], next: 0, waiting: [], missing: [], pending: [] });
+// Page status and redirects for SSR before streaming starts, and location.replace in the browser.
+export function safeRedirectUrl(url, allowExternal = false) {
+  const s = String(url);
+  if (/[\x00-\x1f\x7f]/.test(s)) trap("panic", "refused redirect URL");
+  if (allowExternal) return checkUrl(s);
+  if (!s.startsWith("/") || s.startsWith("//") || s.startsWith("/\\")) {
+    trap("panic", "refused external redirect URL " + s);
+  }
+  return s;
+}
+export function Page_not_found() {
+  const m = part?.meta;
+  if (m && !m.sent && m.redirect === null) m.status = 404;
+}
+export function Page_redirect(url, allowExternal = false) {
+  const safe = safeRedirectUrl(url, allowExternal);
+  const m = part?.meta;
+  if (m) {
+    if (!m.sent && m.redirect === null) m.redirect = safe;
+    return;
+  }
+  if (typeof globalThis.location?.replace === "function") {
+    globalThis.location.replace(safe);
+  }
+}
+
+const newPart = (id, stream, boundary, catches, meta = stream?.meta ?? null) => ({ id, stream, boundary, catches, meta, log: [], next: 0, waiting: [], missing: [], pending: [] });
 function inPart(p, f) {
   const outer = part;
   part = p;
@@ -258,8 +284,9 @@ function attempt(b) {
 
 // Everything read from the clock while rendering is one moment, which the browser uses again for its first rendering.
 const atTime = (ctx, now) => Object.freeze({ ...ctx, std$Clock: { ...ctx.std$Clock, now_ms: () => now } });
-function shell(view, ctx, props, { id = "app", nonce, script }, stream) {
-  const now = ctx.std$Clock.now_ms(), out = newOut(), page = newPart("0", stream);
+function shell(view, ctx, props, { id = "app", nonce, script }, stream, meta = { status: 200, redirect: null, sent: false }) {
+  if (stream) stream.meta = meta;
+  const now = ctx.std$Clock.now_ms(), out = newOut(), page = newPart("0", stream, false, false, meta);
   inPart(page, () => view(atTime(ctx, now), props)(out));
   const mark = nonce === undefined ? "" : attrOut("nonce", nonce);
   const body = "<div" + attrOut("id", id) + ">" + out.join("") + "</div>";
@@ -296,6 +323,7 @@ export async function renderToStringAsync(view, ctx, props = {}, options = {}) {
   const loader = makeLoader(() => {}, () => {}, () => closed, reportErr);
   const stream = {
     whole: true,
+    meta: { status: 200, redirect: null, sent: false },
     load(f) { const work = loader.load(f); tasks.push(work); return work; },
     chunk(key, value) { if (!closed) data[key] = value; },
     failed(e) { reportErr(e); },
@@ -608,11 +636,26 @@ export function renderToStream(view, ctx, props = {}, options = {}) {
     }, timeoutMs);
   }
   // Render synchronous shell() BEFORE returning ReadableStream so sync traps propagate before HTTP 200.
+  const meta = { status: 200, redirect: null, sent: false };
   try {
-    made = shell(view, reqCtx, props, options, stream);
+    made = shell(view, reqCtx, props, options, stream, meta);
   } catch (e) {
     abortStream();
     throw e;
+  }
+  meta.sent = true;
+  let sendBody = true;
+  if (!closed && options.onHead) {
+    try {
+      sendBody = options.onHead({ status: meta.redirect !== null ? 302 : meta.status, location: meta.redirect }) !== false;
+    } catch (e) {
+      abortStream();
+      throw e;
+    }
+  }
+  if (!sendBody) {
+    abortStream();
+    return new ReadableStream({ start(c) { c.close(); } });
   }
   return new ReadableStream({
     start(c) {
