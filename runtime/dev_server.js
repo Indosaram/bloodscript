@@ -1096,17 +1096,26 @@ export async function startDevServer(options = {}) {
   }
 
   function updateWatchedSources(sources) {
-    if (!Array.isArray(sources)) return;
-    watchedSources.clear();
+    if (!Array.isArray(sources)) return { changed: false, fastSync: null };
+    const next = new Set();
     for (const s of sources) {
       if (typeof s === "string" && s.length > 0) {
-        watchedSources.add(s.replace(/\\/g, "/").replace(/^\.\//, ""));
+        next.add(s.replace(/\\/g, "/").replace(/^\.\//, ""));
       }
     }
+    let changed = next.size !== watchedSources.size;
+    if (!changed) {
+      for (const s of next) {
+        if (!watchedSources.has(s)) { changed = true; break; }
+      }
+    }
+    watchedSources.clear();
+    for (const s of next) watchedSources.add(s);
     for (const k of [...fileDigests.keys()]) {
       if (!watchedSources.has(k)) fileDigests.delete(k);
     }
-    fastWatcher?.sync(watchedSources);
+    const fastSync = fastWatcher?.sync(watchedSources) || null;
+    return { changed, fastSync };
   }
 
   // With `since`, a file saved after that time gets a digest without a hash and is compiled again: the compiler may have read it before the save.
@@ -1321,7 +1330,12 @@ export async function startDevServer(options = {}) {
 
         if (closing) break;
         consecutiveCrashes = 0;
-        updateWatchedSources(msg.sources);
+        const { changed: sourcesChanged } = updateWatchedSources(msg.sources);
+        const needWatcherSync = isInitial || useFull || sourcesChanged;
+        const syncWatchers = async () => {
+          if (!needWatcherSync || recursiveWatch) return;
+          await syncWatchedDirWatchers();
+        };
         const digestTargets = useFull ? [...fileDigests.keys()] : changed;
         const finishDigests = async () => {
           if (!isInitial) await queueFilesSavedSince(digestTargets);
@@ -1367,8 +1381,14 @@ export async function startDevServer(options = {}) {
               lastServerEntry = "";
               await appServer.stop();
             }
-            tellBrowsers();
-            await finishDigests();
+            if (needWatcherSync) {
+              await syncWatchers();
+              await finishDigests();
+              tellBrowsers();
+            } else {
+              tellBrowsers();
+              await finishDigests();
+            }
           } else {
             lastServerEntry = nextServerEntry;
             const serverChanged = msg.serverChanged !== undefined ? Boolean(msg.serverChanged) : res.serverChanged;
@@ -1377,10 +1397,14 @@ export async function startDevServer(options = {}) {
               const scriptPath = join(outDir, nextServerEntry);
               if (!isInitial && res.action === "update" && appServer.state === "ready") {
                 // View-only edit: hot-refresh browser now and restart app server in the background for fresh SSR.
+                if (needWatcherSync) {
+                  await syncWatchers();
+                  await finishDigests();
+                }
                 hasCompletedInitial = true;
                 build++;
                 broadcast({ type: "update", build, modules: res.modules });
-                await finishDigests();
+                if (!needWatcherSync) await finishDigests();
                 appServer.restart(scriptPath).then((st) => {
                   if (st.status === "crashed" && !closing && appServer.state === "crashed") {
                     build++;
@@ -1389,6 +1413,7 @@ export async function startDevServer(options = {}) {
                   }
                 });
               } else {
+                await syncWatchers();
                 await finishDigests();
                 const st = await appServer.restart(scriptPath);
                 if (closing) break;
@@ -1409,11 +1434,18 @@ export async function startDevServer(options = {}) {
                 }
               }
             } else {
-              tellBrowsers();
-              await finishDigests();
+              if (needWatcherSync) {
+                await syncWatchers();
+                await finishDigests();
+                tellBrowsers();
+              } else {
+                tellBrowsers();
+                await finishDigests();
+              }
             }
           }
         } else {
+          await syncWatchers();
           await finishDigests();
           if (typeof msg.serverEntry === "string" && msg.serverEntry) {
             lastServerEntry = msg.serverEntry;
@@ -1518,6 +1550,38 @@ export async function startDevServer(options = {}) {
     return false;
   }
 
+  async function syncWatchedDirWatchers() {
+    if (closing || recursiveWatch) return;
+    const needed = new Set([realRoot]);
+    for (const rel of watchedSources) {
+      let dir = posix.dirname(rel);
+      while (dir && dir !== ".") {
+        if (!isIgnoredRelPath(dir, outRelPrefix)) {
+          needed.add(join(realRoot, dir.split("/").join(sep)));
+        }
+        dir = posix.dirname(dir);
+      }
+    }
+    const existingEntries = [...watchers.entries()].filter(([p]) => p !== realRoot);
+    await runPool(existingEntries, 32, async ([dirPath, entry]) => {
+      try {
+        const st = await stat(dirPath);
+        if (!st.isDirectory() || st.ino !== entry.ino || st.dev !== entry.dev) {
+          if (watchers.get(dirPath) === entry) {
+            try { entry.watcher.close(); } catch {}
+            watchers.delete(dirPath);
+          }
+        }
+      } catch {
+        if (watchers.get(dirPath) === entry) {
+          try { entry.watcher.close(); } catch {}
+          watchers.delete(dirPath);
+        }
+      }
+    });
+    await runPool([...needed], 32, (absDir) => attachDirWatcher(absDir));
+  }
+
   function handleFsEvent(baseRel, filename) {
     if (closing) return;
     if (!filename) {
@@ -1532,10 +1596,11 @@ export async function startDevServer(options = {}) {
       schedulePublicReload();
       if (!recursiveWatch) {
         const abs = join(realRoot, rel);
+        const prev = watchers.get(abs);
         stat(abs).then((st) => {
           if (!closing && st.isDirectory()) attachDirWatcher(abs);
         }).catch(() => {
-          if (!closing) detachDirWatcherTree(abs);
+          if (!closing && prev && watchers.get(abs) === prev) detachDirWatcherTree(abs);
         });
       }
       return;
@@ -1557,10 +1622,11 @@ export async function startDevServer(options = {}) {
     if (isAncestorOfWatched(rel) || rel === "routes" || rel.startsWith("routes/")) {
       scheduleCompile(null);
       if (!recursiveWatch) {
+        const prev = watchers.get(abs);
         stat(abs).then((st) => {
           if (!closing && st.isDirectory()) attachDirWatcher(abs);
         }).catch(() => {
-          if (!closing) detachDirWatcherTree(abs);
+          if (!closing && prev && watchers.get(abs) === prev) detachDirWatcherTree(abs);
         });
       }
       return;
@@ -1568,6 +1634,7 @@ export async function startDevServer(options = {}) {
 
     // Check if a new directory was created (and watch / scan it), or macOS libuv root-dir coalesced event.
     const isHidden = posix.basename(rel).startsWith(".");
+    const prevWatcher = !recursiveWatch ? watchers.get(abs) : null;
     stat(abs).then(async (st) => {
       if (closing) return;
       if (st.isDirectory()) {
@@ -1577,7 +1644,7 @@ export async function startDevServer(options = {}) {
       if (currentPages.length > 0 && hasCompletedInitial && !isHidden) scheduleStaticReload();
     }).catch(() => {
       if (closing) return;
-      if (!recursiveWatch) detachDirWatcherTree(abs);
+      if (!recursiveWatch && prevWatcher && watchers.get(abs) === prevWatcher) detachDirWatcherTree(abs);
       if (baseRel === "" && rel === rootBase) {
         scheduleCompile(null);
       } else if (currentPages.length > 0 && hasCompletedInitial && !isHidden) {
