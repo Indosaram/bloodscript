@@ -89,19 +89,8 @@ priv fn serve_has_app_server(dir: str) -> bool needs { std.sys.Fs } fails { std.
     }
 }
 
-priv fn serve_child_env(port: str, host: str) -> Vec<str> needs { std.sys.Env } {
-    let out: Vec<str> = []
-    for entry in std.sys.Env.vars_bytes() {
-        let k = std.text.from_utf8_lossy(entry.key.view_of())
-        let v = std.text.from_utf8_lossy(entry.value.view_of())
-        if k.is_empty() || std.text.eq_ignore_ascii_case(k, "PORT") || std.text.eq_ignore_ascii_case(k, "HOST") { continue }
-        if k == "BLOOD_PROFILE_STATS_FD" || k == "BLOOD_PROFILE_ALLOC_SITES" || k == "BLOOD_PROFILE_STATS_PPID" { continue }
-        if k.contains("=") || k.contains("\0") || v.contains("\0") { continue }
-        out.push("$k=$v")
-    }
-    out.push("PORT=$port")
-    out.push("HOST=$host")
-    out
+priv fn serve_child_env(port: str, host: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    child_env_with_dotenv(".", [("PORT", port.clone()), ("HOST", host.clone())])
 }
 
 priv fn serve_has_program(prog: str) -> bool needs { std.sys.Process } {

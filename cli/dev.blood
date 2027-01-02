@@ -481,6 +481,9 @@ priv fn dev_route_entries(routes: Vec<RouteEntry>) -> (Vec<str>, Vec<str>) {
         for f in r.layout_servers {
             dev_push_unique(mut server, mut seen_s, f)
         }
+        for f in r.middlewares {
+            dev_push_unique(mut server, mut seen_s, f)
+        }
         dev_push_unique(mut browser, mut seen_b, r.error_view)
         dev_push_unique(mut server, mut seen_s, r.error_view)
         dev_push_unique(mut browser, mut seen_b, r.view_file)
@@ -2159,20 +2162,40 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         s.page.last_outputs = next_page_outputs
     }
 
+    let dev_css_entries: Vec<str> = []
     if next_server_active {
         let extra_server: Vec<(str, str)> = []
         if use_routes {
             let base_prefix = assets_normalize_base(s.cfg.base_path)
             let dev_css_urls: Vec<str> = []
             let next_css_files: Vec<str> = []
+            let css_base_counts: Map<str, u64> = Map.new()
+            for css_raw in s.cfg.css {
+                let css_path = dev_norm_path(css_raw)
+                let bn = dev_file_name(css_path)
+                let norm_bn = if bn.ends_with(".css") { bn } else { "$bn.css" }
+                let prev = css_base_counts.lookup(norm_bn) ?? 0
+                css_base_counts.insert(norm_bn, prev + 1)
+            }
+            let used_css_names: Set<str> = Set.new()
             for css_raw in s.cfg.css {
                 let css_path = dev_norm_path(css_raw)
                 if dev_read_bytes_opt(css_path) is .Some(css_bytes) {
-                    let base_name = dev_file_name(css_path)
+                    let raw_base = dev_file_name(css_path)
+                    let norm_base = if raw_base.ends_with(".css") { raw_base.clone() } else { "$raw_base.css" }
+                    let base_name = if (css_base_counts.lookup(norm_base) ?? 0) > 1 {
+                        assets_unique_css_name(css_path, mut used_css_names)
+                    } else {
+                        let _ = used_css_names.insert(norm_base.clone())
+                        norm_base
+                    }
                     let out_rel = "server/public/assets/$base_name"
                     let url = "$base_prefix/assets/$base_name"
                     if !dev_css_urls.contains(url) { dev_css_urls.push(url) }
-                    if !next_css_files.contains(out_rel) { next_css_files.push(out_rel.clone()) }
+                    if !next_css_files.contains(out_rel) {
+                        next_css_files.push(out_rel.clone())
+                        dev_css_entries.push("{\"src\":${json_text(css_path)},\"out\":${json_text(out_rel)}}")
+                    }
                     if dev_write_data_if_changed(mut s, out_rel, css_bytes)? {
                         written.push(out_rel)
                     }
@@ -2303,7 +2326,9 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     }
     let server_changed_str = if server_changed { "true" } else { "false" }
     let meta_json_str = dev_written_meta_json(written_meta_out)
-    "{\"id\":$id,\"ok\":true,\"entry\":${json_text(entry_out)},\"pages\":${s.pages_json},\"written\":${json_list(written)},\"writtenMeta\":$meta_json_str,\"removed\":${json_list(removed)},\"sources\":${s.sources_json},\"serverEntry\":${json_text(server_entry)},\"serverChanged\":$server_changed_str,\"ms\":$ms}"
+    let pub_dir = assets_trim_slash(s.cfg.public_dir)
+    let pub_dir_out = if pub_dir.is_empty() { "public" } else { pub_dir }
+    "{\"id\":$id,\"ok\":true,\"entry\":${json_text(entry_out)},\"pages\":${s.pages_json},\"written\":${json_list(written)},\"writtenMeta\":$meta_json_str,\"removed\":${json_list(removed)},\"sources\":${s.sources_json},\"serverEntry\":${json_text(server_entry)},\"serverChanged\":$server_changed_str,\"publicDir\":${json_text(pub_dir_out)},\"css\":[${std.text.join(dev_css_entries, ",")}],\"ms\":$ms}"
 }
 
 priv fn dev_test_state() -> DevState {

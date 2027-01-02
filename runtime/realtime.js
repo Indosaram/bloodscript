@@ -115,7 +115,15 @@ export function formatSseEvent(payload) {
   return `${out}\n`;
 }
 
-export function Sse_stream(ctx, handler, options = {}) {
+function unwrapOpt(v) {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v === "object" && "tag" in v) {
+    return v.tag === 1 ? v._0 : undefined;
+  }
+  return v;
+}
+
+function createSseStream(ctx, handler, options = {}, mode = "fn") {
   // Ergonomic overload: Sse_stream(handler, options)
   if (typeof ctx === "function") {
     options = handler || {};
@@ -124,7 +132,7 @@ export function Sse_stream(ctx, handler, options = {}) {
   }
 
   if (typeof handler !== "function") {
-    throw new TypeError("Sse_stream requires a handler function");
+    throw new TypeError("Sse requires a handler function");
   }
 
   const { heartbeatMs = 15000, signal: externalSignal } = options;
@@ -143,6 +151,8 @@ export function Sse_stream(ctx, handler, options = {}) {
   let closed = false;
 
   const cleanupListeners = [];
+  const closeHandlers = new Set();
+  const closeWaiters = new Set();
 
   function teardown(reason) {
     if (closed) return;
@@ -170,6 +180,26 @@ export function Sse_stream(ctx, handler, options = {}) {
         // Controller already closed or errored
       }
       streamController = null;
+    }
+
+    if (closeHandlers.size > 0) {
+      const list = [...closeHandlers];
+      closeHandlers.clear();
+      for (const entry of list) {
+        try {
+          invokeHandler0(entry.handler, entry.ctx);
+        } catch {}
+      }
+    }
+
+    if (closeWaiters.size > 0) {
+      const waiters = [...closeWaiters];
+      closeWaiters.clear();
+      for (const resolve of waiters) {
+        try {
+          resolve();
+        } catch {}
+      }
     }
   }
 
@@ -200,12 +230,43 @@ export function Sse_stream(ctx, handler, options = {}) {
     send(payload) {
       return enqueueText(formatSseEvent(payload));
     },
+    sendEvent(ev) {
+      if (!ev || typeof ev !== "object") return enqueueText(formatSseEvent(String(ev ?? "")));
+      const payload = {
+        data: ev.data !== undefined ? ev.data : "",
+        event: unwrapOpt(ev.event),
+        id: unwrapOpt(ev.id),
+        retry: unwrapOpt(ev.retry),
+      };
+      return enqueueText(formatSseEvent(payload));
+    },
     comment(text = "") {
       const safe = String(text).replace(/[\r\n]/g, " ");
       return enqueueText(`: ${safe}\n\n`);
     },
     close() {
       teardown(new Error("SSE stream closed"));
+    },
+    isClosed() {
+      return closed;
+    },
+    waitClosed() {
+      if (closed) return Promise.resolve();
+      return new Promise((resolve) => {
+        closeWaiters.add(resolve);
+      });
+    },
+    onClose(fn, handlerCtx) {
+      if (typeof fn !== "function") return;
+      if (closed) {
+        queueMicrotask(() => {
+          try {
+            invokeHandler0(fn, handlerCtx);
+          } catch {}
+        });
+        return;
+      }
+      closeHandlers.add({ handler: fn, ctx: handlerCtx });
     },
   };
 
@@ -226,12 +287,14 @@ export function Sse_stream(ctx, handler, options = {}) {
         heartbeatTimer.unref?.();
       }
 
-      const sendFn = Object.assign((a, b) => sse.send(b !== undefined ? b : a), sse);
+      const arg = mode === "sink"
+        ? sse
+        : Object.assign((a, b) => sse.send(b !== undefined ? b : a), sse);
       const handlerCtx = ctx
         ? Object.freeze({ ...ctx, signal: streamAc.signal, [abortSignal]: streamAc.signal })
         : ctx;
       Promise.resolve()
-        .then(() => (handlerCtx && handler.length >= 2 ? handler(handlerCtx, sendFn) : handler(sendFn)))
+        .then(() => (handlerCtx && handler.length >= 2 ? handler(handlerCtx, arg) : handler(arg)))
         .then(() => {
           teardown();
         })
@@ -267,6 +330,228 @@ export function Sse_stream(ctx, handler, options = {}) {
   return res;
 }
 
+export function Sse_stream(ctx, handler, options = {}) {
+  return createSseStream(ctx, handler, options, "fn");
+}
+
+export function Sse_channel(ctx, handler, options = {}) {
+  return createSseStream(ctx, handler, options, "sink");
+}
+
+export function SseSink_send(sink, data) {
+  if (!sink || typeof sink.send !== "function") return false;
+  return Boolean(sink.send(String(data)));
+}
+
+export function SseSink_send_event(sink, ev) {
+  if (!sink || typeof sink.sendEvent !== "function") return false;
+  return Boolean(sink.sendEvent(ev));
+}
+
+export function SseSink_comment(sink, text) {
+  if (!sink || typeof sink.comment !== "function") return false;
+  return Boolean(sink.comment(String(text)));
+}
+
+export function SseSink_close(sink) {
+  if (!sink || typeof sink.close !== "function") return;
+  sink.close();
+}
+
+export function SseSink_is_closed(sink) {
+  if (!sink || typeof sink.isClosed !== "function") return true;
+  return Boolean(sink.isClosed());
+}
+
+export function SseSink_wait_closed(sink) {
+  if (!sink || typeof sink.waitClosed !== "function") return Promise.resolve();
+  return sink.waitClosed();
+}
+
+export function SseSink_on_close(a, b, c) {
+  const { ctx, ws: sink, handler } = unpackSocketHandlerArgs(a, b, c);
+  if (!sink || typeof handler !== "function") return;
+  if (typeof sink.onClose === "function") {
+    sink.onClose(handler, ctx);
+  }
+}
+
+// ============================================================================
+// 1b. Client EventSource (Browser / Polyfill)
+// ============================================================================
+
+export function EventSource_connect(url, withCredentials = false) {
+  const ES = globalThis.EventSource;
+  if (typeof ES !== "function") {
+    throw new Error("EventSource is not available in this runtime");
+  }
+
+  const es = withCredentials ? new ES(url, { withCredentials: true }) : new ES(url);
+  let closed = false;
+
+  const openHandlers = new Set();
+  const messageHandlers = new Set();
+  const errorHandlers = new Set();
+  const customEvents = new Map(); // eventName -> { listener, handlers: Set }
+
+  const onOpen = (ev) => {
+    for (const fn of openHandlers) fn(ev);
+  };
+  const onMessage = (ev) => {
+    for (const fn of messageHandlers) fn(ev?.data !== undefined ? String(ev.data) : "", ev);
+  };
+  const onError = (ev) => {
+    for (const fn of errorHandlers) fn(ev);
+  };
+
+  es.addEventListener("open", onOpen);
+  es.addEventListener("message", onMessage);
+  es.addEventListener("error", onError);
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    es.removeEventListener("open", onOpen);
+    es.removeEventListener("message", onMessage);
+    es.removeEventListener("error", onError);
+    for (const [name, entry] of customEvents) {
+      try {
+        es.removeEventListener(name, entry.listener);
+      } catch {}
+    }
+    openHandlers.clear();
+    messageHandlers.clear();
+    errorHandlers.clear();
+    customEvents.clear();
+    try {
+      es.close();
+    } catch {}
+  }
+
+  if (typeof adopt === "function") {
+    try {
+      adopt(() => close());
+    } catch {}
+  }
+
+  return {
+    source: es,
+    url: typeof url === "string" ? url : String(url),
+    get readyState() {
+      return es.readyState;
+    },
+    isOpen() {
+      return !closed && (es.readyState === undefined || es.readyState === 1);
+    },
+    close,
+    onOpen(fn) {
+      openHandlers.add(fn);
+      if (!closed && es.readyState === 1) {
+        queueMicrotask(() => {
+          if (!closed && es.readyState === 1 && openHandlers.has(fn)) fn();
+        });
+      }
+      return () => openHandlers.delete(fn);
+    },
+    onMessage(fn) {
+      messageHandlers.add(fn);
+      return () => messageHandlers.delete(fn);
+    },
+    onEvent(eventName, fn) {
+      const name = String(eventName);
+      let entry = customEvents.get(name);
+      if (!entry) {
+        const handlers = new Set();
+        const listener = (ev) => {
+          const data = ev?.data !== undefined ? String(ev.data) : "";
+          for (const h of handlers) h(data, ev);
+        };
+        entry = { listener, handlers };
+        customEvents.set(name, entry);
+        es.addEventListener(name, listener);
+      }
+      entry.handlers.add(fn);
+      return () => entry.handlers.delete(fn);
+    },
+    onError(fn) {
+      errorHandlers.add(fn);
+      return () => errorHandlers.delete(fn);
+    },
+    [Symbol.dispose]() {
+      close();
+    },
+  };
+}
+
+export function EventSource_is_open(es) {
+  if (!es || typeof es.isOpen !== "function") return false;
+  return Boolean(es.isOpen());
+}
+
+export function EventSource_close(es) {
+  if (!es || typeof es.close !== "function") return;
+  es.close();
+}
+
+export function EventSource_on_open(a, b, c) {
+  const { ctx, ws: es, handler } = unpackSocketHandlerArgs(a, b, c);
+  if (!es || typeof handler !== "function") return;
+  if (typeof es.onOpen === "function") {
+    es.onOpen(() => {
+      try {
+        invokeHandler0(handler, ctx);
+      } catch {}
+    });
+  }
+}
+
+export function EventSource_on_message(a, b, c) {
+  const { ctx, ws: es, handler } = unpackSocketHandlerArgs(a, b, c);
+  if (!es || typeof handler !== "function") return;
+  if (typeof es.onMessage === "function") {
+    es.onMessage((data) => {
+      try {
+        invokeHandler1(handler, ctx, String(data));
+      } catch {}
+    });
+  }
+}
+
+export function EventSource_on_event(a, b, c, d) {
+  let ctx, es, eventName, handler;
+  if (typeof c === "function" && d === undefined) {
+    ctx = undefined;
+    es = a;
+    eventName = b;
+    handler = c;
+  } else {
+    ctx = a;
+    es = b;
+    eventName = c;
+    handler = d;
+  }
+  if (!es || typeof handler !== "function") return;
+  if (typeof es.onEvent === "function") {
+    es.onEvent(String(eventName), (data) => {
+      try {
+        invokeHandler1(handler, ctx, String(data));
+      } catch {}
+    });
+  }
+}
+
+export function EventSource_on_error(a, b, c) {
+  const { ctx, ws: es, handler } = unpackSocketHandlerArgs(a, b, c);
+  if (!es || typeof handler !== "function") return;
+  if (typeof es.onError === "function") {
+    es.onError((ev) => {
+      try {
+        invokeHandler1(handler, ctx, String(ev?.message || "EventSource error"));
+      } catch {}
+    });
+  }
+}
+
 // ============================================================================
 // 2. Client WebSocket (Browser / Node / Bun)
 // ============================================================================
@@ -281,10 +566,14 @@ export function WebSocket_connect(url, protocols) {
     protocols !== undefined && (!Array.isArray(protocols) || protocols.length > 0)
       ? new WS(url, protocols)
       : new WS(url);
+  try {
+    ws.binaryType = "arraybuffer";
+  } catch {}
   let closed = false;
 
   const openHandlers = new Set();
   const messageHandlers = new Set();
+  const bytesHandlers = new Set();
   const errorHandlers = new Set();
   const closeHandlers = new Set();
 
@@ -292,7 +581,24 @@ export function WebSocket_connect(url, protocols) {
     for (const fn of openHandlers) fn(ev);
   };
   const onMessage = (ev) => {
-    for (const fn of messageHandlers) fn(ev.data, ev);
+    const data = ev.data;
+    if (typeof data === "string") {
+      for (const fn of messageHandlers) fn(data, ev);
+      return;
+    }
+    if (bytesHandlers.size > 0) {
+      if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+        const u8 = normalizeBytes(data);
+        for (const fn of bytesHandlers) fn(u8, ev);
+      } else if (typeof Blob !== "undefined" && data instanceof Blob) {
+        data.arrayBuffer().then((buf) => {
+          if (closed) return;
+          const u8 = new Uint8Array(buf);
+          for (const fn of bytesHandlers) fn(u8, ev);
+        }).catch(() => {});
+      }
+    }
+    for (const fn of messageHandlers) fn(data, ev);
   };
   const onError = (ev) => {
     for (const fn of errorHandlers) fn(ev);
@@ -316,6 +622,7 @@ export function WebSocket_connect(url, protocols) {
     ws.removeEventListener("close", onClose);
     openHandlers.clear();
     messageHandlers.clear();
+    bytesHandlers.clear();
     errorHandlers.clear();
     closeHandlers.clear();
     try {
@@ -336,34 +643,61 @@ export function WebSocket_connect(url, protocols) {
     }
   }
 
+  function isOpen() {
+    return !closed && (ws.readyState === undefined || ws.readyState === 1);
+  }
+
   return {
     socket: ws,
     url: typeof url === "string" ? url : String(url),
     get readyState() {
       return ws.readyState;
     },
+    isOpen,
     send(data) {
-      if (closed) return false;
-      if (
-        typeof data === "string" ||
-        data instanceof ArrayBuffer ||
-        ArrayBuffer.isView(data) ||
-        (typeof Blob !== "undefined" && data instanceof Blob)
-      ) {
-        ws.send(data);
-      } else {
-        ws.send(JSON.stringify(data));
+      if (!isOpen()) return false;
+      try {
+        if (
+          typeof data === "string" ||
+          data instanceof ArrayBuffer ||
+          ArrayBuffer.isView(data) ||
+          (typeof Blob !== "undefined" && data instanceof Blob)
+        ) {
+          ws.send(data);
+        } else {
+          ws.send(JSON.stringify(data));
+        }
+        return true;
+      } catch {
+        return false;
       }
-      return true;
+    },
+    sendBytes(data) {
+      if (!isOpen()) return false;
+      try {
+        ws.send(normalizeBytes(data));
+        return true;
+      } catch {
+        return false;
+      }
     },
     close,
     onOpen(fn) {
       openHandlers.add(fn);
+      if (!closed && ws.readyState === 1) {
+        queueMicrotask(() => {
+          if (!closed && ws.readyState === 1 && openHandlers.has(fn)) fn();
+        });
+      }
       return () => openHandlers.delete(fn);
     },
     onMessage(fn) {
       messageHandlers.add(fn);
       return () => messageHandlers.delete(fn);
+    },
+    onBytes(fn) {
+      bytesHandlers.add(fn);
+      return () => bytesHandlers.delete(fn);
     },
     onError(fn) {
       errorHandlers.add(fn);
@@ -434,6 +768,11 @@ function normalizeBytes(data) {
   }
   if (Array.isArray(data)) return Uint8Array.from(data);
   return new Uint8Array(0);
+}
+
+function invokeHandler0(handler, ctx) {
+  if (typeof handler !== "function") return undefined;
+  return handler.length >= 1 ? handler(ctx) : handler();
 }
 
 function invokeHandler1(handler, ctx, arg) {
@@ -829,9 +1168,35 @@ export function WebSocket_send(ws, text) {
   return Boolean(ws.send(String(text)));
 }
 
+export function WebSocket_send_bytes(ws, data) {
+  if (!ws) return false;
+  if (typeof ws.sendBytes === "function") return Boolean(ws.sendBytes(data));
+  if (typeof ws.send_bytes === "function") return Boolean(ws.send_bytes(data));
+  return false;
+}
+
+export function WebSocket_is_open(ws) {
+  if (!ws) return false;
+  if (typeof ws.isOpen === "function") return Boolean(ws.isOpen());
+  if (typeof ws.is_open === "function") return Boolean(ws.is_open());
+  return ws.readyState === 1;
+}
+
 export function WebSocket_close(ws, code = 1000, reason = "") {
   if (!ws || typeof ws.close !== "function") return;
   ws.close(sanitizeSendCloseCode(code), reason == null ? "" : String(reason));
+}
+
+export function WebSocket_on_open(a, b, c) {
+  const { ctx, ws, handler } = unpackSocketHandlerArgs(a, b, c);
+  if (!ws || typeof handler !== "function") return;
+  if (typeof ws.onOpen === "function") {
+    ws.onOpen(() => {
+      try {
+        invokeHandler0(handler, ctx);
+      } catch {}
+    });
+  }
 }
 
 export function WebSocket_on_message(a, b, c) {
@@ -849,6 +1214,34 @@ export function WebSocket_on_message(a, b, c) {
   }
   if (typeof ws.on_message === "function") {
     ws.on_message(handler, ctx);
+  }
+}
+
+export function WebSocket_on_bytes(a, b, c) {
+  const { ctx, ws, handler } = unpackSocketHandlerArgs(a, b, c);
+  if (!ws || typeof handler !== "function") return;
+  if (typeof ws.onBytes === "function") {
+    ws.onBytes((u8) => {
+      try {
+        invokeHandler1(handler, ctx, u8);
+      } catch {}
+    });
+    return;
+  }
+  if (typeof ws.on_bytes === "function") {
+    ws.on_bytes(handler, ctx);
+  }
+}
+
+export function WebSocket_on_error(a, b, c) {
+  const { ctx, ws, handler } = unpackSocketHandlerArgs(a, b, c);
+  if (!ws || typeof handler !== "function") return;
+  if (typeof ws.onError === "function") {
+    ws.onError((ev) => {
+      try {
+        invokeHandler1(handler, ctx, String(ev?.message || "WebSocket error"));
+      } catch {}
+    });
   }
 }
 
@@ -933,8 +1326,15 @@ function concatUint8Arrays(chunks, totalLength) {
   return out;
 }
 
+function uncorkSocket(socket) {
+  if (!socket || typeof socket.uncork !== "function") return;
+  let n = 0;
+  while (socket.writableCorked > 0 && n++ < 16) socket.uncork();
+}
+
 function writeHttpReject(socket, status, text) {
   if (socket.destroyed || !socket.writable) return;
+  uncorkSocket(socket);
   const body = `${text}\r\n`;
   socket.end(
     `HTTP/1.1 ${status} ${text}\r\n` +
@@ -948,6 +1348,8 @@ function writeHttpReject(socket, status, text) {
 
 export async function acceptNodeWebSocket(nodeReq, socket, head, upgradeDesc, opts = {}) {
   if (socket.destroyed || !socket.writable) return null;
+  // Bun may hand a reused keep-alive HTTP/1.1 socket to `upgrade` while still corked.
+  uncorkSocket(socket);
   if ((nodeReq?.method || "GET").toUpperCase() !== "GET") {
     writeHttpReject(socket, 405, "Method Not Allowed");
     return null;
@@ -989,6 +1391,7 @@ export async function acceptNodeWebSocket(nodeReq, socket, head, upgradeDesc, op
 
   if (socket.destroyed || !socket.writable) return null;
 
+  uncorkSocket(socket);
   socket.setNoDelay?.(true);
   socket.write(
     "HTTP/1.1 101 Switching Protocols\r\n" +

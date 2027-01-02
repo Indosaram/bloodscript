@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { watch } from "node:fs";
-import { readdir, readFile, realpath, stat, lstat } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, stat, lstat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname, extname, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +11,7 @@ import { createAppServerManager } from "./dev_app_server.js";
 import { OVERLAY_CSS } from "./dev_client.js";
 import { createDepBundler, DEP_MANIFEST_FILES, isBareSpecifier } from "./dev_deps.js";
 import { createDevPages, injectDevClient } from "./dev_pages.js";
-import { proxyHttp } from "./proxy.js";
+import { proxyHttp, proxyUpgrade } from "./proxy.js";
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -76,6 +76,49 @@ export function isAllowedWsOrigin(origin, hostHeader) {
     return false;
   }
   return originUrl.host === expected.host;
+}
+
+function normalizePublicDir(raw) {
+  if (typeof raw !== "string") return "public";
+  const norm = raw.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!norm || norm === "." || norm.split("/").some((p) => p === "..")) return "public";
+  return norm;
+}
+
+const CSS_IMPORT_RE = /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s"']+))\s*\)|"([^"]+)"|'([^']+)')/g;
+
+function extractLocalCssImports(cssText, relFrom) {
+  const out = [];
+  const baseDir = posix.dirname(relFrom);
+  const stripped = cssText.replace(/\/\*[\s\S]*?\*\//g, "");
+  CSS_IMPORT_RE.lastIndex = 0;
+  let m;
+  while ((m = CSS_IMPORT_RE.exec(stripped)) !== null) {
+    const spec = (m[1] || m[2] || m[3] || m[4] || m[5] || "").trim();
+    if (!spec || /^(?:https?:|data:|\/\/)/.test(spec)) continue;
+    const joined = baseDir === "." ? posix.normalize(spec) : posix.normalize(`${baseDir}/${spec}`);
+    if (!joined || joined.startsWith("..") || joined.startsWith("/")) continue;
+    out.push(joined);
+  }
+  return out;
+}
+
+function sameStringSet(a, b) {
+  if (a.size !== b.size) return false;
+  for (const v of a) {
+    if (!b.has(v)) return false;
+  }
+  return true;
+}
+
+function runBunCssBuild(bunCmd, absSrc, absOut) {
+  return new Promise((resolve) => {
+    const proc = spawn(bunCmd, ["build", absSrc, `--outfile=${absOut}`], {
+      stdio: "ignore",
+    });
+    proc.on("error", () => resolve(false));
+    proc.on("exit", (code) => resolve(code === 0));
+  });
 }
 
 function rejectUpgrade(socket, status, reason) {
@@ -1200,11 +1243,19 @@ export async function startDevServer(options = {}) {
   const graph = createModuleGraph();
   const depBundler = createDepBundler({ rootDir: realRoot, outDir, bunCmd: options.bunCmd });
   const wsClients = new Set();
+  const proxiedUpgradeSockets = new Set();
   // Counts up from the time of the start, so that a page from before a restart sees another number.
   let build = Date.now();
   let lastErrors = null;
   let closing = false;
   let lastServerEntry = "";
+  let publicDir = "public";
+  let currentCssEntries = [];
+  const watchedCssDeps = new Set();
+  const bunCmd = options.bunCmd || "bun";
+  let lastDotenvDigest = null;
+  let lastCssDepsDigest = null;
+  const lastCssBuildKey = new Map(); // outRel -> { key: string, outHash: string }
 
   // Compiler child & compile queue state
   let child = null;
@@ -1223,6 +1274,8 @@ export async function startDevServer(options = {}) {
   let publicReloadTimer = null;
   let staticReloadTimer = null;
   let depsReloadTimer = null;
+  let envReloadTimer = null;
+  let cssRebuildTimer = null;
   let depsSyncing = false;
   let depsResyncPending = false;
   const pendingChanged = new Set();
@@ -1414,6 +1467,20 @@ export async function startDevServer(options = {}) {
     });
   }
 
+  function syncFastWatcher() {
+    if (!fastWatcher) return null;
+    if (watchedCssDeps.size === 0 && !lastServerEntry) {
+      return fastWatcher.sync(watchedSources);
+    }
+    const all = new Set(watchedSources);
+    for (const rel of watchedCssDeps) all.add(rel);
+    if (lastServerEntry) {
+      all.add(".env");
+      all.add(".env.local");
+    }
+    return fastWatcher.sync(all);
+  }
+
   function updateWatchedSources(sources) {
     if (!Array.isArray(sources)) return { changed: false, fastSync: null };
     const next = new Set();
@@ -1433,7 +1500,7 @@ export async function startDevServer(options = {}) {
     for (const k of [...fileDigests.keys()]) {
       if (!watchedSources.has(k)) fileDigests.delete(k);
     }
-    const fastSync = fastWatcher?.sync(watchedSources) || null;
+    const fastSync = syncFastWatcher();
     return { changed, fastSync };
   }
 
@@ -1652,7 +1719,7 @@ export async function startDevServer(options = {}) {
         if (closing) break;
         consecutiveCrashes = 0;
         const { changed: sourcesChanged } = updateWatchedSources(msg.sources);
-        const needWatcherSync = isInitial || useFull || sourcesChanged;
+        let needWatcherSync = isInitial || useFull || sourcesChanged;
         const syncWatchers = async () => {
           if (!needWatcherSync) return;
           await syncWatchedDirWatchers();
@@ -1688,6 +1755,28 @@ export async function startDevServer(options = {}) {
           const nextPages = Array.isArray(msg.pages) ? msg.pages : currentPages;
           const pagesListChanged = nextPages.length !== currentPages.length || nextPages.some((p, i) => p !== currentPages[i]);
           currentPages = nextPages;
+          if (typeof msg.publicDir === "string") {
+            const nextPub = normalizePublicDir(msg.publicDir);
+            if (nextPub !== publicDir) {
+              publicDir = nextPub;
+              needWatcherSync = true;
+            }
+          }
+          if (Array.isArray(msg.css)) {
+            const prevCssDeps = new Set(watchedCssDeps);
+            await syncDevCssBundles(msg.css);
+            lastCssDepsDigest = await readCssDepsDigest();
+            if (!sameStringSet(prevCssDeps, watchedCssDeps)) {
+              needWatcherSync = true;
+              syncFastWatcher();
+            }
+          } else if (currentCssEntries.length > 0) {
+            currentCssEntries = [];
+            watchedCssDeps.clear();
+            lastCssBuildKey.clear();
+            lastCssDepsDigest = null;
+            syncFastWatcher();
+          }
           if (currentPages.length > 0) {
             if (devPages && (pagesListChanged || res.serverChanged)) {
               await devPages.reload(currentPages);
@@ -1723,7 +1812,10 @@ export async function startDevServer(options = {}) {
             await finishDigests();
             tellBrowsers();
           } else {
+            const hadServerEntry = Boolean(lastServerEntry);
             lastServerEntry = nextServerEntry;
+            if (!hadServerEntry) syncFastWatcher();
+            if (isInitial) lastDotenvDigest = await readDotenvDigest();
             const serverChanged = msg.serverChanged !== undefined ? Boolean(msg.serverChanged) : res.serverChanged;
             const needsRestart = isInitial || serverChanged || appServer.state === "crashed" || appServer.state === "idle";
             if (needsRestart) {
@@ -1808,6 +1900,155 @@ export async function startDevServer(options = {}) {
       runCompileLoop();
     }, debounceMs);
     debounceTimer.unref?.();
+  }
+
+  async function syncDevCssBundles(cssEntries) {
+    currentCssEntries = Array.isArray(cssEntries) ? cssEntries : [];
+    watchedCssDeps.clear();
+    const activeOuts = new Set();
+    if (currentCssEntries.length === 0) {
+      lastCssBuildKey.clear();
+      return false;
+    }
+    let bundledAny = false;
+    for (const entry of currentCssEntries) {
+      const src = typeof entry?.src === "string" ? entry.src : "";
+      const out = typeof entry?.out === "string" ? entry.out : "";
+      if (!src || !out) continue;
+      activeOuts.add(out);
+      const absSrc = join(realRoot, src.split("/").join(sep));
+      let rawBuf;
+      try {
+        rawBuf = await readFile(absSrc);
+      } catch {
+        lastCssBuildKey.delete(out);
+        continue;
+      }
+      const text = rawBuf.toString("utf8");
+      const imports = extractLocalCssImports(text, src);
+      if (imports.length === 0) {
+        lastCssBuildKey.delete(out);
+        continue;
+      }
+      const stack = [...imports];
+      const visited = new Set([src]);
+      const depDigests = [`${src}:${hashBytes(rawBuf)}`];
+      let depth = 0;
+      while (stack.length > 0 && depth < 64) {
+        depth++;
+        const depRel = stack.pop();
+        if (visited.has(depRel)) continue;
+        visited.add(depRel);
+        watchedCssDeps.add(depRel);
+        try {
+          const depBuf = await readFile(join(realRoot, depRel.split("/").join(sep)));
+          depDigests.push(`${depRel}:${hashBytes(depBuf)}`);
+          for (const nested of extractLocalCssImports(depBuf.toString("utf8"), depRel)) {
+            if (!visited.has(nested)) stack.push(nested);
+          }
+        } catch {
+          depDigests.push(`${depRel}:missing`);
+        }
+      }
+      depDigests.sort();
+      const bundleKey = depDigests.join("|");
+      const absOut = join(outDir, out.split("/").join(sep));
+      const prev = lastCssBuildKey.get(out);
+      if (prev && prev.key === bundleKey) {
+        const curOutHash = await readFile(absOut).then((b) => hashBytes(b)).catch(() => null);
+        if (curOutHash === prev.outHash) continue;
+      }
+      await mkdir(dirname(absOut), { recursive: true }).catch(() => {});
+      if (await runBunCssBuild(bunCmd, absSrc, absOut)) {
+        const outHash = await readFile(absOut).then((b) => hashBytes(b)).catch(() => null);
+        if (outHash) lastCssBuildKey.set(out, { key: bundleKey, outHash });
+        bundledAny = true;
+      }
+    }
+    for (const key of [...lastCssBuildKey.keys()]) {
+      if (!activeOuts.has(key)) lastCssBuildKey.delete(key);
+    }
+    return bundledAny;
+  }
+
+  async function readCssDepsDigest() {
+    if (watchedCssDeps.size === 0) return "";
+    const parts = [];
+    for (const rel of [...watchedCssDeps].sort()) {
+      try {
+        const raw = await readFile(join(realRoot, rel.split("/").join(sep)));
+        parts.push(`${rel}:${hashBytes(raw)}`);
+      } catch {
+        parts.push(`${rel}:missing`);
+      }
+    }
+    return parts.join("|");
+  }
+
+  function scheduleCssRebuild() {
+    if (closing || currentCssEntries.length === 0) return;
+    if (cssRebuildTimer) clearTimeout(cssRebuildTimer);
+    cssRebuildTimer = setTimeout(async () => {
+      cssRebuildTimer = null;
+      if (closing) return;
+      const digest = await readCssDepsDigest();
+      if (closing) return;
+      if (digest === lastCssDepsDigest) return;
+      lastCssDepsDigest = digest;
+      const prevCssDeps = new Set(watchedCssDeps);
+      sentAt = Date.now();
+      await syncDevCssBundles(currentCssEntries);
+      if (closing) return;
+      if (!sameStringSet(prevCssDeps, watchedCssDeps)) {
+        lastCssDepsDigest = await readCssDepsDigest();
+        syncFastWatcher();
+        await syncWatchedDirWatchers();
+      }
+      if (closing) return;
+      build++;
+      broadcast({ type: "reload", build });
+    }, debounceMs);
+    cssRebuildTimer.unref?.();
+  }
+
+  async function readDotenvDigest() {
+    const parts = [];
+    for (const name of [".env", ".env.local"]) {
+      try {
+        const raw = await readFile(join(realRoot, name));
+        parts.push(`${name}:${hashBytes(raw)}`);
+      } catch {
+        parts.push(`${name}:missing`);
+      }
+    }
+    return parts.join("|");
+  }
+
+  function scheduleEnvRestart() {
+    if (closing || !lastServerEntry) return;
+    if (envReloadTimer) clearTimeout(envReloadTimer);
+    envReloadTimer = setTimeout(async () => {
+      envReloadTimer = null;
+      if (closing || !lastServerEntry) return;
+      const digest = await readDotenvDigest();
+      if (closing || !lastServerEntry) return;
+      if (digest === lastDotenvDigest) return;
+      lastDotenvDigest = digest;
+      syncFastWatcher();
+      sentAt = Date.now();
+      const scriptPath = join(outDir, lastServerEntry);
+      const st = await appServer.restart(scriptPath);
+      if (closing) return;
+      if (st.status === "crashed") {
+        build++;
+        lastErrors = [{ file: serverCrashFile(), line: 0, column: 0, ...st.error }];
+        broadcast({ type: "error", build, errors: lastErrors });
+      } else if (st.status === "ready") {
+        build++;
+        broadcast({ type: "reload", build });
+      }
+    }, debounceMs);
+    envReloadTimer.unref?.();
   }
 
   function schedulePublicReload() {
@@ -1932,6 +2173,18 @@ export async function startDevServer(options = {}) {
         dir = posix.dirname(dir);
       }
     }
+    for (const rel of watchedCssDeps) {
+      let dir = posix.dirname(rel);
+      while (dir && dir !== ".") {
+        if (!isIgnoredRelPath(dir, outRelPrefix)) {
+          needed.add(join(realRoot, dir.split("/").join(sep)));
+        }
+        dir = posix.dirname(dir);
+      }
+    }
+    if (publicDir) {
+      needed.add(join(realRoot, publicDir.split("/").join(sep)));
+    }
     if (recursiveWatch) {
       for (const dirPath of [...watchedDirInos.keys()]) {
         if (!needed.has(dirPath)) watchedDirInos.delete(dirPath);
@@ -1978,7 +2231,7 @@ export async function startDevServer(options = {}) {
     const rel = baseRel ? `${baseRel}/${raw}` : raw;
     if (isIgnoredRelPath(rel, outRelPrefix)) return;
 
-    if (rel === "public" || rel.startsWith("public/")) {
+    if (rel === publicDir || rel.startsWith(publicDir + "/")) {
       schedulePublicReload();
       if (!recursiveWatch) {
         const abs = join(realRoot, rel);
@@ -1989,6 +2242,16 @@ export async function startDevServer(options = {}) {
           if (!closing && prev && watchers.get(abs) === prev) detachDirWatcherTree(abs);
         });
       }
+      return;
+    }
+
+    if (rel === ".env" || rel === ".env.local") {
+      scheduleEnvRestart();
+      return;
+    }
+
+    if (watchedCssDeps.has(rel)) {
+      scheduleCssRebuild();
       return;
     }
 
@@ -2349,10 +2612,10 @@ export async function startDevServer(options = {}) {
         return;
       }
 
-      // Managed app server mode: serve project public/ live (never hiding built files or /api/), proxy everything else
+      // Managed app server mode: serve project publicDir live (never hiding built files or /api/), proxy everything else
       if (lastServerEntry) {
         if (isReadMethod && pathname !== "/" && pathname !== "/index.html" && pathname !== "/api" && !pathname.startsWith("/api/")) {
-          const pubFound = await resolveSafeFile(join(realRoot, "public"), pathname.slice(1));
+          const pubFound = await resolveSafeFile(join(realRoot, publicDir), pathname.slice(1));
           if (pubFound.status === 200) {
             const ext = extname(pubFound.path).toLowerCase();
             const data = await readFile(pubFound.path);
@@ -2383,6 +2646,12 @@ export async function startDevServer(options = {}) {
         if (up.ok) {
           try {
             await proxyHttp(req, res, up.target, {
+              onResponseHeaders(upRes) {
+                const ct = String(upRes?.headers?.["content-type"] || "").toLowerCase();
+                if (ct.startsWith("text/event-stream")) {
+                  up.release?.();
+                }
+              },
               onError(err, _req, _res) {
                 if (!_res.headersSent) {
                   if (isApiOrMutation) {
@@ -2429,7 +2698,7 @@ export async function startDevServer(options = {}) {
           sendWithEtag(req, res, 200, MIME[".html"], html);
           return;
         }
-        const pubIndex = await resolveSafeFile(join(realRoot, "public"), "index.html");
+        const pubIndex = await resolveSafeFile(join(realRoot, publicDir), "index.html");
         if (pubIndex.status === 200) {
           const data = await readFile(pubIndex.path);
           sendWithEtag(req, res, 200, MIME[".html"], data);
@@ -2448,9 +2717,9 @@ export async function startDevServer(options = {}) {
         return;
       }
 
-      // public/ files at /
+      // publicDir files at /
       const pubRel = pathname.slice(1);
-      const pubFound = await resolveSafeFile(join(realRoot, "public"), pubRel);
+      const pubFound = await resolveSafeFile(join(realRoot, publicDir), pubRel);
       if (pubFound.status === 200) {
         const ext = extname(pubFound.path).toLowerCase();
         const data = await readFile(pubFound.path);
@@ -2483,18 +2752,82 @@ export async function startDevServer(options = {}) {
   });
 
   server.on("upgrade", (req, socket, head) => {
+    const cleanup = () => { wsClients.delete(socket); };
+    socket.on("error", () => { cleanup(); socket.destroy(); });
+    // Bun may hand a reused keep-alive HTTP/1.1 socket to `upgrade` while still corked.
+    if (typeof socket.uncork === "function") {
+      let n = 0;
+      while (socket.writableCorked > 0 && n++ < 16) socket.uncork();
+    }
+
     const rawUrl = req.url || "/";
     const qIdx = rawUrl.indexOf("?");
     const rawPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
     const safe = decodeSafePath(rawPath);
-    if (safe.error || safe.pathname !== "/@bls/ws") {
-      // Nothing else here takes a WebSocket, and without an answer the caller would wait forever.
-      rejectUpgrade(socket, 404, "Not Found");
+    if (safe.error) {
+      rejectUpgrade(socket, safe.status, safe.status === 400 ? "Bad Request" : "Forbidden");
       return;
     }
-
-    const cleanup = () => { wsClients.delete(socket); };
-    socket.on("error", () => { cleanup(); socket.destroy(); });
+    if (safe.pathname !== "/@bls/ws") {
+      if (safe.pathname === "/@bls" || safe.pathname.startsWith("/@bls/")) {
+        rejectUpgrade(socket, 404, "Not Found");
+        return;
+      }
+      if (closing) {
+        rejectUpgrade(socket, 503, "Service Unavailable");
+        return;
+      }
+      if (socket.destroyed) return;
+      socket.pause?.();
+      proxiedUpgradeSockets.add(socket);
+      socket.once("close", () => { proxiedUpgradeSockets.delete(socket); });
+      (async () => {
+        await first;
+        if (closing || socket.destroyed || !socket.writable) {
+          if (!socket.destroyed) rejectUpgrade(socket, 503, "Service Unavailable");
+          return;
+        }
+        if (!lastServerEntry) {
+          // Nothing else here takes a WebSocket, and without an answer the caller would wait forever.
+          rejectUpgrade(socket, 404, "Not Found");
+          return;
+        }
+        if (lastErrors && appServer.state !== "ready" && appServer.state !== "starting" && appServer.state !== "crashed") {
+          rejectUpgrade(socket, 503, "Service Unavailable");
+          return;
+        }
+        const up = await appServer.waitForTarget({ track: true });
+        if (closing || socket.destroyed || !socket.writable) {
+          up.release?.();
+          if (!socket.destroyed) rejectUpgrade(socket, 503, "Service Unavailable");
+          return;
+        }
+        if (up.ok) {
+          try {
+            await proxyUpgrade(req, socket, head, up.target, {
+              onUpstreamResponse() {
+                up.release?.();
+              },
+            });
+          } finally {
+            up.release?.();
+          }
+          return;
+        }
+        if (up.reason === "crashed") {
+          rejectUpgrade(socket, 502, "Bad Gateway");
+          return;
+        }
+        if (up.reason === "stopped") {
+          rejectUpgrade(socket, 503, "Service Unavailable");
+          return;
+        }
+        rejectUpgrade(socket, 404, "Not Found");
+      })().catch(() => {
+        if (!socket.destroyed) socket.destroy();
+      });
+      return;
+    }
 
     const upgrade = String(req.headers.upgrade || "").toLowerCase();
     const connTokens = String(req.headers.connection || "").toLowerCase().split(",").map((s) => s.trim());
@@ -2617,6 +2950,8 @@ export async function startDevServer(options = {}) {
     if (publicReloadTimer) { clearTimeout(publicReloadTimer); publicReloadTimer = null; }
     if (staticReloadTimer) { clearTimeout(staticReloadTimer); staticReloadTimer = null; }
     if (depsReloadTimer) { clearTimeout(depsReloadTimer); depsReloadTimer = null; }
+    if (envReloadTimer) { clearTimeout(envReloadTimer); envReloadTimer = null; }
+    if (cssRebuildTimer) { clearTimeout(cssRebuildTimer); cssRebuildTimer = null; }
 
     if (devPages) {
       const dp = devPages;
@@ -2640,6 +2975,11 @@ export async function startDevServer(options = {}) {
     wsClients.clear();
 
     await appServer.close();
+
+    for (const socket of proxiedUpgradeSockets) {
+      try { socket.destroy(); } catch {}
+    }
+    proxiedUpgradeSockets.clear();
 
     const proc = child;
     child = null;

@@ -113,6 +113,8 @@ namespace types
 
 /// A function value used where another function type is expected, or a call that needs services.
 @derive(Eq, Show) pub struct EffectUse { pub actual: Needs, pub allowed: Needs, pub span: syntax.Span }
+/// A `Db.transaction` call whose body's inferred needs must not contain external I/O services.
+@derive(Eq, Show) pub struct TxConstraint { pub needs: Needs, pub span: syntax.Span }
 @derive(Eq, Show) pub struct TBody { pub name: str, pub params: Vec<u64>, pub sig: FnTy, pub locals: Vec<Local>, pub body: TBlock }
 
 /// A fact the checker looked up: "sig" with "module#name", or "impls" with a trait or type name.

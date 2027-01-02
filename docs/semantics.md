@@ -155,9 +155,9 @@ An infallible function or closure (`fails: None`) coerces implicitly wherever a 
 
 | Module | Allowed Targets | Scope |
 | --- | --- | --- |
-| `std/shared`, `std/json`, `std/url`, `std/crypto`, `std/time`, `std/regex`, `std/http` | `Shared`, `Browser`, `Server` | Portable stdlib & Web/HTTP types |
-| `std/web` | `Browser`, `Server` (SSR) | DOM, reactivity helpers (`on_cleanup`, `batch`, `untrack`, `use_id`), `Router`, `WebSocket` |
-| `std/server`, `std/sql` | `Server` | `Db`, `Fs`, `Env`, `Sse`, `Ssr`, `FromRow` |
+| `std/shared`, `std/json`, `std/url`, `std/crypto`, `std/time`, `std/regex`, `std/http`, `std/crdt`, `std/verify` | `Shared`, `Browser`, `Server` | Portable stdlib, Web/HTTP types, immutable CRDTs, and model-checking/DST verification |
+| `std/web` | `Browser`, `Server` (SSR) | DOM, reactivity helpers (`on_cleanup`, `batch`, `untrack`, `use_id`), `Router`, `Storage`, `Clipboard`, `EventSource`, `WebSocket` |
+| `std/server`, `std/sql` | `Server` | `Db`, `Outbox`, `Idempotency`, `Fs`, `Env`, `Sse`, `SseSink`, `SseEvent`, `Ssr`, `FromRow` |
 
 `extern module "node:*"` is permitted only on `Server`; referencing it from `Browser` or `Shared` emits `E_TARGET`.
 
@@ -167,7 +167,8 @@ Under `E_CONST`, module-level mutable state is disallowed. Server entrypoints ma
 
 ### Hybrid Routing, SPA Data Protocol, Server Actions, Two-Phase SSR & `<Island>` Slots
 
-- Physical `.server.bls` / `.blsx` route pairing under `routes/` ensures server-only code never enters client bundles.
+- Physical `.server.bls` / `.blsx` route pairing under `routes/` ensures server-only code never enters client bundles. Loaders may return either a props struct directly or `LoaderResult<T>` (`Data(T) | Response(HttpResponse)`) for type-safe redirects, error statuses, and cookies.
+- Directory-scoped `routes/_middleware.bls` modules export `before(req, params) -> Option<HttpResponse>` and/or `after(req, res) -> HttpResponse` in onion order for matched routes in their subtree (`after` skips WebSocket upgrade handoffs).
 - Client `<Link>` navigations send `Accept: application/x-bls-data` to fetch loader payloads directly for in-place SPA transitions.
 - Two-phase SSR (`Ssr.render_async` / `Ssr.stream`) runs loaders before streaming HTML so 404/302/cookies and `<Head>`/`<JsonLd>` settle before the shell flushes.
 - `<Island>` static children preserve server-rendered DOM inside `<!--island-slot:ID-->` comment markers during client hydration.
@@ -176,3 +177,9 @@ Under `E_CONST`, module-level mutable state is disallowed. Server entrypoints ma
 
 - `f64.trunc`, `f64.min`, `f64.max`, `f64.is_finite`, and `str.is_empty` lower to native Wasm instructions; `f64.pow`, `f64.exp`, `f64.ln`, and `f64.round` use host imports for exact IEEE-754 / ECMA-262 parity across JS, linear Wasm, and WasmGC.
 - JS-only stdlib calls inside `@wasm` fail at compile time with `E_WASM_STD`.
+
+### Transactional I/O Guard (`E_IO_IN_TX`), Outbox & Idempotency, CRDTs (`std/crdt`), and Verification (`std/verify`)
+
+- **`E_IO_IN_TX`**: The effect solver rejects any `Db.transaction(...)` body whose direct or transitive inferred `needs` contain external I/O services (`Http`, `Server`, `Dom`). Side effects that must accompany a transaction are recorded atomically via `Outbox.enqueue` and dispatched outside the transaction (`Outbox.claim`, `ack`, `fail_retry`, `pending_count`); duplicate requests/webhooks are guarded with `Idempotency` (`init`, `begin`, `complete`, `abort`, `once`, which always requires `Db` and propagates its callback's `effect e`).
+- **`std/crdt`**: `GCounter`, `PnCounter`, `LwwRegister<T>`, `LwwMap<V>`, `OrSet`, and `RgaText` (collaborative text RGA CRDT with code-point inserts/deletes and non-interleaving concurrent convergence) are immutable semilattices with deterministic total-order conflict resolution and automatic `Eq`/`Show` trait support (`LwwRegister<T>` and `LwwMap<V>` derive `Eq`/`Show` whenever their element type does). `Crdt.verify_semilattice` and `Crdt.assert_semilattice` verify idempotence, commutativity, and associativity over sample sets and report formatted counterexamples.
+- **`std/verify` & `bls verify`**: `ModelChecker` (`check`, `check_liveness`, `assert_safe`, `assert_live`) performs explicit-state BFS invariant checking (requiring `S: Eq + Show, A: Show` and canonical structural state hashing across `List`, `Map`, `Set`, and CRDTs) and iterative Tarjan SCC liveness/livelock verification with shortest counterexample traces. `Sim` (`run`, `assert_holds`, `run_async`, `assert_holds_async`) and `SimWorld` provide deterministic seeded fault/crash simulation (drop, duplicate, reorder, latency, network partition/heal, node crash/restart, virtual clock) usable both in pure tests and with real `async needs e` services such as `Db`. The `bls verify` subcommand runs static type/effect checks (including `E_IO_IN_TX`), auto-discovers verification specs/properties/CRDT suites, supports `--seed N` single-seed replay, `--runs N`, `--max-states N`, `--max-depth N`, `-k/--filter`, `--engine node|bun`, and `--format json`.

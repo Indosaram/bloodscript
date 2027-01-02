@@ -179,3 +179,71 @@ test "t5_targets_limit_entries" {
     let srv_db_missing = "import { Db, HttpResponse, Request, Server, ServerError } from \"std/server\"\nasync fn answer(req: Request) -> HttpResponse needs { Db } { try { let _ = await Db.execute(\"x\", [])? } catch { _ => {} }\n HttpResponse.text(200, \"\") }\nexport async fn main() needs { Server } fails ServerError { await Server.serve(answer)? }\n"
     assert needs_test_codes(srv_db_missing).starts_with("E_NEEDS")
 }
+
+test "t5_io_in_tx_guard" {
+    // Direct external Http inside Db.transaction is rejected at compile time with E_IO_IN_TX.
+    let direct_http = """
+import { Db, DbError, Http, HttpError } from "std/server"
+async fn bad() needs { Db, Http } fails DbError {
+    await Db.transaction(async fn() {
+        try { let _ = await Http.get("https://pay.example")? } catch { _ => {} }
+    })?
+}
+"""
+    assert check_test_codes(direct_http).contains("E_IO_IN_TX")
+
+    // Transitive helper calling Http inside Db.transaction is also rejected with E_IO_IN_TX.
+    let transitive_http = """
+import { Db, DbError, Http, HttpError } from "std/server"
+async fn charge_stripe() needs { Http } {
+    try { let _ = await Http.get("https://stripe.example")? } catch { _ => {} }
+}
+async fn bad() needs { Db, Http } fails DbError {
+    await Db.transaction(async fn() {
+        await charge_stripe()
+    })?
+}
+"""
+    assert check_test_codes(transitive_http).contains("E_IO_IN_TX")
+
+    // Http inside Idempotency.once inside Db.transaction propagates through effect e and trips E_IO_IN_TX.
+    let nested_idem_http = """
+import { Db, DbError, Http, Idempotency } from "std/server"
+async fn call_ext() needs { Http } {
+    try { let _ = await Http.get("https://api.example")? } catch { _ => {} }
+}
+async fn bad() needs { Db, Http } fails DbError {
+    await Db.transaction(async fn() {
+        let _ = await Idempotency.once("k1", async fn() {
+            await call_ext()
+            "ok"
+        })?
+    })?
+}
+"""
+    assert check_test_codes(nested_idem_http).contains("E_IO_IN_TX")
+
+    // Allowed: Db + Clock + Crypto + Log + Outbox + Idempotency inside Db.transaction.
+    let safe_outbox = """
+import { Clock, Crypto, Db, DbError, Idempotency, Log, Outbox } from "std/server"
+async fn good() -> i64 needs { Db, Clock, Crypto, Log } fails DbError {
+    await Db.transaction(async fn() {
+        let _ = Clock.now_ms()
+        let tok = Crypto.uuid_v4()
+        Log.info("enqueuing", [("id", tok)])
+        let _ = await Idempotency.begin("order:1")?
+        await Outbox.enqueue("order.created", "{}", Some("order:1"))?
+    })?
+}
+"""
+    assert check_test_codes(safe_outbox) == ""
+
+    // Idempotency.once always requires Db even when the callback is pure.
+    let idem_missing_db = """
+import { DbError, Idempotency } from "std/sql"
+async fn missing() -> str fails DbError {
+    await Idempotency.once("k1", async fn() { "ok" })?
+}
+"""
+    assert check_test_codes(idem_missing_db).starts_with("E_NEEDS")
+}

@@ -1,0 +1,336 @@
+/// `bls verify` — static tx-I/O audit + CRDT law, model-checker, property, and fault-simulation runner.
+namespace cli
+
+priv const VERIFY_USAGE: str = "usage: bls verify [FILE...] [options]
+
+Runs static type/effect checks (including E_IO_IN_TX) and executes verification
+specs: modules importing std/verify or std/crdt, property tests, and tests named
+with verify/model/invariant/liveness/crdt/semilattice/sim/outbox/idempotency.
+
+options:
+  --seed N             pin Sim/property PRNG seed for deterministic replay (defaults --runs to 1)
+  --runs N             override SimConfig.runs count (e.g. --runs 500 in CI)
+  --max-states N       override ModelChecker CheckConfig.max_states limit
+  --max-depth N        override ModelChecker CheckConfig.max_depth limit
+  -k, --filter SUBSTR  run only matching verification specs
+  --engine node|bun    JavaScript runtime engine (default: node)
+  --timeout MS         per-spec timeout in milliseconds
+  --format text|json   output format (default: text)
+  --json               shorthand for --format json
+"
+
+priv struct VerifyOptions {
+    files: Vec<str>,
+    engine: str,
+    seed: str,
+    runs: str,
+    max_states: str,
+    max_depth: str,
+    filter: str,
+    timeout: str,
+    json: bool,
+    help: bool,
+}
+
+priv fn default_verify_options() -> VerifyOptions {
+    VerifyOptions {
+        files: [],
+        engine: "node",
+        seed: "",
+        runs: "",
+        max_states: "",
+        max_depth: "",
+        filter: "",
+        timeout: "",
+        json: false,
+        help: false,
+    }
+}
+
+priv fn verify_is_digits(v: str) -> bool {
+    if v.is_empty() || v.len() > 10 { return false }
+    for b in std.bytes.of_str(v) {
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+priv fn verify_parse_options(args: Vec<str>, mut o: VerifyOptions) -> str {
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--help" || a == "-h" { o.help = true; return "" }
+        if a == "--json" { o.json = true; continue }
+        if !a.starts_with("-") {
+            if !(a.ends_with(".bls") || a.ends_with(".blsx")) {
+                return "`$a` is not a .bls or .blsx file"
+            }
+            o.files.push(hir.slash_path(a))
+            continue
+        }
+        if !(a is "--seed" | "--runs" | "--max-states" | "--max-depth" | "-k" | "--filter" | "--engine" | "--timeout" | "--format") {
+            return "unknown option `$a`"
+        }
+        if i == args.len() { return "`$a` needs a value" }
+        let v = args[i].clone()
+        i += 1
+        if a == "--engine" {
+            if v != "node" && v != "bun" { return "unknown engine `$v`" }
+            o.engine = v
+        } else if a == "--format" {
+            if v == "json" { o.json = true }
+            else if v == "text" { o.json = false }
+            else { return "unknown format `$v`" }
+        } else if a == "-k" || a == "--filter" {
+            o.filter = v
+        } else if a is "--seed" | "--runs" | "--max-states" | "--max-depth" | "--timeout" {
+            if !verify_is_digits(v) { return "`$a` needs a non-negative integer" }
+            if (a == "--runs" || a == "--max-states") && v == "0" { return "`$a` must be at least 1" }
+            if a == "--seed" { o.seed = v }
+            else if a == "--runs" { o.runs = v }
+            else if a == "--max-states" { o.max_states = v }
+            else if a == "--max-depth" { o.max_depth = v }
+            else { o.timeout = v }
+        }
+    }
+    ""
+}
+
+priv fn verify_module_imports_verify(m: hir.Module) -> bool {
+    for imp in m.file.imports {
+        if imp.source == "std/verify" || imp.source == "std/crdt" { return true }
+    }
+    false
+}
+
+priv fn verify_title_matches(title: str) -> bool {
+    let low = title.lower()
+    for kw in ["verify", "model", "invariant", "liveness", "crdt", "semilattice", "sim", "outbox", "idempoten"] {
+        if low.contains(kw) { return true }
+    }
+    false
+}
+
+priv fn verify_env_preamble(o: VerifyOptions) -> str {
+    let lines: Vec<str> = []
+    if !o.seed.is_empty() {
+        lines.push("process.env.BLS_VERIFY_SEED = ${json_text(o.seed)};")
+        if o.runs.is_empty() {
+            lines.push("process.env.BLS_VERIFY_RUNS = \"1\";")
+        }
+    }
+    if !o.runs.is_empty() {
+        lines.push("process.env.BLS_VERIFY_RUNS = ${json_text(o.runs)};")
+    }
+    if !o.max_states.is_empty() {
+        lines.push("process.env.BLS_VERIFY_MAX_STATES = ${json_text(o.max_states)};")
+    }
+    if !o.max_depth.is_empty() {
+        lines.push("process.env.BLS_VERIFY_MAX_DEPTH = ${json_text(o.max_depth)};")
+    }
+    if lines.is_empty() { "" } else { "${std.text.join(lines, "\n")}\n" }
+}
+
+priv fn verify_override_note(o: VerifyOptions) -> str {
+    let parts: Vec<str> = []
+    if !o.seed.is_empty() { parts.push("seed=${o.seed}") }
+    if !o.runs.is_empty() { parts.push("runs=${o.runs}") }
+    else if !o.seed.is_empty() { parts.push("runs=1") }
+    if !o.max_states.is_empty() { parts.push("max_states=${o.max_states}") }
+    if !o.max_depth.is_empty() { parts.push("max_depth=${o.max_depth}") }
+    if parts.is_empty() { "" } else { " [${std.text.join(parts, ", ")}]" }
+}
+
+priv fn verify_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let vo = default_verify_options()
+    let err = verify_parse_options(args, mut vo)
+    if !err.is_empty() { return main_failed(err) }
+    if vo.help {
+        std.sys.Stdio.write_out(VERIFY_USAGE)?
+        return 0
+    }
+
+    let (cfg, cerr) = load_config(".")?
+    if !cerr.is_empty() { return main_failed("bls.toml: $cerr") }
+
+    let base_opts = default_options()
+    base_opts.cfg = cfg.clone()
+    base_opts.out = cfg.out.clone()
+    base_opts.engine = vo.engine.clone()
+    base_opts.seed = vo.seed.clone()
+    base_opts.timeout = vo.timeout.clone()
+    base_opts.json = vo.json
+
+    let explicit = !vo.files.is_empty()
+    let explicit_set: Set<str> = Set.new()
+    for f in vo.files { let _ = explicit_set.insert(f.clone()) }
+    let files = vo.files.clone()
+    if files.is_empty() { test_files("", mut files)? }
+    if files.is_empty() { return main_failed("there are no .bls or .blsx files here") }
+
+    let version = std.sys.command(vo.engine)
+    std.sys.arg(mut version, "--version")
+    let ran = try { Option.Some(run_program(version)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    if ran.is_none() { return main_failed("`${vo.engine}` is not installed") }
+
+    let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
+    let graphs: Vec<hir.Graph> = []
+    let i = files.len()
+    while i > 0 {
+        i -= 1
+        if r.sources.get_view(files[i]).is_some() { continue }
+        graphs.push(check_entry(base_opts, files[i], mut r)?.graph.clone())
+    }
+    if !r.diags.is_empty() { return print_report(base_opts, r, [])? }
+
+    let checked_files = r.sources.len()
+    let seen_names: Set<str> = Set.new()
+    let picked_names: Vec<str> = []
+    let entries: Vec<str> = []
+
+    for g in graphs {
+        for m in g.modules {
+            let mod_verify = verify_module_imports_verify(m)
+            for d in m.defs {
+                if d.kind != .Test { continue }
+                let title = if d.id.name.len() > 5 { d.id.name[5..d.id.name.len()].clone() } else { d.id.name.clone() }
+                let is_prop = m.file.items[d.item].kind is .Test { is_property: true, .. }
+                let selected = if explicit {
+                    explicit_set.contains(m.path)
+                } else {
+                    mod_verify || is_prop || verify_title_matches(title)
+                }
+                if !selected { continue }
+                let full_name = "${d.id.module}: $title"
+                if !vo.filter.is_empty() && !full_name.contains(vo.filter) { continue }
+                if !seen_names.insert(full_name.clone()) { continue }
+                entries.push("[${json_text(js.output_path(d.id.module))}, ${json_text(d.id.name)}, ${json_text(full_name)}, ${picked_names.len()}, {}]")
+                picked_names.push(full_name)
+            }
+        }
+    }
+
+    let failed: Vec<str> = []
+    if !picked_names.is_empty() {
+        let (pid, nonce) = std.sys.Fs.temp_seed("verify")
+        let stage = ".bls/verify-$pid-$nonce"
+        let ended = try { verify_run(vo, graphs, stage, entries)? } catch { std.Malformed { .. } => (Option<str>.None, "", ""), e => fail e }
+        if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
+        let (printed, err_text, results) = ended
+        let .Some(out_text) = printed else { return main_failed("verification could not be started") }
+        let combined = "${out_text}${err_text}"
+        if vo.json {
+            if !combined.is_empty() { std.sys.Stdio.write_err_bytes(std.bytes.of_str(combined))? }
+        } else {
+            std.sys.Stdio.write_out(combined)?
+        }
+        let states: Map<str, str> = Map.new()
+        for line in results.split("\n") {
+            let words = line.split(" ")
+            if words.len() > 1 { states.insert(words[0].clone(), line[words[0].len() + 1..line.len()].clone()) }
+        }
+        for idx in 0..picked_names.len() {
+            let state = states.lookup("$idx") ?? "unfinished"
+            if state != "ok" { failed.push(picked_names[idx].clone()) }
+            if state == "unfinished" && !vo.json {
+                std.sys.Stdio.write_out("FAIL ${picked_names[idx]}\n    did not finish\n")?
+            }
+        }
+    }
+
+    let passed = picked_names.len() - failed.len()
+    if vo.json {
+        let seed_json = if vo.seed.is_empty() { "null" } else { vo.seed.clone() }
+        let runs_json = if !vo.runs.is_empty() { vo.runs.clone() } else if !vo.seed.is_empty() { "1" } else { "null" }
+        std.sys.Stdio.write_out("{\"passed\":$passed,\"failed\":${json_list(failed)},\"checked_files\":$checked_files,\"tx_guard\":\"ok\",\"seed\":$seed_json,\"runs\":$runs_json}\n")?
+    } else {
+        let note = verify_override_note(vo)
+        std.sys.Stdio.write_out("verify: $passed passed, ${failed.len()} failed ($checked_files files checked; tx I/O guard ok)$note\n")?
+    }
+    if failed.is_empty() { 0 } else { 1 }
+}
+
+priv fn verify_run(
+    o: VerifyOptions, graphs: Vec<hir.Graph>, stage: str, entries: Vec<str>,
+) -> (Option<str>, str, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    for (path, text) in runtime_files() { build_write(stage, driver.OutFile { path: "runtime/$path", text: text.clone() })? }
+    build_write(stage, driver.OutFile { path: "package.json", text: "{ \"type\": \"module\" }\n" })?
+    let uses_unsafe = false
+    for g in graphs {
+        if graph_uses_unsafe_js(g) { uses_unsafe = true }
+        for f in driver.emit_all(g, "modules", "../runtime/index.js", js.Mode.Test, false).files { build_write(stage, f)? }
+        for x in extern_files(g)? {
+            if extern_is_js_source(x) {
+                build_write(stage, driver.OutFile { path: "modules/$x", text: std.sys.Fs.read_text(x)? })?
+            } else {
+                build_write(stage, driver.OutFile { path: "modules/$x", text: "", data: std.sys.Fs.read(x)? })?
+            }
+        }
+    }
+    let extra_opts = ""
+    if !o.seed.is_empty() { extra_opts = "$extra_opts, seed: ${o.seed}" }
+    if !o.timeout.is_empty() { extra_opts = "$extra_opts, timeoutMs: ${o.timeout}" }
+    let svc_opts = if uses_unsafe { "{ unsafeJs: true }" } else { "" }
+    let preamble = verify_env_preamble(o)
+    build_write(stage, driver.OutFile {
+        path: "run.js"
+        text: "process.setSourceMapsEnabled?.(true);
+${preamble}const { runTests } = await import(\"./runtime/testing.js\");
+const { serverServices } = await import(\"./runtime/server.js\");
+const tests = [];
+for (const [module, title, name, index, last] of [${std.text.join(entries, ", ")}]) {
+  const { __bls_tests } = await import(\"./modules/\" + module);
+  tests.push({ ...__bls_tests.find((t) => t.name === title), ...last, name, index });
+}
+await runTests(tests, serverServices($svc_opts), { file: new URL(\"./results\", import.meta.url)$extra_opts });
+process.exit();
+"
+    })?
+    let cmd = std.sys.command(o.engine)
+    std.sys.arg(mut cmd, "$stage/run.js")
+    cmd.timeout_ns = 600_000_000_000
+    let r = try { Option.Some(run_program(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    let results = if std.sys.Fs.exists("$stage/results")? { std.sys.Fs.read_text("$stage/results")? } else { "" }
+    if r is .Some(x) { (.Some(x.stdout.clone()), x.stderr.clone(), results) } else { (.Some(""), "verification took more than 10 minutes\n", results) }
+}
+
+test "t10_verify_options_and_discovery" {
+    let o = default_verify_options()
+    assert verify_parse_options(["verify", "spec.bls", "--seed", "1337", "--runs", "200", "--max-states", "5000", "--max-depth", "16", "-k", "wallet", "--engine", "bun", "--json"], mut o) == ""
+    assert o.files == ["spec.bls"]
+    assert o.seed == "1337"
+    assert o.runs == "200"
+    assert o.max_states == "5000"
+    assert o.max_depth == "16"
+    assert o.filter == "wallet"
+    assert o.engine == "bun"
+    assert o.json
+
+    let pre1 = verify_env_preamble(o)
+    assert pre1.contains("BLS_VERIFY_SEED = \"1337\"")
+    assert pre1.contains("BLS_VERIFY_RUNS = \"200\"")
+    assert pre1.contains("BLS_VERIFY_MAX_STATES = \"5000\"")
+    assert pre1.contains("BLS_VERIFY_MAX_DEPTH = \"16\"")
+
+    // Seed without --runs defaults BLS_VERIFY_RUNS to "1" for instant single-seed replay.
+    let replay = default_verify_options()
+    assert verify_parse_options(["verify", "--seed", "42"], mut replay) == ""
+    let pre2 = verify_env_preamble(replay)
+    assert pre2.contains("BLS_VERIFY_SEED = \"42\"")
+    assert pre2.contains("BLS_VERIFY_RUNS = \"1\"")
+
+    // Validation rejects bad values.
+    let bad1 = default_verify_options()
+    assert verify_parse_options(["verify", "--runs", "0"], mut bad1).contains("at least 1")
+    let bad2 = default_verify_options()
+    assert verify_parse_options(["verify", "--seed", "abc"], mut bad2).contains("non-negative integer")
+    let bad3 = default_verify_options()
+    assert verify_parse_options(["verify", "--engine", "deno"], mut bad3).contains("unknown engine")
+
+    // Title heuristics for project-wide discovery.
+    assert verify_title_matches("Model: payment double spend")
+    assert verify_title_matches("CRDT RgaText convergence")
+    assert verify_title_matches("idempotency guard")
+    assert !verify_title_matches("renders button label")
+}

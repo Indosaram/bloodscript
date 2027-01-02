@@ -1,0 +1,190 @@
+/// Minimal `.env` / `.env.local` loader shared by `bls serve`, `bls run`, and `bls db`.
+/// Precedence: explicit overrides > existing process environment > `.env.local` > `.env`.
+namespace cli
+
+priv fn dotenv_valid_key(k: str) -> bool {
+    if k.is_empty() { return false }
+    let bs = std.bytes.of_str(k)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || (i > 0 && b >= 48 && b <= 57)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn dotenv_unescape_double(raw: str) -> str {
+    let bs = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b == 92 && i + 1 < bs.len() {
+            let nxt = bs[i + 1]
+            if nxt == 110 { out.push_byte(10) }
+            else if nxt == 114 { out.push_byte(13) }
+            else if nxt == 116 { out.push_byte(9) }
+            else if nxt == 34 { out.push_byte(34) }
+            else if nxt == 92 { out.push_byte(92) }
+            else { out.push_byte(92); out.push_byte(nxt) }
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn dotenv_parse_value(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() { return "" }
+    let bs = std.bytes.of_str(s)
+    if bs[0] == 34 {
+        let i: u64 = 1
+        let escaped = false
+        while i < bs.len() {
+            let b = bs[i]
+            if escaped { escaped = false }
+            else if b == 92 { escaped = true }
+            else if b == 34 {
+                return dotenv_unescape_double(s[1..i].clone())
+            }
+            i += 1
+        }
+        return dotenv_unescape_double(s[1..s.len()].clone())
+    }
+    if bs[0] == 39 {
+        let i: u64 = 1
+        while i < bs.len() {
+            if bs[i] == 39 {
+                return s[1..i].clone()
+            }
+            i += 1
+        }
+        return s[1..s.len()].clone()
+    }
+    // Strip unquoted inline comment preceded by ASCII whitespace (`KEY=val # comment`).
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == 35 && i > 0 && (bs[i - 1] == 32 || bs[i - 1] == 9) {
+            return s[0..i].trim().clone()
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+pub fn parse_dotenv_text(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let raw_bs = std.bytes.of_str(text)
+    let clean = if raw_bs.len() >= 3 && raw_bs[0] == 239 && raw_bs[1] == 187 && raw_bs[2] == 191 {
+        text[3..text.len()].clone()
+    } else {
+        text.clone()
+    }
+    for raw_line in clean.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("export ") || line.starts_with("export\t") {
+            line = line[7..line.len()].trim().clone()
+        }
+        let lbs = std.bytes.of_str(line)
+        let eq_pos: Option<u64> = .None
+        let i: u64 = 0
+        while i < lbs.len() {
+            if lbs[i] == 61 {
+                eq_pos = .Some(i)
+                break
+            }
+            i += 1
+        }
+        let .Some(idx) = eq_pos else { continue }
+        let key = line[0..idx].trim().clone()
+        if !dotenv_valid_key(key) { continue }
+        let val = dotenv_parse_value(line[idx + 1..line.len()].clone())
+        if val.contains("\0") { continue }
+        out.insert(key, val)
+    }
+    out
+}
+
+pub fn load_dotenv_map(root: str) -> Map<str, str> needs { std.sys.Fs } {
+    let merged: Map<str, str> = Map.new()
+    let prefix = if root.is_empty() || root == "." { "" } else { "$root/" }
+    for name in [".env", ".env.local"] {
+        let path = "$prefix$name"
+        let text = try { Option.Some(std.sys.Fs.read_text(path)?) } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => Option<str>.None
+        }
+        if text is .Some(raw) {
+            for (k, v) in parse_dotenv_text(raw).entries() {
+                merged.insert(k.clone(), v.clone())
+            }
+        }
+    }
+    merged
+}
+
+priv fn dotenv_has_key(keys: Vec<str>, name: str) -> bool {
+    for k in keys {
+        if k == name { return true }
+    }
+    false
+}
+
+/// Build child process environment merging `.env` / `.env.local` underneath existing OS env vars
+/// and applying explicit `(key, value)` overrides on top.
+pub fn child_env_with_dotenv(root: str, overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let override_keys: Vec<str> = []
+    for (ok, _) in overrides { override_keys.push(ok.clone()) }
+
+    let out: Vec<str> = []
+    let seen_keys: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let k = std.text.from_utf8_lossy(entry.key.view_of())
+        let v = std.text.from_utf8_lossy(entry.value.view_of())
+        if k.is_empty() || dotenv_has_key(override_keys, k) { continue }
+        if k == "BLOOD_PROFILE_STATS_FD" || k == "BLOOD_PROFILE_ALLOC_SITES" || k == "BLOOD_PROFILE_STATS_PPID" { continue }
+        if k.contains("=") || k.contains("\0") || v.contains("\0") { continue }
+        seen_keys.push(k.clone())
+        out.push("$k=$v")
+    }
+
+    let dotenv = load_dotenv_map(root)
+    for (k, v) in dotenv.entries() {
+        if dotenv_has_key(override_keys, k) || dotenv_has_key(seen_keys, k) { continue }
+        out.push("$k=$v")
+    }
+
+    for (ok, ov) in overrides {
+        out.push("$ok=$ov")
+    }
+    out
+}
+
+test "t10_dotenv_parsing_and_precedence" {
+    let bom_b = std.bytes.Bytes.new()
+    bom_b.push_byte(239)
+    bom_b.push_byte(187)
+    bom_b.push_byte(191)
+    let bom = std.text.from_utf8_lossy(bom_b.view_of())
+    let parsed = parse_dotenv_text("${bom}APP_ORIGIN=http://127.0.0.1:5173 # 한글 주석\n# comment\nexport DB_URL=\"sqlite:./a.db\"\nSINGLE='한국어 # 유지'\nESCAPED=\"안녕\\n세상\"\nKOREAN=블러드스크립트 # 주석\nBAD KEY=1\n")
+    assert parsed.lookup("APP_ORIGIN") == .Some("http://127.0.0.1:5173")
+    assert parsed.lookup("DB_URL") == .Some("sqlite:./a.db")
+    assert parsed.lookup("SINGLE") == .Some("한국어 # 유지")
+    assert parsed.lookup("ESCAPED") == .Some("안녕\n세상")
+    assert parsed.lookup("KOREAN") == .Some("블러드스크립트")
+    assert parsed.lookup("BAD KEY").is_none()
+    assert dotenv_has_key(["PORT"], "PORT")
+    assert !dotenv_has_key(["port"], "PORT")
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write(".env", std.bytes.of_str("A=1\nB=2\n"))?
+        std.sys.Fs.write(".env.local", std.bytes.of_str("B=20\nC=30\n"))?
+        let m = load_dotenv_map(".")
+        assert m.lookup("A") == .Some("1")
+        assert m.lookup("B") == .Some("20")
+        assert m.lookup("C") == .Some("30")
+    }
+}

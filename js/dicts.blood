@@ -86,6 +86,8 @@ priv fn dict_auto(env: types.Env, mut g: Gen, ty: types.Ty, trait_id: hir.DefId)
                     "Range" => if kind == "eq" { "$$.eqRange" } else { "$$.showRange($list)" },
                     "Bytes" | "F64Array" => "$$.$kind${id.name}",
                     "List" => "$$.${kind}List($list)",
+                    "GCounter" | "PnCounter" | "OrSet" | "RgaText" => "${g.aux_crdt()}.$kind${id.name}",
+                    "LwwRegister" | "LwwMap" => "${g.aux_crdt()}.$kind${id.name}($list)",
                     _ => "",
                 }
                 if !code.is_empty() { return dict_once(mut g, ty, kind, code) }

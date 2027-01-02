@@ -146,7 +146,7 @@ fn call_code(env: types.Env, mut g: Gen, callee: types.Callee, args: Vec<Val>, s
 priv fn call_builtin_prefix(mut g: Gen, ty: str, name: str) -> str {
     match ty {
         "Signal" | "Derived" => "${g.aux_react()}.${ty}_$name",
-        "DomNode" | "File" | "TrustedHtml" => "${g.aux_dom()}.${ty}_$name",
+        "DomNode" | "File" | "TrustedHtml" | "Storage" | "Clipboard" => "${g.aux_dom()}.${ty}_$name",
         "Event" => {
             if name is "value" | "checked" | "key" | "prevent_default" | "stop_propagation" {
                 "$$.Event_$name"
@@ -157,8 +157,10 @@ priv fn call_builtin_prefix(mut g: Gen, ty: str, name: str) -> str {
         "Path" | "Url" | "Query" | "DateTime" | "Regex" | "Task" => "${g.aux_std()}.${ty}_$name",
         "Headers" | "Method" | "Request" | "Cookie" | "SetCookie" | "Csrf" | "Cors" | "Csp" => "${g.aux_http()}.${ty}_$name",
         "HttpResponse" => "${g.aux_http()}.Response_$name",
-        "DbRow" => "${g.aux_sql()}.DbRow_$name",
-        "Sse" | "WebSocket" | "WsSocket" => "${g.aux_rt()}.${ty}_$name",
+        "DbRow" | "Outbox" | "Idempotency" => "${g.aux_sql()}.${ty}_$name",
+        "Sse" | "SseSink" | "EventSource" | "WebSocket" | "WsSocket" => "${g.aux_rt()}.${ty}_$name",
+        "GCounter" | "PnCounter" | "LwwRegister" | "LwwMap" | "OrSet" | "RgaText" | "Crdt" => "${g.aux_crdt()}.${ty}_$name",
+        "ModelChecker" | "SimWorld" | "Sim" => "${g.aux_verify()}.${ty}_$name",
         _ => "$$.${ty}_$name",
     }
 }

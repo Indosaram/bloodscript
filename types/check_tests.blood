@@ -933,3 +933,283 @@ view App() { <Badge /> }
     let cyc2 = "struct Node { next: Option<Node> = Some(Node {}) }\n"
     assert check_test_codes(cyc2).starts_with("E_DEFAULT:")
 }
+
+test "t_dx_stdlib_apis" {
+    let server_ok = """
+import { Csrf, Http, HttpError, HttpRequest, HttpResponse, LoaderResult, Method, Request, SetCookie } from "std/http"
+import { Sse, SseEvent, SseSink } from "std/server"
+
+export struct PageData { title: str }
+
+export async fn loader(req: Request) -> LoaderResult<PageData> {
+    if !Csrf.check_same_origin(req) {
+        return LoaderResult.Response(HttpResponse.text(403, "forbidden"))
+    }
+    let _orig = req.origin()
+    let _sec = req.is_secure()
+    let c = SetCookie.for_request(req, "sid", "tok", Some(3600))
+    if _sec {
+        return LoaderResult.Response(HttpResponse.redirect(302, "/login").with_cookie(c))
+    }
+    LoaderResult.Data(PageData { title: "ok" })
+}
+
+export fn events() -> HttpResponse {
+    Sse.channel(async fn(sink: SseSink) {
+        sink.on_close(fn() {})
+        let _ = sink.send("hi")
+        let _ = sink.send_event(SseEvent { data: "payload", event: Some("chat"), id: Some("1"), retry: Some(1000) })
+        let _ = sink.comment("ping")
+        if !sink.is_closed() { sink.close() }
+        await sink.wait_closed()
+    })
+}
+
+export async fn call_api() -> HttpResponse needs { Http } fails HttpError {
+    await Http.send(HttpRequest {
+        method: Method.Get,
+        url: "https://example.com",
+        headers: Headers.new(),
+        body: Body.Empty,
+        credentials: Some("include"),
+    })?
+}
+"""
+    // Note: Headers & Body imported via std/http
+    let full_server = "import { Body, Headers } from \"std/http\"\n$server_ok"
+    assert check_test_codes(full_server) == ""
+
+    let web_ok = """
+import { Clipboard, Dom, DomNode, EventSource, Storage, WebSocket } from "std/web"
+
+export async fn browser_demo(node: DomNode) needs { Dom } {
+    node.scroll_to(0.0, 50.0)
+    node.scroll_to_bottom()
+    let _t = node.scroll_top() + node.scroll_left() + node.scroll_height() + node.client_height()
+    node.select()
+
+    let _ = Storage.local_set("theme", "dark")
+    let _th: Option<str> = Storage.local_get("theme")
+    Storage.local_remove("theme")
+    Storage.local_clear()
+    let _ = Storage.session_set("k", "v")
+    let _sv: Option<str> = Storage.session_get("k")
+    Storage.session_remove("k")
+    Storage.session_clear()
+
+    let _ok: bool = await Clipboard.write_text("hello")
+    let _clip: Option<str> = await Clipboard.read_text()
+
+    let ws = WebSocket.connect("ws://localhost:5173/api/ws")
+    ws.on_open(fn() {
+        if ws.is_open() {
+            let _ = ws.send("hi")
+            let _ = ws.send_bytes(Bytes.from_text("bin"))
+        }
+    })
+    ws.on_bytes(fn(b: Bytes) { let _ = b.len() })
+    ws.on_error(fn(e: str) { let _ = e })
+
+    let es = EventSource.connect("/api/events", true)
+    es.on_open(fn() { let _ = es.is_open() })
+    es.on_message(fn(m: str) { let _ = m })
+    es.on_event("chat", fn(m: str) { let _ = m })
+    es.on_error(fn(e: str) { let _ = e })
+    es.close()
+}
+"""
+    assert check_test_codes(web_ok) == ""
+}
+
+test "t_formal_safety_apis" {
+    let sql_tx_ok = """
+import { Db, DbError, Idempotency, IdempotencyStatus, Outbox, OutboxEvent } from "std/sql"
+
+export async fn handle_order(key: str) -> str needs { Db } fails DbError {
+    await Outbox.init()?
+    await Idempotency.init()?
+    let status = await Idempotency.begin(key)?
+    match status {
+        IdempotencyStatus.Completed(cached) => { return cached }
+        IdempotencyStatus.InProgress => { return "busy" }
+        IdempotencyStatus.Fresh => {}
+    }
+    let out = await Db.transaction(async fn() {
+        let _id: i64 = await Outbox.enqueue("order.paid", "{}", Some(key))?
+        await Idempotency.complete(key, "ok")?
+        "ok"
+    })?
+    let batch: List<OutboxEvent> = await Outbox.claim(10, 30000)?
+    for ev in batch {
+        if ev.attempts > 1 {
+            await Outbox.fail_retry(ev.id, "retry", 1000, 5)?
+        } else {
+            await Outbox.ack(ev.id)?
+        }
+    }
+    let _cnt: i64 = await Outbox.pending_count()?
+    await Idempotency.abort("other")?
+    let _once: str = await Idempotency.once("once:1", async fn() { out })?
+    out
+}
+"""
+    assert check_test_codes(sql_tx_ok) == ""
+
+    let crdt_ok = """
+import { Crdt, GCounter, LawReport, LwwMap, LwwRegister, OrSet, PnCounter, RgaText } from "std/crdt"
+
+struct DocState {
+    views: GCounter,
+    votes: PnCounter,
+    title: LwwRegister<str>,
+    meta: LwwMap<i32>,
+    tags: OrSet,
+    body: RgaText,
+}
+
+export fn crdt_demo() -> bool {
+    let g1 = GCounter.new().inc("a").inc("b", 2)
+    let g2 = GCounter.new().inc("b", 5)
+    let gm = g1.merge(g2)
+    let _gv: i64 = gm.value()
+    let _gr: Result<GCounter, str> = GCounter.from_json(gm.to_json())
+
+    let p1 = PnCounter.new().inc("a", 10).dec("a", 3)
+    let p2 = PnCounter.new().dec("b", 2)
+    let pm = p1.merge(p2)
+    let _pv: i64 = pm.value()
+    let _pr: Result<PnCounter, str> = PnCounter.from_json(pm.to_json())
+
+    let r1 = LwwRegister.new("v1", 1, "a")
+    let r2 = r1.set("v2", 2, "b")
+    let rm = r1.merge(r2)
+    let _rt: str = rm.get()
+    let _rts: i64 = rm.timestamp()
+    let _rr: str = rm.replica()
+
+    let m1 = LwwMap.new().set("k", 1, 1, "a")
+    let m2 = m1.remove("k", 2, "b")
+    let mm = m1.merge(m2)
+    let _mg: Option<i32> = mm.get("k")
+    let _mh: bool = mm.has("k")
+    let _mk: List<str> = mm.keys()
+    let _ml: i32 = mm.len()
+
+    let s1 = OrSet.new().add("x", "a")
+    let s2 = s1.remove("x")
+    let sm = s1.merge(s2)
+    let _sh: bool = sm.has("x")
+    let _sv: List<str> = sm.values()
+    let _sl: i32 = sm.len()
+    let _sr: Result<OrSet, str> = OrSet.from_json(sm.to_json())
+
+    let t1 = RgaText.new().insert(0, "hello", "a")
+    let t2 = t1.insert(5, "!", "b").delete(0, 1)
+    let tm = t1.merge(t2)
+    let _tt: str = tm.text()
+    let _tl: i32 = tm.len()
+    let _tr: Result<RgaText, str> = RgaText.from_json(tm.to_json())
+
+    let st1 = DocState { views: gm, votes: pm, title: rm, meta: mm, tags: sm, body: tm }
+    let st2 = DocState { views: gm, votes: pm, title: rm, meta: mm, tags: sm, body: tm }
+    let same = st1 == st2
+    let _shown = "$${st1}"
+
+    let rep: LawReport = Crdt.verify_semilattice([g1, g2, gm], fn(x: GCounter, y: GCounter) { x.merge(y) })
+    Crdt.assert_semilattice([r1, r2, rm], fn(x: LwwRegister<str>, y: LwwRegister<str>) { x.merge(y) })
+    Crdt.assert_semilattice([t1, t2, tm], fn(x: RgaText, y: RgaText) { x.merge(y) })
+    same && rep.ok
+}
+"""
+    assert check_test_codes(crdt_ok) == ""
+
+    let verify_ok = """
+import { Db } from "std/sql"
+import { CheckConfig, CheckResult, ModelChecker, Sim, SimConfig, SimMessage, SimReport, SimWorld } from "std/verify"
+
+struct BankState { bal: i32, done: bool }
+
+export fn check_bank() -> CheckResult {
+    let res = ModelChecker.check(
+        [BankState { bal: 10, done: false }],
+        fn(s: BankState) { if s.done { [] } else { ["pay", "finish"] } },
+        fn(s: BankState, a: str) {
+            if a == "pay" && s.bal >= 5 { BankState { bal: s.bal - 5, done: false } }
+            else { BankState { bal: s.bal, done: true } }
+        },
+        [("non_neg", fn(s: BankState) { s.bal >= 0 })],
+        Some(CheckConfig { max_states: 100, max_depth: 8 }),
+    )
+    ModelChecker.assert_safe(
+        [BankState { bal: 10, done: false }],
+        fn(s: BankState) { if s.done { [] } else { ["finish"] } },
+        fn(s: BankState, _a: str) { BankState { bal: s.bal, done: true } },
+        [("non_neg", fn(s: BankState) { s.bal >= 0 })],
+    )
+    let _live = ModelChecker.check_liveness(
+        [BankState { bal: 10, done: false }],
+        fn(s: BankState) { if s.done { ["stay"] } else { ["finish"] } },
+        fn(s: BankState, _a: str) { BankState { bal: s.bal, done: true } },
+        [("non_neg", fn(s: BankState) { s.bal >= 0 })],
+        [("finishes", fn(s: BankState) { s.done })],
+    )
+    ModelChecker.assert_live(
+        [BankState { bal: 10, done: false }],
+        fn(s: BankState) { if s.done { ["stay"] } else { ["finish"] } },
+        fn(s: BankState, _a: str) { BankState { bal: s.bal, done: true } },
+        [],
+        [("finishes", fn(s: BankState) { s.done })],
+    )
+    res
+}
+
+export async fn sim_demo() -> SimReport needs { Db } {
+    let pure_rep = Sim.run(
+        fn(w: SimWorld) {
+            w.send("a", "b", "ping", "1")
+            w.advance_ms(5)
+            0
+        },
+        fn(w: SimWorld, n: i32) {
+            let _t = w.now_ms()
+            let _r = w.next_int(10)
+            let _p = w.pending_count()
+            if w.chance(0.1) { w.partition("a", "b") }
+            if w.is_partitioned("a", "b") { w.heal("a", "b") }
+            if w.chance(0.1) { w.crash("b") }
+            if w.is_crashed("b") { w.restart("b") }
+            w.log_event("tick")
+            match w.deliver_next() {
+                Some(m) => {
+                    let _mm: SimMessage = m
+                    n + 1
+                }
+                None => n,
+            }
+        },
+        [("non_neg", fn(_w: SimWorld, n: i32) { n >= 0 })],
+        Some(SimConfig { seed: 42, runs: 5, max_steps: 10 }),
+    )
+    Sim.assert_holds(
+        fn(_w: SimWorld) { 0 },
+        fn(_w: SimWorld, n: i32) { n + 1 },
+        [("non_neg", fn(_w: SimWorld, n: i32) { n >= 0 })],
+    )
+    let _async_rep = await Sim.run_async(
+        async fn(_w: SimWorld) {
+            try { let _ = await Db.query("SELECT 1", [])? } catch { _ => {} }
+            0
+        },
+        async fn(_w: SimWorld, n: i32) { n + 1 },
+        [("non_neg", async fn(_w: SimWorld, n: i32) { n >= 0 })],
+    )
+    await Sim.assert_holds_async(
+        async fn(_w: SimWorld) { 0 },
+        async fn(_w: SimWorld, n: i32) { n + 1 },
+        [("non_neg", async fn(_w: SimWorld, n: i32) { n >= 0 })],
+    )
+    pure_rep
+}
+"""
+    assert check_test_codes(verify_ok) == ""
+}

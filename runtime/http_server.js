@@ -879,6 +879,10 @@ export function createServerService({
 
         server.on("upgrade", (req, socket, head) => {
           socket.on("error", () => {});
+          if (typeof socket.uncork === "function") {
+            let n = 0;
+            while (socket.writableCorked > 0 && n++ < 16) socket.uncork();
+          }
           if (closing) {
             socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
             return;

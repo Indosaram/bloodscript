@@ -90,6 +90,48 @@ export function DomNode_scroll_into_view(el) {
   el?.scrollIntoView?.();
 }
 
+export function DomNode_scroll_to(el, x, y) {
+  if (!el) return;
+  const nx = Number.isFinite(Number(x)) ? Number(x) : 0;
+  const ny = Number.isFinite(Number(y)) ? Number(y) : 0;
+  if (typeof el.scrollTo === "function") {
+    el.scrollTo(nx, ny);
+  } else {
+    if ("scrollLeft" in el) el.scrollLeft = nx;
+    if ("scrollTop" in el) el.scrollTop = ny;
+  }
+}
+
+export function DomNode_scroll_to_bottom(el) {
+  if (!el) return;
+  const h = Number(el.scrollHeight ?? 0);
+  if (typeof el.scrollTo === "function") {
+    el.scrollTo(Number(el.scrollLeft ?? 0), h);
+  } else if ("scrollTop" in el) {
+    el.scrollTop = h;
+  }
+}
+
+export function DomNode_scroll_top(el) {
+  return Number(el?.scrollTop ?? 0);
+}
+
+export function DomNode_scroll_left(el) {
+  return Number(el?.scrollLeft ?? 0);
+}
+
+export function DomNode_scroll_height(el) {
+  return Number(el?.scrollHeight ?? 0);
+}
+
+export function DomNode_client_height(el) {
+  return Number(el?.clientHeight ?? 0);
+}
+
+export function DomNode_select(el) {
+  el?.select?.();
+}
+
 export function DomNode_bounding_rect(el) {
   const r = el?.getBoundingClientRect?.();
   if (!r) {
@@ -112,6 +154,145 @@ export function DomNode_show_modal(el) {
 
 export function DomNode_close(el) {
   el?.close?.();
+}
+
+// ============================================================================
+// 2b. Browser Storage & Clipboard helpers (SSR-safe, quota/permission-safe)
+// ============================================================================
+
+function getWebStorage(kind) {
+  try {
+    const s = kind === "session" ? globalThis.sessionStorage : globalThis.localStorage;
+    if (s && typeof s.getItem === "function") return s;
+  } catch {}
+  return null;
+}
+
+function isServiceCtx(v) {
+  return typeof v === "object" && v !== null;
+}
+
+function unpackStorage1(a, b) {
+  return isServiceCtx(a) ? b : a;
+}
+
+function unpackStorage2(a, b, c) {
+  return isServiceCtx(a) ? [b, c] : [a, b];
+}
+
+export function Storage_local_get(a, b) {
+  const rawKey = unpackStorage1(a, b);
+  if (rawKey === undefined || rawKey === null) return None;
+  const key = String(rawKey);
+  const s = getWebStorage("local");
+  if (!s) return None;
+  try {
+    const val = s.getItem(key);
+    return val === null || val === undefined ? None : { tag: 1, _0: toWellFormedStr(val) };
+  } catch {
+    return None;
+  }
+}
+
+export function Storage_local_set(a, b, c) {
+  const [rawKey, rawVal] = unpackStorage2(a, b, c);
+  if (rawKey === undefined || rawKey === null || rawVal === undefined) return false;
+  const s = getWebStorage("local");
+  if (!s) return false;
+  try {
+    s.setItem(String(rawKey), String(rawVal));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function Storage_local_remove(a, b) {
+  const rawKey = unpackStorage1(a, b);
+  if (rawKey === undefined || rawKey === null) return;
+  const s = getWebStorage("local");
+  if (!s) return;
+  try {
+    s.removeItem(String(rawKey));
+  } catch {}
+}
+
+export function Storage_local_clear() {
+  const s = getWebStorage("local");
+  if (!s) return;
+  try {
+    s.clear();
+  } catch {}
+}
+
+export function Storage_session_get(a, b) {
+  const rawKey = unpackStorage1(a, b);
+  if (rawKey === undefined || rawKey === null) return None;
+  const key = String(rawKey);
+  const s = getWebStorage("session");
+  if (!s) return None;
+  try {
+    const val = s.getItem(key);
+    return val === null || val === undefined ? None : { tag: 1, _0: toWellFormedStr(val) };
+  } catch {
+    return None;
+  }
+}
+
+export function Storage_session_set(a, b, c) {
+  const [rawKey, rawVal] = unpackStorage2(a, b, c);
+  if (rawKey === undefined || rawKey === null || rawVal === undefined) return false;
+  const s = getWebStorage("session");
+  if (!s) return false;
+  try {
+    s.setItem(String(rawKey), String(rawVal));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function Storage_session_remove(a, b) {
+  const rawKey = unpackStorage1(a, b);
+  if (rawKey === undefined || rawKey === null) return;
+  const s = getWebStorage("session");
+  if (!s) return;
+  try {
+    s.removeItem(String(rawKey));
+  } catch {}
+}
+
+export function Storage_session_clear() {
+  const s = getWebStorage("session");
+  if (!s) return;
+  try {
+    s.clear();
+  } catch {}
+}
+
+export async function Clipboard_write_text(a, b) {
+  const rawText = unpackStorage1(a, b);
+  if (rawText === undefined || rawText === null) return false;
+  const text = String(rawText);
+  try {
+    const clip = globalThis.navigator?.clipboard;
+    if (!clip || typeof clip.writeText !== "function") return false;
+    await clip.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function Clipboard_read_text() {
+  try {
+    const clip = globalThis.navigator?.clipboard;
+    if (!clip || typeof clip.readText !== "function") return None;
+    const text = await clip.readText();
+    return text === null || text === undefined ? None : { tag: 1, _0: toWellFormedStr(text) };
+  } catch {
+    return None;
+  }
 }
 
 // ============================================================================

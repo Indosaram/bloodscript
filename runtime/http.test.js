@@ -25,6 +25,8 @@ import {
   Request_form,
   Request_multipart,
   Request_with_body,
+  Request_is_secure,
+  Request_origin,
   Response_text,
   Response_html,
   Response_json,
@@ -36,8 +38,10 @@ import {
   Response_append_header,
   Response_with_cookie,
   Cookie_parse_header,
+  SetCookie_for_request,
   SetCookie_format,
   Csrf_check,
+  Csrf_check_same_origin,
   Cors_headers,
   Csp_build,
   createHttpClient,
@@ -745,5 +749,45 @@ describe("createHttpClient (Http.send, get, post — fails HttpError ABI)", () =
       () => netClient.get("https://api.example.com/down"),
       (e) => e instanceof Fail && e.value?.tag === 0 && /ECONNREFUSED/.test(e.value._0),
     );
+  });
+
+  it("Request_is_secure, Request_origin, SetCookie_for_request, and Csrf_check_same_origin work for HTTP and HTTPS", () => {
+    const httpReq = {
+      method: Method_from_str("POST"),
+      url: { protocol: "http:", host: "192.168.1.42:5173", hostname: "192.168.1.42", port: "5173", pathname: "/api/login" },
+      headers: Headers_from_native({ origin: "http://192.168.1.42:5173" }),
+    };
+    const httpsReq = {
+      method: Method_from_str("POST"),
+      url: { protocol: "https:", host: "app.example.com", hostname: "app.example.com", port: "", pathname: "/api/login" },
+      headers: Headers_from_native({ origin: "https://app.example.com" }),
+    };
+    const evilReq = {
+      method: Method_from_str("POST"),
+      url: httpsReq.url,
+      headers: Headers_from_native({ origin: "https://evil.example" }),
+    };
+
+    assert.equal(Request_is_secure(httpReq), false);
+    assert.equal(Request_origin(httpReq), "http://192.168.1.42:5173");
+    assert.equal(Request_is_secure(httpsReq), true);
+    assert.equal(Request_origin(httpsReq), "https://app.example.com");
+
+    const localCookie = SetCookie_for_request(httpReq, "sid", "tok1", { tag: 1, _0: 3600 });
+    const localHeader = SetCookie_format(localCookie);
+    assert.ok(localHeader.includes("sid=tok1"));
+    assert.ok(localHeader.includes("HttpOnly"));
+    assert.ok(localHeader.includes("SameSite=Lax"));
+    assert.ok(localHeader.includes("Max-Age=3600"));
+    assert.equal(localHeader.includes("Secure"), false);
+
+    const prodCookie = SetCookie_for_request(httpsReq, "sid", "tok2", None);
+    const prodHeader = SetCookie_format(prodCookie);
+    assert.ok(prodHeader.includes("Secure"));
+    assert.ok(prodHeader.includes("HttpOnly"));
+
+    assert.equal(Csrf_check_same_origin(httpReq), true);
+    assert.equal(Csrf_check_same_origin(httpsReq), true);
+    assert.equal(Csrf_check_same_origin(evilReq), false);
   });
 });

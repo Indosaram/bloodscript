@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAppServerManager } from "./dev_app_server.js";
+import { createAppServerManager, loadDotenvEnv, parseDotenv } from "./dev_app_server.js";
 import { proxyHttp } from "./proxy.js";
 
 function isAlive(pid) {
@@ -311,6 +311,67 @@ test("restart drains in-flight tracked target leases before stopping the old app
 
     const logged = (await readFile(submitLog, "utf8")).trim().split("\n");
     assert.deepEqual(logged, ["inflight-before-restart"]);
+  } finally {
+    await mgr.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDotenv and loadDotenvEnv load .env and .env.local underneath process.env", async () => {
+  const parsed = parseDotenv(
+    '\uFEFFAPP_ORIGIN=http://127.0.0.1:5173 # 한글 주석\n# comment\nexport QUOTED="안녕\\n세상"\nSINGLE=\'한국어 # 유지\'\nBAD KEY=1\n',
+  );
+  assert.deepEqual(parsed, {
+    APP_ORIGIN: "http://127.0.0.1:5173",
+    QUOTED: "안녕\n세상",
+    SINGLE: "한국어 # 유지",
+  });
+
+  const dir = await mkdtemp(join(tmpdir(), "bls-dotenv-"));
+  const mgr = createAppServerManager({ cwd: dir, stdout: { write() {} }, stderr: { write() {} } });
+  try {
+    await writeFile(join(dir, ".env"), "FROM_ENV=base\nOVERRIDE_ME=from_env\nPROCESS_WINS=from_env\n");
+    await writeFile(join(dir, ".env.local"), "OVERRIDE_ME=from_local\nONLY_LOCAL=yes\n");
+
+    const merged = loadDotenvEnv(dir, { PROCESS_WINS: "from_process" });
+    assert.equal(merged.FROM_ENV, "base");
+    assert.equal(merged.OVERRIDE_ME, "from_local");
+    assert.equal(merged.ONLY_LOCAL, "yes");
+    assert.equal(merged.PROCESS_WINS, "from_process");
+
+    // Keys injected into process.env after launch (e.g., Bun startup .env auto-load) must not shadow .env/.env.local.
+    const filtered = loadDotenvEnv(dir, {
+      PROCESS_WINS: "from_process",
+      OVERRIDE_ME: "stale_bun_autoload",
+      DELETED_FROM_DOTENV: "stale_bun_autoload",
+      BLS_HOST_ENV_KEYS: JSON.stringify(["PROCESS_WINS"]),
+    });
+    assert.equal(filtered.PROCESS_WINS, "from_process");
+    assert.equal(filtered.OVERRIDE_ME, "from_local");
+    assert.equal(filtered.DELETED_FROM_DOTENV, undefined);
+    assert.equal(filtered.BLS_HOST_ENV_KEYS, undefined);
+
+    const script = join(dir, "env_server.mjs");
+    await writeFile(script, `
+import { createServer } from "node:http";
+const srv = createServer((_req, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({
+    fromEnv: process.env.FROM_ENV,
+    overrideMe: process.env.OVERRIDE_ME,
+    onlyLocal: process.env.ONLY_LOCAL,
+  }));
+});
+const stop = () => { srv.close(() => process.exit(0)); setTimeout(() => process.exit(0), 50).unref(); };
+process.on("SIGTERM", stop);
+if (process.env.BLS_WATCH_STDIN === "1") { process.stdin.resume(); process.stdin.once("end", stop); process.stdin.once("close", stop); }
+srv.listen(Number(process.env.PORT), process.env.HOST || "127.0.0.1");
+`);
+    const st = await mgr.restart(script);
+    assert.equal(st.status, "ready");
+    const up = await mgr.waitForTarget();
+    const body = await (await fetch(`http://${up.target.hostname}:${up.target.port}/`)).json();
+    assert.deepEqual(body, { fromEnv: "base", overrideMe: "from_local", onlyLocal: "yes" });
   } finally {
     await mgr.close();
     await rm(dir, { recursive: true, force: true });

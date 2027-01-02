@@ -643,6 +643,15 @@ export function Request_with_body(req, body) {
   return { ...req, body };
 }
 
+export function Request_origin(req) {
+  return extractRequestOrigin(req?.url) ?? "";
+}
+
+export function Request_is_secure(req) {
+  const origin = extractRequestOrigin(req?.url);
+  return Boolean(origin && origin.startsWith("https://"));
+}
+
 // ============================================================================
 // 4. Response Constructors & Immutable Modifiers
 // ============================================================================
@@ -771,6 +780,18 @@ function formatSameSite(raw) {
   }
 }
 
+export function SetCookie_for_request(req, name, value, maxAge = None) {
+  return {
+    name: String(name ?? ""),
+    value: String(value ?? ""),
+    http_only: true,
+    secure: Request_is_secure(req),
+    same_site: { tag: 1 }, // SameSite.Lax
+    path: "/",
+    max_age: maxAge === undefined || maxAge === null ? None : maxAge,
+  };
+}
+
 export function SetCookie_format(c) {
   if (!c || typeof c.name !== "string" || !COOKIE_NAME_RE.test(c.name)) {
     trap("cookie", "invalid cookie name");
@@ -895,6 +916,10 @@ export function Csrf_check(req, expectedOrigin) {
 
   // Neither Origin nor Referer present: allow only if Sec-Fetch-Site explicitly attested same-origin/none
   return sfsTrusted;
+}
+
+export function Csrf_check_same_origin(req) {
+  return Csrf_check(req);
 }
 
 export function Cors_headers(req, config = {}) {

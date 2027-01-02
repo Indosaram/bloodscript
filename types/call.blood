@@ -706,6 +706,12 @@ priv fn call_invoke_fn(
     let actual = sig.needs.clone()
     if extra_service is .Some(svc_key) {
         actual = needs_union(actual, Needs { services: [svc_key.clone()], params: [], vars: [] })
+        if svc_key == "std#Db" && info.name == "transaction" {
+            cx.infer.tx_checks.push(TxConstraint { needs: sig.needs.clone(), span })
+        }
+    }
+    if callee is .Builtin { ty, name, .. } && ty == "Idempotency" && name == "once" {
+        actual = needs_union(actual, Needs { services: ["std#Db"], params: [], vars: [] })
     }
     cx.use_needs(actual, cx.frame_needs(), span)
     let final_callee = call_attach_type_args(callee, resolved_targs)

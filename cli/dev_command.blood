@@ -6,7 +6,7 @@ priv const DEV_SERVER_STAMP: str = ".bls/dev/server/.stamp"
 
 priv struct DevOptions { file: str, host: str, port: str }
 
-pub fn dev_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+pub fn dev_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let o = DevOptions { file: "", host: "127.0.0.1", port: "" }
     let problem = dev_options(args, mut o)
     if !problem.is_empty() { return main_failed(problem) }
@@ -25,8 +25,26 @@ pub fn dev_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
         std.sys.arg(mut cmd, o.port)
     }
     if !o.file.is_empty() { std.sys.arg(mut cmd, o.file) }
+    cmd.env = .Some(dev_child_env_with_host_keys())
 
     run_inherited(cmd)?
+}
+
+priv fn dev_child_env_with_host_keys() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let key_items: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let k = std.text.from_utf8_lossy(entry.key.view_of())
+        let v = std.text.from_utf8_lossy(entry.value.view_of())
+        if k.is_empty() || k == "BLS_HOST_ENV_KEYS" { continue }
+        if k == "BLOOD_PROFILE_STATS_FD" || k == "BLOOD_PROFILE_ALLOC_SITES" || k == "BLOOD_PROFILE_STATS_PPID" { continue }
+        if k.contains("=") || k.contains("\0") || v.contains("\0") { continue }
+        key_items.push(json_text(k))
+        out.push("$k=$v")
+    }
+    let joined = std.text.join(key_items, ",")
+    out.push("BLS_HOST_ENV_KEYS=[$joined]")
+    out
 }
 
 /// Read what follows `bls dev`. Returns what is wrong, or "".

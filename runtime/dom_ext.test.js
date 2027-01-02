@@ -9,9 +9,26 @@ import {
   DomNode_focus,
   DomNode_blur,
   DomNode_scroll_into_view,
+  DomNode_scroll_to,
+  DomNode_scroll_to_bottom,
+  DomNode_scroll_top,
+  DomNode_scroll_left,
+  DomNode_scroll_height,
+  DomNode_client_height,
+  DomNode_select,
   DomNode_bounding_rect,
   DomNode_show_modal,
   DomNode_close,
+  Storage_local_get,
+  Storage_local_set,
+  Storage_local_remove,
+  Storage_local_clear,
+  Storage_session_get,
+  Storage_session_set,
+  Storage_session_remove,
+  Storage_session_clear,
+  Clipboard_write_text,
+  Clipboard_read_text,
   styleProp,
   Event_code,
   Event_ctrl_key,
@@ -703,4 +720,119 @@ test("spreadAttrs tracks names lowercased so case-switched attrs do not remove n
   // Omitting it removes it cleanly
   spreadAttrs(div, makeBsMap([]));
   assert.equal(attrs.has("data-x"), false);
+});
+
+test("DomNode scroll/select helpers work cleanly and stay SSR-safe on null", () => {
+  const calls = [];
+  const el = {
+    scrollLeft: 0,
+    scrollTop: 12,
+    scrollHeight: 420,
+    clientHeight: 100,
+    scrollTo(x, y) { calls.push(["scrollTo", x, y]); this.scrollLeft = x; this.scrollTop = y; },
+    select() { calls.push(["select"]); },
+  };
+  DomNode_scroll_to(el, 5, 80);
+  assert.equal(DomNode_scroll_left(el), 5);
+  assert.equal(DomNode_scroll_top(el), 80);
+  assert.equal(DomNode_scroll_height(el), 420);
+  assert.equal(DomNode_client_height(el), 100);
+  DomNode_scroll_to_bottom(el);
+  assert.equal(DomNode_scroll_top(el), 420);
+  DomNode_select(el);
+  assert.deepEqual(calls, [["scrollTo", 5, 80], ["scrollTo", 5, 420], ["select"]]);
+
+  // SSR-safe on null/undefined
+  DomNode_scroll_to(null, 1, 2);
+  DomNode_scroll_to_bottom(null);
+  DomNode_select(null);
+  assert.equal(DomNode_scroll_top(null), 0);
+  assert.equal(DomNode_scroll_left(null), 0);
+  assert.equal(DomNode_scroll_height(null), 0);
+  assert.equal(DomNode_client_height(null), 0);
+});
+
+test("Storage and Clipboard helpers handle browser APIs, SSR absence, and quota/permission errors", async () => {
+  const makeMemStorage = () => {
+    const m = new Map();
+    return {
+      getItem: (k) => (m.has(k) ? m.get(k) : null),
+      setItem: (k, v) => { m.set(k, v); },
+      removeItem: (k) => { m.delete(k); },
+      clear: () => { m.clear(); },
+    };
+  };
+  const origLocalDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const origSessionDesc = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+  try {
+    Object.defineProperty(globalThis, "localStorage", { value: makeMemStorage(), configurable: true });
+    Object.defineProperty(globalThis, "sessionStorage", { value: makeMemStorage(), configurable: true });
+
+    assert.deepEqual(Storage_local_get({}, "theme"), None);
+    assert.deepEqual(Storage_local_get({}, undefined), None);
+    assert.equal(Storage_local_set({}, "theme"), false);
+    assert.equal(Storage_local_set({}, "theme", "dark"), true);
+    assert.deepEqual(Storage_local_get({}, "theme"), { tag: 1, _0: "dark" });
+    Storage_local_remove({}, "theme");
+    assert.deepEqual(Storage_local_get({}, "theme"), None);
+    Storage_local_set({}, "a", "1");
+    Storage_local_clear({});
+    assert.deepEqual(Storage_local_get({}, "a"), None);
+
+    assert.equal(Storage_session_set({}, "tab", "home"), true);
+    assert.deepEqual(Storage_session_get({}, "tab"), { tag: 1, _0: "home" });
+    Storage_session_remove({}, "tab");
+    assert.deepEqual(Storage_session_get({}, "tab"), None);
+    Storage_session_set({}, "b", "2");
+    Storage_session_clear({});
+    assert.deepEqual(Storage_session_get({}, "b"), None);
+
+    // Quota error returns false instead of throwing
+    Object.defineProperty(globalThis, "localStorage", {
+      value: {
+        getItem() { throw new Error("blocked"); },
+        setItem() { throw new Error("QuotaExceededError"); },
+        removeItem() { throw new Error("blocked"); },
+        clear() { throw new Error("blocked"); },
+      },
+      configurable: true,
+    });
+    assert.equal(Storage_local_set({}, "k", "v"), false);
+    assert.deepEqual(Storage_local_get({}, "k"), None);
+
+    // Clipboard success + denied fallback
+    let clipBuf = "";
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        clipboard: {
+          async writeText(t) { clipBuf = t; },
+          async readText() { return clipBuf; },
+        },
+      },
+      configurable: true,
+    });
+    assert.equal(await Clipboard_write_text({}, "copied!"), true);
+    assert.deepEqual(await Clipboard_read_text({}), { tag: 1, _0: "copied!" });
+
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        clipboard: {
+          async writeText() { throw new Error("NotAllowedError"); },
+          async readText() { throw new Error("NotAllowedError"); },
+        },
+      },
+      configurable: true,
+    });
+    assert.equal(await Clipboard_write_text({}, "x"), false);
+    assert.deepEqual(await Clipboard_read_text({}), None);
+  } finally {
+    if (origLocalDesc) Object.defineProperty(globalThis, "localStorage", origLocalDesc);
+    else delete globalThis.localStorage;
+    if (origSessionDesc) Object.defineProperty(globalThis, "sessionStorage", origSessionDesc);
+    else delete globalThis.sessionStorage;
+    if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
+    else delete globalThis.navigator;
+  }
 });

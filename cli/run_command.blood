@@ -100,7 +100,7 @@ priv fn resolve_run_entry(run_dir: str, file: str) -> str needs { std.sys.Fs } f
     ""
 }
 
-fn run_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+fn run_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let o = default_run_options()
     let err = run_options(args, mut o)
     if !err.is_empty() {
@@ -216,6 +216,7 @@ fn run_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
     for a in o.prog_args {
         std.sys.arg(mut cmd, a)
     }
+    cmd.env = .Some(child_env_with_dotenv(".", []))
     run_inherited(cmd)?
 }
 

@@ -59,7 +59,7 @@ struct Gen {
     diags: Vec<syntax.Diag>,
     /// The program's WebAssembly, whether this module needs it, and the loops already written that can run there.
     wasm: Option<WasmCode>, uses_wasm: bool, uses_window: bool, lifted: Set<str>,
-    uses_std: bool, uses_react: bool, uses_dom: bool, uses_head: bool, uses_err: bool, uses_http: bool, uses_sql: bool, uses_rt: bool,
+    uses_std: bool, uses_react: bool, uses_dom: bool, uses_head: bool, uses_err: bool, uses_http: bool, uses_sql: bool, uses_rt: bool, uses_crdt: bool, uses_verify: bool,
     /// Definitions reached by each cached dictionary maker.
     maker_uses: Map<str, Vec<str>>,
 }
@@ -70,7 +70,7 @@ fn Gen.new(module: str) -> Gen {
         uses: view_use(module, ""), views: [],
         templates: "", template_count: 0, template_map: Map.new(),
         autos: Map.new(), maker_code: "", shared_code: "", diags: [], wasm: .None, uses_wasm: false, uses_window: false, lifted: Set.new(),
-        uses_std: false, uses_react: false, uses_dom: false, uses_head: false, uses_err: false, uses_http: false, uses_sql: false, uses_rt: false,
+        uses_std: false, uses_react: false, uses_dom: false, uses_head: false, uses_err: false, uses_http: false, uses_sql: false, uses_rt: false, uses_crdt: false, uses_verify: false,
         maker_uses: Map.new(),
     }
 }
@@ -83,6 +83,8 @@ fn Gen.aux_err(mut g: Gen) -> str { g.uses_err = true; "$$err" }
 fn Gen.aux_http(mut g: Gen) -> str { g.uses_http = true; "$$http" }
 fn Gen.aux_sql(mut g: Gen) -> str { g.uses_sql = true; "$$sql" }
 fn Gen.aux_rt(mut g: Gen) -> str { g.uses_rt = true; "$$rt" }
+fn Gen.aux_crdt(mut g: Gen) -> str { g.uses_crdt = true; "$$crdt" }
+fn Gen.aux_verify(mut g: Gen) -> str { g.uses_verify = true; "$$verify" }
 
 /// The hot-reload key of a signal in the current view: `"name"`, then `"name#2"`, `"name#3"`, ...
 fn Gen.signal_key(mut g: Gen, base: str) -> str {

@@ -102,11 +102,11 @@ other names, write `@json("name")` before the field or the variant. Limits such 
 
 ## Services
 Input and output go through services: `Clock`, `Http`, `Log`, `Random`, and `Task` from `"std/shared"`; also `Dom` from `"std/web"`, and `Crypto`, `Db`, `Env`, `Fs`,
-`Server`, and `Sqlite` from `"std/server"` (focused modules `"std/http"`, `"std/sql"`, `"std/crypto"`, `"std/json"`, `"std/url"`, `"std/time"`, and `"std/regex"` are also available).
-`Http` has `get`, `post`, `request`, and `send`; `Response.header(name)` reads a header case-insensitively, and a layer for `Http` may omit `request`
+`Server`, and `Sqlite` from `"std/server"` (focused modules `"std/http"`, `"std/sql"`, `"std/crdt"`, `"std/verify"`, `"std/crypto"`, `"std/json"`, `"std/url"`, `"std/time"`, and `"std/regex"` are also available).
+`Http` has `get`, `post`, `request`, and `send` (`HttpRequest.credentials` forwards browser cookie mode such as `Some("include")`); `Response.header(name)` reads a header case-insensitively, and a layer for `Http` may omit `request`
 (it then forwards `GET`/`POST` to `get`/`post`). To change the address without loading a page use `Dom.push_url` or `Dom.replace_url`, with `Dom.on_url(fn(url) { .. })`
-in an `effect` for Back and Forward. `Server.serve(handler, options)` runs an HTTP server (`async Fn(Request) -> HttpResponse` with `Method`, `Url`, `Headers`, `await req.text(...)`/`req.json<T>(...)`,
-and `HttpResponse.json`/`HttpResponse.text`/`HttpResponse.empty`/`.with_header`) for `/api/` routes, SSR pages, and `public/` files. `Db.query`/`Db.execute` take `List<DbValue>` and return
+in an `effect` for Back and Forward; `Storage` (`local_*`/`session_*`), `Clipboard` (`write_text`/`read_text`), and `DomNode` scroll/selection methods (`scroll_to`, `scroll_to_bottom`, `scroll_top`, `scroll_left`, `scroll_height`, `client_height`, `select`) cover common browser state and UI needs. `Server.serve(handler, options)` runs an HTTP server (`async Fn(Request) -> HttpResponse` with `Method`, `Url`, `Headers`, `req.is_secure()`, `req.origin()`, `SetCookie.for_request`, `Csrf.check_same_origin`, `await req.text(...)`/`req.json<T>(...)`,
+and `HttpResponse.json`/`HttpResponse.text`/`HttpResponse.empty`/`.with_header`) for `/api/` routes, SSR pages, and `public/` files. Realtime streaming uses `WebSocket` (`upgrade`, `connect`, `is_open`, `send`, `send_bytes`, `on_open`, `on_message`, `on_bytes`, `on_error`, `on_close`), server `Sse.stream` / `Sse.channel` (`SseSink` with `send`, `send_event(SseEvent { .. })`, `comment`, `is_closed`, `on_close`, and `await sink.wait_closed()` for long-lived pub/sub streams), and browser `EventSource.connect`. `Db.query`/`Db.execute` take `List<DbValue>` and return
 `List<DbRow>`/`ExecResult`; `Crypto.hash_password` and `Crypto.verify_password` fail with `CryptoError`. Whoever calls a function lists its services too, up to `main`. Tests replace them:
 
 ```bls
@@ -302,9 +302,13 @@ Run `bls new app --template fullstack` to scaffold `routes/`, `migrations/`, `sr
 | `routes/posts/[id].blsx` | `/posts/:id` (dynamic param passed to `loader`, `action`, and `App` props) |
 | `routes/docs/[...path].blsx` | `/docs/*path` (catch-all) |
 | `routes/_layout.blsx` & `routes/_layout.server.bls` | Nested layout wrapper and layout `loader` |
+| `routes/_middleware.bls` | Directory-scoped middleware for matched routes in the subtree, exporting `before(req, params) -> Option<HttpResponse>` and/or `after(req, res) -> HttpResponse` (onion order; `after` skips WebSocket upgrades) |
 | `routes/_error.blsx` | Error boundary view for the directory subtree |
-| `routes/<name>.server.bls` | Paired server module exporting `loader(req, params)` (props struct or `HttpResponse` redirect/error) and `action(req, params)` (`POST` mutations) |
+| `routes/<name>.server.bls` | Paired server module exporting `loader(req, params)` (props struct or `LoaderResult<T>`: `LoaderResult.Data(props)` / `LoaderResult.Response(res)` for type-safe redirects/404s/cookies) and `action(req, params)` (`POST` mutations) |
 | `routes/api/<name>.bls` | API route exporting `get`, `post`, `put`, `patch`, `delete`, `head`, `options` (or fallback `fetch`/`handle`), receiving `(req: Request, params: Map<str, str>) -> HttpResponse` (may be `async` and declare `needs { Db, Crypto, ... }`) |
+
+### Loading and errors
+For route-level loading, wrap async resources inside the view with `<Suspense fallback={..} error={..}>`. When a matched route's `loader` or view fails, the nearest `routes/_error.blsx` renders with status `500` and receives `error: str` and `status: i32` props. Because `error` can hold internal details—and the page source also carries `error` in its `app-state` JSON—do not render `error` to users, and never put secrets in failure messages. An unmatched path returns a plain-text `404`, not `_error`.
 
 ## Deployment and operations
 Set `[build] adapter = "..."` in `bls.toml` to target a runtime:
@@ -320,11 +324,75 @@ Set `[build] adapter = "..."` in `bls.toml` to target a runtime:
 
 - **Database auto-wiring**: Built adapters automatically open `DATABASE_URL` (`postgres://...` or SQLite path), `SQLITE_PATH`, `[db] url` in `bls.toml`, or default `app.db` (SQLite WAL + multi-reader `worker_threads` + `BEGIN IMMEDIATE`).
 - **Migrations**: Place numbered `.sql` files in `migrations/` (`001_init.sql`, ...) and run `bls db migrate` / `bls db status` in CI or release startup (`--url <path-or-postgres-url>` or `DATABASE_URL`).
+- **Environment & assets**: `bls dev`, `bls serve`, `bls run`, and `bls db` automatically load `.env` then `.env.local` underneath already-set OS environment variables (`bls test` stays isolated); `bls dev` restarts the managed app server when `.env` / `.env.local` changes, serves `[assets] public_dir` live, proxies WebSocket upgrades, and bundles `@import` CSS partials.
 - **Commands**: `bls run [FILE] [--engine node|bun] [-- <args...>]` runs a `.bls` script directly; `bls dev` runs hot refresh; `bls serve [DIR] [--ssr]` serves a built `out/`.
+
+## Reliability, CRDTs, and Verification
+BloodScript enforces transactional boundaries at compile time and ships built-in CRDTs, explicit-state model checking, and deterministic fault simulation:
+
+- **No external I/O inside transactions (`E_IO_IN_TX`)**: Calling `Http`, `Server`, or `Dom` directly or transitively inside `Db.transaction(...)` is a compile error. Commit DB state atomically with `Outbox.enqueue` and deduplicate retries/webhooks with `Idempotency.once` (from `"std/sql"` or `"std/server"`).
+- **Verified CRDTs (`"std/crdt"`)**: `GCounter`, `PnCounter`, `LwwRegister<T>`, `LwwMap<V>`, `OrSet`, and `RgaText` (collaborative text CRDT) are immutable semilattices implementing `Eq` and `Show` (usable across browser, server, and shared builds). Check custom merge operators with `Crdt.verify_semilattice` / `Crdt.assert_semilattice`.
+- **Model checker, DST & `bls verify` (`"std/verify"`)**: `ModelChecker.check` / `check_liveness` / `assert_safe` / `assert_live` exhaustively explore finite state machines (BFS safety invariants + Tarjan SCC liveness/livelock checks) and print shortest counterexample traces. `Sim.run` / `assert_holds` / `run_async` / `assert_holds_async` drive seeded fault simulation (`SimWorld` with drop, duplicate, reorder, partition/heal, crash/restart, and virtual clock). Run `bls verify [FILE...] [--seed N] [--runs N] [--max-states N] [--max-depth N] [--format json]` to audit `E_IO_IN_TX`, auto-discover CRDT/model/simulation/property specs, scale CI runs, or replay a failing seed.
+
+```bls
+import { Db, DbError, Idempotency, Outbox } from "std/sql"
+import { Crdt, GCounter, RgaText } from "std/crdt"
+import { CheckConfig, ModelChecker, Sim, SimConfig, SimWorld } from "std/verify"
+
+struct Wallet { balance: i32, reserved: i32 }
+
+export async fn charge_once(key: str, payload: str) -> str needs { Db } fails DbError {
+    await Idempotency.once(key, async fn() {
+        await Db.transaction(async fn() {
+            let _ = await Outbox.enqueue("payment.captured", payload, Some(key))?
+            "ok"
+        })?
+    })?
+}
+
+export fn main() { }
+
+test "crdt, model checker, and fault simulation" {
+    let a = GCounter.new().inc("n1", 2)
+    let b = GCounter.new().inc("n2", 3)
+    assert_eq(a.merge(b).value(), 5)
+    Crdt.assert_semilattice([GCounter.new(), a, b, a.merge(b)], fn(x: GCounter, y: GCounter) { x.merge(y) })
+
+    let doc = RgaText.new().insert(0, "hi", "a")
+    let d1 = doc.insert(2, "!", "a")
+    let d2 = doc.insert(2, "?", "b")
+    assert_eq(d1.merge(d2), d2.merge(d1))
+
+    ModelChecker.assert_safe(
+        [Wallet { balance: 100, reserved: 0 }],
+        fn(s: Wallet) { if s.balance >= 60 { ["reserve"] } else if s.reserved > 0 { ["commit"] } else { [] } },
+        fn(s: Wallet, act: str) {
+            if act == "reserve" { Wallet { balance: s.balance - 60, reserved: s.reserved + 1 } }
+            else { Wallet { balance: s.balance, reserved: s.reserved - 1 } }
+        },
+        [("non_negative", fn(s: Wallet) { s.balance >= 0 })],
+        Some(CheckConfig { max_states: 256, max_depth: 10 }),
+    )
+
+    Sim.assert_holds(
+        fn(w: SimWorld) { w.send("gw", "api", "pay", "ord-1")
+            0 },
+        fn(w: SimWorld, seen: i32) {
+            match w.deliver_next() {
+                Some(_) => if seen == 0 { 1 } else { seen }
+                None => seen
+            }
+        },
+        [("at_most_once", fn(_w: SimWorld, seen: i32) { seen <= 1 })],
+        Some(SimConfig { seed: 7, runs: 5, max_steps: 12 }),
+    )
+}
+```
 
 ## Common mistakes
 | Code | What to do |
 | --- | --- |
+| `E_IO_IN_TX` | Move `Http`/`Server`/`Dom` calls outside `Db.transaction`; enqueue work atomically via `Outbox.enqueue` |
 | `E_UNHANDLED_FAILURE` | Add `?` and `fails` to the function, or `?? value`, or `try { .. } catch { .. }` |
 | `E_UNKNOWN_NAME` | For an enum value write `Enum.Name`; the message shows it |
 | `E_JSON_TYPE` | Use a struct of `i32`, `f64`, `str`, `bool`, `T?`, `List`, and `Map<str, T>` |

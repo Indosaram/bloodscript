@@ -34,7 +34,7 @@ namespace types
 @derive(Eq, Show) pub struct Pending { pub ty: Ty, pub trait_id: hir.DefId, pub span: syntax.Span }
 /// `uses` lists which services must be allowed where, and `at` is the expression being checked.
 /// Unification state. `binds[i]` is what Var i stands for; `lits[i]` restricts an unbound one to number types.
-pub struct Infer { pub binds: Vec<Option<Ty>>, pub lits: Vec<LitKind>, pub next_needs: u64, pub pending: Vec<Pending>, pub uses: Vec<EffectUse>, pub at: syntax.Span }
+pub struct Infer { pub binds: Vec<Option<Ty>>, pub lits: Vec<LitKind>, pub next_needs: u64, pub pending: Vec<Pending>, pub uses: Vec<EffectUse>, pub tx_checks: Vec<TxConstraint>, pub at: syntax.Span }
 
 /// One enclosing try body, tracking its error type and whether anything raised into it.
 pub struct TryFrame { pub err: Ty, pub raised: bool }
@@ -53,10 +53,10 @@ pub struct Cx {
     pub default_stack: Vec<str>,
 }
 
-pub fn Infer.new() -> Infer { Infer { binds: [], lits: [], next_needs: 0, pending: [], uses: [], at: syntax.Span { start: 0, end: 0 } } }
+pub fn Infer.new() -> Infer { Infer { binds: [], lits: [], next_needs: 0, pending: [], uses: [], tx_checks: [], at: syntax.Span { start: 0, end: 0 } } }
 /// A copy to go back to when an attempt fails.
 pub fn Infer.snapshot(i: Infer) -> Infer {
-    Infer { binds: i.binds.clone(), lits: i.lits.clone(), next_needs: i.next_needs, pending: i.pending.clone(), uses: i.uses.clone(), at: i.at }
+    Infer { binds: i.binds.clone(), lits: i.lits.clone(), next_needs: i.next_needs, pending: i.pending.clone(), uses: i.uses.clone(), tx_checks: i.tx_checks.clone(), at: i.at }
 }
 
 pub fn Cx.new(module: str) -> Cx {

@@ -7,13 +7,13 @@ pub fn prelude_exports(source: str) -> Option<Vec<str>> {
     match source {
         "std/shared" => .Some(shared),
         "std/web" => {
-            for n in ["Dom", "Event", "DomNode", "Rect", "File", "FormData", "TrustedHtml", "ResourceError", "TrapInfo", "on_cleanup", "batch", "untrack", "use_id", "WebSocket", "Router", "UnsafeJs"] {
+            for n in ["Dom", "Event", "DomNode", "Rect", "File", "FormData", "TrustedHtml", "Storage", "Clipboard", "EventSource", "ResourceError", "TrapInfo", "on_cleanup", "batch", "untrack", "use_id", "WebSocket", "Router", "UnsafeJs"] {
                 shared.push(n.clone())
             }
             .Some(shared)
         }
         "std/server" => {
-            for n in ["Crypto", "CryptoError", "Db", "DbError", "DbRow", "DbValue", "ExecResult", "FromRow", "Fs", "FsError", "FsStat", "Path", "Env", "EnvError", "Request", "HttpResponse", "ServeOptions", "Server", "ServerError", "Sqlite", "Sse", "Ssr", "WebSocket", "WsSocket", "UnsafeJs"] {
+            for n in ["Crypto", "CryptoError", "Db", "DbError", "DbRow", "DbValue", "ExecResult", "FromRow", "Outbox", "OutboxEvent", "Idempotency", "IdempotencyStatus", "Fs", "FsError", "FsStat", "Path", "Env", "EnvError", "Request", "HttpResponse", "LoaderResult", "ServeOptions", "Server", "ServerError", "Sqlite", "Sse", "SseSink", "SseEvent", "Ssr", "WebSocket", "WsSocket", "UnsafeJs"] {
                 shared.push(n.clone())
             }
             .Some(shared)
@@ -23,8 +23,10 @@ pub fn prelude_exports(source: str) -> Option<Vec<str>> {
         "std/crypto" => .Some(["Crypto", "CryptoError", "timing_safe_eq"]),
         "std/time" => .Some(["Clock", "DateTime"]),
         "std/regex" => .Some(["Regex", "RegexMatch"]),
-        "std/http" => .Some(["Method", "Body", "BodyError", "ByteStream", "Headers", "Request", "HttpRequest", "HttpResponse", "Response", "Http", "HttpError", "Cookie", "SetCookie", "SameSite", "MultipartPart", "Csrf", "Cors", "Csp", "WebSocket", "WsSocket"]),
-        "std/sql" => .Some(["Db", "DbRow", "DbValue", "ExecResult", "DbError", "FromRow"]),
+        "std/http" => .Some(["Method", "Body", "BodyError", "ByteStream", "Headers", "Request", "HttpRequest", "HttpResponse", "LoaderResult", "Response", "Http", "HttpError", "Cookie", "SetCookie", "SameSite", "MultipartPart", "Csrf", "Cors", "Csp", "WebSocket", "WsSocket"]),
+        "std/sql" => .Some(["Db", "DbRow", "DbValue", "ExecResult", "DbError", "FromRow", "Outbox", "OutboxEvent", "Idempotency", "IdempotencyStatus"]),
+        "std/crdt" => .Some(["GCounter", "PnCounter", "LwwRegister", "LwwMap", "OrSet", "RgaText", "LawReport", "Crdt"]),
+        "std/verify" => .Some(["CheckConfig", "CheckResult", "ModelSpec", "ModelChecker", "RefineStrategy", "RefineConfig", "RefineReport", "SimConfig", "SimMessage", "SimReport", "SimWorld", "Sim"]),
         _ => .None,
     }
 }
@@ -78,10 +80,24 @@ export enum Result<T, E> { Ok(T), Err(E) }
 @builtin export struct Headers {}
 @builtin export struct ByteStream {}
 @builtin export struct DbRow {}
+@builtin export struct Outbox {}
+@builtin export struct Idempotency {}
+@builtin export struct GCounter {}
+@builtin export struct PnCounter {}
+@builtin export struct LwwRegister<T> {}
+@builtin export struct LwwMap<V> {}
+@builtin export struct OrSet {}
+@builtin export struct RgaText {}
+@builtin export struct Crdt {}
+@builtin export struct ModelChecker {}
+@builtin export struct SimWorld {}
+@builtin export struct Sim {}
 @builtin export struct DomNode {}
 @builtin export struct File {}
 @builtin export struct FormData {}
 @builtin export struct TrustedHtml {}
+@builtin export struct Storage {}
+@builtin export struct Clipboard {}
 @builtin export struct DateTime {}
 @builtin export struct Regex {}
 @builtin export struct Query {}
@@ -92,6 +108,8 @@ export enum Result<T, E> { Ok(T), Err(E) }
 @builtin export struct Cors {}
 @builtin export struct Csp {}
 @builtin export struct Sse {}
+@builtin export struct SseSink {}
+@builtin export struct EventSource {}
 @builtin export struct Ssr {}
 @builtin export struct WebSocket {}
 @builtin export struct WsSocket {}
@@ -389,9 +407,30 @@ impl DomNode {
     fn focus(self: DomNode)
     fn blur(self: DomNode)
     fn scroll_into_view(self: DomNode)
+    fn scroll_to(self: DomNode, x: f64, y: f64)
+    fn scroll_to_bottom(self: DomNode)
+    fn scroll_top(self: DomNode) -> f64
+    fn scroll_left(self: DomNode) -> f64
+    fn scroll_height(self: DomNode) -> f64
+    fn client_height(self: DomNode) -> f64
+    fn select(self: DomNode)
     fn bounding_rect(self: DomNode) -> Rect
     fn show_modal(self: DomNode)
     fn close(self: DomNode)
+}
+impl Storage {
+    fn local_get(key: str) -> Option<str> needs { Dom }
+    fn local_set(key: str, value: str) -> bool needs { Dom }
+    fn local_remove(key: str) needs { Dom }
+    fn local_clear() needs { Dom }
+    fn session_get(key: str) -> Option<str> needs { Dom }
+    fn session_set(key: str, value: str) -> bool needs { Dom }
+    fn session_remove(key: str) needs { Dom }
+    fn session_clear() needs { Dom }
+}
+impl Clipboard {
+    async fn write_text(text: str) -> bool needs { Dom }
+    async fn read_text() -> Option<str> needs { Dom }
 }
 impl File {
     async fn bytes(self: File) -> Bytes
@@ -454,8 +493,10 @@ export enum SameSite { Strict, Lax, None }
 export struct SetCookie { name: str, value: str, http_only: bool = true, secure: bool = true, same_site: SameSite = SameSite.Lax, path: str = "/", max_age: Option<i32> = None }
 export struct MultipartPart { name: str, filename: Option<str>, content_type: Option<str>, data: Bytes }
 export struct Request { method: Method, url: Url, headers: Headers, body: Body, client_ip: Option<str> }
-export struct HttpRequest { method: Method, url: str, headers: Headers, body: Body, timeout_ms: Option<i32> = None }
+export struct HttpRequest { method: Method, url: str, headers: Headers, body: Body, timeout_ms: Option<i32> = None, credentials: Option<str> = None }
 export struct HttpResponse { status: i32, headers: Headers, body: Body }
+export enum LoaderResult<T> { Data(T), Response(HttpResponse) }
+export struct SseEvent { data: str, event: Option<str> = None, id: Option<str> = None, retry: Option<i32> = None }
 export struct Response {
     status: i32,
     body: str,
@@ -484,6 +525,85 @@ export enum CryptoError { Failed(str) }
 export enum DbValue { Null, Bool(bool), Int(i64), Float(f64), Text(str), Bytes(Bytes) }
 export struct ExecResult { rows_affected: i64, last_insert_id: Option<i64> }
 export enum DbError { Constraint(str), Serialization, Timeout, Connection(str), Query(str), Decode(str), Failed(str) }
+export struct OutboxEvent {
+    id: i64,
+    topic: str,
+    payload: str,
+    dedup_key: Option<str>,
+    attempts: i32,
+    created_at_ms: i64,
+}
+export enum IdempotencyStatus { Fresh, Completed(str), InProgress }
+export struct LawReport {
+    ok: bool,
+    cases_checked: i32,
+    law: str,
+    counterexample: Option<str>,
+}
+export struct CheckConfig {
+    max_states: i32 = 10000,
+    max_depth: i32 = 32,
+    check_deadlock: bool = false,
+    fail_on_limit: bool = false,
+}
+export struct CheckResult {
+    ok: bool,
+    exhaustive: bool,
+    states_explored: i32,
+    transitions_explored: i32,
+    max_depth_reached: i32,
+    violated_invariant: Option<str>,
+    trace: List<str>,
+    deadlock: bool,
+}
+export struct ModelSpec<S, A> {
+    init: List<S>,
+    actions: Fn(S) -> List<A>,
+    step: Fn(S, A) -> S,
+    invariants: List<(str, Fn(S) -> bool)> = [],
+    goals: List<(str, Fn(S) -> bool)> = [],
+}
+export enum RefineStrategy { BfsTraces, RandomWalk }
+export struct RefineConfig {
+    strategy: RefineStrategy = RefineStrategy.RandomWalk,
+    seed: i32 = 1,
+    runs: i32 = 30,
+    max_depth: i32 = 24,
+    max_traces: i32 = 128,
+    shrink: bool = true,
+}
+export struct RefineReport {
+    ok: bool,
+    traces_executed: i32,
+    steps_executed: i32,
+    failed_seed: Option<i32>,
+    failure_kind: Option<str>,
+    trace: List<str>,
+}
+export struct SimConfig {
+    seed: i32 = 1,
+    runs: i32 = 25,
+    max_steps: i32 = 64,
+    drop_rate: f64 = 0.15,
+    duplicate_rate: f64 = 0.15,
+    reorder_rate: f64 = 0.25,
+    max_latency_ms: i32 = 500,
+}
+export struct SimMessage {
+    from_node: str,
+    to_node: str,
+    kind: str,
+    payload: str,
+    deliver_at_ms: i64,
+}
+export struct SimReport {
+    ok: bool,
+    runs_completed: i32,
+    failed_seed: Option<i32>,
+    steps_executed: i32,
+    violated_invariant: Option<str>,
+    trace: List<str>,
+}
 export enum FsError { NotFound, PermissionDenied, AlreadyExists, IsDirectory, InvalidUtf8, Failed(str) }
 export enum ServerError { Failed(str) }
 
@@ -511,6 +631,8 @@ impl Request {
     async fn form(self: Request, max_bytes: i32 = 1048576) -> Map<str, str> fails BodyError
     async fn multipart(self: Request, max_bytes: i32 = 10485760) -> List<MultipartPart> fails BodyError
     fn with_body(self: Request, body: Body) -> Request
+    fn is_secure(self: Request) -> bool
+    fn origin(self: Request) -> str
 }
 impl HttpResponse {
     fn text(status: i32, body: str) -> HttpResponse
@@ -529,9 +651,11 @@ impl Cookie {
 }
 impl SetCookie {
     fn format(self: SetCookie) -> str
+    fn for_request(req: Request, name: str, value: str, max_age: Option<i32> = None) -> SetCookie
 }
 impl Csrf {
     fn check(req: Request, expected_origin: str) -> bool
+    fn check_same_origin(req: Request) -> bool
 }
 impl Csp {
     fn build(directives: List<(str, str)>, nonce: Option<str> = None) -> str
@@ -551,8 +675,212 @@ impl DbRow {
     fn opt_bytes(self: DbRow, col: str) -> Result<Option<Bytes>, DbError>
     fn decode<T: FromRow>(self: DbRow) -> Result<T, DbError>
 }
+impl Outbox {
+    async fn init() needs { Db } fails DbError
+    async fn enqueue(topic: str, payload: str, dedup_key: Option<str> = None) -> i64 needs { Db } fails DbError
+    async fn claim(limit: i32 = 20, lease_ms: i32 = 30000) -> List<OutboxEvent> needs { Db } fails DbError
+    async fn ack(id: i64) needs { Db } fails DbError
+    async fn fail_retry(id: i64, error: str, retry_after_ms: i32 = 5000, max_attempts: i32 = 10) needs { Db } fails DbError
+    async fn pending_count() -> i64 needs { Db } fails DbError
+}
+impl Idempotency {
+    async fn init() needs { Db } fails DbError
+    async fn begin(key: str, ttl_ms: i32 = 86400000) -> IdempotencyStatus needs { Db } fails DbError
+    async fn complete(key: str, response: str) needs { Db } fails DbError
+    async fn abort(key: str) needs { Db } fails DbError
+    async fn once<effect e>(key: str, work: async Fn() -> str needs e fails DbError, ttl_ms: i32 = 86400000) -> str needs e fails DbError
+}
+impl GCounter {
+    fn new() -> GCounter
+    fn inc(self: GCounter, replica: str, delta: i64 = 1) -> GCounter
+    fn value(self: GCounter) -> i64
+    fn merge(self: GCounter, other: GCounter) -> GCounter
+    fn to_json(self: GCounter) -> str
+    fn from_json(raw: str) -> Result<GCounter, str>
+}
+impl PnCounter {
+    fn new() -> PnCounter
+    fn inc(self: PnCounter, replica: str, delta: i64 = 1) -> PnCounter
+    fn dec(self: PnCounter, replica: str, delta: i64 = 1) -> PnCounter
+    fn value(self: PnCounter) -> i64
+    fn merge(self: PnCounter, other: PnCounter) -> PnCounter
+    fn to_json(self: PnCounter) -> str
+    fn from_json(raw: str) -> Result<PnCounter, str>
+}
+impl<T> LwwRegister<T> {
+    fn new(value: T, timestamp: i64, replica: str) -> LwwRegister<T>
+    fn set(self: LwwRegister<T>, value: T, timestamp: i64, replica: str) -> LwwRegister<T>
+    fn get(self: LwwRegister<T>) -> T
+    fn timestamp(self: LwwRegister<T>) -> i64
+    fn replica(self: LwwRegister<T>) -> str
+    fn merge(self: LwwRegister<T>, other: LwwRegister<T>) -> LwwRegister<T>
+}
+impl<V> LwwMap<V> {
+    fn new() -> LwwMap<V>
+    fn set(self: LwwMap<V>, key: str, value: V, timestamp: i64, replica: str) -> LwwMap<V>
+    fn remove(self: LwwMap<V>, key: str, timestamp: i64, replica: str) -> LwwMap<V>
+    fn get(self: LwwMap<V>, key: str) -> Option<V>
+    fn has(self: LwwMap<V>, key: str) -> bool
+    fn keys(self: LwwMap<V>) -> List<str>
+    fn len(self: LwwMap<V>) -> i32
+    fn merge(self: LwwMap<V>, other: LwwMap<V>) -> LwwMap<V>
+}
+impl OrSet {
+    fn new() -> OrSet
+    fn add(self: OrSet, elem: str, replica: str) -> OrSet
+    fn remove(self: OrSet, elem: str) -> OrSet
+    fn has(self: OrSet, elem: str) -> bool
+    fn values(self: OrSet) -> List<str>
+    fn len(self: OrSet) -> i32
+    fn merge(self: OrSet, other: OrSet) -> OrSet
+    fn to_json(self: OrSet) -> str
+    fn from_json(raw: str) -> Result<OrSet, str>
+}
+impl RgaText {
+    fn new() -> RgaText
+    fn insert(self: RgaText, index: i32, text: str, replica: str) -> RgaText
+    fn delete(self: RgaText, index: i32, count: i32 = 1) -> RgaText
+    fn text(self: RgaText) -> str
+    fn len(self: RgaText) -> i32
+    fn merge(self: RgaText, other: RgaText) -> RgaText
+    fn to_json(self: RgaText) -> str
+    fn from_json(raw: str) -> Result<RgaText, str>
+}
+impl Crdt {
+    fn verify_semilattice<T: Eq + Show>(samples: List<T>, merge: Fn(T, T) -> T) -> LawReport
+    fn assert_semilattice<T: Eq + Show>(samples: List<T>, merge: Fn(T, T) -> T)
+}
+impl ModelChecker {
+    fn check<S: Eq + Show, A: Show>(
+        initial: List<S>,
+        actions: Fn(S) -> List<A>,
+        step: Fn(S, A) -> S,
+        invariants: List<(str, Fn(S) -> bool)>,
+        config: Option<CheckConfig> = None,
+    ) -> CheckResult
+    fn check_liveness<S: Eq + Show, A: Show>(
+        initial: List<S>,
+        actions: Fn(S) -> List<A>,
+        step: Fn(S, A) -> S,
+        invariants: List<(str, Fn(S) -> bool)>,
+        eventually: List<(str, Fn(S) -> bool)>,
+        config: Option<CheckConfig> = None,
+    ) -> CheckResult
+    fn assert_safe<S: Eq + Show, A: Show>(
+        initial: List<S>,
+        actions: Fn(S) -> List<A>,
+        step: Fn(S, A) -> S,
+        invariants: List<(str, Fn(S) -> bool)>,
+        config: Option<CheckConfig> = None,
+    )
+    fn assert_live<S: Eq + Show, A: Show>(
+        initial: List<S>,
+        actions: Fn(S) -> List<A>,
+        step: Fn(S, A) -> S,
+        invariants: List<(str, Fn(S) -> bool)>,
+        eventually: List<(str, Fn(S) -> bool)>,
+        config: Option<CheckConfig> = None,
+    )
+    fn check_spec<S: Eq + Show, A: Show>(
+        spec: ModelSpec<S, A>,
+        config: Option<CheckConfig> = None,
+    ) -> CheckResult
+    fn assert_spec<S: Eq + Show, A: Show>(
+        spec: ModelSpec<S, A>,
+        config: Option<CheckConfig> = None,
+    )
+    fn refine<S: Eq + Show, A: Show, I, E, effect e>(
+        spec: ModelSpec<S, A>,
+        init_impl: Fn() -> I needs e fails E,
+        apply_impl: Fn(I, A) -> I needs e fails E,
+        observe: Fn(I) -> S needs e fails E,
+        config: Option<RefineConfig> = None,
+    ) -> RefineReport needs e fails E
+    fn assert_refines<S: Eq + Show, A: Show, I, E, effect e>(
+        spec: ModelSpec<S, A>,
+        init_impl: Fn() -> I needs e fails E,
+        apply_impl: Fn(I, A) -> I needs e fails E,
+        observe: Fn(I) -> S needs e fails E,
+        config: Option<RefineConfig> = None,
+    ) needs e fails E
+    async fn refine_async<S: Eq + Show, A: Show, I, E, effect e>(
+        spec: ModelSpec<S, A>,
+        init_impl: async Fn() -> I needs e fails E,
+        apply_impl: async Fn(I, A) -> I needs e fails E,
+        observe: async Fn(I) -> S needs e fails E,
+        config: Option<RefineConfig> = None,
+    ) -> RefineReport needs e fails E
+    async fn assert_refines_async<S: Eq + Show, A: Show, I, E, effect e>(
+        spec: ModelSpec<S, A>,
+        init_impl: async Fn() -> I needs e fails E,
+        apply_impl: async Fn(I, A) -> I needs e fails E,
+        observe: async Fn(I) -> S needs e fails E,
+        config: Option<RefineConfig> = None,
+    ) needs e fails E
+}
+impl SimWorld {
+    fn now_ms(self: SimWorld) -> i64
+    fn advance_ms(self: SimWorld, delta_ms: i64)
+    fn next_int(self: SimWorld, bound: i32) -> i32
+    fn chance(self: SimWorld, probability: f64) -> bool
+    fn send(self: SimWorld, from_node: str, to_node: str, kind: str, payload: str)
+    fn deliver_next(self: SimWorld) -> Option<SimMessage>
+    fn pending_count(self: SimWorld) -> i32
+    fn partition(self: SimWorld, node_a: str, node_b: str)
+    fn heal(self: SimWorld, node_a: str, node_b: str)
+    fn is_partitioned(self: SimWorld, node_a: str, node_b: str) -> bool
+    fn crash(self: SimWorld, node: str)
+    fn restart(self: SimWorld, node: str)
+    fn is_crashed(self: SimWorld, node: str) -> bool
+    fn log_event(self: SimWorld, message: str)
+}
+impl Sim {
+    fn run<S: Show>(
+        init: Fn(SimWorld) -> S,
+        step: Fn(SimWorld, S) -> S,
+        invariants: List<(str, Fn(SimWorld, S) -> bool)>,
+        config: Option<SimConfig> = None,
+    ) -> SimReport
+    fn assert_holds<S: Show>(
+        init: Fn(SimWorld) -> S,
+        step: Fn(SimWorld, S) -> S,
+        invariants: List<(str, Fn(SimWorld, S) -> bool)>,
+        config: Option<SimConfig> = None,
+    )
+    async fn run_async<S: Show, effect e>(
+        init: async Fn(SimWorld) -> S needs e,
+        step: async Fn(SimWorld, S) -> S needs e,
+        invariants: List<(str, async Fn(SimWorld, S) -> bool needs e)>,
+        config: Option<SimConfig> = None,
+    ) -> SimReport needs e
+    async fn assert_holds_async<S: Show, effect e>(
+        init: async Fn(SimWorld) -> S needs e,
+        step: async Fn(SimWorld, S) -> S needs e,
+        invariants: List<(str, async Fn(SimWorld, S) -> bool needs e)>,
+        config: Option<SimConfig> = None,
+    ) needs e
+}
 impl Sse {
     fn stream<effect e>(handler: async Fn(Fn(str) -> ()) -> () needs e) -> HttpResponse needs e
+    fn channel<effect e>(handler: async Fn(SseSink) -> () needs e) -> HttpResponse needs e
+}
+impl SseSink {
+    fn send(self: SseSink, data: str) -> bool
+    fn send_event(self: SseSink, event: SseEvent) -> bool
+    fn comment(self: SseSink, text: str) -> bool
+    fn close(self: SseSink)
+    fn is_closed(self: SseSink) -> bool
+    async fn wait_closed(self: SseSink)
+    fn on_close<effect e>(self: SseSink, handler: Fn() -> () needs e) needs e
+}
+impl EventSource {
+    fn connect(url: str, with_credentials: bool = false) -> EventSource
+    fn is_open(self: EventSource) -> bool
+    fn close(self: EventSource)
+    fn on_open<effect e>(self: EventSource, handler: Fn() -> () needs e) needs e
+    fn on_message<effect e>(self: EventSource, handler: Fn(str) -> () needs e) needs e
+    fn on_event<effect e>(self: EventSource, event: str, handler: Fn(str) -> () needs e) needs e
+    fn on_error<effect e>(self: EventSource, handler: Fn(str) -> () needs e) needs e
 }
 impl WsSocket {
     fn send(self: WsSocket, text: str) -> bool
@@ -567,8 +895,13 @@ impl WebSocket {
     fn connect(url: str, protocols: List<str> = []) -> WebSocket
     fn upgrade<effect e>(req: Request, on_open: async Fn(WsSocket) -> () needs e) -> HttpResponse needs e
     fn send(self: WebSocket, text: str) -> bool
+    fn send_bytes(self: WebSocket, data: Bytes) -> bool
     fn close(self: WebSocket, code: i32 = 1000, reason: str = "")
+    fn is_open(self: WebSocket) -> bool
+    fn on_open<effect e>(self: WebSocket, handler: Fn() -> () needs e) needs e
     fn on_message<effect e>(self: WebSocket, handler: Fn(str) -> () needs e) needs e
+    fn on_bytes<effect e>(self: WebSocket, handler: Fn(Bytes) -> () needs e) needs e
+    fn on_error<effect e>(self: WebSocket, handler: Fn(str) -> () needs e) needs e
     fn on_close<effect e>(self: WebSocket, handler: Fn(i32, str) -> () needs e) needs e
 }
 

@@ -15,6 +15,7 @@ export { createRow } from "./server_core.js";
 export * from "./db_sqlite.js";
 export * from "./db_postgres.js";
 export * from "./db_d1.js";
+export * from "./db_tx.js";
 export * from "./http.js";
 export * from "./realtime.js";
 export * from "./server_http.js";

@@ -1,10 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { startDevClient } from "./dev_client.js";
 import { startDevServer } from "./dev_server.js";
+
+const RUNTIME_DIR = dirname(fileURLToPath(import.meta.url));
 
 async function withProject(files, fn) {
   const dir = await mkdtemp(join(tmpdir(), "bls-dev-srv-app-"));
@@ -633,6 +638,521 @@ srv.listen(Number(process.env.PORT), process.env.HOST || "127.0.0.1");
       assert.equal(alive, false, "routes server process must exit when dev server closes");
     } finally {
       sse.close();
+      await srv.close();
+    }
+  });
+});
+
+function rawUpgrade(port, path, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const key = Buffer.from("the sample nonce").toString("base64");
+    const sock = connect({ host: "127.0.0.1", port });
+    let buf = Buffer.alloc(0);
+    let settled = false;
+    const finish = (fn, val) => {
+      if (!settled) {
+        settled = true;
+        fn(val);
+      }
+    };
+    sock.on("error", (err) => finish(reject, err));
+    sock.on("connect", () => {
+      const lines = [
+        `GET ${path} HTTP/1.1`,
+        `Host: ${headers.Host ?? `127.0.0.1:${port}`}`,
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Key: ${key}`,
+        "Sec-WebSocket-Version: 13",
+      ];
+      for (const [k, v] of Object.entries(headers)) {
+        if (k === "Host") continue;
+        lines.push(`${k}: ${v}`);
+      }
+      sock.write(`${lines.join("\r\n")}\r\n\r\n`);
+    });
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const sep = buf.indexOf("\r\n\r\n");
+      if (sep !== -1) {
+        sock.off("data", onData);
+        const head = buf.subarray(0, sep).toString("utf8");
+        const rest = buf.subarray(sep + 4);
+        const m = /^HTTP\/1\.1 (\d+)/.exec(head);
+        finish(resolve, { status: m ? Number(m[1]) : 0, head, rest, sock, key });
+      }
+    };
+    sock.on("data", onData);
+    sock.on("close", () => finish(reject, new Error("socket closed before HTTP status line")));
+  });
+}
+
+function openWs(url) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    const inbox = [];
+    const waiters = [];
+    let closedInfo = null;
+    let closeResolve;
+    const closed = new Promise((r) => { closeResolve = r; });
+
+    ws.addEventListener("message", (ev) => {
+      const msg = String(ev.data);
+      if (waiters.length > 0) {
+        waiters.shift()(msg);
+      } else {
+        inbox.push(msg);
+      }
+    });
+    ws.addEventListener("close", (ev) => {
+      closedInfo = { code: ev.code, reason: ev.reason };
+      closeResolve(closedInfo);
+    });
+    ws.addEventListener("open", () => {
+      resolve({
+        ws,
+        closed,
+        send(text) { ws.send(text); },
+        nextMessage(timeoutMs = 5000) {
+          if (inbox.length > 0) return Promise.resolve(inbox.shift());
+          return new Promise((res, rej) => {
+            const t = setTimeout(() => rej(new Error("timed out waiting for WS message")), timeoutMs);
+            waiters.push((msg) => { clearTimeout(t); res(msg); });
+          });
+        },
+        close() { try { ws.close(); } catch {} },
+      });
+    }, { once: true });
+    ws.addEventListener("error", () => reject(new Error(`WebSocket failed to open: ${url}`)), { once: true });
+  });
+}
+
+test("managed app server proxies WebSocket upgrades (createServerService + WebSocket_upgrade), enforces Origin, and restarts without drain stall", async () => {
+  await withProject({
+    "main.bls": "v1",
+  }, async (dir) => {
+    const httpServerUrl = pathToFileURL(join(RUNTIME_DIR, "http_server.js")).href;
+    const realtimeUrl = pathToFileURL(join(RUNTIME_DIR, "realtime.js")).href;
+    const httpUrl = pathToFileURL(join(RUNTIME_DIR, "http.js")).href;
+
+    const compiler = join(dir, ".ws-app-compiler.mjs");
+    await writeFile(compiler, `
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+const srvDir = join(process.cwd(), ".bls/dev/out/server");
+mkdirSync(srvDir, { recursive: true });
+writeFileSync(join(srvDir, "package.json"), '{ "type": "module" }\\n');
+let lastSrc = null;
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id } = JSON.parse(line);
+  const label = readFileSync("main.bls", "utf8").trim();
+  const changed = label !== lastSrc;
+  lastSrc = label;
+  if (changed) {
+    writeFileSync(join(srvDir, "main.js"), \`
+import { createServerService } from ${JSON.stringify(httpServerUrl)};
+import { WebSocket_upgrade, WsSocket_on_message, WsSocket_send } from ${JSON.stringify(realtimeUrl)};
+import { Headers_get, Response_text } from ${JSON.stringify(httpUrl)};
+
+const ac = new AbortController();
+if (process.env.BLS_WATCH_STDIN === "1") {
+  process.stdin.resume();
+  process.stdin.once("end", () => ac.abort());
+  process.stdin.once("close", () => ac.abort());
+}
+const label = \${JSON.stringify(label)};
+const svc = createServerService({ signal: ac.signal, quiet: true });
+await svc.serve(
+  {},
+  async (ctx, req) => {
+    if (req.url.pathname === "/api/crash") {
+      setTimeout(() => process.exit(1), 5);
+      return Response_text(200, "bye");
+    }
+    if (req.url.pathname === "/api/ws") {
+      const cookieOpt = Headers_get(req.headers, "cookie");
+      const cookie = cookieOpt.tag === 1 ? cookieOpt._0 : "";
+      const hostOpt = Headers_get(req.headers, "host");
+      const host = hostOpt.tag === 1 ? hostOpt._0 : "";
+      const room = new URLSearchParams(req.url.search).get("room") || "default";
+      return WebSocket_upgrade(ctx, req, async (c, ws) => {
+        WsSocket_send(ws, \\\`open:\\\${label}:\\\${room}:\\\${cookie}:\\\${host}\\\`);
+        WsSocket_on_message(c, ws, (_c, msg) => {
+          WsSocket_send(ws, \\\`\\\${label}:\\\${room}:\\\${msg}\\\`);
+        });
+      });
+    }
+    return Response_text(404, "not found");
+  },
+  {
+    tag: 1,
+    _0: {
+      host: process.env.HOST || "127.0.0.1",
+      port: { tag: 1, _0: Number(process.env.PORT) },
+    },
+  },
+);
+if (process.env.BLS_WATCH_STDIN === "1") process.exit(0);
+\`);
+  }
+  console.log(JSON.stringify({
+    id, ok: true, entry: "", serverEntry: "server/main.js", serverChanged: changed,
+    written: changed ? ["server/main.js"] : [], removed: [], sources: ["main.bls"], ms: 1,
+  }));
+}).on("close", () => process.exit(0));
+`);
+
+    const srv = await startDevServer({
+      rootDir: dir,
+      port: 0,
+      compilerCmd: process.execPath,
+      compilerArgs: [compiler],
+      appServerStopGraceMs: 2500,
+      stdout: { write() {} },
+      stderr: { write() {} },
+    });
+
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      const { index: helloIdx } = await sse.nextEvent((e) => e.type === "hello");
+      let cursor = helloIdx + 1;
+
+      // 1. Bidirectional WebSocket through bls dev proxy
+      const c1 = await openWs(`ws://127.0.0.1:${srv.port}/api/ws?room=alpha`);
+      assert.equal(await c1.nextMessage(), `open:v1:alpha::127.0.0.1:${srv.port}`);
+      c1.send("hello");
+      assert.equal(await c1.nextMessage(), "v1:alpha:hello");
+
+      // 2. Same-origin raw upgrade preserves Cookie, Host, and Origin
+      const rawOk = await rawUpgrade(srv.port, "/api/ws?room=cookie-test", {
+        Origin: `http://127.0.0.1:${srv.port}`,
+        Cookie: "sid=tok42",
+      });
+      assert.equal(rawOk.status, 101);
+      const expectedAccept = createHash("sha1")
+        .update(rawOk.key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      assert.ok(rawOk.head.includes(`Sec-WebSocket-Accept: ${expectedAccept}`));
+      const openText = await new Promise((resolve, reject) => {
+        let rx = Buffer.from(rawOk.rest);
+        const tryRead = () => {
+          if (rx.length >= 2) {
+            const len = rx[1] & 0x7f;
+            if (rx.length >= 2 + len) {
+              resolve(rx.subarray(2, 2 + len).toString("utf8"));
+              return true;
+            }
+          }
+          return false;
+        };
+        if (!tryRead()) {
+          rawOk.sock.on("data", (d) => { rx = Buffer.concat([rx, d]); tryRead(); });
+          rawOk.sock.once("error", reject);
+        }
+      });
+      assert.equal(openText, `open:v1:cookie-test:sid=tok42:127.0.0.1:${srv.port}`);
+      rawOk.sock.destroy();
+
+      // 3. Cross-origin WS upgrade rejected with 403 by the managed app server
+      const badOrigin = await rawUpgrade(srv.port, "/api/ws", { Origin: "https://evil.example" });
+      assert.equal(badOrigin.status, 403);
+      badOrigin.sock.destroy();
+
+      // 4. Non-WS app route returns 404; internal /@bls/* stays 404
+      const missingWs = await rawUpgrade(srv.port, "/api/missing", { Origin: `http://127.0.0.1:${srv.port}` });
+      assert.equal(missingWs.status, 404);
+      missingWs.sock.destroy();
+      const internalWs = await rawUpgrade(srv.port, "/@bls/unknown", { Origin: `http://127.0.0.1:${srv.port}` });
+      assert.equal(internalWs.status, 404);
+      internalWs.sock.destroy();
+
+      // 5. Editing main.bls while c1 is open restarts promptly (no 2.5s drain stall) and sends 1001
+      const t0 = performance.now();
+      await writeFile(join(dir, "main.bls"), "v2");
+      const [closeInfo, reloadEv] = await Promise.all([
+        c1.closed,
+        sse.nextEvent((e) => e.type === "reload", { from: cursor }),
+      ]);
+      const restartMs = performance.now() - t0;
+      cursor = reloadEv.index + 1;
+      assert.equal(closeInfo.code, 1001);
+      assert.ok(restartMs < 2000, `expected restart without waiting on stopGraceMs (2500ms), took ${restartMs.toFixed(0)}ms`);
+
+      // Reconnect talks to v2
+      const c2 = await openWs(`ws://127.0.0.1:${srv.port}/api/ws?room=beta`);
+      assert.equal(await c2.nextMessage(), `open:v2:beta::127.0.0.1:${srv.port}`);
+      c2.send("again");
+      assert.equal(await c2.nextMessage(), "v2:beta:again");
+      c2.close();
+      await c2.closed;
+
+      // 6. Crashed app server rejects WS upgrades with 502
+      await fetch(srv.url + "/api/crash").catch(() => {});
+      const crashEv = await sse.nextEvent((e) => e.type === "error", { from: cursor });
+      cursor = crashEv.index + 1;
+      assert.equal(crashEv.event.errors[0].code, "E_SERVER_CRASH");
+      const crashedWs = await rawUpgrade(srv.port, "/api/ws", { Origin: `http://127.0.0.1:${srv.port}` });
+      assert.equal(crashedWs.status, 502);
+      crashedWs.sock.destroy();
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+test("managed routes server (serveNode + WebSocket_upgrade) returns 503 on initial compile error, then proxies WebSockets and closes cleanly", async () => {
+  await withProject({
+    "routes/api/ws.bls": "COMPILE_ERROR",
+  }, async (dir) => {
+    const serverHttpUrl = pathToFileURL(join(RUNTIME_DIR, "server_http.js")).href;
+    const realtimeUrl = pathToFileURL(join(RUNTIME_DIR, "realtime.js")).href;
+    const httpUrl = pathToFileURL(join(RUNTIME_DIR, "http.js")).href;
+
+    const compiler = join(dir, ".routes-ws-compiler.mjs");
+    await writeFile(compiler, `
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+const srvDir = join(process.cwd(), ".bls/dev/out/server");
+mkdirSync(srvDir, { recursive: true });
+writeFileSync(join(srvDir, "package.json"), '{ "type": "module" }\\n');
+let lastSrc = null;
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id } = JSON.parse(line);
+  const src = readFileSync("routes/api/ws.bls", "utf8").trim();
+  const changed = src !== lastSrc;
+  lastSrc = src;
+  if (src.includes("COMPILE_ERROR")) {
+    console.log(JSON.stringify({
+      id, ok: false, entry: "", serverEntry: "server/server.js", serverChanged: false,
+      written: [], removed: [], sources: ["routes/api/ws.bls"],
+      errors: [{ file: "routes/api/ws.bls", line: 1, column: 1, code: "E_INIT", message: "bad ws route", frame: "" }],
+      ms: 1,
+    }));
+    return;
+  }
+  if (changed) {
+    writeFileSync(join(srvDir, "server.js"), \`
+import { serveNode } from ${JSON.stringify(serverHttpUrl)};
+import { WebSocket_upgrade, WsSocket_on_message, WsSocket_send } from ${JSON.stringify(realtimeUrl)};
+import { Response_text } from ${JSON.stringify(httpUrl)};
+
+const handle = await serveNode({
+  hostname: process.env.HOST || "127.0.0.1",
+  port: Number(process.env.PORT),
+  fetch: async (req, ctx) => {
+    if (req.url.pathname === "/api/ws") {
+      return WebSocket_upgrade(ctx, req, async (c, ws) => {
+        WsSocket_on_message(c, ws, (_c, msg) => { WsSocket_send(ws, "routes:" + msg); });
+      });
+    }
+    return Response_text(404, "not found");
+  },
+});
+const stop = () => { handle.close().then(() => process.exit(0), () => process.exit(1)); };
+process.once("SIGTERM", stop);
+if (process.env.BLS_WATCH_STDIN === "1") {
+  process.stdin.resume();
+  process.stdin.once("end", stop);
+  process.stdin.once("close", stop);
+}
+\`);
+  }
+  console.log(JSON.stringify({
+    id, ok: true, entry: "", serverEntry: "server/server.js", serverChanged: changed,
+    written: changed ? ["server/server.js"] : [], removed: [], sources: ["routes/api/ws.bls"], ms: 1,
+  }));
+}).on("close", () => process.exit(0));
+`);
+
+    const srv = await startDevServer({
+      rootDir: dir,
+      port: 0,
+      compilerCmd: process.execPath,
+      compilerArgs: [compiler],
+      stdout: { write() {} },
+      stderr: { write() {} },
+    });
+
+    try {
+      // 1. Initial compile error -> 503
+      const initErr = await rawUpgrade(srv.port, "/api/ws", { Origin: `http://127.0.0.1:${srv.port}` });
+      assert.equal(initErr.status, 503);
+      initErr.sock.destroy();
+
+      // 2. Fix route -> WS upgrade succeeds through serveNode
+      await writeFile(join(dir, "routes/api/ws.bls"), "ok");
+      const deadline = Date.now() + 5000;
+      let client = null;
+      while (Date.now() < deadline && !client) {
+        try {
+          client = await openWs(`ws://127.0.0.1:${srv.port}/api/ws`);
+        } catch {
+          await new Promise((r) => setTimeout(r, 30));
+        }
+      }
+      assert.ok(client, "routes WebSocket should connect after fixing initial compile error");
+      client.send("ping");
+      assert.equal(await client.nextMessage(), "routes:ping");
+
+      // 3. Closing dev server while WS is open terminates cleanly and kills child process
+      const finalPid = srv.serverPid;
+      assert.ok(finalPid);
+      await srv.close();
+      const closeInfo = await client.closed;
+      assert.ok(closeInfo.code === 1001 || closeInfo.code === 1006);
+      let alive = true;
+      try { process.kill(finalPid, 0); } catch { alive = false; }
+      assert.equal(alive, false, "routes server process must exit when dev server closes");
+    } finally {
+      await srv.close();
+    }
+  });
+});
+
+test("managed app server: open SSE does not stall restart, .env reloads live, custom publicDir serves live, and @import CSS bundles + watches partials", async () => {
+  await withProject({
+    ".env": "APP_LABEL=env-v1\n",
+    "static/hello.txt": "static-v1",
+    "src/tokens.css": ":root { --accent: red; }\n",
+    "src/style.css": "@import \"./tokens.css\";\nbody { color: var(--accent); }\n",
+    "main.bls": "v1",
+  }, async (dir) => {
+    const serverHttpUrl = pathToFileURL(join(RUNTIME_DIR, "server_http.js")).href;
+    const realtimeUrl = pathToFileURL(join(RUNTIME_DIR, "realtime.js")).href;
+    const httpUrl = pathToFileURL(join(RUNTIME_DIR, "http.js")).href;
+
+    const compiler = join(dir, ".dx-compiler.mjs");
+    await writeFile(compiler, `
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+const srvDir = join(process.cwd(), ".bls/dev/out/server");
+const cssDir = join(srvDir, "public/assets");
+mkdirSync(cssDir, { recursive: true });
+writeFileSync(join(srvDir, "package.json"), '{ "type": "module" }\\n');
+let lastSrc = null;
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id } = JSON.parse(line);
+  const label = readFileSync("main.bls", "utf8").trim();
+  const changed = label !== lastSrc;
+  lastSrc = label;
+  const rawCss = readFileSync("src/style.css", "utf8");
+  writeFileSync(join(cssDir, "style.css"), rawCss);
+  if (changed) {
+    writeFileSync(join(srvDir, "server.js"), \`
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { serveNode } from ${JSON.stringify(serverHttpUrl)};
+import { Sse_channel, SseSink_send } from ${JSON.stringify(realtimeUrl)};
+import { Response_text } from ${JSON.stringify(httpUrl)};
+
+const label = \${JSON.stringify(label)};
+const handle = await serveNode({
+  hostname: process.env.HOST || "127.0.0.1",
+  port: Number(process.env.PORT),
+  fetch: async (req, ctx) => {
+    if (req.url.pathname === "/api/env") {
+      return Response_text(200, label + ":" + (process.env.APP_LABEL || ""));
+    }
+    if (req.url.pathname === "/assets/style.css") {
+      return Response_text(200, readFileSync(join(${JSON.stringify(join(dir, ".bls/dev/out/server/public/assets/style.css"))}), "utf8"));
+    }
+    if (req.url.pathname === "/api/events") {
+      return Sse_channel(ctx, async (_c, sink) => {
+        SseSink_send(sink, "connected:" + label);
+        await new Promise((r) => {
+          const sig = ctx.signal;
+          if (sig?.aborted) r();
+          else sig?.addEventListener("abort", r, { once: true });
+        });
+      });
+    }
+    return Response_text(404, "not found");
+  },
+});
+const stop = () => { handle.close().then(() => process.exit(0), () => process.exit(1)); };
+process.once("SIGTERM", stop);
+if (process.env.BLS_WATCH_STDIN === "1") {
+  process.stdin.resume();
+  process.stdin.once("end", stop);
+  process.stdin.once("close", stop);
+}
+\`);
+  }
+  console.log(JSON.stringify({
+    id, ok: true, entry: "", serverEntry: "server/server.js", serverChanged: changed,
+    written: changed ? ["server/server.js"] : [], removed: [],
+    sources: ["main.bls", "src/style.css"],
+    publicDir: "static",
+    css: [{ src: "src/style.css", out: "server/public/assets/style.css" }],
+    ms: 1,
+  }));
+}).on("close", () => process.exit(0));
+`);
+
+    const srv = await startDevServer({
+      rootDir: dir,
+      port: 0,
+      compilerCmd: process.execPath,
+      compilerArgs: [compiler],
+      appServerStopGraceMs: 2500,
+      stdout: { write() {} },
+      stderr: { write() {} },
+    });
+
+    const devWs = openSSE(srv.url);
+    try {
+      await devWs.ready;
+      const { index: helloIdx } = await devWs.nextEvent((e) => e.type === "hello");
+      let cursor = helloIdx + 1;
+
+      // 1. Custom publicDir ("static/") is served live
+      const pub1 = await fetch(srv.url + "/hello.txt");
+      assert.equal(pub1.status, 200);
+      assert.equal(await pub1.text(), "static-v1");
+
+      await writeFile(join(dir, "static/hello.txt"), "static-v2");
+      const pubEv = await devWs.nextEvent((e) => e.type === "reload", { from: cursor });
+      cursor = pubEv.index + 1;
+      assert.equal(await (await fetch(srv.url + "/hello.txt")).text(), "static-v2");
+
+      // 2. .env loaded on startup and live-reloaded on edit
+      assert.equal(await (await fetch(srv.url + "/api/env")).text(), "v1:env-v1");
+      await writeFile(join(dir, ".env"), "APP_LABEL=env-v2\n");
+      const envEv = await devWs.nextEvent((e) => e.type === "reload", { from: cursor });
+      cursor = envEv.index + 1;
+      assert.equal(await (await fetch(srv.url + "/api/env")).text(), "v1:env-v2");
+
+      // 3. @import CSS bundled via Bun and re-bundled when imported partial changes
+      const css1 = await (await fetch(srv.url + "/assets/style.css")).text();
+      assert.ok(css1.includes("--accent: red") || css1.includes("--accent:red"), `expected bundled tokens.css in: ${css1}`);
+      await writeFile(join(dir, "src/tokens.css"), ":root { --accent: green; }\n");
+      const cssEv = await devWs.nextEvent((e) => e.type === "reload", { from: cursor });
+      cursor = cssEv.index + 1;
+      const css2 = await (await fetch(srv.url + "/assets/style.css")).text();
+      assert.ok(css2.includes("--accent: green") || css2.includes("--accent:green"), `expected updated tokens.css in: ${css2}`);
+
+      // 4. Open SSE stream does NOT stall appServer.restart for stopGraceMs (2500ms)
+      const sseRes = await fetch(srv.url + "/api/events");
+      assert.equal(sseRes.status, 200);
+      const reader = sseRes.body.getReader();
+      const firstChunk = new TextDecoder().decode((await reader.read()).value);
+      assert.ok(firstChunk.includes("data: connected:v1"));
+
+      const t0 = performance.now();
+      await writeFile(join(dir, "main.bls"), "v2");
+      const reloadEv = await devWs.nextEvent((e) => e.type === "reload", { from: cursor });
+      const restartMs = performance.now() - t0;
+      cursor = reloadEv.index + 1;
+      assert.ok(restartMs < 2000, `open SSE stream stalled restart (${restartMs.toFixed(0)}ms >= 2000ms)`);
+      assert.equal(await (await fetch(srv.url + "/api/env")).text(), "v2:env-v2");
+      await reader.cancel().catch(() => {});
+    } finally {
+      devWs.close();
       await srv.close();
     }
   });

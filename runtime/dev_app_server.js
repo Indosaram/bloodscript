@@ -1,6 +1,93 @@
 // Supervises the compiled BloodScript app server (`server/main.js`) inside `bls dev`.
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { connect, createServer as createNetServer } from "node:net";
+import { join } from "node:path";
+
+const DOTENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+export function parseDotenv(text) {
+  const out = {};
+  if (typeof text !== "string") return out;
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  for (const rawLine of text.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (line.startsWith("export ") || line.startsWith("export\t")) {
+      line = line.slice(7).trim();
+    }
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    if (!DOTENV_KEY_RE.test(key)) continue;
+    let rawVal = line.slice(eq + 1).trim();
+    let val = "";
+    if (rawVal.startsWith("\"")) {
+      let i = 1;
+      let escaped = false;
+      let end = rawVal.length;
+      while (i < rawVal.length) {
+        const ch = rawVal[i];
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === "\"") { end = i; break; }
+        i++;
+      }
+      val = rawVal.slice(1, end).replace(/\\([nrt"\\])/g, (_, c) => (
+        c === "n" ? "\n" : c === "r" ? "\r" : c === "t" ? "\t" : c
+      ));
+    } else if (rawVal.startsWith("'")) {
+      const end = rawVal.indexOf("'", 1);
+      val = end >= 0 ? rawVal.slice(1, end) : rawVal.slice(1);
+    } else {
+      const hashIdx = rawVal.search(/[ \t]#/);
+      val = (hashIdx >= 0 ? rawVal.slice(0, hashIdx) : rawVal).trim();
+    }
+    if (val.includes("\0")) continue;
+    out[key] = val;
+  }
+  return out;
+}
+
+function effectiveHostEnv(rawEnv = process.env) {
+  const src = rawEnv || {};
+  const rawKeys = src.BLS_HOST_ENV_KEYS;
+  if (typeof rawKeys === "string" && rawKeys.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(rawKeys);
+      if (Array.isArray(parsed)) {
+        const allow = new Set(parsed.filter((k) => typeof k === "string" && k !== "BLS_HOST_ENV_KEYS"));
+        const filtered = {};
+        for (const k of allow) {
+          if (src[k] !== undefined) filtered[k] = src[k];
+        }
+        return filtered;
+      }
+    } catch {}
+  }
+  const copy = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (k === "BLS_HOST_ENV_KEYS" || v === undefined) continue;
+    copy[k] = v;
+  }
+  return copy;
+}
+
+// Merge `.env` then `.env.local` underneath `baseEnv` (existing process env always wins).
+export function loadDotenvEnv(cwd, baseEnv = process.env) {
+  const dotenv = {};
+  for (const name of [".env", ".env.local"]) {
+    try {
+      const raw = readFileSync(join(cwd, name), "utf8");
+      Object.assign(dotenv, parseDotenv(raw));
+    } catch {}
+  }
+  const merged = { ...dotenv };
+  for (const [k, v] of Object.entries(effectiveHostEnv(baseEnv))) {
+    if (v !== undefined) merged[k] = v;
+  }
+  return merged;
+}
 
 function findFreePort(host = "127.0.0.1") {
   return new Promise((resolve, reject) => {
@@ -129,11 +216,13 @@ export function createAppServerManager(options = {}) {
     if (closing || mySeq !== restartSeq) return { status: "cancelled" };
 
     const t0 = performance.now();
-    const child = spawn(runtimeCmd, [scriptPath], {
+    const isBunRuntime = /(?:^|[\\/])bun(?:\.exe)?$/i.test(String(runtimeCmd || ""));
+    const spawnArgs = isBunRuntime ? ["--no-env-file", scriptPath] : [scriptPath];
+    const child = spawn(runtimeCmd, spawnArgs, {
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
       env: {
-        ...process.env,
+        ...loadDotenvEnv(cwd, process.env),
         PORT: String(chosenPort),
         HOST: host,
         BLS_DEV: "1",

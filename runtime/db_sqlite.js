@@ -1871,3 +1871,5 @@ export async function createMemoryDb(initSql) {
   if (initSql) db.exec(initSql);
   return db;
 }
+
+export * from "./db_tx.js";

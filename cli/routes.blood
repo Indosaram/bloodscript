@@ -11,6 +11,7 @@ namespace cli
     pub params: Vec<str>,
     pub catch_all: str,
     pub error_view: str = "",
+    pub middlewares: Vec<str> = [],
 }
 
 priv struct DiscoveredDir {
@@ -18,6 +19,7 @@ priv struct DiscoveredDir {
     layouts: Vec<str>,
     layout_servers: Vec<str>,
     error_view: str,
+    middlewares: Vec<str>,
 }
 
 priv fn route_strip_suffix(s: str, suffix: str) -> Option<str> {
@@ -150,9 +152,9 @@ pub fn discover_routes(root: str) -> Result<Vec<RouteEntry>, str> needs { std.sy
     if !std.sys.Fs.exists(routes_root)? { return .Ok([]) }
 
     let discovered: Vec<RouteEntry> = []
-    let stack: Vec<DiscoveredDir> = [DiscoveredDir { rel_dir: "", layouts: [], layout_servers: [], error_view: "" }]
+    let stack: Vec<DiscoveredDir> = [DiscoveredDir { rel_dir: "", layouts: [], layout_servers: [], error_view: "", middlewares: [] }]
     while !stack.is_empty() {
-        let cur = stack.pop() ?? DiscoveredDir { rel_dir: "", layouts: [], layout_servers: [], error_view: "" }
+        let cur = stack.pop() ?? DiscoveredDir { rel_dir: "", layouts: [], layout_servers: [], error_view: "", middlewares: [] }
         let abs_dir = route_join_path(routes_root, cur.rel_dir)
         let entries = std.sys.Fs.list(abs_dir)?
         let file_names: Set<str> = Set.new()
@@ -181,6 +183,7 @@ pub fn discover_routes(root: str) -> Result<Vec<RouteEntry>, str> needs { std.sy
         let dir_layouts = cur.layouts.clone()
         let dir_layout_servers = cur.layout_servers.clone()
         let dir_error_view = cur.error_view.clone()
+        let dir_middlewares = cur.middlewares.clone()
         if file_names.contains("_layout.blsx") {
             dir_layouts.push(route_join_path("routes", route_join_path(cur.rel_dir, "_layout.blsx")))
         }
@@ -189,6 +192,9 @@ pub fn discover_routes(root: str) -> Result<Vec<RouteEntry>, str> needs { std.sy
         }
         if file_names.contains("_error.blsx") {
             dir_error_view = route_join_path("routes", route_join_path(cur.rel_dir, "_error.blsx"))
+        }
+        if file_names.contains("_middleware.bls") {
+            dir_middlewares.push(route_join_path("routes", route_join_path(cur.rel_dir, "_middleware.bls")))
         }
 
         for vf in view_files {
@@ -210,6 +216,7 @@ pub fn discover_routes(root: str) -> Result<Vec<RouteEntry>, str> needs { std.sy
                         params,
                         catch_all,
                         error_view: dir_error_view.clone(),
+                        middlewares: dir_middlewares.clone(),
                     })
                 }
                 .Err(err) => return .Err(err),
@@ -231,6 +238,7 @@ pub fn discover_routes(root: str) -> Result<Vec<RouteEntry>, str> needs { std.sy
                             params,
                             catch_all,
                             error_view: "",
+                            middlewares: dir_middlewares.clone(),
                         })
                     }
                     .Err(err) => return .Err(err),
@@ -244,6 +252,7 @@ pub fn discover_routes(root: str) -> Result<Vec<RouteEntry>, str> needs { std.sy
                 layouts: dir_layouts.clone(),
                 layout_servers: dir_layout_servers.clone(),
                 error_view: dir_error_view.clone(),
+                middlewares: dir_middlewares.clone(),
             })
         }
     }
@@ -275,6 +284,7 @@ pub fn emit_server_route_manifest(routes: Vec<RouteEntry>, base_path: str = "/",
         "import { renderToStringAsync } from \"./runtime/index.js\";",
         "import { createHeadCollector, withHead, renderHead } from \"./runtime/head.js\";",
         "import { serverServices } from \"./runtime/server_core.js\";",
+        "import { Headers_from_native } from \"./runtime/http.js\";",
         "import { abortSignal, waitUntilSym } from \"./runtime/services.js\";",
     ]
     let import_map: Map<str, str> = Map.new()
@@ -288,9 +298,11 @@ pub fn emit_server_route_manifest(routes: Vec<RouteEntry>, base_path: str = "/",
         for lf in r.layouts { layout_refs.push(route_ensure_import(lf, "layout", mut import_map, mut imports)) }
         let layout_srv_refs: Vec<str> = []
         for lsf in r.layout_servers { layout_srv_refs.push(route_ensure_import(lsf, "layoutSrv", mut import_map, mut imports)) }
+        let mw_refs: Vec<str> = []
+        for mwf in r.middlewares { mw_refs.push(route_ensure_import(mwf, "mw", mut import_map, mut imports)) }
         let api_flag = if r.is_api { "true" } else { "false" }
         let catch_val = if r.catch_all.is_empty() { "null" } else { json_text(r.catch_all) }
-        entries.push("  {\n    pattern: ${json_text(r.pattern)},\n    isApi: $api_flag,\n    params: ${route_str_array(r.params)},\n    catchAll: $catch_val,\n    view: $view_ref,\n    errorView: $err_ref,\n    server: $server_ref,\n    layouts: [${std.text.join(layout_refs, ", ")}],\n    layoutServers: [${std.text.join(layout_srv_refs, ", ")}],\n  },")
+        entries.push("  {\n    pattern: ${json_text(r.pattern)},\n    isApi: $api_flag,\n    params: ${route_str_array(r.params)},\n    catchAll: $catch_val,\n    view: $view_ref,\n    errorView: $err_ref,\n    server: $server_ref,\n    layouts: [${std.text.join(layout_refs, ", ")}],\n    layoutServers: [${std.text.join(layout_srv_refs, ", ")}],\n    middlewares: [${std.text.join(mw_refs, ", ")}],\n  },")
     }
     for imp in imports { lines.push(imp.clone()) }
     lines.push("")
@@ -323,7 +335,21 @@ pub fn emit_server_route_manifest(routes: Vec<RouteEntry>, base_path: str = "/",
     lines.push("")
     lines.push("const escAttr = (s) => String(s).replace(/[&\"<>]/g, (c) => (c === \"&\" ? \"&amp;\" : c === '\"' ? \"&quot;\" : c === \"<\" ? \"&lt;\" : \"&gt;\"));")
     lines.push("const resolveView = (mod) => mod?.App ?? mod?.Page ?? mod?.Layout ?? mod?.default ?? null;")
+    lines.push("const WS_UPGRADE_SYM = Symbol.for(\"bls.wsUpgrade\");")
     lines.push("const isHttpResp = (v) => v instanceof Response || (v && typeof v === \"object\" && typeof v.status === \"number\" && \"headers\" in v && v.body && typeof v.body === \"object\" && \"tag\" in v.body);")
+    lines.push("const unwrapLoaderPart = (part) => {")
+    lines.push("  if (isHttpResp(part)) return { kind: \"resp\", value: part };")
+    lines.push("  if (part && typeof part === \"object\" && \"tag\" in part && \"_0\" in part) {")
+    lines.push("    if (part.tag === 1 && isHttpResp(part._0)) return { kind: \"resp\", value: part._0 };")
+    lines.push("    if (part.tag === 0 && part._0 && typeof part._0 === \"object\" && !isHttpResp(part._0)) return { kind: \"data\", value: part._0 };")
+    lines.push("  }")
+    lines.push("  return { kind: \"data\", value: part };")
+    lines.push("};")
+    lines.push("const unwrapOptResp = (v) => {")
+    lines.push("  if (isHttpResp(v)) return v;")
+    lines.push("  if (v && typeof v === \"object\" && v.tag === 1 && isHttpResp(v._0)) return v._0;")
+    lines.push("  return null;")
+    lines.push("};")
     lines.push("const readHeaderVal = (h, name) => {")
     lines.push("  if (!h) return null;")
     lines.push("  const lower = name.toLowerCase();")
@@ -352,6 +378,21 @@ pub fn emit_server_route_manifest(routes: Vec<RouteEntry>, base_path: str = "/",
     lines.push("  }")
     lines.push("  return [];")
     lines.push("};")
+    lines.push("const normalizeBody = (b) => {")
+    lines.push("  if (b === undefined || b === null) return { tag: 0 };")
+    lines.push("  if (typeof b === \"string\") return { tag: 1, _0: b };")
+    lines.push("  if (b instanceof Uint8Array) return { tag: 2, _0: b };")
+    lines.push("  if (typeof ReadableStream !== \"undefined\" && b instanceof ReadableStream) return { tag: 3, _0: b };")
+    lines.push("  if (typeof b === \"object\" && \"tag\" in b) return b;")
+    lines.push("  return { tag: 1, _0: String(b) };")
+    lines.push("};")
+    lines.push("const normalizeHttpResp = (r) => {")
+    lines.push("  if (!r || r[WS_UPGRADE_SYM]) return r;")
+    lines.push("  if (typeof Response !== \"undefined\" && r instanceof Response) {")
+    lines.push("    return { status: r.status, headers: Headers_from_native(r.headers), body: r.body ? { tag: 3, _0: r.body } : { tag: 0 } };")
+    lines.push("  }")
+    lines.push("  return { ...r, headers: Headers_from_native(r.headers ?? null), body: normalizeBody(r.body) };")
+    lines.push("};")
     lines.push("const toDataRespFromHttp = async (part) => {")
     lines.push("  const status = part?.status ?? 200;")
     lines.push("  const cookies = readSetCookies(part?.headers);")
@@ -366,6 +407,7 @@ pub fn emit_server_route_manifest(routes: Vec<RouteEntry>, base_path: str = "/",
     lines.push("  if (status >= 400) {")
     lines.push("    let msg = \"request failed\";")
     lines.push("    if (typeof part?.body?._0 === \"string\") msg = part.body._0;")
+    lines.push("    else if (part?.body?.tag === 2 && part.body._0 instanceof Uint8Array) msg = new TextDecoder().decode(part.body._0) || \"request failed\";")
     lines.push("    else if (typeof part?.text === \"function\") { try { msg = (await part.text()) || \"request failed\"; } catch {} }")
     lines.push("    const out = formatDataResponse({ status, errors: msg, error: msg });")
     lines.push("    if (cookies.length > 0) out.headers[\"set-cookie\"] = cookies;")
@@ -419,86 +461,119 @@ pub fn emit_server_route_manifest(routes: Vec<RouteEntry>, base_path: str = "/",
     lines.push("  }")
     lines.push("  const bsParams = paramsToBsMap(params);")
     lines.push("  const method = methodNameOf(req.method);")
-    lines.push("  if (route.isApi && route.server) {")
-    lines.push("    const fn = route.server[method] ?? (method === \"delete\" ? route.server.delete$$ : undefined) ?? route.server.fetch ?? route.server.handle;")
-    lines.push("    if (typeof fn === \"function\") return fn.takesServices ? await fn(reqSvcs, req, bsParams) : await fn(req, bsParams);")
-    lines.push("    return null;")
+    lines.push("  const dataReq = !route.isApi && isDataRequest(req.headers);")
+    lines.push("  const runMatchedRoute = async () => {")
+    lines.push("    if (route.isApi && route.server) {")
+    lines.push("      const fn = route.server[method] ?? (method === \"delete\" ? route.server.delete$$ : undefined) ?? route.server.fetch ?? route.server.handle;")
+    lines.push("      if (typeof fn === \"function\") return fn.takesServices ? await fn(reqSvcs, req, bsParams) : await fn(req, bsParams);")
+    lines.push("      return null;")
+    lines.push("    }")
+    lines.push("    try {")
+    lines.push("      if (method === \"post\" && route.server?.action) {")
+    lines.push("        const act = route.server.action;")
+    lines.push("        const actRes = act.takesServices ? await act(reqSvcs, req, bsParams) : await act(req, bsParams);")
+    lines.push("        if (isHttpResp(actRes)) return dataReq ? await toDataRespFromHttp(actRes) : actRes;")
+    lines.push("        if (dataReq) return formatDataResponse({ status: 200, data: actRes });")
+    lines.push("        return actRes;")
+    lines.push("      }")
+    lines.push("      let data = {};")
+    lines.push("      for (const ls of route.layoutServers ?? []) {")
+    lines.push("        if (typeof ls?.loader === \"function\") {")
+    lines.push("          const rawPart = ls.loader.takesServices ? await ls.loader(reqSvcs, req, bsParams) : await ls.loader(req, bsParams);")
+    lines.push("          const unwrapped = unwrapLoaderPart(rawPart);")
+    lines.push("          if (unwrapped.kind === \"resp\") return dataReq ? await toDataRespFromHttp(unwrapped.value) : unwrapped.value;")
+    lines.push("          if (unwrapped.value && typeof unwrapped.value === \"object\") Object.assign(data, unwrapped.value);")
+    lines.push("        }")
+    lines.push("      }")
+    lines.push("      if (typeof route.server?.loader === \"function\") {")
+    lines.push("        const rawPart = route.server.loader.takesServices ? await route.server.loader(reqSvcs, req, bsParams) : await route.server.loader(req, bsParams);")
+    lines.push("        const unwrapped = unwrapLoaderPart(rawPart);")
+    lines.push("        if (unwrapped.kind === \"resp\") return dataReq ? await toDataRespFromHttp(unwrapped.value) : unwrapped.value;")
+    lines.push("        if (unwrapped.value && typeof unwrapped.value === \"object\") Object.assign(data, unwrapped.value);")
+    lines.push("      }")
+    lines.push("      const pageProps = { ...params, ...data };")
+    lines.push("      if (dataReq) return formatDataResponse({ status: 200, propsByRoute: { [route.pattern]: pageProps }, data: pageProps });")
+    lines.push("      const Page = resolveView(route.view);")
+    lines.push("      if (typeof Page !== \"function\") return null;")
+    lines.push("      const layoutViews = (route.layouts ?? []).map(resolveView).filter((v) => typeof v === \"function\");")
+    lines.push("      const Composed = (ctx, props) => {")
+    lines.push("        let node = Page(ctx, props);")
+    lines.push("        for (let i = layoutViews.length - 1; i >= 0; i--) {")
+    lines.push("          const Layout = layoutViews[i];")
+    lines.push("          const childNode = node;")
+    lines.push("          node = Layout(ctx, { ...props, children: childNode });")
+    lines.push("        }")
+    lines.push("        return node;")
+    lines.push("      };")
+    lines.push("      const head = createHeadCollector();")
+    lines.push("      const RootView = (ctx, props) => (out) => {")
+    lines.push("        head.entries.clear();")
+    lines.push("        head.seq = 0;")
+    lines.push("        out.head = head;")
+    lines.push("        return withHead(head, () => Composed(ctx, props)(out));")
+    lines.push("      };")
+    lines.push("      const clientScript = (BASE_PATH || \"\") + \"/routes.client.js\";")
+    lines.push("      let ssrMeta = { status: 200, redirect: null };")
+    lines.push("      const rendered = await renderToStringAsync(RootView, reqSvcs, pageProps, { id: \"app\", script: clientScript, signal: reqSignal, onHead: (m) => { if (m) ssrMeta = m; } });")
+    lines.push("      const redirectTarget = ssrMeta.redirect ?? ssrMeta.location ?? null;")
+    lines.push("      if (redirectTarget) {")
+    lines.push("        const redirectStatus = ssrMeta.status >= 300 && ssrMeta.status < 400 ? ssrMeta.status : 302;")
+    lines.push("        if (dataReq) return formatDataResponse({ status: 200, redirect: redirectTarget });")
+    lines.push("        return { status: redirectStatus, headers: Headers_from_native({ location: redirectTarget }), body: { tag: 0 } };")
+    lines.push("      }")
+    lines.push("      const html = await wrapHtmlShell(rendered, renderHead(head));")
+    lines.push("      const htmlStatus = typeof ssrMeta.status === \"number\" && ssrMeta.status >= 100 && ssrMeta.status <= 599 ? ssrMeta.status : 200;")
+    lines.push("      return { status: htmlStatus, headers: Headers_from_native({ \"content-type\": \"text/html; charset=utf-8\" }), body: { tag: 1, _0: html } };")
+    lines.push("    } catch (err) {")
+    lines.push("      const errMsg = String(err?.message ?? (err && typeof err === \"object\" && \"value\" in err ? (err.value?.message ?? err.value?._0 ?? err.value) : err));")
+    lines.push("      if (dataReq) return formatDataResponse({ status: 500, errors: errMsg, error: errMsg });")
+    lines.push("      if (route.errorView) {")
+    lines.push("        const ErrView = resolveView(route.errorView);")
+    lines.push("        if (typeof ErrView === \"function\") {")
+    lines.push("          const errHead = createHeadCollector();")
+    lines.push("          const ErrRoot = (ctx, props) => (out) => {")
+    lines.push("            errHead.entries.clear();")
+    lines.push("            errHead.seq = 0;")
+    lines.push("            out.head = errHead;")
+    lines.push("            return withHead(errHead, () => ErrView(ctx, props)(out));")
+    lines.push("          };")
+    lines.push("          const errRendered = await renderToStringAsync(ErrRoot, reqSvcs, { error: errMsg, status: 500 }, { id: \"app\", signal: reqSignal });")
+    lines.push("          const errHtml = await wrapHtmlShell(errRendered, renderHead(errHead));")
+    lines.push("          return { status: 500, headers: Headers_from_native({ \"content-type\": \"text/html; charset=utf-8\" }), body: { tag: 1, _0: errHtml } };")
+    lines.push("        }")
+    lines.push("      }")
+    lines.push("      throw err;")
+    lines.push("    }")
+    lines.push("  };")
+    lines.push("  const mws = route.middlewares ?? [];")
+    lines.push("  if (mws.length === 0) return await runMatchedRoute();")
+    lines.push("  const ranMws = [];")
+    lines.push("  let outResp = null;")
+    lines.push("  let shortCircuited = false;")
+    lines.push("  for (const mw of mws) {")
+    lines.push("    ranMws.push(mw);")
+    lines.push("    if (typeof mw?.before === \"function\") {")
+    lines.push("      const raw = mw.before.takesServices ? await mw.before(reqSvcs, req, bsParams) : await mw.before(req, bsParams);")
+    lines.push("      const early = unwrapOptResp(raw);")
+    lines.push("      if (early) {")
+    lines.push("        outResp = dataReq ? await toDataRespFromHttp(early) : early;")
+    lines.push("        shortCircuited = true;")
+    lines.push("        break;")
+    lines.push("      }")
+    lines.push("    }")
     lines.push("  }")
-    lines.push("  const dataReq = isDataRequest(req.headers);")
-    lines.push("  try {")
-    lines.push("    if (method === \"post\" && route.server?.action) {")
-    lines.push("      const act = route.server.action;")
-    lines.push("      const actRes = act.takesServices ? await act(reqSvcs, req, bsParams) : await act(req, bsParams);")
-    lines.push("      if (isHttpResp(actRes)) return dataReq ? await toDataRespFromHttp(actRes) : actRes;")
-    lines.push("      if (dataReq) return formatDataResponse({ status: 200, data: actRes });")
-    lines.push("      return actRes;")
-    lines.push("    }")
-    lines.push("    let data = {};")
-    lines.push("    for (const ls of route.layoutServers ?? []) {")
-    lines.push("      if (typeof ls?.loader === \"function\") {")
-    lines.push("        const part = ls.loader.takesServices ? await ls.loader(reqSvcs, req, bsParams) : await ls.loader(req, bsParams);")
-    lines.push("        if (isHttpResp(part)) return dataReq ? await toDataRespFromHttp(part) : part;")
-    lines.push("        if (part && typeof part === \"object\") Object.assign(data, part);")
+    lines.push("  if (!shortCircuited) outResp = await runMatchedRoute();")
+    lines.push("  if (outResp && !outResp[WS_UPGRADE_SYM]) {")
+    lines.push("    outResp = normalizeHttpResp(outResp);")
+    lines.push("    for (let i = ranMws.length - 1; i >= 0; i--) {")
+    lines.push("      const mw = ranMws[i];")
+    lines.push("      if (typeof mw?.after === \"function\") {")
+    lines.push("        const nextRes = mw.after.takesServices ? await mw.after(reqSvcs, req, outResp) : await mw.after(req, outResp);")
+    lines.push("        if (nextRes != null) outResp = normalizeHttpResp(nextRes);")
     lines.push("      }")
     lines.push("    }")
-    lines.push("    if (typeof route.server?.loader === \"function\") {")
-    lines.push("      const part = route.server.loader.takesServices ? await route.server.loader(reqSvcs, req, bsParams) : await route.server.loader(req, bsParams);")
-    lines.push("      if (isHttpResp(part)) return dataReq ? await toDataRespFromHttp(part) : part;")
-    lines.push("      if (part && typeof part === \"object\") Object.assign(data, part);")
-    lines.push("    }")
-    lines.push("    const pageProps = { ...params, ...data };")
-    lines.push("    if (dataReq) return formatDataResponse({ status: 200, propsByRoute: { [route.pattern]: pageProps }, data: pageProps });")
-    lines.push("    const Page = resolveView(route.view);")
-    lines.push("    if (typeof Page !== \"function\") return null;")
-    lines.push("    const layoutViews = (route.layouts ?? []).map(resolveView).filter((v) => typeof v === \"function\");")
-    lines.push("    const Composed = (ctx, props) => {")
-    lines.push("      let node = Page(ctx, props);")
-    lines.push("      for (let i = layoutViews.length - 1; i >= 0; i--) {")
-    lines.push("        const Layout = layoutViews[i];")
-    lines.push("        const childNode = node;")
-    lines.push("        node = Layout(ctx, { ...props, children: childNode });")
-    lines.push("      }")
-    lines.push("      return node;")
-    lines.push("    };")
-    lines.push("    const head = createHeadCollector();")
-    lines.push("    const RootView = (ctx, props) => (out) => {")
-    lines.push("      head.entries.clear();")
-    lines.push("      head.seq = 0;")
-    lines.push("      out.head = head;")
-    lines.push("      return withHead(head, () => Composed(ctx, props)(out));")
-    lines.push("    };")
-    lines.push("    const clientScript = (BASE_PATH || \"\") + \"/routes.client.js\";")
-    lines.push("    let ssrMeta = { status: 200, redirect: null };")
-    lines.push("    const rendered = await renderToStringAsync(RootView, reqSvcs, pageProps, { id: \"app\", script: clientScript, signal: reqSignal, onHead: (m) => { if (m) ssrMeta = m; } });")
-    lines.push("    const redirectTarget = ssrMeta.redirect ?? ssrMeta.location ?? null;")
-    lines.push("    if (redirectTarget) {")
-    lines.push("      const redirectStatus = ssrMeta.status >= 300 && ssrMeta.status < 400 ? ssrMeta.status : 302;")
-    lines.push("      if (dataReq) return formatDataResponse({ status: 200, redirect: redirectTarget });")
-    lines.push("      return { status: redirectStatus, headers: new Headers({ location: redirectTarget }), body: { tag: 0 } };")
-    lines.push("    }")
-    lines.push("    const html = await wrapHtmlShell(rendered, renderHead(head));")
-    lines.push("    const htmlStatus = typeof ssrMeta.status === \"number\" && ssrMeta.status >= 100 && ssrMeta.status <= 599 ? ssrMeta.status : 200;")
-    lines.push("    return { status: htmlStatus, headers: new Headers({ \"content-type\": \"text/html; charset=utf-8\" }), body: { tag: 1, _0: html } };")
-    lines.push("  } catch (err) {")
-    lines.push("    const errMsg = String(err?.message ?? (err && typeof err === \"object\" && \"value\" in err ? (err.value?.message ?? err.value?._0 ?? err.value) : err));")
-    lines.push("    if (dataReq) return formatDataResponse({ status: 500, errors: errMsg, error: errMsg });")
-    lines.push("    if (route.errorView) {")
-    lines.push("      const ErrView = resolveView(route.errorView);")
-    lines.push("      if (typeof ErrView === \"function\") {")
-    lines.push("        const errHead = createHeadCollector();")
-    lines.push("        const ErrRoot = (ctx, props) => (out) => {")
-    lines.push("          errHead.entries.clear();")
-    lines.push("          errHead.seq = 0;")
-    lines.push("          out.head = errHead;")
-    lines.push("          return withHead(errHead, () => ErrView(ctx, props)(out));")
-    lines.push("        };")
-    lines.push("        const errRendered = await renderToStringAsync(ErrRoot, reqSvcs, { error: errMsg, status: 500 }, { id: \"app\", signal: reqSignal });")
-    lines.push("        const errHtml = await wrapHtmlShell(errRendered, renderHead(errHead));")
-    lines.push("        return { status: 500, headers: new Headers({ \"content-type\": \"text/html; charset=utf-8\" }), body: { tag: 1, _0: errHtml } };")
-    lines.push("      }")
-    lines.push("    }")
-    lines.push("    throw err;")
     lines.push("  }")
+    lines.push("  return outResp;")
     lines.push("}")
     lines.push("export default routes;")
     "${std.text.join(lines, "\n")}\n"
@@ -752,5 +827,27 @@ test "t10_routes_excludes_underscore_files" {
         assert rs.len() == 2
         assert rs[0].pattern == "/" && rs[0].error_view == "routes/_error.blsx"
         assert rs[1].pattern == "/api/health" && rs[1].is_api
+    }
+}
+
+test "t10_routes_middleware_and_loader_result" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("routes/api")?
+        std.sys.Fs.write("routes/_middleware.bls", std.bytes.of_str(""))?
+        std.sys.Fs.write("routes/api/_middleware.bls", std.bytes.of_str(""))?
+        std.sys.Fs.write("routes/index.blsx", std.bytes.of_str("export view App() { <div/> }"))?
+        std.sys.Fs.write("routes/index.server.bls", std.bytes.of_str(""))?
+        std.sys.Fs.write("routes/api/items.bls", std.bytes.of_str(""))?
+        let .Ok(rs) = discover_routes(".")? else { assert false; return }
+        assert rs.len() == 2
+        assert rs[0].pattern == "/" && rs[0].middlewares == ["routes/_middleware.bls"]
+        assert rs[1].pattern == "/api/items" && rs[1].is_api && rs[1].middlewares == ["routes/_middleware.bls", "routes/api/_middleware.bls"]
+
+        let sjs = emit_server_route_manifest(rs, "/")
+        assert sjs.contains("unwrapLoaderPart")
+        assert sjs.contains("unwrapOptResp")
+        assert sjs.contains("WS_UPGRADE_SYM")
+        assert sjs.contains("middlewares: [mw_")
+        assert sjs.contains("mw?.before") && sjs.contains("mw?.after")
     }
 }

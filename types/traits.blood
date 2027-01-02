@@ -260,11 +260,13 @@ priv fn traits_auto_implements(
         },
         .Named { id, args } => {
             if id.module == "std" {
-                if id.name == "Bytes" || id.name == "F64Array" {
+                if id.name == "Bytes" || id.name == "F64Array"
+                    || id.name == "GCounter" || id.name == "PnCounter" || id.name == "OrSet" || id.name == "RgaText" {
                     return true
                 }
                 if id.name == "List" || id.name == "Map" || id.name == "Set"
-                    || id.name == "Range" || id.name == "Option" || id.name == "Result" {
+                    || id.name == "Range" || id.name == "Option" || id.name == "Result"
+                    || id.name == "LwwRegister" || id.name == "LwwMap" {
                     for a in args {
                         if !traits_implements_rec(env, mut cx, a, trait_id, depth + 1, mut visited) {
                             return false

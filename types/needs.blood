@@ -28,6 +28,16 @@ pub fn check_needs(env: Env, mut cx: Cx) {
         }
         for p in missing.params { cx.error("E_NEEDS", u.span, "the services in `$p` are not allowed here; write `needs $p`") }
     }
+    let tx_checks = cx.infer.tx_checks.clone()
+    for tx in tx_checks {
+        let used = needs_solve(tx.needs, solved)
+        for s in used.services {
+            if s is "std#Http" | "std#Server" | "std#Dom" {
+                let name = env.display_service(cx.module, s)
+                cx.error("E_IO_IN_TX", tx.span, "external I/O service `$name` cannot be used inside `Db.transaction`; commit the transaction and dispatch via `Outbox.enqueue` instead")
+            }
+        }
+    }
 }
 
 /// "std#Db" as "Db".

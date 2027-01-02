@@ -235,7 +235,7 @@ priv fn assets_sanitize_css_path(file: str) -> str {
     if s.ends_with(".css") { s } else { "$s.css" }
 }
 
-priv fn assets_unique_css_name(file: str, mut used: Set<str>) -> str {
+fn assets_unique_css_name(file: str, mut used: Set<str>) -> str {
     let cand = assets_sanitize_css_path(file)
     if used.insert(cand.clone()) { return cand }
     let h = content_hash8(std.bytes.of_str(file).view_of())

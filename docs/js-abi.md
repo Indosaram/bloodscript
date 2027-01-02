@@ -95,12 +95,14 @@ Compiled JS modules emit auxiliary runtime namespace imports only when reference
 | --- | --- | --- |
 | `$std` | `stdlib.js` | `Url`, `Query`, `DateTime`, `Regex`, `Crypto`, `Path`, `Task`, `Log` |
 | `$react` | `reactivity.js` | `Signal.new_eq`, `Derived.new_eq`, `on_cleanup`, `batch`, `untrack` |
-| `$dom` | `dom_ext.js` | `DomNode`, `style:*`, `prop:*`, `{...attrs}`, `on:*|mods`, `bind:group/values/files/open` |
+| `$dom` | `dom_ext.js` | `DomNode`, `Storage`, `Clipboard`, `style:*`, `prop:*`, `{...attrs}`, `on:*|mods`, `bind:group/values/files/open` |
 | `$head` | `head.js` | `<Head>` and `<JsonLd>` hoisting & reconciliation |
 | `$err` | `error_boundary.js` | `<ErrorBoundary>` ownership (`errOwners` `WeakMap`) |
 | `$http` | `http.js` | `Headers`, `Request`, `Response`, `Cookie`, `Csrf`, `Cors`, `Csp`, `Http.send` |
-| `$sql` | `db_sqlite.js` | `DbRow`, `DbValue`, `FromRow`, `dbTransactionResult` |
-| `$rt` | `realtime.js` | `Sse`, `WebSocket` |
+| `$sql` | `db_sqlite.js` | `DbRow`, `DbValue`, `FromRow`, `dbTransactionResult`, `Outbox`, `Idempotency` (re-exported from `db_tx.js`) |
+| `$rt` | `realtime.js` | `Sse`, `SseSink`, `EventSource`, `WebSocket`, `WsSocket` |
+| `$crdt` | `crdt.js` | `GCounter`, `PnCounter`, `LwwRegister`, `LwwMap`, `OrSet`, `RgaText`, `Crdt` (`verify_semilattice`/`assert_semilattice`), and CRDT `eq*`/`show*` dictionaries |
+| `$verify` | `verify.js` | `ModelChecker` (`check`, `check_liveness`, `assert_safe`, `assert_live`), `SimWorld`, `Sim` (`run`, `assert_holds`, `run_async`, `assert_holds_async`), and `BLS_VERIFY_*` CLI override hooks |
 
 ### Dual-`ctx` Layer Factory ABI & Generic `.Service` `dict_args`
 

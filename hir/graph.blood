@@ -363,13 +363,13 @@ priv fn graph_std_exports(source: str) -> Option<Vec<str>> {
     match source {
         "std/shared" => .Some(shared),
         "std/web" => {
-            for n in ["Dom", "Event", "DomNode", "Rect", "File", "FormData", "TrustedHtml", "ResourceError", "TrapInfo", "on_cleanup", "batch", "untrack", "use_id", "WebSocket", "Router", "UnsafeJs"] {
+            for n in ["Dom", "Event", "DomNode", "Rect", "File", "FormData", "TrustedHtml", "Storage", "Clipboard", "EventSource", "ResourceError", "TrapInfo", "on_cleanup", "batch", "untrack", "use_id", "WebSocket", "Router", "UnsafeJs"] {
                 shared.push(n.clone())
             }
             .Some(shared)
         }
         "std/server" => {
-            for n in ["Crypto", "CryptoError", "Db", "DbError", "DbRow", "DbValue", "ExecResult", "FromRow", "Fs", "FsError", "FsStat", "Path", "Env", "EnvError", "Request", "HttpResponse", "ServeOptions", "Server", "ServerError", "Sqlite", "Sse", "Ssr", "WebSocket", "WsSocket", "UnsafeJs"] {
+            for n in ["Crypto", "CryptoError", "Db", "DbError", "DbRow", "DbValue", "ExecResult", "FromRow", "Outbox", "OutboxEvent", "Idempotency", "IdempotencyStatus", "Fs", "FsError", "FsStat", "Path", "Env", "EnvError", "Request", "HttpResponse", "LoaderResult", "ServeOptions", "Server", "ServerError", "Sqlite", "Sse", "SseSink", "SseEvent", "Ssr", "WebSocket", "WsSocket", "UnsafeJs"] {
                 shared.push(n.clone())
             }
             .Some(shared)
@@ -379,8 +379,10 @@ priv fn graph_std_exports(source: str) -> Option<Vec<str>> {
         "std/crypto" => .Some(["Crypto", "CryptoError", "timing_safe_eq"]),
         "std/time" => .Some(["Clock", "DateTime"]),
         "std/regex" => .Some(["Regex", "RegexMatch"]),
-        "std/http" => .Some(["Method", "Body", "BodyError", "ByteStream", "Headers", "Request", "HttpRequest", "HttpResponse", "Response", "Http", "HttpError", "Cookie", "SetCookie", "SameSite", "MultipartPart", "Csrf", "Cors", "Csp", "WebSocket", "WsSocket"]),
-        "std/sql" => .Some(["Db", "DbRow", "DbValue", "ExecResult", "DbError", "FromRow"]),
+        "std/http" => .Some(["Method", "Body", "BodyError", "ByteStream", "Headers", "Request", "HttpRequest", "HttpResponse", "LoaderResult", "Response", "Http", "HttpError", "Cookie", "SetCookie", "SameSite", "MultipartPart", "Csrf", "Cors", "Csp", "WebSocket", "WsSocket"]),
+        "std/sql" => .Some(["Db", "DbRow", "DbValue", "ExecResult", "DbError", "FromRow", "Outbox", "OutboxEvent", "Idempotency", "IdempotencyStatus"]),
+        "std/crdt" => .Some(["GCounter", "PnCounter", "LwwRegister", "LwwMap", "OrSet", "RgaText", "LawReport", "Crdt"]),
+        "std/verify" => .Some(["CheckConfig", "CheckResult", "ModelSpec", "ModelChecker", "RefineStrategy", "RefineConfig", "RefineReport", "SimConfig", "SimMessage", "SimReport", "SimWorld", "Sim"]),
         _ => .None,
     }
 }

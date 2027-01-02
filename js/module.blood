@@ -150,6 +150,8 @@ priv fn emit_module_impl(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef
     if g.uses_http { head.push("import * as $$http from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "http.js")))};\n") }
     if g.uses_sql { head.push("import * as $$sql from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "db_sqlite.js")))};\n") }
     if g.uses_rt { head.push("import * as $$rt from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "realtime.js")))};\n") }
+    if g.uses_crdt { head.push("import * as $$crdt from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "crdt.js")))};\n") }
+    if g.uses_verify { head.push("import * as $$verify from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "verify.js")))};\n") }
     if code is .Some(c) { if g.uses_wasm { head.push("import * as $$w from ${gen_quote(module_relative(m.path, c.path))};\n") } }
     for i in 0..g.imports.len() {
         head.push("import * as $$m$i from ${gen_quote(module_relative(m.path, output_path(g.imports[i])))};\n")

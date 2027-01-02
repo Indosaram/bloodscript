@@ -16,6 +16,7 @@ priv const USAGE: str = "usage:
   bls preview [options]            serve production build locally
   bls db <migrate|status> [options] run or inspect SQL migrations
   bls test [FILE...] [options]     run the tests that a change can affect
+  bls verify [FILE...] [options]   run model checks, CRDT laws, and fault simulations
   bls fmt [--check] [FILE...]      format BloodScript files
   bls trace <TRACE|FILE> [options] symbolicate a stack trace
   bls guide [std]                  explain the language, or list everything built in
@@ -127,6 +128,7 @@ priv fn main_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.s
         "dev-compile" => { return dev_compile_command(args)? }
         "preview" => { return preview_command(args)? }
         "db" => { return db_command(args)? }
+        "verify" => { return verify_command(args)? }
         "trace" => { return trace_command(args)? }
         "fmt" => { return fmt_command(args)? }
         "check" | "build" | "test" => {}
@@ -161,6 +163,7 @@ fn populate_default_files(mut o: Options) -> str needs { std.sys.Fs } fails { st
             for r in routes {
                 for f in r.layouts { if seen.insert(f.clone()) { o.files.push(f.clone()) } }
                 for f in r.layout_servers { if seen.insert(f.clone()) { o.files.push(f.clone()) } }
+                for f in r.middlewares { if seen.insert(f.clone()) { o.files.push(f.clone()) } }
                 if !r.error_view.is_empty() && seen.insert(r.error_view.clone()) { o.files.push(r.error_view.clone()) }
                 if !r.view_file.is_empty() && seen.insert(r.view_file.clone()) { o.files.push(r.view_file.clone()) }
                 if !r.server_file.is_empty() && seen.insert(r.server_file.clone()) { o.files.push(r.server_file.clone()) }

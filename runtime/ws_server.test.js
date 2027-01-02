@@ -9,7 +9,32 @@ import test from "node:test";
 import { Response_text } from "./http.js";
 import { createServerService } from "./http_server.js";
 import {
+  EventSource_close,
+  EventSource_connect,
+  EventSource_is_open,
+  EventSource_on_error,
+  EventSource_on_event,
+  EventSource_on_message,
+  EventSource_on_open,
+  SseSink_close,
+  SseSink_comment,
+  SseSink_is_closed,
+  SseSink_on_close,
+  SseSink_send,
+  SseSink_send_event,
+  SseSink_wait_closed,
+  Sse_channel,
   WS_UPGRADE_SYM,
+  WebSocket_close,
+  WebSocket_connect,
+  WebSocket_is_open,
+  WebSocket_on_bytes,
+  WebSocket_on_close,
+  WebSocket_on_error,
+  WebSocket_on_message,
+  WebSocket_on_open,
+  WebSocket_send,
+  WebSocket_send_bytes,
   WebSocket_upgrade,
   WsSocket_close,
   WsSocket_is_open,
@@ -786,5 +811,184 @@ test("realtime async on_open race: buffers early frames and quick disconnects ac
       if (origPair === undefined) delete globalThis.WebSocketPair;
       else globalThis.WebSocketPair = origPair;
     }
+  }
+});
+
+test("client WebSocket_connect: safe send before OPEN, on_open, is_open, on_bytes/send_bytes, on_error", async () => {
+  const server = await serveNode({ fetch: makeEchoHandler(), port: 0, hostname: "127.0.0.1", signals: false });
+  try {
+    const ws = WebSocket_connect(`ws://127.0.0.1:${server.port}/ws`);
+    // Before handshake completes, is_open is false and send returns false without throwing InvalidStateError
+    assert.equal(WebSocket_is_open(ws), false);
+    assert.equal(WebSocket_send(ws, "too-early"), false);
+    assert.equal(WebSocket_send_bytes(ws, new Uint8Array([1, 2])), false);
+
+    let opened = false;
+    const openP = new Promise((resolve) => {
+      WebSocket_on_open({}, ws, () => {
+        opened = true;
+        resolve();
+      });
+    });
+    const textP = new Promise((resolve) => {
+      WebSocket_on_message({}, ws, (_c, msg) => resolve(msg));
+    });
+    const bytesP = new Promise((resolve) => {
+      WebSocket_on_bytes({}, ws, (_c, data) => resolve(data));
+    });
+
+    await openP;
+    assert.equal(opened, true);
+    assert.equal(WebSocket_is_open(ws), true);
+
+    assert.equal(WebSocket_send(ws, "hi-client"), true);
+    assert.equal(await textP, "echo:hi-client");
+
+    const bin = new Uint8Array([9, 8, 7, 6]);
+    assert.equal(WebSocket_send_bytes(ws, bin), true);
+    assert.deepEqual(await bytesP, bin);
+
+    WebSocket_close(ws, 1000, "done");
+    assert.equal(WebSocket_is_open(ws), false);
+    assert.equal(WebSocket_send(ws, "after-close"), false);
+
+    // Mock error event fires on_error
+    const origWS = globalThis.WebSocket;
+    globalThis.WebSocket = class FakeErrWS extends EventTarget {
+      readyState = 0;
+      send() {}
+      close() { this.readyState = 3; }
+    };
+    try {
+      const errWs = WebSocket_connect("ws://127.0.0.1:1/ws");
+      const errMsg = new Promise((resolve) => {
+        WebSocket_on_error({}, errWs, (_c, msg) => resolve(msg));
+      });
+      errWs.socket.dispatchEvent(Object.assign(new Event("error"), { message: "boom" }));
+      assert.equal(await errMsg, "boom");
+      WebSocket_close(errWs);
+    } finally {
+      globalThis.WebSocket = origWS;
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test("Sse_channel (SseSink event/id/retry/comment/on_close) and EventSource_connect client", async () => {
+  let closedCallbackFired = false;
+  let sendAfterClose = true;
+  const ac = new AbortController();
+
+  const res = Sse_channel(
+    { signal: ac.signal },
+    async (ctx, sink) => {
+      SseSink_on_close(ctx, sink, () => { closedCallbackFired = true; });
+      assert.equal(SseSink_is_closed(sink), false);
+      assert.equal(SseSink_send(sink, "plain"), true);
+      assert.equal(
+        SseSink_send_event(sink, {
+          data: "hello",
+          event: { tag: 1, _0: "chat" },
+          id: { tag: 1, _0: "42" },
+          retry: { tag: 1, _0: 2000 },
+        }),
+        true,
+      );
+      assert.equal(SseSink_comment(sink, "keep"), true);
+      SseSink_close(sink);
+      assert.equal(SseSink_is_closed(sink), true);
+      sendAfterClose = SseSink_send(sink, "late");
+    },
+    { heartbeatMs: 0 },
+  );
+
+  assert.equal(res.status, 200);
+  const reader = res.body._0.getReader();
+  const dec = new TextDecoder();
+  let full = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    full += dec.decode(value, { stream: true });
+  }
+  assert.ok(full.includes("data: plain\n\n"));
+  assert.ok(full.includes("id: 42\nevent: chat\nretry: 2000\ndata: hello\n\n"));
+  assert.ok(full.includes(": keep\n\n"));
+  assert.equal(closedCallbackFired, true);
+  assert.equal(sendAfterClose, false);
+
+  // Sse_channel + SseSink_wait_closed keeps a pub/sub stream open until client aborts without polling
+  let heldSink = null;
+  let heldEnded = false;
+  const subAc = new AbortController();
+  const subRes = Sse_channel(
+    { signal: subAc.signal },
+    async (_ctx, sink) => {
+      heldSink = sink;
+      SseSink_send(sink, "initial");
+      await SseSink_wait_closed(sink);
+      heldEnded = true;
+    },
+    { heartbeatMs: 0 },
+  );
+  const subReader = subRes.body._0.getReader();
+  const firstChunk = dec.decode((await subReader.read()).value);
+  assert.equal(firstChunk, "data: initial\n\n");
+  assert.equal(heldEnded, false);
+  assert.equal(SseSink_send(heldSink, "pushed-later"), true);
+  const secondChunk = dec.decode((await subReader.read()).value);
+  assert.equal(secondChunk, "data: pushed-later\n\n");
+  subAc.abort();
+  const doneChunk = await subReader.read();
+  assert.equal(doneChunk.done, true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(heldEnded, true);
+  assert.equal(SseSink_is_closed(heldSink), true);
+
+  // Client EventSource_connect with mock EventSource
+  const origES = globalThis.EventSource;
+  let seenOpts = null;
+  class FakeES extends EventTarget {
+    constructor(url, opts) {
+      super();
+      this.url = url;
+      this.readyState = 0;
+      seenOpts = opts;
+    }
+    close() { this.readyState = 2; }
+  }
+  globalThis.EventSource = FakeES;
+  try {
+    const es = EventSource_connect("/api/events", true);
+    assert.deepEqual(seenOpts, { withCredentials: true });
+    assert.equal(EventSource_is_open(es), false);
+
+    const log = [];
+    EventSource_on_open({}, es, () => log.push("open"));
+    EventSource_on_message({}, es, (_c, d) => log.push(`msg:${d}`));
+    EventSource_on_event({}, es, "chat", (_c, d) => log.push(`chat:${d}`));
+    EventSource_on_error({}, es, (_c, m) => log.push(`err:${m}`));
+
+    es.source.readyState = 1;
+    es.source.dispatchEvent(new Event("open"));
+    assert.equal(EventSource_is_open(es), true);
+
+    es.source.dispatchEvent(Object.assign(new Event("message"), { data: "m1" }));
+    es.source.dispatchEvent(Object.assign(new Event("chat"), { data: "c1" }));
+    es.source.dispatchEvent(Object.assign(new Event("error"), { message: "net" }));
+
+    assert.deepEqual(log, ["open", "msg:m1", "chat:c1", "err:net"]);
+    // Late onOpen microtask must not fire if readyState leaves OPEN before microtask executes
+    let staleOpenFired = false;
+    EventSource_on_open({}, es, () => { staleOpenFired = true; });
+    es.source.readyState = 0; // reconnecting before microtask
+    await Promise.resolve();
+    assert.equal(staleOpenFired, false);
+    EventSource_close(es);
+    assert.equal(EventSource_is_open(es), false);
+  } finally {
+    if (origES === undefined) delete globalThis.EventSource;
+    else globalThis.EventSource = origES;
   }
 });
