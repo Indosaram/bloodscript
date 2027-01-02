@@ -582,7 +582,7 @@ function createPatchState(oldRoot) {
     active: false,
     winScroll: null,
     preserved: new Set(),
-    undo: { stashed: [], texts: [], attrs: [], clicks: [], mountFlags: [], scrolls: [], sole: [] },
+    undo: { stashed: [], texts: [], attrs: [], clicks: [], scrolls: [], sole: [] },
   };
 }
 
@@ -629,7 +629,20 @@ function canPatchTree(liveEl, tplEl, scrolls) {
 
 function stashSlot(parent, start, before, undo, slot, skipAutoRestore = false) {
   const first = slotFirstChild(parent, start);
-  if (!first || first === before) return null;
+  const hadHotMount = Boolean(slot && slot.$hotMount);
+  if (!first || first === before) {
+    undo.stashed.push({
+      parent,
+      start,
+      before,
+      frag: null,
+      slot,
+      hadHotMount,
+      domSnap: null,
+      skipAutoRestore: true,
+    });
+    return null;
+  }
   const domSnap = captureDom(first, before, false);
   const frag = document.createDocumentFragment();
   for (let cur = first; cur && cur !== before; ) {
@@ -643,7 +656,7 @@ function stashSlot(parent, start, before, undo, slot, skipAutoRestore = false) {
     before,
     frag,
     slot,
-    hadHotMount: Boolean(slot && slot.$hotMount),
+    hadHotMount,
     domSnap,
     skipAutoRestore,
   });
@@ -684,7 +697,8 @@ function patchTree(liveEl, tplEl, undo, preserved) {
       // The new template looks the same whether the element holds one view or nothing: see dropRemoved.
       const inst = liveEl.firstChild?.$hotStart;
       if (inst) { preserved.add(inst); undo.sole.push({ el: liveEl, inst }); }
-    } else if (liveEl.firstChild) {
+      else stashSlot(liveEl, null, null, undo, liveEl);
+    } else {
       stashSlot(liveEl, null, null, undo, liveEl);
     }
     return;
@@ -696,7 +710,8 @@ function patchTree(liveEl, tplEl, undo, preserved) {
       const lcEnd = end(lc);
       if (lc.$hotMount) {
         if (lc.nextSibling?.$hotStart) preserved.add(lc.nextSibling.$hotStart);
-      } else if (lc.nextSibling !== lcEnd) {
+        else stashSlot(liveEl, lc, lcEnd, undo, lc);
+      } else {
         stashSlot(liveEl, lc, lcEnd, undo, lc);
       }
       tc = tc.nextSibling.nextSibling;
@@ -726,9 +741,9 @@ function dropRemoved(undo) {
 function rollbackPatch(undo) {
   for (let i = undo.stashed.length - 1; i >= 0; i--) {
     const s = undo.stashed[i];
-    if (s.slot) s.slot.$hotMount = s.hadHotMount;
+    if (s.slot && (s.hadHotMount || s.slot.$hotMount)) s.slot.$hotMount = s.hadHotMount;
     removeRange(slotFirstChild(s.parent, s.start), s.before);
-    s.parent.insertBefore(s.frag, s.before);
+    if (s.frag) s.parent.insertBefore(s.frag, s.before);
     if (s.domSnap) restoreDom(slotFirstChild(s.parent, s.start), s.before, s.domSnap);
   }
   for (let i = undo.texts.length - 1; i >= 0; i--) undo.texts[i].node.data = undo.texts[i].oldData;
@@ -750,7 +765,6 @@ function rollbackPatch(undo) {
     if (c.had) c.el.$click = c.fn;
     else delete c.el.$click;
   }
-  for (let i = undo.mountFlags.length - 1; i >= 0; i--) undo.mountFlags[i].slot.$hotMount = undo.mountFlags[i].val;
 }
 
 // --- View reload and rollback ---
@@ -949,8 +963,7 @@ export function clearSlot(el, start) {
   if (!slot || !slot.$hotMount) return;
   const { parent, before } = slotRange(el, start);
   if (current?.patch?.active) {
-    const res = stashSlot(parent, start, before, current.patch.undo, slot);
-    if (!res) current.patch.undo.mountFlags.push({ slot, val: true });
+    stashSlot(parent, start, before, current.patch.undo, slot);
     slot.$hotMount = false;
   } else {
     slot.$hotMount = false;
