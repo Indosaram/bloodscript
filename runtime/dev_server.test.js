@@ -9,7 +9,7 @@ import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createDarwinFileWatcher, createModuleGraph, isAllowedWsOrigin, parseModuleMeta, rewriteImports, startDevServer, wsFrame } from "./dev_server.js";
+import { createDarwinFileWatcher, createModuleGraph, isAllowedWsOrigin, parseModuleMeta, rewriteImports, scanImports, startDevServer, wsFrame } from "./dev_server.js";
 
 const DEV_SERVER_PATH = fileURLToPath(new URL("./dev_server.js", import.meta.url));
 
@@ -1767,6 +1767,199 @@ test("reports E_DEV_DEP error for missing npm package and recovers when package.
       await srv.close();
     }
   });
+});
+
+test("scanImports handles comments, strings, templates, regexes, property access, dynamic import, and exports", () => {
+  const src = [
+    `// import "./line-comment.js";`,
+    `/* export * from "./block-comment.js"; */`,
+    `const s1 = "import './double-str.js'";`,
+    `const s2 = 'export { a } from "./single-str.js"';`,
+    `const t1 = \`import "./tpl.js" \${"import './tpl-expr.js'" /* import "./tpl-comment.js" */} \` + \`nested \${\`inner\`}\`;`,
+    `const r1 = /import "\\/fake\\/.js"/g;`,
+    `const r2 = /[/]import ".\\/charclass.js"/;`,
+    `const div1 = a / b / 2;`,
+    `const div2 = fn() / 2;`,
+    `const div3 = arr[0] / 2;`,
+    `let k = 1; const div4 = k++ / 2;`,
+    `obj.import("./prop-import.js");`,
+    `obj.export;`,
+    `const metaUrl = import.meta.url;`,
+    `const nonLit = import("./concat-" + name);`,
+    `const nestedDyn = import(import("./nested-dyn.js"));`,
+    `const objMethod = { import: () => import("./in-obj.js") };`,
+    `import "./side-effect.js";`,
+    `import def from './default.js';`,
+    `import * as ns from "./star.js";`,
+    `import {\n  alpha,\n  beta as b,\n} from "./multiline.js";`,
+    `const dyn1 = import("./dyn1.js");`,
+    `const dyn2 = import("./dyn2.js", { with: { type: "json" } });`,
+    `export * from "./reall.js";`,
+    `export * as rens from "./rens.js";`,
+    `export { a, b as c } from "./relist.js";`,
+    `export { s1, s2 };`,
+    `export const afterExport = 1;`,
+  ].join("\n");
+
+  const found = scanImports(src);
+  assert.deepEqual(
+    found.map((s) => s.value),
+    [
+      "./nested-dyn.js",
+      "./in-obj.js",
+      "./side-effect.js",
+      "./default.js",
+      "./star.js",
+      "./multiline.js",
+      "./dyn1.js",
+      "./dyn2.js",
+      "./reall.js",
+      "./rens.js",
+      "./relist.js",
+    ],
+  );
+  // Every returned token slice matches the exact quoted literal in `src`.
+  for (const s of found) {
+    assert.equal(src.slice(s.start, s.end), s.quote + s.value + s.quote);
+  }
+});
+
+test("createModuleGraph incremental applyCompile is O(1) on 600-module graph, discovers new transitive imports, and handles removals/entry changes", async () => {
+  const rawDir = await mkdtemp(join(tmpdir(), "bls-graph-inc-"));
+  const outDir = await realpath(rawDir);
+  try {
+    const modsDir = join(outDir, "modules");
+    await mkdir(modsDir, { recursive: true });
+    const N = 600;
+    const appImports = [];
+    const written = ["modules/app.js"];
+    for (let i = 0; i < N; i++) {
+      appImports.push(`import { C${i} } from "./c${i}.js";`);
+      written.push(`modules/c${i}.js`);
+      await writeFile(
+        join(modsDir, `c${i}.js`),
+        `export const C${i} = ${i};\n$hot.module("c${i}.blsx", { onlyViews: true });\n`,
+      );
+    }
+    await writeFile(
+      join(modsDir, "app.js"),
+      `${appImports.join("\n")}\nexport const App = 1;\n$hot.module("app.blsx", { onlyViews: true });\n`,
+    );
+
+    const graph = createModuleGraph();
+    const initRes = await graph.applyCompile(outDir, { entry: "modules/app.js", written, removed: [] }, true);
+    assert.equal(initRes.action, "initial");
+    assert.equal(graph.modules.size, N + 1);
+
+    // Edit 1 leaf module: verify BFS does NOT walk the 600 unrelated modules.
+    await writeFile(
+      join(modsDir, "c250.js"),
+      `export const C250 = 2500;\n$hot.module("c250.blsx", { onlyViews: true });\n`,
+    );
+    let getCount = 0;
+    let setCount = 0;
+    const origGet = graph.modules.get.bind(graph.modules);
+    const origSet = graph.modules.set.bind(graph.modules);
+    graph.modules.get = (k) => { getCount++; return origGet(k); };
+    graph.modules.set = (k, v) => { setCount++; return origSet(k, v); };
+    const incRes = await graph.applyCompile(outDir, { entry: "modules/app.js", written: ["modules/c250.js"], removed: [] }, false);
+    graph.modules.get = origGet;
+    graph.modules.set = origSet;
+
+    assert.equal(incRes.action, "update");
+    assert.deepEqual(incRes.modules, ["/modules/c250.js?v=1"]);
+    assert.equal(setCount, 1, `expected only 1 module learned, got ${setCount}`);
+    assert.ok(getCount < 20, `expected O(1) module lookups on 600-module graph, got ${getCount}`);
+
+    // Add a new transitive chain on disk (c250 -> newA -> newB) where only c250 is listed in written.
+    await writeFile(join(modsDir, "newB.js"), `export const B = 2;\n$hot.module("newB.blsx", { onlyViews: true });\n`);
+    await writeFile(join(modsDir, "newA.js"), `import { B } from "./newB.js";\nexport const A = B;\n$hot.module("newA.blsx", { onlyViews: true });\n`);
+    await writeFile(join(modsDir, "c250.js"), `import { A } from "./newA.js";\nexport const C250 = A;\n$hot.module("c250.blsx", { onlyViews: true });\n`);
+    const transRes = await graph.applyCompile(outDir, { entry: "modules/app.js", written: ["modules/c250.js"], removed: [] }, false);
+    assert.equal(transRes.action, "update");
+    assert.ok(graph.modules.has("/modules/newA.js"), "expected newA to be discovered");
+    assert.ok(graph.modules.has("/modules/newB.js"), "expected transitive newB to be discovered");
+    assert.ok(graph.importers.get("/modules/newB.js")?.has("/modules/newA.js"));
+
+    // Removal of newB propagates to importer newA and removes newB cleanly.
+    const remRes = await graph.applyCompile(outDir, { entry: "modules/app.js", written: [], removed: ["modules/newB.js"] }, false);
+    assert.equal(remRes.action, "update");
+    assert.equal(graph.modules.has("/modules/newB.js"), false);
+    assert.deepEqual(remRes.modules, ["/modules/newA.js?v=1"]);
+
+    // Entry change triggers full discovery from the new entry.
+    await writeFile(join(modsDir, "altLeaf.js"), `export const Alt = 1;\n$hot.module("altLeaf.blsx", { onlyViews: true });\n`);
+    await writeFile(join(modsDir, "app2.js"), `import { Alt } from "./altLeaf.js";\nexport const App2 = Alt;\n$hot.module("app2.blsx", { onlyViews: true });\n`);
+    const entryRes = await graph.applyCompile(outDir, { entry: "modules/app2.js", written: ["modules/app2.js"], removed: [] }, false);
+    assert.equal(entryRes.action, "update");
+    assert.ok(graph.modules.has("/modules/app2.js"));
+    assert.ok(graph.modules.has("/modules/altLeaf.js"));
+
+    // Optional inline writtenMeta works without reading the file from disk.
+    const inlineCode = `export const Inline = 42;\n$hot.module("inline.blsx", { onlyViews: true });\n`;
+    const inlineRes = await graph.applyCompile(outDir, {
+      entry: "modules/app2.js",
+      written: ["modules/inline_only.js"],
+      removed: [],
+      writtenMeta: { "modules/inline_only.js": { code: inlineCode } },
+    }, false);
+    assert.equal(inlineRes.action, "update");
+    assert.equal(graph.getRewritten("/modules/inline_only.js"), inlineCode);
+  } finally {
+    await rm(outDir, { recursive: true, force: true, maxRetries: 10 });
+  }
+});
+
+test("createModuleGraph caches rewritten output/Buffer/ETag and invalidates on dep version, depMap, or module change", async () => {
+  const rawDir = await mkdtemp(join(tmpdir(), "bls-graph-cache-"));
+  const outDir = await realpath(rawDir);
+  try {
+    const modsDir = join(outDir, "modules");
+    await mkdir(modsDir, { recursive: true });
+    await writeFile(join(modsDir, "leaf.js"), `export const Leaf = 1;\n$hot.module("leaf.blsx", { onlyViews: true });\n`);
+    await writeFile(
+      join(modsDir, "app.js"),
+      `import { Leaf } from "./leaf.js";\nimport { x } from "pkg-a";\nexport const App = [Leaf, x];\n$hot.module("app.blsx", { onlyViews: true });\n`,
+    );
+
+    const graph = createModuleGraph();
+    await graph.applyCompile(outDir, { entry: "modules/app.js", written: ["modules/app.js", "modules/leaf.js"], removed: [] }, true);
+
+    const depMap = new Map([["pkg-a", "/@bls/deps/hash1/pkg-a.js"]]);
+    const e1 = graph.getRewrittenEntry("/modules/app.js", depMap);
+    const e2 = graph.getRewrittenEntry("/modules/app.js", depMap);
+    assert.ok(e1 && Buffer.isBuffer(e1.buf) && typeof e1.etag === "string");
+    assert.strictEqual(e1, e2, "unchanged inputs should return the cached entry object");
+    assert.match(e1.code, /from "\/@bls\/deps\/hash1\/pkg-a\.js"/);
+
+    // Bump dependency version -> cache invalidates.
+    graph.versions.set("/modules/leaf.js", 1);
+    const e3 = graph.getRewrittenEntry("/modules/app.js", depMap);
+    assert.notStrictEqual(e3, e1);
+    assert.notEqual(e3.etag, e1.etag);
+    assert.match(e3.code, /from "\.\/leaf\.js\?v=1"/);
+    assert.strictEqual(graph.getRewrittenEntry("/modules/app.js", depMap), e3);
+
+    // Mutate depMap -> cache invalidates.
+    depMap.set("pkg-a", "/@bls/deps/hash2/pkg-a.js");
+    const e4 = graph.getRewrittenEntry("/modules/app.js", depMap);
+    assert.notStrictEqual(e4, e3);
+    assert.notEqual(e4.etag, e3.etag);
+    assert.match(e4.code, /from "\/@bls\/deps\/hash2\/pkg-a\.js"/);
+
+    // Recompile module itself -> cache invalidates.
+    await writeFile(
+      join(modsDir, "app.js"),
+      `import { Leaf } from "./leaf.js";\nimport { x } from "pkg-a";\nexport const App = [Leaf, x, 2];\n$hot.module("app.blsx", { onlyViews: true });\n`,
+    );
+    await graph.applyCompile(outDir, { entry: "modules/app.js", written: ["modules/app.js"], removed: [] }, false);
+    const e5 = graph.getRewrittenEntry("/modules/app.js", depMap);
+    assert.notStrictEqual(e5, e4);
+    assert.notEqual(e5.etag, e4.etag);
+    assert.match(e5.code, /\[Leaf, x, 2\]/);
+  } finally {
+    await rm(outDir, { recursive: true, force: true, maxRetries: 10 });
+  }
 });
 
 
