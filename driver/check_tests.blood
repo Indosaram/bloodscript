@@ -230,3 +230,90 @@ export fn f(x: i32 = 20) -> i32 { x }
         assert !checked_names.contains("b.bls#unrelated")
     }
 }
+
+test "t8_nesting_leaf_text_edit_does_not_invalidate_ancestors" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/nleaf")?
+        std.sys.Fs.write("/nleaf/leaf.blsx", std.bytes.of_str("export view Leaf() { <h3>v1</h3> }\n"))?
+        std.sys.Fs.write("/nleaf/mid.blsx", std.bytes.of_str("import { Leaf } from \"./leaf.blsx\"\nexport view Mid() { <section><Leaf/></section> }\n"))?
+        std.sys.Fs.write("/nleaf/app.blsx", std.bytes.of_str("import { Mid } from \"./mid.blsx\"\nexport view App() { <main><Mid/></main> }\n"))?
+        let store = cache.Store.in_memory()
+
+        // Cold run checks all 3 view modules.
+        let g1 = hir.load("/nleaf", "app.blsx")
+        let (d1, r1) = check_nesting_cached_counted(g1, mut store, "nleaf", "c1")
+        assert d1.is_empty()
+        assert r1.len() == 3
+
+        // Pure text edit in leaf.blsx: ONLY leaf.blsx is rechecked; mid.blsx and app.blsx stay cached!
+        std.sys.Fs.write("/nleaf/leaf.blsx", std.bytes.of_str("// comment\nexport view Leaf() { <h3>v2</h3> }\n"))?
+        let g2 = hir.load("/nleaf", "app.blsx")
+        let (d2, r2) = check_nesting_cached_counted(g2, mut store, "nleaf", "c1")
+        assert d2.is_empty()
+        assert r2 == ["leaf.blsx"]
+
+        // Structural tag change in leaf.blsx: ancestors MUST be invalidated and rechecked.
+        std.sys.Fs.write("/nleaf/leaf.blsx", std.bytes.of_str("export view Leaf() { <div>bad</div> }\n"))?
+        std.sys.Fs.write("/nleaf/mid.blsx", std.bytes.of_str("import { Leaf } from \"./leaf.blsx\"\nexport view Mid() { <p><Leaf/></p> }\n"))?
+        let g3 = hir.load("/nleaf", "app.blsx")
+        let (d3, r3) = check_nesting_cached_counted(g3, mut store, "nleaf", "c1")
+        assert nest_diag_text(d3) == nest_diag_text(js.check_nesting(g3))
+        assert !d3.is_empty()
+        assert r3.len() == 3
+    }
+}
+
+test "t4_check_types_opts_par_matches_serial_and_populates_typed_defs" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/par")?
+        std.sys.Fs.write("/par/a.bls", std.bytes.of_str("""
+export fn f1(x: i32) -> i32 { x + 1 }
+export fn f2(x: i32) -> i32 { f1(x) + 2 }
+export fn f3(x: i32) -> i32 { f2(x) + 3 }
+"""))?
+        std.sys.Fs.write("/par/b.bls", std.bytes.of_str("""
+import { f1, f2, f3 } from "./a.bls"
+export fn g1() -> i32 { f1(1) }
+export fn g2() -> i32 { f2(2) }
+export fn g3() -> i32 { f3(3) }
+export fn bad() -> i32 { missing_name }
+"""))?
+        let g = hir.load("/par", "b.bls")
+        let s_ser = cache.Store.in_memory()
+        let s_par = cache.Store.in_memory()
+        let r_ser = check_types_opts(g, mut s_ser, "par", "c1", .Browser, "b.bls", "opt1")
+        let r_par = check_types_opts_par(g, mut s_par, "par", "c1", .Browser, "b.bls", "opt1")
+        assert r_ser.checked == r_par.checked
+        assert r_ser.reused == r_par.reused
+        assert nest_diag_text(r_ser.diags) == nest_diag_text(r_par.diags)
+        assert r_par.checked.len() == 7
+        assert r_par.typed_defs.len() == 7
+        assert r_par.typed_defs.get_view("a.bls#f1").is_some()
+        assert r_par.typed_defs.get_view("b.bls#g3").is_some()
+
+        // Warm run reuses all 7 definitions.
+        let r_warm = check_types_opts_par(g, mut s_par, "par", "c1", .Browser, "b.bls", "opt1")
+        assert r_warm.checked.is_empty()
+        assert r_warm.reused == 7
+        assert r_warm.typed_defs.is_empty()
+        assert nest_diag_text(r_warm.diags) == nest_diag_text(r_ser.diags)
+    }
+}
+
+test "t4_check_modules_only_fast_path" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/fast")?
+        std.sys.Fs.write("/fast/a.bls", std.bytes.of_str("export fn a_ok() -> i32 { 42 }\n"))?
+        std.sys.Fs.write("/fast/b.bls", std.bytes.of_str("import { a_ok } from \"./a.bls\"\nexport fn b_ok() -> i32 { a_ok() + 1 }\n"))?
+        let g = hir.load("/fast", "b.bls")
+        let env = types.Env.build(g)
+        let only: Set<str> = Set.new()
+        let _ = only.insert("b.bls")
+        let r = check_modules_only(g, env, only, .Browser, "b.bls", false)
+        assert r.diags.is_empty()
+        assert r.checked.len() == 1
+        assert r.checked[0].module == "b.bls" && r.checked[0].name == "b_ok"
+        assert r.typed_defs.get_view("b.bls#b_ok").is_some()
+        assert r.typed_defs.get_view("a.bls#a_ok").is_none()
+    }
+}

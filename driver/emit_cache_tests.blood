@@ -253,3 +253,81 @@ export fn f(x: i32 = 444) -> i32 { x }
         assert !b2.contains("111") && !b2.contains("222")
     }
 }
+
+test "t10_emit_all_cached_with_typed_matches_fresh" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let root = "/typedreuse"
+        std.sys.Fs.make_dir_all("$root/.bls")?
+        std.sys.Fs.write("$root/a.bls", std.bytes.of_str("export fn add(x: i32, y: i32) -> i32 { x + y }\nexport fn mul(x: i32, y: i32) -> i32 { x * y }\n"))?
+        std.sys.Fs.write("$root/b.blsx", std.bytes.of_str("import { add, mul } from \"./a.bls\"\nexport view App() { <div>{add(2, mul(3, 4))}</div> }\n"))?
+        let g = hir.load(root, "b.blsx")
+        let store = cache.Store.in_memory()
+        let checked = check_types_opts_par(g, mut store, "tr", "c1", .Browser, "b.blsx", "")
+        assert checked.diags.is_empty()
+        assert checked.typed_defs.len() == 3
+
+        let emitted = emit_all_cached_with_typed(
+            g,
+            checked.env,
+            "out",
+            "../runtime",
+            .Browser,
+            EmitOpts { hot: false, need_maps: true },
+            checked.wasm_built,
+            checked.typed_defs,
+            "c1",
+            "$root/.bls/emit.bin",
+        )
+        let fresh = emit_all(g, "out", "../runtime", .Browser, false)
+        assert_emitted_eq(emitted, fresh)
+    }
+}
+
+test "t10_emit_opts_emit_maps_false_skips_source_maps" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let root = "/nomaps"
+        std.sys.Fs.make_dir_all("$root/.bls")?
+        std.sys.Fs.write("$root/a.bls", std.bytes.of_str("export fn val() -> i32 { 7 }\n"))?
+        std.sys.Fs.write("$root/b.blsx", std.bytes.of_str("import { val } from \"./a.bls\"\nexport view App() { <p>{val()}</p> }\n"))?
+        let g = hir.load(root, "b.blsx")
+        let env = types.Env.build(g)
+        let cache_file = "$root/.bls/emit.bin"
+
+        let no_maps = emit_all_cached(
+            g,
+            env,
+            "out",
+            "../runtime",
+            .Browser,
+            EmitOpts { hot: false, need_maps: false, emit_maps: false },
+            "c1",
+            cache_file,
+        )
+        assert no_maps.diags.is_empty()
+        assert no_maps.files.len() == 2
+        for f in no_maps.files {
+            assert !f.path.ends_with(".map")
+            assert !f.text.contains("//# sourceMappingURL=")
+        }
+
+        // Switching to emit_maps: true on the same cache file must not return the no-map cached entries.
+        let with_maps = emit_all_cached(
+            g,
+            env,
+            "out",
+            "../runtime",
+            .Browser,
+            EmitOpts { hot: false, need_maps: false, emit_maps: true },
+            "c1",
+            cache_file,
+        )
+        assert with_maps.diags.is_empty()
+        assert with_maps.files.len() == 4
+        let saw_map = false
+        for f in with_maps.files {
+            if f.path.ends_with(".map") { saw_map = true }
+            if f.path.ends_with(".js") { assert f.text.contains("//# sourceMappingURL=") }
+        }
+        assert saw_map
+    }
+}

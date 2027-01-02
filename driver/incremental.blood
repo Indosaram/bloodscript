@@ -50,6 +50,14 @@ pub fn Facts.answer(f: Facts, kind: str, key: str) -> str {
     }
 }
 
+/// True when every recorded read in `entry` still has the same answer in `f`.
+pub fn Facts.entry_valid(f: Facts, entry: cache.Entry) -> bool {
+    for r in entry.reads {
+        if f.answer(r.kind, r.key) != r.answer { return false }
+    }
+    true
+}
+
 @derive(Eq, Show) pub struct Checked { pub id: hir.DefId, pub value: str, pub reused: bool }
 
 /// `run` checks one definition, records every question it asks, and returns the text to store.
