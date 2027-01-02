@@ -1655,6 +1655,120 @@ test("Windows save resilience: transient EBUSY/EPERM defers without error and an
   });
 });
 
+test("pre-bundles bare npm imports with shared chunks, rewrites /modules/*.js, serves /@bls/deps/*, and keeps leaf HMR fast", async () => {
+  await withProject({
+    "package.json": JSON.stringify({ name: "three-demo", type: "module" }),
+    "node_modules/three-lite/package.json": JSON.stringify({
+      name: "three-lite",
+      type: "module",
+      exports: { ".": "./index.js", "./addons/*": "./addons/*" },
+    }),
+    "node_modules/three-lite/index.js": `export const TOKEN = { k: 1 }; export class Scene {}\n`,
+    "node_modules/three-lite/addons/controls.js": `import { TOKEN, Scene } from "three-lite"; export const ctrl = () => ({ TOKEN, ok: new Scene() instanceof Scene });\n`,
+    "node_modules/extra-pkg/package.json": JSON.stringify({ name: "extra-pkg", type: "module", main: "index.js" }),
+    "node_modules/extra-pkg/index.js": `export const EXTRA = "yes";\n`,
+    "app.blsx": `// IMPORT: three-lite\n// IMPORT: three-lite/addons/controls.js\n// IMPORT: ./src/leaf.js\nexport const App = 1;`,
+    "src/leaf.blsx": `export const Leaf = "v0";`,
+  }, async (dir, compilerPath) => {
+    const srv = await startTestServer(dir, compilerPath, { debounceMs: 0 });
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      let cursor = (await sse.nextEvent((e) => e.type === "hello")).index + 1;
+
+      const appRes = await fetch(`${srv.url}/modules/app.js`);
+      assert.equal(appRes.status, 200);
+      const appCode = await appRes.text();
+      assert.doesNotMatch(appCode, /from "three-lite"/);
+      assert.doesNotMatch(appCode, /from "three-lite\/addons\/controls\.js"/);
+
+      const depUrls = [...appCode.matchAll(/from "(\/@bls\/deps\/[^"]+)"/g)].map((m) => m[1]);
+      assert.equal(depUrls.length, 2, `expected 2 rewritten dep URLs in:\n${appCode}`);
+
+      // Both pre-bundled entries and their shared chunk are served with immutable cache headers.
+      const bodies = [];
+      for (const u of depUrls) {
+        const r = await fetch(`${srv.url}${u}`);
+        assert.equal(r.status, 200, `failed to fetch ${u}`);
+        assert.match(r.headers.get("content-type") || "", /javascript/);
+        assert.match(r.headers.get("cache-control") || "", /immutable/);
+        bodies.push(await r.text());
+      }
+      const chunkMatch = bodies[0].match(/from "(\.\/chunk-[^"]+)"/);
+      assert.ok(chunkMatch, `expected shared chunk import in:\n${bodies[0]}`);
+      const depBase = depUrls[0].split("?")[0].replace(/\/[^/]+$/, "");
+      const chunkRes = await fetch(`${srv.url}${depBase}/${chunkMatch[1].slice(2)}`);
+      assert.equal(chunkRes.status, 200);
+      assert.match(await chunkRes.text(), /TOKEN/);
+
+      // Editing a view-only leaf still hot-updates without reloading or re-bundling deps.
+      await writeFile(join(dir, "src/leaf.blsx"), `export const Leaf = "v1";`);
+      const evLeaf = await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor });
+      cursor = evLeaf.index + 1;
+      assert.equal(evLeaf.event.type, "update");
+
+      // Adding a new bare npm import triggers a clean reload and rewrites the new specifier.
+      await writeFile(
+        join(dir, "app.blsx"),
+        `// IMPORT: three-lite\n// IMPORT: three-lite/addons/controls.js\n// IMPORT: extra-pkg\n// IMPORT: ./src/leaf.js\nexport const App = 2;`,
+      );
+      const evAdd = await sse.nextEvent((e) => e.type === "reload" || e.type === "error", { from: cursor });
+      assert.equal(evAdd.event.type, "reload");
+      const appCode2 = await (await fetch(`${srv.url}/modules/app.js`)).text();
+      const depUrls2 = [...appCode2.matchAll(/from "(\/@bls\/deps\/[^"]+)"/g)].map((m) => m[1]);
+      assert.equal(depUrls2.length, 3);
+      for (const u of depUrls2) {
+        const r = await fetch(`${srv.url}${u}`);
+        assert.equal(r.status, 200);
+      }
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+test("reports E_DEV_DEP error for missing npm package and recovers when package.json changes", async () => {
+  await withProject({
+    "package.json": JSON.stringify({ name: "recover-demo", type: "module" }),
+    "app.blsx": `// IMPORT: late-pkg\nexport const App = 1;`,
+  }, async (dir, compilerPath) => {
+    const srv = await startTestServer(dir, compilerPath, { debounceMs: 0 });
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      const errEv = await sse.nextEvent((e) => e.type === "error");
+      assert.equal(errEv.event.errors[0]?.code, "E_DEV_DEP");
+      const cursor = errEv.index + 1;
+
+      await mkdir(join(dir, "node_modules/late-pkg"), { recursive: true });
+      await writeFile(
+        join(dir, "node_modules/late-pkg/package.json"),
+        JSON.stringify({ name: "late-pkg", type: "module", main: "index.js" }),
+      );
+      await writeFile(join(dir, "node_modules/late-pkg/index.js"), `export const READY = 1;\n`);
+      await writeFile(
+        join(dir, "package.json"),
+        JSON.stringify({ name: "recover-demo", type: "module", dependencies: { "late-pkg": "1.0.0" } }),
+      );
+
+      const recEv = await sse.nextEvent((e) => e.type === "reload" || e.type === "ok", { from: cursor });
+      assert.equal(recEv.event.type, "reload");
+
+      const appCode = await (await fetch(`${srv.url}/modules/app.js`)).text();
+      const m = appCode.match(/from "(\/@bls\/deps\/[^"]+)"/);
+      assert.ok(m, `expected rewritten dep URL after recovery:\n${appCode}`);
+      const depRes = await fetch(`${srv.url}${m[1]}`);
+      assert.equal(depRes.status, 200);
+      assert.match(await depRes.text(), /READY/);
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+
 
 
 

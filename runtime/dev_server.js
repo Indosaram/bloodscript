@@ -9,6 +9,7 @@ import { dirname, extname, join, posix, relative, resolve, sep } from "node:path
 import { fileURLToPath } from "node:url";
 import { createAppServerManager } from "./dev_app_server.js";
 import { OVERLAY_CSS } from "./dev_client.js";
+import { createDepBundler, DEP_MANIFEST_FILES, isBareSpecifier } from "./dev_deps.js";
 import { createDevPages, injectDevClient } from "./dev_pages.js";
 import { proxyHttp } from "./proxy.js";
 
@@ -587,24 +588,38 @@ export function parseModuleMeta(code, moduleUrl) {
   const m = ONLY_VIEWS_RE.exec(code);
   const onlyViews = m ? m[1] === "true" : false;
   const imports = new Set();
+  const bareImports = new Set();
   const specs = [];
   for (const tok of scanImports(code)) {
+    const { base, hash } = splitSpec(tok.value);
+    if (isBareSpecifier(tok.value)) {
+      bareImports.add(base);
+      specs.push({ start: tok.start, end: tok.end, quote: tok.quote, base, hash, target: null, bare: base });
+      continue;
+    }
     const target = resolveImportUrl(moduleUrl, tok.value);
     if (target && target.startsWith("/modules/")) imports.add(target);
     if (target && !target.startsWith("/runtime/")) {
-      const { base, hash } = splitSpec(tok.value);
-      specs.push({ start: tok.start, end: tok.end, quote: tok.quote, base, hash, target });
+      specs.push({ start: tok.start, end: tok.end, quote: tok.quote, base, hash, target, bare: null });
     }
   }
-  return { onlyViews, imports, code, specs };
+  return { onlyViews, imports, bareImports, code, specs };
 }
 
-function rewriteFromSpecs(code, specs, versions) {
+function rewriteFromSpecs(code, specs, versions, depMap) {
   if (specs.length === 0) return code;
   let out = "";
   let pos = 0;
   let changed = false;
   for (const s of specs) {
+    if (s.bare) {
+      const mapped = depMap?.get(s.bare);
+      if (!mapped) continue;
+      out += code.slice(pos, s.start) + s.quote + mapped + s.hash + s.quote;
+      pos = s.end;
+      changed = true;
+      continue;
+    }
     const v = versions.get(s.target) || 0;
     if (v <= 0) continue;
     out += code.slice(pos, s.start) + s.quote + s.base + "?v=" + v + s.hash + s.quote;
@@ -614,8 +629,8 @@ function rewriteFromSpecs(code, specs, versions) {
   return changed ? out + code.slice(pos) : code;
 }
 
-export function rewriteImports(code, moduleUrl, versions) {
-  return rewriteFromSpecs(code, parseModuleMeta(code, moduleUrl).specs, versions);
+export function rewriteImports(code, moduleUrl, versions, depMap) {
+  return rewriteFromSpecs(code, parseModuleMeta(code, moduleUrl).specs, versions, depMap);
 }
 
 function toModuleUrl(relPath) {
@@ -786,10 +801,20 @@ export function createModuleGraph() {
     return { action: "update", modules: updateModules, serverChanged };
   }
 
-  function getRewritten(url) {
+  function getRewritten(url, depMap) {
     const meta = modules.get(url);
     if (!meta || meta.code === undefined) return null;
-    return rewriteFromSpecs(meta.code, meta.specs, versions);
+    return rewriteFromSpecs(meta.code, meta.specs, versions, depMap);
+  }
+
+  function getBareImports() {
+    const out = new Set();
+    for (const meta of modules.values()) {
+      if (meta.bareImports) {
+        for (const spec of meta.bareImports) out.add(spec);
+      }
+    }
+    return out;
   }
 
   return {
@@ -800,6 +825,7 @@ export function createModuleGraph() {
     set entry(v) { entry = v; },
     applyCompile,
     getRewritten,
+    getBareImports,
   };
 }
 
@@ -984,6 +1010,7 @@ export async function startDevServer(options = {}) {
   const readSourceFile = options.readFile || readFile;
 
   const graph = createModuleGraph();
+  const depBundler = createDepBundler({ rootDir: realRoot, outDir, bunCmd: options.bunCmd });
   const wsClients = new Set();
   // Counts up from the time of the start, so that a page from before a restart sees another number.
   let build = Date.now();
@@ -1007,6 +1034,9 @@ export async function startDevServer(options = {}) {
   let lateTimer = null;
   let publicReloadTimer = null;
   let staticReloadTimer = null;
+  let depsReloadTimer = null;
+  let depsSyncing = false;
+  let depsResyncPending = false;
   const pendingChanged = new Set();
   let pendingFull = false;
   const watchedSources = new Set();
@@ -1450,6 +1480,23 @@ export async function startDevServer(options = {}) {
           const hadError = lastErrors !== null;
           lastErrors = null;
           const res = await graph.applyCompile(outDir, msg, isInitial);
+          const bareSpecs = graph.getBareImports();
+          if (bareSpecs.size > 0 || depBundler.hash || depBundler.lastError) {
+            const depRes = await depBundler.sync(bareSpecs, false);
+            if (closing) break;
+            if (!depRes.ok) {
+              await syncWatchers();
+              await finishDigests();
+              hasCompletedInitial = true;
+              build++;
+              lastErrors = [depRes.error];
+              broadcast({ type: "error", build, errors: lastErrors });
+              continue;
+            }
+            if (depRes.changed && !isInitial) {
+              res.action = "reload";
+            }
+          }
           const nextPages = Array.isArray(msg.pages) ? msg.pages : currentPages;
           const pagesListChanged = nextPages.length !== currentPages.length || nextPages.some((p, i) => p !== currentPages[i]);
           currentPages = nextPages;
@@ -1626,6 +1673,51 @@ export async function startDevServer(options = {}) {
     staticReloadTimer.unref?.();
   }
 
+  async function runDepsResync() {
+    if (depsSyncing || closing) {
+      depsResyncPending = true;
+      return;
+    }
+    depsSyncing = true;
+    try {
+      do {
+        depsResyncPending = false;
+        const specs = graph.getBareImports();
+        if (specs.size === 0 && !depBundler.lastError) break;
+        sentAt = Date.now();
+        const hadDepErr = lastErrors?.some((e) => e.code === "E_DEV_DEP") ?? false;
+        const depRes = await depBundler.sync(specs, true);
+        if (closing) break;
+        if (!depRes.ok) {
+          build++;
+          lastErrors = [depRes.error];
+          broadcast({ type: "error", build, errors: lastErrors });
+        } else if (depRes.changed) {
+          if (hadDepErr) lastErrors = null;
+          build++;
+          broadcast({ type: "reload", build });
+        } else if (hadDepErr) {
+          lastErrors = null;
+          build++;
+          broadcast({ type: "ok", build });
+        }
+      } while (depsResyncPending && !closing);
+    } finally {
+      depsSyncing = false;
+    }
+  }
+
+  function scheduleDepsReload() {
+    if (closing) return;
+    if (graph.getBareImports().size === 0 && !depBundler.lastError) return;
+    if (depsReloadTimer) clearTimeout(depsReloadTimer);
+    depsReloadTimer = setTimeout(() => {
+      depsReloadTimer = null;
+      if (!closing) runDepsResync();
+    }, Math.max(debounceMs, 25));
+    depsReloadTimer.unref?.();
+  }
+
   async function scanDirForSources(absDir, relDir) {
     try {
       const entries = await readdir(absDir, { withFileTypes: true });
@@ -1735,6 +1827,11 @@ export async function startDevServer(options = {}) {
 
     if (rel.endsWith(".bls") || rel.endsWith(".blsx") || rel === "bls.toml") {
       scheduleCompile(rel);
+      return;
+    }
+
+    if (DEP_MANIFEST_FILES.has(rel)) {
+      scheduleDepsReload();
       return;
     }
 
@@ -1921,6 +2018,37 @@ export async function startDevServer(options = {}) {
         return;
       }
 
+      // Pre-bundled npm dependencies served from <outDir>/_deps/<hash>/<file>
+      if (pathname.startsWith("/@bls/deps/")) {
+        if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
+        const rel = pathname.slice("/@bls/deps/".length);
+        if (!rel) { sendError(req, res, 404, "not found"); return; }
+        const found = await resolveSafeFile(depBundler.depsDir, rel);
+        if (found.status !== 200) {
+          sendError(req, res, found.status, found.status === 403 ? "forbidden" : "not found");
+          return;
+        }
+        const ext = extname(found.path).toLowerCase();
+        const ct = MIME[ext] || "application/octet-stream";
+        const data = await readFile(found.path);
+        const etag = makeEtag(data);
+        const headers = {
+          "content-type": ct,
+          "cache-control": "public, max-age=31536000, immutable",
+          etag,
+        };
+        if (req.headers["if-none-match"] === etag) {
+          res.writeHead(304, headers);
+          res.end();
+          return;
+        }
+        headers["content-length"] = data.length;
+        res.writeHead(200, headers);
+        if (req.method === "HEAD") res.end();
+        else res.end(data);
+        return;
+      }
+
       // Island bootstrap script served at /islands/start.js from .bls/dev/out/modules/islands_start.js
       if (pathname === "/islands/start.js") {
         if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
@@ -1930,7 +2058,7 @@ export async function startDevServer(options = {}) {
           return;
         }
         const rawCode = await readFile(found.path, "utf8");
-        const rewritten = rewriteImports(rawCode, pathname, graph.versions);
+        const rewritten = rewriteImports(rawCode, pathname, graph.versions, depBundler.map);
         sendWithEtag(req, res, 200, MIME[".js"], rewritten);
         return;
       }
@@ -1942,7 +2070,7 @@ export async function startDevServer(options = {}) {
         if (!rel) { sendError(req, res, 404, "not found"); return; }
         const ext = extname(pathname).toLowerCase();
         if (ext === ".js" || ext === ".mjs") {
-          const cached = graph.getRewritten(pathname);
+          const cached = graph.getRewritten(pathname, depBundler.map);
           if (cached !== null) {
             const st = await lstat(join(outDir, "modules", rel)).catch(() => null);
             if (!st) { sendError(req, res, 404, "not found"); return; }
@@ -1961,7 +2089,7 @@ export async function startDevServer(options = {}) {
         const ct = MIME[fileExt] || "application/octet-stream";
         if (fileExt === ".js" || fileExt === ".mjs") {
           const rawCode = await readFile(found.path, "utf8");
-          const rewritten = rewriteImports(rawCode, pathname, graph.versions);
+          const rewritten = rewriteImports(rawCode, pathname, graph.versions, depBundler.map);
           sendWithEtag(req, res, 200, ct, rewritten);
         } else {
           const data = await readFile(found.path);
@@ -2275,6 +2403,7 @@ export async function startDevServer(options = {}) {
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
     if (publicReloadTimer) { clearTimeout(publicReloadTimer); publicReloadTimer = null; }
     if (staticReloadTimer) { clearTimeout(staticReloadTimer); staticReloadTimer = null; }
+    if (depsReloadTimer) { clearTimeout(depsReloadTimer); depsReloadTimer = null; }
 
     if (devPages) {
       const dp = devPages;

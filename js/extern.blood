@@ -2,17 +2,38 @@
 namespace js
 
 /// `item` is the `extern module` of the definition.
-fn extern_module(env: types.Env, mut g: Gen, source: str, members: Vec<syntax.ExternMember>) {
+/// On the server (`g.server`), unexported extern bindings that nothing in the emitted server
+/// module references are omitted so browser-only modules are never imported during SSR.
+fn extern_module(env: types.Env, mut g: Gen, source: str, members: Vec<syntax.ExternMember>, exported: bool) {
+    let active: Vec<syntax.ExternMember> = []
+    let needs_target = false
+    for m in members {
+        let .Fn { decl, kind } = m else { continue }
+        if g.server && !exported && !g.local_refs.contains(decl.name.text) { continue }
+        let id = hir.DefId { module: g.module.clone(), name: decl.name.text.clone() }
+        let .Some(meaning) = env.meanings.get_view(types.def_key(id)) else { continue }
+        let .ExternFn { info } = meaning.to_owned() else { continue }
+        let uses_target = match kind {
+            .Method => false,
+            .Prop => info.sig.params.len() != 1,
+            .New | .Fn => true,
+        }
+        if uses_target { needs_target = true }
+        active.push(m.clone())
+    }
+    if g.server && active.is_empty() { return }
     let target = if types.extern_global(source) is .Some(path) {
         let at = "globalThis"
         for p in path { at.push("?.$p") }
         at
-    } else {
+    } else if !g.server || needs_target {
         let alias = "$$j${g.externs.len()}"
         g.externs.push(source.clone())
         alias
+    } else {
+        "undefined"
     }
-    for m in members {
+    for m in active {
         let .Fn { decl, kind } = m else { continue }
         let id = hir.DefId { module: g.module.clone(), name: decl.name.text.clone() }
         let .Some(meaning) = env.meanings.get_view(types.def_key(id)) else { continue }

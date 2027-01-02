@@ -1270,7 +1270,21 @@ fn view_fn(env: types.Env, mut g: Gen, b: types.TBody, raw_name: str, bounds: Ve
     } else {
         g.line("${gen_mark(b.body.span)}export function $name($param_list) {")
     }
-    if b.body.tail is .Some(tail) && !(tail.view().kind is .Markup { .. }) && tail.view().ty != .Never {
+    if g.server {
+        let skip = view_server_skip_stmts(b)
+        if b.body.tail is .Some(tail) && !(tail.view().kind is .Markup { .. }) && tail.view().ty != .Never {
+            for i in 0..b.body.stmts.len() {
+                if !skip.contains(i) { stmt(env, mut g, b.body.stmts[i]) }
+            }
+            let shown = view_block(env, mut g, [.Dynamic { value: tail.view().to_owned() }])
+            g.line("return $shown;")
+        } else {
+            for i in 0..b.body.stmts.len() {
+                if !skip.contains(i) { stmt(env, mut g, b.body.stmts[i]) }
+            }
+            if b.body.tail is .Some(e) { into(env, mut g, e.view(), .Return) }
+        }
+    } else if b.body.tail is .Some(tail) && !(tail.view().kind is .Markup { .. }) && tail.view().ty != .Never {
         // A view that chooses what to show chooses again when what it read changes.
         for s in b.body.stmts { stmt(env, mut g, s) }
         let shown = view_block(env, mut g, [.Dynamic { value: tail.view().to_owned() }])
@@ -1280,4 +1294,186 @@ fn view_fn(env: types.Env, mut g: Gen, b: types.TBody, raw_name: str, bounds: Ve
     g.views.push(g.uses.clone())
     g.reads = Map.new()
     g.dicts = []
+}
+
+/// On the server, skip pure `let f = fn(...) { ... }` / `let f = fn_ref` bindings in a view body
+/// that are only used by stripped client-only attributes (`ref`, `on:*`, `effect`, `<Portal>`).
+priv fn view_server_skip_stmts(b: types.TBody) -> Set<u64> {
+    let live: Set<u64> = Set.new()
+    let skip: Set<u64> = Set.new()
+    if b.body.tail is .Some(t) { server_collect_expr_locals(t.view(), mut live) }
+    let i = b.body.stmts.len()
+    while i > 0 {
+        i -= 1
+        let s = b.body.stmts[i]
+        if s.kind is .Effect { .. } {
+            // Keep `.Effect` unskipped so `stmt` still records `view_browser_only`,
+            // while ignoring locals read inside it for server dead-closure liveness.
+            continue
+        }
+        if s.kind is .Let { pattern, value, otherwise } && otherwise.is_none() {
+            if pattern.kind is .Bind { local } && b.locals[local].kind == .Let && !live.contains(local) {
+                if value.kind is .Closure { .. } | .FnRef { .. } {
+                    let _ = skip.insert(i)
+                    continue
+                }
+            }
+        }
+        server_collect_stmt_locals(s, mut live)
+    }
+    skip
+}
+
+priv fn server_collect_block_locals(b: types.TBlock, mut live: Set<u64>) {
+    for s in b.stmts { server_collect_stmt_locals(s, mut live) }
+    if b.tail is .Some(t) { server_collect_expr_locals(t.view(), mut live) }
+}
+
+priv fn server_collect_stmt_locals(s: types.TStmt, mut live: Set<u64>) {
+    match s.kind {
+        .Let { value, otherwise, .. } => {
+            server_collect_expr_locals(value, mut live)
+            if otherwise is .Some(o) { server_collect_block_locals(o, mut live) }
+        }
+        .Reactive { value, .. } => server_collect_expr_locals(value, mut live),
+        .Effect { .. } => {}
+        .Assign { target, value, .. } => {
+            server_collect_expr_locals(target, mut live)
+            server_collect_expr_locals(value, mut live)
+        }
+        .Return { value } => { if value is .Some(v) { server_collect_expr_locals(v, mut live) } }
+        .Fail { value } | .Expr { value } => server_collect_expr_locals(value, mut live),
+        .For { iter, body, .. } => {
+            server_collect_expr_locals(iter, mut live)
+            server_collect_block_locals(body, mut live)
+        }
+        .While { cond, body } => {
+            server_collect_expr_locals(cond, mut live)
+            server_collect_block_locals(body, mut live)
+        }
+        .Break | .Continue | .Error => {}
+    }
+}
+
+priv fn server_collect_expr_locals(e: types.TExpr, mut live: Set<u64>) {
+    match e.kind {
+        .Local { id } => { let _ = live.insert(id) }
+        .Interp { parts } => {
+            for p in parts {
+                if p is .Show { value } { server_collect_expr_locals(value, mut live) }
+            }
+        }
+        .FnRef { callee } => {
+            if callee is .Value { callee: inner } { server_collect_expr_locals(inner.view(), mut live) }
+        }
+        .Tuple { items } | .List { items } => {
+            for x in items { server_collect_expr_locals(x, mut live) }
+        }
+        .Struct { fields, base, .. } => {
+            for f in fields { server_collect_expr_locals(f.value, mut live) }
+            if base is .Some(b) { server_collect_expr_locals(b.view(), mut live) }
+        }
+        .Variant { fields, .. } => {
+            for f in fields { server_collect_expr_locals(f.value, mut live) }
+        }
+        .Field { target, .. } => server_collect_expr_locals(target.view(), mut live),
+        .Index { target, index } => {
+            server_collect_expr_locals(target.view(), mut live)
+            server_collect_expr_locals(index.view(), mut live)
+        }
+        .Call { callee, args, .. } => {
+            if callee is .Value { callee: inner } { server_collect_expr_locals(inner.view(), mut live) }
+            for a in args { server_collect_expr_locals(a, mut live) }
+        }
+        .Propagate { inner, .. } | .Not { inner } | .Neg { inner } | .Await { inner } | .ToDyn { inner, .. } => {
+            server_collect_expr_locals(inner.view(), mut live)
+        }
+        .Coalesce { left, right, .. } | .Binary { left, right, .. } => {
+            server_collect_expr_locals(left.view(), mut live)
+            server_collect_expr_locals(right.view(), mut live)
+        }
+        .If { cond, then, otherwise } => {
+            match cond.view() {
+                .Expr { value } | .Let { value, .. } => server_collect_expr_locals(value, mut live),
+            }
+            server_collect_block_locals(then, mut live)
+            if otherwise is .Some(o) { server_collect_expr_locals(o.view(), mut live) }
+        }
+        .Match { subject, arms } => {
+            server_collect_expr_locals(subject.view(), mut live)
+            for a in arms {
+                if a.guard is .Some(g) { server_collect_expr_locals(g, mut live) }
+                server_collect_expr_locals(a.body, mut live)
+            }
+        }
+        .Closure { body, .. } => server_collect_block_locals(body, mut live),
+        .Provide { layers, body } => {
+            for l in layers {
+                for a in l.args { server_collect_expr_locals(a, mut live) }
+            }
+            server_collect_block_locals(body, mut live)
+        }
+        .Try { body, arms, .. } => {
+            server_collect_block_locals(body, mut live)
+            for a in arms {
+                if a.guard is .Some(g) { server_collect_expr_locals(g, mut live) }
+                server_collect_expr_locals(a.body, mut live)
+            }
+        }
+        .Block { block: b } => server_collect_block_locals(b, mut live),
+        .Markup { node } => server_collect_markup_locals(node.view(), mut live),
+        .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } | .Unit | .Const { .. } | .Error => {}
+    }
+}
+
+priv fn server_collect_markup_locals(n: types.TMarkup, mut live: Set<u64>) {
+    match n {
+        .Text { .. } | .Portal { .. } => {}
+        .Fragment { children } | .Head { children } => {
+            for c in children { server_collect_markup_locals(c, mut live) }
+        }
+        .Dynamic { value } => server_collect_expr_locals(value, mut live),
+        .Element { attrs, children, .. } => {
+            for a in attrs {
+                if a.space is .On | .Prop | .Style | .Spread { continue }
+                if a.space == .Plain && a.name == "ref" { continue }
+                if a.space == .Bind && !(a.name == "value" || a.name == "checked") { continue }
+                server_collect_expr_locals(a.value, mut live)
+            }
+            for c in children { server_collect_markup_locals(c, mut live) }
+        }
+        .View { props, .. } => {
+            for p in props { server_collect_expr_locals(p.value, mut live) }
+        }
+        .For { each, key, body, row_height, fallback } => {
+            server_collect_expr_locals(each, mut live)
+            server_collect_expr_locals(key, mut live)
+            server_collect_expr_locals(body, mut live)
+            if row_height is .Some(h) { server_collect_expr_locals(h, mut live) }
+            if fallback is .Some(f) { server_collect_expr_locals(f, mut live) }
+        }
+        .Show { when, fallback, children } => {
+            server_collect_expr_locals(when, mut live)
+            if fallback is .Some(f) { server_collect_expr_locals(f, mut live) }
+            for c in children { server_collect_markup_locals(c, mut live) }
+        }
+        .Suspense { fallback, error, children } => {
+            server_collect_expr_locals(fallback, mut live)
+            if error is .Some(e) { server_collect_expr_locals(e, mut live) }
+            for c in children { server_collect_markup_locals(c, mut live) }
+        }
+        .Island { view, .. } => server_collect_markup_locals(view.view(), mut live),
+        .Key { by, children } => {
+            server_collect_expr_locals(by, mut live)
+            for c in children { server_collect_markup_locals(c, mut live) }
+        }
+        .ErrorBoundary { fallback, children } => {
+            server_collect_expr_locals(fallback, mut live)
+            for c in children { server_collect_markup_locals(c, mut live) }
+        }
+        .JsonLd { data, key } => {
+            server_collect_expr_locals(data, mut live)
+            if key is .Some(k) { server_collect_expr_locals(k, mut live) }
+        }
+    }
 }

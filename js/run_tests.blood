@@ -729,8 +729,10 @@ test "t8_serve_tests_pass" {
 
 test "t8_dev_server_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_server.test.js"])?.contains("# pass 29\n")
-        assert run_program("bun", ["test", "runtime/dev_server.test.js"])?.contains(" 29 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_server.test.js"])?.contains("# pass 31\n")
+        assert run_program("bun", ["test", "runtime/dev_server.test.js"])?.contains(" 31 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_deps.test.js"])?.contains("# pass 3\n")
+        assert run_program("bun", ["test", "runtime/dev_deps.test.js"])?.contains(" 3 pass")
     }
 }
 

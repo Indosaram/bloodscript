@@ -20,6 +20,8 @@ struct Gen {
     imports: Vec<str>,
     /// JavaScript modules read by this one; the alias of number N is `$jN`.
     externs: Vec<str>,
+    /// Local definition names referenced via `g.item(g.module, name)` while emitting.
+    local_refs: Set<str>,
     /// Statement text being built, innermost last.
     bufs: Vec<str>,
     locals: Vec<types.Local>,
@@ -64,7 +66,7 @@ struct Gen {
 
 fn Gen.new(module: str) -> Gen {
     Gen {
-        module: module.clone(), imports: [], externs: [], bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", outer_ctx: "", outer_services: [], dicts: [], reads: Map.new(), arms: [], deps: [], row_id: .None, selectors: Map.new(), server: false, tests: .None, hot: false, signal_counts: Map.new(),
+        module: module.clone(), imports: [], externs: [], local_refs: Set.new(), bufs: [""], locals: [], temps: 0, ctx: "$$.noCtx", outer_ctx: "", outer_services: [], dicts: [], reads: Map.new(), arms: [], deps: [], row_id: .None, selectors: Map.new(), server: false, tests: .None, hot: false, signal_counts: Map.new(),
         uses: view_use(module, ""), views: [],
         templates: "", template_count: 0, template_map: Map.new(),
         autos: Map.new(), maker_code: "", shared_code: "", diags: [], wasm: .None, uses_wasm: false, uses_window: false, lifted: Set.new(),
@@ -230,7 +232,10 @@ fn gen_val(code: str) -> Val { Val { code: code.clone(), stable: false } }
 fn Gen.item(mut g: Gen, module: str, name: str) -> str {
     let safe = gen_ident(name)
     if module == "std" { return "$$.$safe" }
-    if module == g.module { return safe }
+    if module == g.module {
+        let _ = g.local_refs.insert(name.clone())
+        return safe
+    }
     for i in 0..g.imports.len() { if g.imports[i] == module { return "$$m$i.$safe" } }
     g.imports.push(module.clone())
     "$$m${g.imports.len() - 1}.$safe"

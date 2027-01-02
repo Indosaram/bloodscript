@@ -225,3 +225,101 @@ test "t9_import_as_js_server_island_and_wasm" {
         }
     }
 }
+
+/// Unexported browser-only externs referenced only by ref, effect, event handlers, dead view closures,
+/// or private client-only helpers are stripped from Mode.Server output so SSR never imports them.
+test "t7_server_strips_unused_browser_externs" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let out = "out/test-server-extern-strip"
+        std.sys.Fs.make_dir_all("$out/src")?
+        std.sys.Fs.make_dir_all("$out/server")?
+        std.sys.Fs.make_dir_all("$out/browser")?
+
+        // Crashes immediately if imported on the server.
+        std.sys.Fs.write("$out/src/browser_only.js", std.bytes.of_str("throw new Error(\"browser_only must not load on SSR\");\nexport function mount(el) { return { el }; }\nexport function pulse(n) { return n; }\nexport function dispose(h) {}\n"))?
+        std.sys.Fs.write("$out/src/ssr_used.js", std.bytes.of_str("export function ssr_label() { return \"SSR_OK\"; }\n"))?
+        std.sys.Fs.write("$out/src/exported_ext.js", std.bytes.of_str("export function api_ping() { return \"PONG\"; }\n"))?
+
+        let app = std.text.join([
+            "import { DomNode, on_cleanup } from \"std/web\"",
+            "extern module \"./browser_only.js\" {",
+            "    type Handle",
+            "    fn mount(el: DomNode) -> Handle",
+            "    fn pulse(n: i32) -> i32",
+            "    fn dispose(h: Handle)",
+            "}",
+            "extern module \"./ssr_used.js\" {",
+            "    fn ssr_label() -> str",
+            "}",
+            "export extern module \"./exported_ext.js\" {",
+            "    fn api_ping() -> str",
+            "}",
+            "fn init_canvas(el: DomNode) {",
+            "    let h = mount(el)",
+            "    on_cleanup(fn() { dispose(h) })",
+            "}",
+            "export view App() {",
+            "    signal n = 1",
+            "    let on_mount = fn(el: DomNode) { init_canvas(el) }",
+            "    let on_tap = fn() { let _ = pulse(n) }",
+            "    effect { let _ = pulse(n) }",
+            "    <main><p>{ssr_label()}</p><canvas ref={on_mount}></canvas><button on:click={on_tap}>Go</button></main>",
+            "}",
+        ], "\n")
+        std.sys.Fs.write("$out/src/app.blsx", std.bytes.of_str("$app\n"))?
+
+        let g = hir.load("$out/src", "app.blsx")
+        assert g.diags.is_empty()
+        let env = types.Env.build(g)
+        assert env.diags.is_empty()
+        let uses_srv: Map<str, ViewUse> = Map.new()
+        let uses_br: Map<str, ViewUse> = Map.new()
+        for m in g.modules {
+            let defs: Vec<types.TypedDef> = []
+            for d in m.defs {
+                let t = types.check_def(env, m, d)
+                for x in t.diags { assert "${m.path}:${x.code}: ${x.message}" == "" }
+                defs.push(move t)
+            }
+            let s = emit_module(env, m, defs, "../../../runtime/index.js", Mode.Server, .None, mut uses_srv, false)
+            assert s.diags.is_empty()
+            let srv_js = render_marked(s.code, m.source).code
+            assert !srv_js.contains("browser_only")
+            assert !srv_js.contains("init_canvas")
+            assert !srv_js.contains("on_mount")
+            assert !srv_js.contains("App.static = true")
+            assert srv_js.contains("ssr_used.js")
+            assert srv_js.contains("exported_ext.js")
+            std.sys.Fs.write("$out/server/${s.path}", std.bytes.of_str(srv_js))?
+
+            let b = emit_module(env, m, defs, "../../../runtime/index.js", Mode.Browser, .None, mut uses_br, false)
+            assert b.diags.is_empty()
+            let br_js = render_marked(b.code, m.source).code
+            assert br_js.contains("browser_only.js")
+            assert br_js.contains("init_canvas")
+            std.sys.Fs.write("$out/browser/${b.path}", std.bytes.of_str(br_js))?
+        }
+        for x in g.externs {
+            if !x.path.is_empty() {
+                let data = std.sys.Fs.read("$out/src/${x.path}")?
+                std.sys.Fs.write("$out/server/${x.path}", data)?
+                std.sys.Fs.write("$out/browser/${x.path}", data)?
+            }
+        }
+
+        let driver = std.text.join([
+            "import assert from \"node:assert/strict\";",
+            "import { App, api_ping } from \"./server/app.js\";",
+            "import * as $$ from \"../../runtime/index.js\";",
+            "const html = $$.renderToString(App, { std$$Clock: { now_ms: () => 0 } }, {});",
+            "assert(html.includes(\"SSR_OK\"));",
+            "assert(html.includes(\"<canvas></canvas>\"));",
+            "assert.equal(api_ping($$.noCtx), \"PONG\");",
+            "console.log(\"ok\");",
+        ], "\n")
+        std.sys.Fs.write("$out/run.mjs", std.bytes.of_str("$driver\n"))?
+        for tool in ["node", "bun"] {
+            assert server_run(tool, ["$out/run.mjs"])? == "ok\n"
+        }
+    }
+}
