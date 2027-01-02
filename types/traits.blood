@@ -372,7 +372,13 @@ priv fn traits_merge_sorted(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
     out
 }
 
-priv fn traits_inherent_indices(env: Env, rty: Ty) -> Vec<u64> {
+priv fn traits_inherent_indices(env: Env, rty: Ty, name: str, has_self: bool) -> Vec<u64> {
+    if rty is .Var { .. } {
+        if has_self {
+            return if env.inherent_impls_by_method.get_view(name) is .Some(xs) { xs.to_owned() } else { [] }
+        }
+        return if env.inherent_impls_by_static.get_view(name) is .Some(xs) { xs.to_owned() } else { [] }
+    }
     let key = bare_type_name(rty)
     if key.is_empty() || key == "*" {
         return if env.inherent_impls.get_view("*") is .Some(ws) { ws.to_owned() } else { [] }
@@ -516,7 +522,7 @@ pub fn find_method(env: Env, mut cx: Cx, ty: Ty, name: str, span: syntax.Span) -
 
     // 3. Inherent impls first
     let visited: Vec<str> = []
-    for idx in traits_inherent_indices(env, rty) {
+    for idx in traits_inherent_indices(env, rty, name, true) {
         let imp = env.impls[idx]
         if traits_find_fn_in_list(imp.methods, name, true) is .Some(m) {
             if traits_try_match_impl(env, mut cx, imp, rty, 0, mut visited) is .Some(im) {
@@ -592,7 +598,7 @@ pub fn find_static(env: Env, mut cx: Cx, ty: Ty, name: str) -> Option<MethodMatc
     let bare = traits_bare_type_name(rty)
     if !bare.is_empty() { cx.ask("impls", bare) }
     let visited: Vec<str> = []
-    for idx in traits_inherent_indices(env, rty) {
+    for idx in traits_inherent_indices(env, rty, name, false) {
         let imp = env.impls[idx]
         if traits_find_fn_in_list(imp.methods, name, false) is .Some(m) {
             if traits_try_match_impl(env, mut cx, imp, rty, 0, mut visited) is .Some(im) {
