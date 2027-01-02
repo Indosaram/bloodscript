@@ -9,7 +9,7 @@ import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createModuleGraph, isAllowedWsOrigin, parseModuleMeta, rewriteImports, startDevServer, wsFrame } from "./dev_server.js";
+import { createDarwinFileWatcher, createModuleGraph, isAllowedWsOrigin, parseModuleMeta, rewriteImports, startDevServer, wsFrame } from "./dev_server.js";
 
 const DEV_SERVER_PATH = fileURLToPath(new URL("./dev_server.js", import.meta.url));
 
@@ -1495,5 +1495,66 @@ test("dev server attaches stdin error handler so compiler EPIPE exit does not cr
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("createDarwinFileWatcher detects in-place writes, atomic renames, and respects maxFiles without sleeps", async () => {
+  if (process.platform !== "darwin") {
+    assert.equal(createDarwinFileWatcher({ realRoot: tmpdir(), onEvents: () => {} }), null);
+    return;
+  }
+  const dir = await mkdtemp(join(tmpdir(), "bls-darwin-vnode-"));
+  const realRoot = await realpath(dir);
+  const file = join(realRoot, "leaf.blsx");
+  await writeFile(file, "v0\n");
+
+  const waiters = [];
+  const nextEvent = (rel, timeoutMs = 2000) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timed out waiting for vnode event on ${rel}`)), timeoutMs);
+    waiters.push({ rel, resolve, timer });
+  });
+
+  const watcher = createDarwinFileWatcher({
+    realRoot,
+    maxFiles: 2,
+    onEvents(files) {
+      for (const f of files) {
+        for (let i = waiters.length - 1; i >= 0; i--) {
+          if (waiters[i].rel === f) {
+            clearTimeout(waiters[i].timer);
+            const w = waiters.splice(i, 1)[0];
+            w.resolve(f);
+          }
+        }
+      }
+    },
+  });
+  assert.ok(watcher, "expected darwin vnode watcher on macOS");
+  try {
+    await watcher.sync(new Set(["leaf.blsx"]));
+
+    // 1. In-place write triggers immediate vnode event
+    const p1 = nextEvent("leaf.blsx");
+    await writeFile(file, "v1\n");
+    assert.equal(await p1, "leaf.blsx");
+
+    // 2. Atomic rename (temp file -> target) triggers event and re-attaches to the new inode
+    const tmp = join(realRoot, "leaf.blsx.tmp");
+    await writeFile(tmp, "v2\n");
+    const p2 = nextEvent("leaf.blsx");
+    await rename(tmp, file);
+    assert.equal(await p2, "leaf.blsx");
+
+    // 3. Subsequent write on the renamed inode still triggers an event
+    const p3 = nextEvent("leaf.blsx");
+    await writeFile(file, "v3\n");
+    assert.equal(await p3, "leaf.blsx");
+
+    // 4. Exceeding maxFiles cleanly clears watched fds without throwing
+    await watcher.sync(new Set(["a.blsx", "b.blsx", "c.blsx"]));
+  } finally {
+    watcher.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 
 

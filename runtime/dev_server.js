@@ -86,6 +86,205 @@ function rejectUpgrade(socket, status, reason) {
 }
 
 const IGNORED_DIRS = new Set([".bls", ".git", "node_modules"]);
+const MAX_VNODE_FILES = 200;
+
+// macOS EVFILT_VNODE accelerator for watched source files (cuts ~10 ms FSEvents coalescing to ~0.1-0.2 ms).
+// Runs alongside the recursive FSEvents watcher, which stays active for new files, directories, and >MAX_VNODE_FILES projects.
+export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, onEvents }) {
+  if (process.platform !== "darwin") return null;
+
+  if (typeof Bun !== "undefined" && typeof Worker === "function") {
+    let closed = false;
+    let worker = null;
+    let kqFd = -1;
+    let wakeFn = null;
+    let pendingFiles = null;
+    let lastKey = "";
+    let terminateTimer = null;
+    let syncSeq = 0;
+    const syncWaiters = [];
+    let resolveReady;
+    const ready = new Promise((r) => { resolveReady = r; });
+
+    const resolveSyncWaiters = (seq) => {
+      for (let i = syncWaiters.length - 1; i >= 0; i--) {
+        if (syncWaiters[i].seq <= seq) {
+          syncWaiters[i].resolve();
+          syncWaiters.splice(i, 1);
+        }
+      }
+    };
+
+    const flushPending = () => {
+      if (closed || !worker || kqFd < 0 || !wakeFn) return;
+      resolveReady();
+      if (pendingFiles === null) return;
+      const { files, seq } = pendingFiles;
+      pendingFiles = null;
+      worker.postMessage({ type: "sync", files, seq });
+      wakeFn(kqFd);
+    };
+
+    try {
+      worker = new Worker(new URL("./dev_kqueue_worker.js", import.meta.url));
+      worker.unref?.();
+      worker.onmessage = (e) => {
+        if (closed) return;
+        const msg = e.data;
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "ready" && typeof msg.kq === "number" && msg.kq >= 0) {
+          kqFd = msg.kq;
+          flushPending();
+        } else if (msg.type === "synced") {
+          resolveSyncWaiters(typeof msg.seq === "number" ? msg.seq : syncSeq);
+        } else if (msg.type === "events" && Array.isArray(msg.files)) {
+          onEvents(msg.files);
+        } else if (msg.type === "dropped") {
+          lastKey = "";
+        } else if (msg.type === "error") {
+          closed = true;
+          resolveReady();
+          resolveSyncWaiters(Infinity);
+          try { worker.terminate(); } catch {}
+          worker = null;
+        }
+      };
+      worker.onerror = () => {
+        closed = true;
+        resolveReady();
+        resolveSyncWaiters(Infinity);
+        try { worker?.terminate(); } catch {}
+        worker = null;
+      };
+    } catch {
+      return null;
+    }
+
+    import("bun:ffi").then(({ dlopen, FFIType, ptr }) => {
+      if (closed) return;
+      const libc = dlopen("libSystem.B.dylib", {
+        kevent: { args: [FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
+      });
+      // EVFILT_USER (-10) with NOTE_TRIGGER (0x01000000), ident = 1
+      const wakeBuf = new ArrayBuffer(32);
+      const v = new DataView(wakeBuf);
+      v.setBigUint64(0, 1n, true);
+      v.setInt16(8, -10, true);
+      v.setUint16(10, 0, true);
+      v.setUint32(12, 0x01000000, true);
+      v.setBigInt64(16, 0n, true);
+      v.setBigUint64(24, 0n, true);
+      const wakePtr = ptr(wakeBuf);
+      wakeFn = (fd) => { libc.symbols.kevent(fd, wakePtr, 1, null, 0, null); };
+      flushPending();
+    }).catch(() => {
+      if (!closed) {
+        closed = true;
+        try { worker?.terminate(); } catch {}
+        worker = null;
+      }
+    });
+
+    return {
+      ready,
+      sync(sourcesSet) {
+        if (closed || !worker) return Promise.resolve();
+        const files = sourcesSet.size > 0 && sourcesSet.size <= maxFiles
+          ? [...sourcesSet].sort().map((rel) => [rel, join(realRoot, rel)])
+          : [];
+        const key = files.map((f) => f[0]).join("\0");
+        if (key === lastKey) return Promise.resolve();
+        lastKey = key;
+        const seq = ++syncSeq;
+        pendingFiles = { files, seq };
+        const done = new Promise((resolve) => { syncWaiters.push({ seq, resolve }); });
+        flushPending();
+        return done;
+      },
+      close() {
+        if (closed) return;
+        closed = true;
+        pendingFiles = null;
+        resolveReady();
+        resolveSyncWaiters(Infinity);
+        const w = worker;
+        worker = null;
+        if (!w) return;
+        if (kqFd >= 0 && wakeFn) {
+          try {
+            w.postMessage({ type: "close" });
+            wakeFn(kqFd);
+          } catch {}
+          terminateTimer = setTimeout(() => {
+            terminateTimer = null;
+            try { w.terminate(); } catch {}
+          }, 100);
+          terminateTimer.unref?.();
+        } else {
+          try { w.terminate(); } catch {}
+        }
+      },
+    };
+  }
+
+  // Node.js on macOS: fs.watch on individual files uses libuv kqueue EVFILT_VNODE (~0.2 ms).
+  const fileWatchers = new Map(); // rel -> FSWatcher
+  let closed = false;
+
+  const attachFile = (rel) => {
+    if (closed || fileWatchers.has(rel)) return;
+    const absPath = join(realRoot, rel);
+    try {
+      const w = watch(absPath, { recursive: false }, (ev) => {
+        if (closed) return;
+        if (ev === "rename") {
+          const cur = fileWatchers.get(rel);
+          if (cur === w) {
+            fileWatchers.delete(rel);
+            try { w.close(); } catch {}
+            attachFile(rel);
+          }
+        }
+        onEvents([rel]);
+      });
+      w.on("error", () => {
+        if (fileWatchers.get(rel) === w) fileWatchers.delete(rel);
+        try { w.close(); } catch {}
+      });
+      fileWatchers.set(rel, w);
+    } catch {
+      // File may not exist yet; FSEvents covers it.
+    }
+  };
+
+  return {
+    ready: Promise.resolve(),
+    sync(sourcesSet) {
+      if (closed) return Promise.resolve();
+      if (sourcesSet.size === 0 || sourcesSet.size > maxFiles) {
+        for (const w of fileWatchers.values()) { try { w.close(); } catch {} }
+        fileWatchers.clear();
+        return Promise.resolve();
+      }
+      for (const [rel, w] of [...fileWatchers.entries()]) {
+        if (!sourcesSet.has(rel)) {
+          fileWatchers.delete(rel);
+          try { w.close(); } catch {}
+        }
+      }
+      for (const rel of sourcesSet) {
+        if (!fileWatchers.has(rel)) attachFile(rel);
+      }
+      return Promise.resolve();
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      for (const w of fileWatchers.values()) { try { w.close(); } catch {} }
+      fileWatchers.clear();
+    },
+  };
+}
 const REGEX_PREV = new Set(["return", "typeof", "in", "of", "case", "throw", "new", "void", "delete", "yield", "await"]);
 const ONLY_VIEWS_RE = /\$hot\.module\s*\([^,]+,\s*\{\s*onlyViews\s*:\s*(true|false)\s*\}\s*\)/;
 const clientTag = (build) => `<script type="module" src="/@bls/client.js?build=${build}"></script>`;
@@ -703,6 +902,7 @@ export async function startDevServer(options = {}) {
   let consecutiveCrashes = 0;
   let restartTimer = null;
   let debounceTimer = null;
+  let debounceQueued = false;
   let settleTimer = null;
   let lateTimer = null;
   let publicReloadTimer = null;
@@ -732,6 +932,13 @@ export async function startDevServer(options = {}) {
   // Watcher state
   const watchers = new Map(); // dirPath -> { watcher, ino, dev }
   let recursiveWatch = false;
+  const fastWatcher = createDarwinFileWatcher({
+    realRoot,
+    onEvents(files) {
+      if (closing) return;
+      for (const rel of files) handleFsEvent("", rel);
+    },
+  });
 
   // What the terminal says after a save: how long it took, or what is wrong.
   let sentAt = 0;
@@ -899,6 +1106,7 @@ export async function startDevServer(options = {}) {
     for (const k of [...fileDigests.keys()]) {
       if (!watchedSources.has(k)) fileDigests.delete(k);
     }
+    fastWatcher?.sync(watchedSources);
   }
 
   // With `since`, a file saved after that time gets a digest without a hash and is compiled again: the compiler may have read it before the save.
@@ -911,8 +1119,13 @@ export async function startDevServer(options = {}) {
     await runPool(targets, 32, async (rel) => {
       try {
         const path = join(realRoot, rel);
-        const { ctimeMs } = await stat(path);
-        const buf = await readFile(path);
+        let st = await stat(path);
+        let buf = await readFile(path);
+        if (st.size !== buf.length) {
+          st = await stat(path);
+          buf = await readFile(path);
+        }
+        const { ctimeMs } = st;
         // The clock of the file system can be some milliseconds behind.
         const late = ctimeMs >= since - 20;
         fileDigests.set(rel, { size: buf.length, hash: late ? null : hashBytes(buf), ctimeMs });
@@ -995,8 +1208,13 @@ export async function startDevServer(options = {}) {
     await runPool(candidates, 32, async (rel) => {
       try {
         const path = join(realRoot, rel);
-        const { ctimeMs } = await stat(path);
-        const buf = await readFile(path);
+        let st = await stat(path);
+        let buf = await readFile(path);
+        if (st.size !== buf.length) {
+          st = await stat(path);
+          buf = await readFile(path);
+        }
+        const { ctimeMs } = st;
         deferredMissing.delete(rel);
         const prev = fileDigests.get(rel);
         if (buf.length === 0 && prev && prev.size > 0 && emptyGraceMs > 0) {
@@ -1217,6 +1435,16 @@ export async function startDevServer(options = {}) {
     else pendingChanged.add(relPath);
 
     if (compiling) return; // Will be joined into the next compile as soon as current one finishes.
+    if (debounceMs <= 0) {
+      if (!debounceQueued) {
+        debounceQueued = true;
+        queueMicrotask(() => {
+          debounceQueued = false;
+          if (!closing) runCompileLoop();
+        });
+      }
+      return;
+    }
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
@@ -1831,6 +2059,7 @@ export async function startDevServer(options = {}) {
       await dp.close();
     }
 
+    fastWatcher?.close();
     for (const entry of watchers.values()) {
       try { entry.watcher.close(); } catch {}
     }
