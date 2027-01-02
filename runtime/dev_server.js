@@ -2283,7 +2283,19 @@ export async function startDevServer(options = {}) {
         const fileExt = extname(found.path).toLowerCase();
         const ct = MIME[fileExt] || "application/octet-stream";
         if (fileExt === ".js" || fileExt === ".mjs") {
+          const metaBefore = graph.modules.get(pathname);
           const rawCode = await readFile(found.path, "utf8");
+          if (metaBefore && metaBefore.code === undefined && graph.modules.get(pathname) === metaBefore) {
+            const parsed = parseModuleMeta(rawCode, pathname);
+            metaBefore.code = parsed.code;
+            metaBefore.specs = parsed.specs;
+            metaBefore._cache = null;
+            const entry = graph.getRewrittenEntry(pathname, depBundler.map);
+            if (entry !== null) {
+              sendWithEtag(req, res, 200, ct, entry.buf, entry.etag);
+              return;
+            }
+          }
           const rewritten = rewriteImports(rawCode, pathname, graph.versions, depBundler.map);
           sendWithEtag(req, res, 200, ct, rewritten);
         } else {

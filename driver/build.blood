@@ -30,11 +30,11 @@ priv fn emit_wasm_stem(path: str) -> str {
     base.replace("/", "_").replace(".", "_").replace("[", "").replace("]", "")
 }
 
-priv fn emit_wasm_header(g: hir.Graph, dir: str, runtime: str, static_wasm: bool, prebuilt: Option<wasm.Built>, mut out: Emitted) -> Option<js.WasmCode> {
+priv fn emit_wasm_header(g: hir.Graph, env: types.Env, dir: str, runtime: str, static_wasm: bool, prebuilt: Option<wasm.Built>, mut out: Emitted) -> Option<js.WasmCode> {
     if g.modules.is_empty() { return .None }
     // Named after the entry, so that programs built side by side keep their own.
     let entry = emit_wasm_stem(g.modules[g.modules.len() - 1].path)
-    let .Some(made) = js.wasm_code_from(g, entry, prebuilt) else { return .None }
+    let .Some(made) = js.wasm_code_with_env(g, env, entry, prebuilt) else { return .None }
     for d in made.built.diags { out.diags.push(d.clone()) }
     for (name, data) in js.wasm_files(made, entry) { out.files.push(OutFile { path: "$dir/$name", text: "", data: data.clone() }) }
     out.files.push(OutFile { path: "$dir/${made.path}", text: js.wasm_loader_opts(made, runtime, entry, static_wasm) })
@@ -198,7 +198,7 @@ pub fn emit_all(g: hir.Graph, dir: str, runtime: str, mode: js.Mode, hot: bool) 
 pub fn emit_all_opts(g: hir.Graph, dir: str, runtime: str, mode: js.Mode, hot: bool, static_wasm: bool, prebuilt: PrebuiltWasm) -> Emitted {
     let env = types.Env.build(g)
     let out = Emitted { files: [], maps: Map.new(), diags: [], views: [] }
-    let code = emit_wasm_header(g, dir, runtime, static_wasm, prebuilt.inner, mut out)
+    let code = emit_wasm_header(g, env, dir, runtime, static_wasm, prebuilt.inner, mut out)
     let uses: Map<str, js.ViewUse> = Map.new()
     let empty_typed: Map<str, types.TypedDef> = Map.new()
     for m in g.modules {
@@ -260,7 +260,7 @@ pub fn emit_all_cached_with_typed(
         return emit_all_opts(g, dir, runtime, mode, hot, static_wasm, prebuilt)
     }
     let out = Emitted { files: [], maps: Map.new(), diags: [], views: [] }
-    let code = emit_wasm_header(g, dir, runtime, static_wasm, prebuilt.inner, mut out)
+    let code = emit_wasm_header(g, env, dir, runtime, static_wasm, prebuilt.inner, mut out)
     let wasm_h = emit_fast_hash_parts([emit_wasm_hash(code), emit_impls_hash(g)])
     let cache = EmitCache.load(cache_path, compiler)
     let (mod_idx, _trans_sigs, dep_sigs) = emit_transitive_sig_hashes(g)

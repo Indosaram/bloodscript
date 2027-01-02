@@ -63,6 +63,7 @@ priv struct GraphState {
     use_cache: bool,
     full_scan: bool,
     dirty: Set<str>,
+    preloaded: Set<str>,
     visited: Set<str>,
     visiting: Vec<str>,
     modules: Vec<Module>,
@@ -205,7 +206,7 @@ priv fn graph_module_exists(state: GraphState, cache: GraphCache, rel: str) -> b
     if state.open.get_view(rel).is_some() {
         return true
     }
-    if state.use_cache && !state.full_scan && !state.dirty.contains(rel) && cache.files.get_view(rel).is_some() {
+    if state.use_cache && (state.preloaded.contains(rel) || (!state.full_scan && !state.dirty.contains(rel))) && cache.files.get_view(rel).is_some() {
         return true
     }
     graph_file_exists(graph_full_path(state.root, rel))
@@ -242,7 +243,7 @@ priv fn graph_watch_missing(mut watched: Set<str>, rel: str) {
 }
 
 priv fn graph_load_cached(state: GraphState, mut cache: GraphCache, mod_path: str) -> Option<CachedFile> needs { std.sys.Fs } {
-    if !state.full_scan && !state.dirty.contains(mod_path) {
+    if state.preloaded.contains(mod_path) || (!state.full_scan && !state.dirty.contains(mod_path)) {
         if cache.files.get_view(mod_path) is .Some(cached) {
             return .Some(cached.to_owned())
         }
@@ -551,6 +552,7 @@ pub fn load_with_paths(root: str, entry: str, open: Map<str, str>, paths: Map<st
         use_cache: false,
         full_scan: true,
         dirty: Set.new(),
+        preloaded: Set.new(),
         visited: Set.new(),
         visiting: [],
         modules: [],
@@ -610,6 +612,10 @@ pub fn load_cached_many(root: str, entries: Vec<str>, mut cache: GraphCache, ful
 
 /// Like `load_cached_many`, with optional `[paths]` alias mappings from `bls.toml`.
 pub fn load_cached_many_with_paths(root: str, entries: Vec<str>, mut cache: GraphCache, full_scan: bool, dirty: Set<str>, prune: bool, paths: Map<str, str>) -> LoadedGraph needs { std.sys.Fs } {
+    load_cached_many_with_preloaded(root, entries, mut cache, full_scan, dirty, Set.new(), prune, paths)
+}
+
+priv fn load_cached_many_with_preloaded(root: str, entries: Vec<str>, mut cache: GraphCache, full_scan: bool, dirty: Set<str>, move preloaded: Set<str>, prune: bool, paths: Map<str, str>) -> LoadedGraph needs { std.sys.Fs } {
     let state = GraphState {
         root: slash_path(root),
         open: Map.new(),
@@ -617,6 +623,7 @@ pub fn load_cached_many_with_paths(root: str, entries: Vec<str>, mut cache: Grap
         use_cache: true,
         full_scan,
         dirty: dirty.clone(),
+        preloaded,
         visited: Set.new(),
         visiting: [],
         modules: [],
@@ -662,9 +669,10 @@ priv fn graph_discover_rel_imports(mod_path: str, file: syntax.File, paths: Map<
     out
 }
 
-priv fn graph_par_preload_waves(root: str, entries: Vec<str>, mut cache: GraphCache, full_scan: bool, dirty: Set<str>, paths: Map<str, str>) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn graph_par_preload_waves(root: str, entries: Vec<str>, mut cache: GraphCache, full_scan: bool, dirty: Set<str>, paths: Map<str, str>) -> Set<str> needs { std.sys.Fs, std.tasks.Tasks } {
     let root_s = slash_path(root)
     let seen: Set<str> = Set.new()
+    let preloaded: Set<str> = Set.new()
     let wave: Vec<str> = []
     let empty_open: Map<str, str> = Map.new()
     let state = GraphState {
@@ -674,6 +682,7 @@ priv fn graph_par_preload_waves(root: str, entries: Vec<str>, mut cache: GraphCa
         use_cache: true,
         full_scan,
         dirty: dirty.clone(),
+        preloaded: Set.new(),
         visited: Set.new(),
         visiting: [],
         modules: [],
@@ -686,7 +695,9 @@ priv fn graph_par_preload_waves(root: str, entries: Vec<str>, mut cache: GraphCa
     }
     for entry in entries {
         if graph_resolve_entry(std.path.host_flavor(), entry) is .Ok { path } {
-            if graph_resolve_with_ext(state, cache, path) is .Some(resolved) {
+            if path.ends_with(".bls") || path.ends_with(".blsx") {
+                if seen.insert(path.clone()) { wave.push(path) }
+            } else if graph_resolve_with_ext(state, cache, path) is .Some(resolved) {
                 if seen.insert(resolved.clone()) { wave.push(resolved) }
             }
         }
@@ -715,6 +726,9 @@ priv fn graph_par_preload_waves(root: str, entries: Vec<str>, mut cache: GraphCa
                     parsed_paths.push(to_load[i].clone())
                     parsed_files.push(cf.file.clone())
                     cache.files.insert(to_load[i].clone(), cf.clone())
+                    let _ = preloaded.insert(to_load[i].clone())
+                } else {
+                    let _ = cache.files.remove(to_load[i])
                 }
             }
         } else {
@@ -725,6 +739,9 @@ priv fn graph_par_preload_waves(root: str, entries: Vec<str>, mut cache: GraphCa
                     parsed_paths.push(p.clone())
                     parsed_files.push(cf.file.clone())
                     cache.files.insert(p.clone(), cf)
+                    let _ = preloaded.insert(p.clone())
+                } else {
+                    let _ = cache.files.remove(p)
                 }
             }
         }
@@ -732,20 +749,23 @@ priv fn graph_par_preload_waves(root: str, entries: Vec<str>, mut cache: GraphCa
         for i in 0..parsed_paths.len() {
             let rels = graph_discover_rel_imports(parsed_paths[i], parsed_files[i], paths)
             for rel in rels {
-                if graph_resolve_with_ext(state, cache, rel) is .Some(resolved) {
+                if rel.ends_with(".bls") || rel.ends_with(".blsx") {
+                    if seen.insert(rel.clone()) { next_wave.push(rel.clone()) }
+                } else if graph_resolve_with_ext(state, cache, rel) is .Some(resolved) {
                     if seen.insert(resolved.clone()) { next_wave.push(resolved) }
                 }
             }
         }
         wave = next_wave
     }
+    preloaded
 }
 
 /// Like `load_cached_many_with_paths`, pre-reading and pre-parsing uncached BFS waves in parallel when a wave has >= 4 files,
 /// then running the deterministic DFS graph assembly so ordering and diagnostics match serial loading bit-for-bit.
 pub fn load_many_par_with_paths(root: str, entries: Vec<str>, mut cache: GraphCache, full_scan: bool, dirty: Set<str>, prune: bool, paths: Map<str, str>) -> LoadedGraph needs { std.sys.Fs, std.tasks.Tasks } {
-    graph_par_preload_waves(root, entries, mut cache, full_scan, dirty, paths)
-    load_cached_many_with_paths(root, entries, mut cache, false, Set.new(), prune, paths)
+    let preloaded = graph_par_preload_waves(root, entries, mut cache, full_scan, dirty, paths)
+    load_cached_many_with_preloaded(root, entries, mut cache, full_scan, dirty, move preloaded, prune, paths)
 }
 
 /// Like `load`, pre-loading uncached BFS waves in parallel with `std.tasks.par_map`.

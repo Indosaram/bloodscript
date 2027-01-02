@@ -61,6 +61,7 @@ struct DevState {
     cfg: Config,
     cache: hir.GraphCache,
     store: cache.Store,
+    prelude_env: types.Env,
     app: DevUnit,
     page: DevUnit,
     server: DevUnit,
@@ -118,7 +119,11 @@ priv fn dev_plan_empty() -> DevEmitPlan {
 }
 
 priv fn dev_text_hash(text: str) -> str {
-    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))
+    let bytes = std.bytes.of_str(text).view_of()
+    let buf = std.bytes.Bytes.with_capacity(32)
+    buf.push_hex(std.hash.wyhash(bytes, 0u64), 16, .Lower)
+    buf.push_hex(std.hash.wyhash(bytes, 0x9e37_79b9_7f4a_7c15u64), 16, .Lower)
+    buf.into_str_lossy()
 }
 
 priv fn dev_read_out_idx() -> Map<str, str> needs { std.sys.Fs } {
@@ -127,7 +132,7 @@ priv fn dev_read_out_idx() -> Map<str, str> needs { std.sys.Fs } {
     let lines = text.split("\n")
     if lines.is_empty() { return out }
     let head = lines[0].split("\t")
-    if head.len() != 2 || head[0] != "v1" || head[1] != SOURCE_HASH { return out }
+    if head.len() != 2 || head[0] != "v2" || head[1] != SOURCE_HASH { return out }
     for i in 1..lines.len() {
         let line = lines[i]
         if line.is_empty() { continue }
@@ -140,7 +145,7 @@ priv fn dev_read_out_idx() -> Map<str, str> needs { std.sys.Fs } {
 
 priv fn dev_write_out_idx(idx: Map<str, str>) needs { std.sys.Fs } {
     let buf = std.bytes.Bytes.new()
-    buf.push_str("v1\t")
+    buf.push_str("v2\t")
     buf.push_str(SOURCE_HASH)
     buf.push_byte(10)
     for k in idx.keys_view() {
@@ -193,6 +198,7 @@ fn dev_compile_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio,
         cfg,
         cache: hir.new_cache(),
         store: cache.Store.in_memory(),
+        prelude_env: types.Env.prelude(),
         app: dev_unit_new(),
         page: dev_unit_new(),
         server: dev_unit_new(),
@@ -220,6 +226,10 @@ fn dev_compile_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio,
             if !rest.is_empty() {
                 let resp = dev_handle_line(mut state, rest)?
                 std.sys.Stdio.write_out("$resp\n")?
+            }
+            if state.out_idx_dirty {
+                dev_write_out_idx(state.out_idx)
+                state.out_idx_dirty = false
             }
             return 0
         }
@@ -374,7 +384,7 @@ priv fn dev_update_unit(
     unit_changed: Vec<str>,
     entries_changed: bool,
     paths: Map<str, str>,
-) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     if entries.is_empty() {
         u.graph = .None
         u.mod_index = Map.new()
@@ -392,7 +402,7 @@ priv fn dev_update_unit(
         return true
     }
 
-    let loaded = hir.load_cached_many_with_paths(".", entries, mut cache, full_scan, dirty_files, false, paths)
+    let loaded = hir.load_many_par_with_paths(".", entries, mut cache, full_scan, dirty_files, false, paths)
     let g = loaded.graph
     let watched = loaded.watched
     let ext_files = if g.externs.is_empty() { [] } else { extern_files(g)? }
@@ -658,8 +668,8 @@ priv fn dev_module_markup_sig(m: hir.Module) -> str {
 }
 
 priv fn dev_meta_json(code: str, imports: Vec<str>, has_extern: bool) -> str {
-    if has_extern { return "" }
-    let only_views = if code.contains("$$hot.onlyViews = true") { "true" } else { "false" }
+    if has_extern || code.contains("import * as $$w from ") { return "" }
+    let only_views = if code.ends_with(", { onlyViews: true });\n") || code.ends_with(", { onlyViews: true });") { "true" } else { "false" }
     let imps: Vec<str> = []
     let seen: Set<str> = Set.new()
     for imp in imports {
@@ -710,10 +720,10 @@ priv fn dev_check_unit_fast(
     entry: str,
     use_routes: bool,
     route_entries: Vec<str>,
-) -> Option<(types.Env, Vec<hir.ModuleDiag>, Set<str>, Map<str, Vec<types.TypedDef>>, Vec<(str, str)>)> {
-    if u.graph_dirty || u.last_has_wasm { return .None }
-    let .Some(env) = u.last_env.clone() else { return .None }
+) -> Option<(types.Env, Vec<hir.ModuleDiag>, Set<str>, Map<str, types.TypedDef>, Vec<(str, str)>)> {
+    if u.graph_dirty || u.last_has_wasm || u.last_env.is_none() { return .None }
     if u.pending_emit.is_empty() {
+        let .Some(env) = u.last_env.take() else { return .None }
         return .Some((env, [], Set.new(), Map.new(), []))
     }
     let changed_indices: Vec<u64> = []
@@ -731,10 +741,11 @@ priv fn dev_check_unit_fast(
         changed_indices.push(idx)
         changed_paths.push(p.clone())
     }
+    let .Some(env) = u.last_env.take() else { return .None }
     changed_indices.sort()
     let diags: Vec<hir.ModuleDiag> = []
     let checked_mods: Set<str> = Set.new()
-    let prechecked: Map<str, Vec<types.TypedDef>> = Map.new()
+    let prechecked: Map<str, types.TypedDef> = Map.new()
     let nest_dirty: Set<str> = Set.new()
     let nest_propagate = false
     let pending_msigs: Vec<(str, str)> = []
@@ -751,7 +762,6 @@ priv fn dev_check_unit_fast(
             nest_propagate = true
         }
         pending_msigs.push((m.path.clone(), msig))
-        let defs: Vec<types.TypedDef> = []
         for d in m.defs {
             let t = types.check_def(env, m, d)
             let def_diags = t.diags.clone()
@@ -759,9 +769,8 @@ priv fn dev_check_unit_fast(
             for dd in def_diags {
                 diags.push(hir.ModuleDiag { module: m.path.clone(), diag: dd.clone() })
             }
-            defs.push(t)
+            prechecked.insert(types.def_key(d.id), t)
         }
-        prechecked.insert(m.path.clone(), defs)
         let target_entry = if use_routes {
             if route_set.contains(m.path) { m.path } else { "" }
         } else if m.path == entry {
@@ -931,13 +940,25 @@ priv fn dev_emit_one_raw(
     }
 }
 
+priv fn dev_defs_for_module(env: types.Env, m: hir.Module, prechecked_defs: Map<str, types.TypedDef>) -> Vec<types.TypedDef> {
+    let defs: Vec<types.TypedDef> = []
+    for d in m.defs {
+        if prechecked_defs.get_view(types.def_key(d.id)) is .Some(td) {
+            defs.push(td.to_owned())
+        } else {
+            defs.push(types.check_def(env, m, d))
+        }
+    }
+    defs
+}
+
 /// Emit changed modules of one target into a buffered `DevEmitPlan` without mutating `u`.
 priv fn dev_emit_unit(
     mut u: DevUnit,
     mut g: hir.Graph,
     env: types.Env,
     checked_mods: Set<str>,
-    prechecked_mods: Map<str, Vec<types.TypedDef>>,
+    prechecked_defs: Map<str, types.TypedDef>,
     mode: js.Mode,
     hot: bool,
     out_prefix: str,
@@ -966,13 +987,13 @@ priv fn dev_emit_unit(
         }
         found
     }
-    let wasm_code: Option<js.WasmCode> = if has_any_wasm { js.wasm_code(g, wasm_stem) } else { .None }
+    let wasm_code: Option<js.WasmCode> = if has_any_wasm { js.wasm_code_with_env(g, env, wasm_stem, .None) } else { .None }
     let wasm_hash_parts: Vec<str> = []
     if wasm_code is .Some(made) {
         for d in made.built.diags { plan.diags.push(d.clone()) }
         for (name, data) in js.wasm_files(made, wasm_stem) {
             wasm_hash_parts.push(name.clone())
-            wasm_hash_parts.push(std.enc.hex_str(std.crypto.sha256(data.view_of())))
+            wasm_hash_parts.push(hir.hash_bytes(data.view_of()))
             plan.wasm_files.push((name.clone(), data.clone()))
         }
         plan.wasm_loader_path = "$out_prefix${made.path}"
@@ -1086,21 +1107,14 @@ priv fn dev_emit_unit(
         let raw_list: Vec<DevRawEmit> = if emitted_indices.len() >= 4 {
             std.tasks.par_map(emitted_indices, |idx| {
                 let m = g.modules[idx]
-                let defs: Vec<types.TypedDef> = []
-                for d in m.defs { defs.push(types.check_def(env, m, d)) }
+                let defs = dev_defs_for_module(env, m, prechecked_defs)
                 dev_emit_one_raw(env, m, idx, defs, mode, wasm_code, hot, out_prefix)
             })
         } else {
             let seq: Vec<DevRawEmit> = []
             for idx in emitted_indices {
                 let m = g.modules[idx]
-                let defs: Vec<types.TypedDef> = if prechecked_mods.lookup(m.path) is .Some(pc) {
-                    pc
-                } else {
-                    let built_defs: Vec<types.TypedDef> = []
-                    for d in m.defs { built_defs.push(types.check_def(env, m, d)) }
-                    built_defs
-                }
+                let defs = dev_defs_for_module(env, m, prechecked_defs)
                 seq.push(dev_emit_one_raw(env, m, idx, defs, mode, wasm_code, hot, out_prefix))
             }
             seq
@@ -1124,8 +1138,7 @@ priv fn dev_emit_unit(
         if emit_indices.len() >= 4 {
             let built = std.tasks.par_map(emit_indices, |idx| {
                 let m = g.modules[idx]
-                let defs: Vec<types.TypedDef> = []
-                for d in m.defs { defs.push(types.check_def(env, m, d)) }
+                let defs = dev_defs_for_module(env, m, prechecked_defs)
                 dev_emit_one_raw(env, m, idx, defs, mode, wasm_code, hot, out_prefix)
             })
             for k in 0..emit_indices.len() {
@@ -1135,9 +1148,10 @@ priv fn dev_emit_unit(
         let use_changed: Set<str> = Set.new()
         for i in 0..g.modules.len() {
             let m = g.modules[i]
-            let dep_use_changed = false
-            for imp in m.imports {
-                if use_changed.contains(imp.target.module) { dep_use_changed = true; break }
+            let dep_use_changed = for imp in m.imports {
+                if use_changed.contains(imp.target.module) { break true }
+            } else {
+                false
             }
             if dep_use_changed {
                 let _ = emit_set.insert(i)
@@ -1150,13 +1164,7 @@ priv fn dev_emit_unit(
             let raw = if raw_by_idx.lookup(i) is .Some(r) {
                 r
             } else {
-                let defs: Vec<types.TypedDef> = if prechecked_mods.lookup(m.path) is .Some(pc) {
-                    pc
-                } else {
-                    let built_defs: Vec<types.TypedDef> = []
-                    for d in m.defs { built_defs.push(types.check_def(env, m, d)) }
-                    built_defs
-                }
+                let defs = dev_defs_for_module(env, m, prechecked_defs)
                 dev_emit_one_raw(env, m, i, defs, mode, wasm_code, hot, out_prefix)
             }
             for x in raw.diags { plan.diags.push(hir.ModuleDiag { module: m.path.clone(), diag: x.clone() }) }
@@ -1339,7 +1347,7 @@ priv fn dev_commit_unit(
     plan: DevEmitPlan,
     mut cache: hir.GraphCache,
     mut g: hir.Graph,
-    env_opt: Option<types.Env>,
+    move env_opt: Option<types.Env>,
     pending_msigs: Vec<(str, str)>,
     prune_caches: bool,
 ) {
@@ -1372,7 +1380,7 @@ priv fn dev_commit_unit(
     u.last_wasm_mods = plan.wasm_mods.clone()
     u.last_wasm_hash = plan.wasm_hash.clone()
     u.last_has_wasm = !plan.wasm_mods.is_empty()
-    if env_opt is .Some(e) { u.last_env = .Some(e.clone()) }
+    if env_opt is .Some(e) { u.last_env = .Some(move e) }
 }
 
 priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -1578,23 +1586,22 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     // 2. Type-check app, page, and server graphs, reusing cached `types.Env` on O(1) non-sig HMR edits.
     let diags: Vec<hir.ModuleDiag> = []
     let checked_mods: Set<str> = Set.new()
-    let app_prechecked: Map<str, Vec<types.TypedDef>> = Map.new()
-    let page_prechecked: Map<str, Vec<types.TypedDef>> = Map.new()
-    let server_prechecked: Map<str, Vec<types.TypedDef>> = Map.new()
+    let app_prechecked: Map<str, types.TypedDef> = Map.new()
+    let page_prechecked: Map<str, types.TypedDef> = Map.new()
+    let server_prechecked: Map<str, types.TypedDef> = Map.new()
     let app_pending_msigs: Vec<(str, str)> = []
     let page_pending_msigs: Vec<(str, str)> = []
     let server_pending_msigs: Vec<(str, str)> = []
-    let app_env_out: Option<types.Env> = .None
-    let page_env_out: Option<types.Env> = .None
-    let server_env_out: Option<types.Env> = .None
-    let app_checked: Option<driver.CheckResult> = .None
+    let app_env: Option<types.Env> = .None
+    let page_env: Option<types.Env> = .None
+    let server_env: Option<types.Env> = .None
     let entry_path = ""
     let app_target = types.Target.Browser
     if has_ag {
         if use_routes {
             if !route_browser_entries.is_empty() && !ag.modules.is_empty() {
                 app_target = types.Target.Browser
-                let fast_res: Option<(types.Env, Vec<hir.ModuleDiag>, Set<str>, Map<str, Vec<types.TypedDef>>, Vec<(str, str)>)> = if fast_app {
+                let fast_res: Option<(types.Env, Vec<hir.ModuleDiag>, Set<str>, Map<str, types.TypedDef>, Vec<(str, str)>)> = if fast_app {
                     dev_check_unit_fast(mut s.app, ag, .Browser, route_browser_entries[0], true, route_browser_entries)
                 } else {
                     .None
@@ -1602,12 +1609,12 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
                 if fast_res is .Some((fenv, fdiags, fmods, fpre, fmsigs)) {
                     for d in fdiags { diags.push(d.clone()) }
                     for fm in fmods.items_view() { let _ = checked_mods.insert(fm.clone()) }
-                    app_prechecked = fpre
-                    app_pending_msigs = fmsigs
-                    app_env_out = .Some(fenv.clone())
-                    app_checked = .Some(driver.CheckResult { diags: fdiags, checked: [], reused: 0, env: fenv })
+                    app_prechecked = move fpre
+                    app_pending_msigs = move fmsigs
+                    app_env = .Some(move fenv)
                 } else {
-                    let checked = driver.check_types_opts(ag, mut s.store, "", SOURCE_HASH, .Browser, route_browser_entries[0], s.cfg.raw_hash)
+                    let built_env = types.Env.build_from(s.prelude_env, ag)
+                    let checked = driver.check_types_with_env_par(ag, built_env, mut s.store, "", SOURCE_HASH, .Browser, route_browser_entries[0], s.cfg.raw_hash)
                     for d in checked.diags { diags.push(d.clone()) }
                     for def_id in checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
                     for i in 1..route_browser_entries.len() {
@@ -1617,14 +1624,14 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
                         }
                     }
                     for m in ag.modules { app_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m))) }
-                    app_env_out = .Some(checked.env.clone())
-                    app_checked = .Some(checked)
+                    app_prechecked = move checked.typed_defs
+                    app_env = .Some(move checked.env)
                 }
             }
         } else {
             entry_path = if ag.modules.is_empty() { s.entry.clone() } else { ag.modules[ag.modules.len() - 1].path.clone() }
             app_target = types.target_of(entry_path)
-            let fast_res: Option<(types.Env, Vec<hir.ModuleDiag>, Set<str>, Map<str, Vec<types.TypedDef>>, Vec<(str, str)>)> = if fast_app && !ag.modules.is_empty() {
+            let fast_res: Option<(types.Env, Vec<hir.ModuleDiag>, Set<str>, Map<str, types.TypedDef>, Vec<(str, str)>)> = if fast_app && !ag.modules.is_empty() {
                 dev_check_unit_fast(mut s.app, ag, app_target, entry_path, false, [])
             } else {
                 .None
@@ -1638,12 +1645,12 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
                     if r.diags.is_empty() { build_check_app_props(fenv, ag, mut r) }
                     for d in r.diags { diags.push(d.clone()) }
                 }
-                app_prechecked = fpre
-                app_pending_msigs = fmsigs
-                app_env_out = .Some(fenv.clone())
-                app_checked = .Some(driver.CheckResult { diags: fdiags, checked: [], reused: 0, env: fenv })
+                app_prechecked = move fpre
+                app_pending_msigs = move fmsigs
+                app_env = .Some(move fenv)
             } else {
-                let checked = driver.check_types_opts(ag, mut s.store, "", SOURCE_HASH, app_target, entry_path, s.cfg.raw_hash)
+                let built_env = types.Env.build_from(s.prelude_env, ag)
+                let checked = driver.check_types_with_env_par(ag, built_env, mut s.store, "", SOURCE_HASH, app_target, entry_path, s.cfg.raw_hash)
                 for d in checked.diags { diags.push(d.clone()) }
                 for def_id in checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
                 if checked.diags.is_empty() && !ag.modules.is_empty() {
@@ -1653,15 +1660,14 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
                     for d in r.diags { diags.push(d.clone()) }
                 }
                 for m in ag.modules { app_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m))) }
-                app_env_out = .Some(checked.env.clone())
-                app_checked = .Some(checked)
+                app_prechecked = move checked.typed_defs
+                app_env = .Some(move checked.env)
             }
         }
     }
 
-    let page_checked: Option<driver.CheckResult> = .None
     if has_pg && !pages.is_empty() {
-        let fast_res: Option<(types.Env, Vec<hir.ModuleDiag>, Set<str>, Map<str, Vec<types.TypedDef>>, Vec<(str, str)>)> = if fast_page {
+        let fast_res: Option<(types.Env, Vec<hir.ModuleDiag>, Set<str>, Map<str, types.TypedDef>, Vec<(str, str)>)> = if fast_page {
             dev_check_unit_fast(mut s.page, pg, .Server, pages[0], true, pages)
         } else {
             .None
@@ -1672,12 +1678,12 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
             if diags.is_empty() && !s.page.pending_emit.is_empty() {
                 site_check_starts(fenv, pg, pages, mut diags)
             }
-            page_prechecked = fpre
-            page_pending_msigs = fmsigs
-            page_env_out = .Some(fenv.clone())
-            page_checked = .Some(driver.CheckResult { diags: fdiags, checked: [], reused: 0, env: fenv })
+            page_prechecked = move fpre
+            page_pending_msigs = move fmsigs
+            page_env = .Some(move fenv)
         } else {
-            let checked = driver.check_types_opts(pg, mut s.store, "", SOURCE_HASH, .Server, pages[0], s.cfg.raw_hash)
+            let built_env = types.Env.build_from(s.prelude_env, pg)
+            let checked = driver.check_types_with_env_par(pg, built_env, mut s.store, "", SOURCE_HASH, .Server, pages[0], s.cfg.raw_hash)
             for d in checked.diags { diags.push(d.clone()) }
             for def_id in checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
             for i in 1..pages.len() {
@@ -1690,17 +1696,16 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
                 site_check_starts(checked.env, pg, pages, mut diags)
             }
             for m in pg.modules { page_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m))) }
-            page_env_out = .Some(checked.env.clone())
-            page_checked = .Some(checked)
+            page_prechecked = move checked.typed_defs
+            page_env = .Some(move checked.env)
         }
     }
 
-    let server_checked: Option<driver.CheckResult> = .None
     let next_server_active = false
     if use_routes {
         next_server_active = true
         if has_sg && !route_server_entries.is_empty() && !sg.modules.is_empty() && sg.diags.is_empty() {
-            let fast_res: Option<(types.Env, Vec<hir.ModuleDiag>, Set<str>, Map<str, Vec<types.TypedDef>>, Vec<(str, str)>)> = if fast_server {
+            let fast_res: Option<(types.Env, Vec<hir.ModuleDiag>, Set<str>, Map<str, types.TypedDef>, Vec<(str, str)>)> = if fast_server {
                 dev_check_unit_fast(mut s.server, sg, .Server, route_server_entries[0], true, route_server_entries)
             } else {
                 .None
@@ -1708,12 +1713,12 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
             if fast_res is .Some((fenv, fdiags, fmods, fpre, fmsigs)) {
                 for d in fdiags { diags.push(d.clone()) }
                 for fm in fmods.items_view() { let _ = checked_mods.insert(fm.clone()) }
-                server_prechecked = fpre
-                server_pending_msigs = fmsigs
-                server_env_out = .Some(fenv.clone())
-                server_checked = .Some(driver.CheckResult { diags: fdiags, checked: [], reused: 0, env: fenv })
+                server_prechecked = move fpre
+                server_pending_msigs = move fmsigs
+                server_env = .Some(move fenv)
             } else {
-                let checked = driver.check_types_opts(sg, mut s.store, "", SOURCE_HASH, .Server, route_server_entries[0], s.cfg.raw_hash)
+                let built_env = types.Env.build_from(s.prelude_env, sg)
+                let checked = driver.check_types_with_env_par(sg, built_env, mut s.store, "", SOURCE_HASH, .Server, route_server_entries[0], s.cfg.raw_hash)
                 for d in checked.diags { diags.push(d.clone()) }
                 for def_id in checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
                 for i in 1..route_server_entries.len() {
@@ -1723,12 +1728,12 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
                     }
                 }
                 for m in sg.modules { server_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m))) }
-                server_env_out = .Some(checked.env.clone())
-                server_checked = .Some(checked)
+                server_prechecked = move checked.typed_defs
+                server_env = .Some(move checked.env)
             }
         }
     } else if has_sg && !sg.modules.is_empty() && sg.diags.is_empty() {
-        let fast_res: Option<(types.Env, Vec<hir.ModuleDiag>, Set<str>, Map<str, Vec<types.TypedDef>>, Vec<(str, str)>)> = if fast_server && s.server_active {
+        let fast_res: Option<(types.Env, Vec<hir.ModuleDiag>, Set<str>, Map<str, types.TypedDef>, Vec<(str, str)>)> = if fast_server && s.server_active {
             dev_check_unit_fast(mut s.server, sg, .Server, "main.bls", false, [])
         } else {
             .None
@@ -1737,12 +1742,12 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
             next_server_active = true
             for d in fdiags { diags.push(d.clone()) }
             for fm in fmods.items_view() { let _ = checked_mods.insert(fm.clone()) }
-            server_prechecked = fpre
-            server_pending_msigs = fmsigs
-            server_env_out = .Some(fenv.clone())
-            server_checked = .Some(driver.CheckResult { diags: fdiags, checked: [], reused: 0, env: fenv })
+            server_prechecked = move fpre
+            server_pending_msigs = move fmsigs
+            server_env = .Some(move fenv)
         } else {
-            let checked = driver.check_types_opts(sg, mut s.store, "", SOURCE_HASH, .Server, "main.bls", s.cfg.raw_hash)
+            let built_env = types.Env.build_from(s.prelude_env, sg)
+            let checked = driver.check_types_with_env_par(sg, built_env, mut s.store, "", SOURCE_HASH, .Server, "main.bls", s.cfg.raw_hash)
             let needs_server = main_needs_server(sg, checked.env, "main.bls")
             next_server_active = needs_server
             if needs_server || s.server_active {
@@ -1757,16 +1762,17 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
                     dev_sync_sources(mut s)
                     sg = s.server.graph.take() ?? hir.Graph { modules: [], externs: [], diags: [] }
                     fast_server = false
-                    let up_checked = driver.check_types_opts(sg, mut s.store, "", SOURCE_HASH, .Server, "main.bls", s.cfg.raw_hash)
+                    let up_env = types.Env.build_from(s.prelude_env, sg)
+                    let up_checked = driver.check_types_with_env_par(sg, up_env, mut s.store, "", SOURCE_HASH, .Server, "main.bls", s.cfg.raw_hash)
                     for d in up_checked.diags { diags.push(d.clone()) }
                     for def_id in up_checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
                     for m in sg.modules { server_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m))) }
-                    server_env_out = .Some(up_checked.env.clone())
-                    server_checked = .Some(up_checked)
+                    server_prechecked = move up_checked.typed_defs
+                    server_env = .Some(move up_checked.env)
                 } else {
                     for m in sg.modules { server_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m))) }
-                    server_env_out = .Some(checked.env.clone())
-                    server_checked = .Some(checked)
+                    server_prechecked = move checked.typed_defs
+                    server_env = .Some(move checked.env)
                 }
             }
         }
@@ -1800,9 +1806,9 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     let page_plan = dev_plan_empty()
     let islands: Vec<hir.DefId> = []
     if has_pg {
-        if page_checked is .Some(pc) {
+        if page_env is .Some(pe) {
             page_plan = dev_emit_unit(
-                mut s.page, mut pg, pc.env, checked_mods, page_prechecked, js.Mode.Server, false,
+                mut s.page, mut pg, pe, checked_mods, page_prechecked, js.Mode.Server, false,
                 "server/modules/", "site", fast_page, mut s.cache, mut s.written_text,
             )
             for d in page_plan.diags { emit_diags.push(d.clone()) }
@@ -1904,19 +1910,47 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
         } else {
             "islands"
         }
-        let benv = if !has_entry && !use_routes {
-            if page_checked is .Some(pc) { pc.env } else { types.Env.build(merged_browser) }
-        } else if !island_mods_present {
-            if app_checked is .Some(ac) { ac.env } else { types.Env.build(ag) }
-        } else {
-            types.Env.build(merged_browser)
-        }
         if use_merged_browser {
+            if !has_entry && !use_routes {
+                if page_env is .Some(pe) {
+                    app_plan = dev_emit_unit(
+                        mut s.app, mut merged_browser, pe, checked_mods, Map.new(), mode, true,
+                        "modules/", wasm_stem, browser_fast, mut s.cache, mut s.written_text,
+                    )
+                } else {
+                    let benv = types.Env.build_from(s.prelude_env, merged_browser)
+                    app_plan = dev_emit_unit(
+                        mut s.app, mut merged_browser, benv, checked_mods, Map.new(), mode, true,
+                        "modules/", wasm_stem, browser_fast, mut s.cache, mut s.written_text,
+                    )
+                }
+            } else if !island_mods_present {
+                if app_env is .Some(ae) {
+                    app_plan = dev_emit_unit(
+                        mut s.app, mut merged_browser, ae, checked_mods, app_prechecked, mode, true,
+                        "modules/", wasm_stem, browser_fast, mut s.cache, mut s.written_text,
+                    )
+                } else {
+                    let benv = types.Env.build_from(s.prelude_env, merged_browser)
+                    app_plan = dev_emit_unit(
+                        mut s.app, mut merged_browser, benv, checked_mods, Map.new(), mode, true,
+                        "modules/", wasm_stem, browser_fast, mut s.cache, mut s.written_text,
+                    )
+                }
+            } else {
+                let benv = types.Env.build_from(s.prelude_env, merged_browser)
+                app_plan = dev_emit_unit(
+                    mut s.app, mut merged_browser, benv, checked_mods, Map.new(), mode, true,
+                    "modules/", wasm_stem, browser_fast, mut s.cache, mut s.written_text,
+                )
+            }
+        } else if app_env is .Some(ae) {
             app_plan = dev_emit_unit(
-                mut s.app, mut merged_browser, benv, checked_mods, Map.new(), mode, true,
+                mut s.app, mut ag, ae, checked_mods, app_prechecked, mode, true,
                 "modules/", wasm_stem, browser_fast, mut s.cache, mut s.written_text,
             )
         } else {
+            let benv = types.Env.build_from(s.prelude_env, ag)
             app_plan = dev_emit_unit(
                 mut s.app, mut ag, benv, checked_mods, app_prechecked, mode, true,
                 "modules/", wasm_stem, browser_fast, mut s.cache, mut s.written_text,
@@ -1928,9 +1962,9 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     // 3c. Emit changed server-mode modules for the app's own server (main.bls needing Server).
     let server_plan = dev_plan_empty()
     if next_server_active && emit_diags.is_empty() {
-        if server_checked is .Some(sc) {
+        if server_env is .Some(se) {
             server_plan = dev_emit_unit(
-                mut s.server, mut sg, sc.env, checked_mods, server_prechecked, js.Mode.Server, false,
+                mut s.server, mut sg, se, checked_mods, server_prechecked, js.Mode.Server, false,
                 "server/modules/", "server", fast_server, mut s.cache, mut s.written_text,
             )
             for d in server_plan.diags { emit_diags.push(d.clone()) }
@@ -2075,7 +2109,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
             ]
             if has_entry && build_is_page(entry_path) {
                 let stem = build_stem(entry_path)
-                let takes_url = if app_checked is .Some(ac) { app_has_url_prop(ac.env, entry_path) } else { false }
+                let takes_url = if app_env is .Some(ae) { app_has_url_prop(ae, entry_path) } else { false }
                 extra_server.push(("server/$stem.server.js", build_page_server(js.output_path(entry_path), stem, takes_url)))
             }
         }
@@ -2094,7 +2128,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
             server_changed = true
         }
         let server_prune = !fast_server || s.server.graph_dirty
-        dev_commit_unit(mut s.server, server_plan, mut s.cache, mut sg, server_env_out, server_pending_msigs, server_prune)
+        dev_commit_unit(mut s.server, server_plan, mut s.cache, mut sg, move server_env, server_pending_msigs, server_prune)
     } else if s.server_active {
         for old_css in s.routes_css_files {
             dev_remove_output_file(mut s, old_css, mut removed)?
@@ -2123,16 +2157,16 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     let app_prune = !browser_fast || s.app.graph_dirty
     let page_prune = !fast_page || s.page.graph_dirty
     if use_merged_browser {
-        dev_commit_unit(mut s.app, app_plan, mut s.cache, mut merged_browser, app_env_out, app_pending_msigs, app_prune)
+        dev_commit_unit(mut s.app, app_plan, mut s.cache, mut merged_browser, move app_env, app_pending_msigs, app_prune)
     } else {
-        dev_commit_unit(mut s.app, app_plan, mut s.cache, mut ag, app_env_out, app_pending_msigs, app_prune)
+        dev_commit_unit(mut s.app, app_plan, mut s.cache, mut ag, move app_env, app_pending_msigs, app_prune)
     }
-    dev_commit_unit(mut s.page, page_plan, mut s.cache, mut pg, page_env_out, page_pending_msigs, page_prune)
+    dev_commit_unit(mut s.page, page_plan, mut s.cache, mut pg, move page_env, page_pending_msigs, page_prune)
     s.app.graph = if has_ag { .Some(move ag) } else { .None }
     s.page.graph = if has_pg { .Some(move pg) } else { .None }
     s.server.graph = if has_sg { .Some(move sg) } else { .None }
 
-    if s.out_idx_dirty {
+    if s.out_idx_dirty && (id == 1 || full_scan || written.len() >= 8 || !removed.is_empty()) {
         dev_write_out_idx(s.out_idx)
         s.out_idx_dirty = false
     }
@@ -2183,6 +2217,7 @@ priv fn dev_test_state() -> DevState {
         cfg: default_config(),
         cache: hir.new_cache(),
         store: cache.Store.in_memory(),
+        prelude_env: types.Env.prelude(),
         app: dev_unit_new(),
         page: dev_unit_new(),
         server: dev_unit_new(),

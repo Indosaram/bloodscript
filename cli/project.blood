@@ -190,29 +190,37 @@ priv fn entry_target(o: Options, file: str) -> types.Target {
     types.target_of(path)
 }
 
-struct CheckedGraph { graph: hir.Graph, env: types.Env, wasm_built: driver.PrebuiltWasm }
+struct CheckedGraph { graph: hir.Graph, env: types.Env, wasm_built: driver.PrebuiltWasm, typed_defs: Map<str, types.TypedDef> }
 
 fn check_entry(o: Options, file: str, mut r: Report) -> CheckedGraph needs { std.sys.Fs } fails { std.sys.IoError } {
     let store = cache.Store.open(".bls/cache.db")?
     if store.warning is .Some(w) { r.warning = w.clone() }
     let gcache = hir.new_cache()
-    check_entry_shared(o, file, mut store, mut gcache, mut r)
-}
-
-fn check_entry_shared(
-    o: Options,
-    file: str,
-    mut store: cache.Store,
-    mut gcache: hir.GraphCache,
-    mut r: Report,
-) -> CheckedGraph needs { std.sys.Fs } {
     let g = hir.load_cached_many_with_paths(".", [file.clone()], mut gcache, false, Set.new(), false, o.cfg.paths).graph
     let result = driver.check_types_opts(g, mut store, "", SOURCE_HASH, entry_target(o, file), hir_path(g, file), o.cfg.raw_hash)
     for m in g.modules { r.sources.insert(m.path.clone(), m.source.clone()) }
     for d in result.diags { if !r.diags.contains(d) { r.diags.push(d.clone()) } }
     for id in result.checked { r.checked.push("${id.module}#${id.name}") }
     r.reused += result.reused
-    CheckedGraph { graph: g, env: result.env, wasm_built: result.wasm_built }
+    CheckedGraph { graph: g, env: result.env, wasm_built: result.wasm_built, typed_defs: result.typed_defs }
+}
+
+fn check_entry_shared(
+    o: Options,
+    file: str,
+    prelude_env: types.Env,
+    mut store: cache.Store,
+    mut gcache: hir.GraphCache,
+    mut r: Report,
+) -> CheckedGraph needs { std.sys.Fs, std.tasks.Tasks } {
+    let g = hir.load_many_par_with_paths(".", [file.clone()], mut gcache, false, Set.new(), false, o.cfg.paths).graph
+    let env = types.Env.build_from(prelude_env, g)
+    let result = driver.check_types_with_env_par(g, env, mut store, "", SOURCE_HASH, entry_target(o, file), hir_path(g, file), o.cfg.raw_hash)
+    for m in g.modules { r.sources.insert(m.path.clone(), m.source.clone()) }
+    for d in result.diags { if !r.diags.contains(d) { r.diags.push(d.clone()) } }
+    for id in result.checked { r.checked.push("${id.module}#${id.name}") }
+    r.reused += result.reused
+    CheckedGraph { graph: g, env: result.env, wasm_built: result.wasm_built, typed_defs: result.typed_defs }
 }
 
 /// The entry as the graph names it, without a leading "./".
@@ -223,17 +231,18 @@ priv fn hir_path(g: hir.Graph, file: str) -> str {
 fn check_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
     let graphs: Vec<hir.Graph> = []
+    let prelude_env = types.Env.prelude()
     if !o.files.is_empty() {
         let store = cache.Store.open(".bls/cache.db")?
         if store.warning is .Some(w) { r.warning = w.clone() }
         let gcache = hir.new_cache()
         for f in o.files {
-            let cg = check_entry_shared(o, f, mut store, mut gcache, mut r)
+            let cg = check_entry_shared(o, f, prelude_env, mut store, mut gcache, mut r)
             if r.diags.is_empty() { build_check_app_props(cg.env, cg.graph, mut r) }
             graphs.push(cg.graph.clone())
         }
     }
-    if r.diags.is_empty() { let _ = site_plan(graphs, mut r) }
+    if r.diags.is_empty() { let _ = site_plan(graphs, prelude_env, mut r) }
     print_report(o, r, [])?
 }
 
@@ -244,26 +253,27 @@ fn build_command(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Pr
     let r = Report { diags: [], sources: Map.new(), checked: [], reused: 0, warning: "", site: "" }
     let checked: Vec<CheckedGraph> = []
     let graphs: Vec<hir.Graph> = []
+    let prelude_env = types.Env.prelude()
     if !o.files.is_empty() {
         let store = cache.Store.open(".bls/cache.db")?
         if store.warning is .Some(w) { r.warning = w.clone() }
         let gcache = hir.new_cache()
         for f in o.files {
-            let cg = check_entry_shared(o, f, mut store, mut gcache, mut r)
+            let cg = check_entry_shared(o, f, prelude_env, mut store, mut gcache, mut r)
             build_find_start(cg.graph, mut r)
             if r.diags.is_empty() { build_check_app_props(cg.env, cg.graph, mut r) }
             graphs.push(cg.graph.clone())
             checked.push(cg)
         }
     }
-    let site = if r.diags.is_empty() { site_plan(graphs, mut r) } else { Option<Site>.None }
+    let site = if r.diags.is_empty() { site_plan(graphs, prelude_env, mut r) } else { Option<Site>.None }
     if !r.diags.is_empty() { return print_report(o, r, [])? }
     std.sys.Fs.make_dir_all(".bls")?
     let lock = std.sys.Fs.lock_path(".bls/build.lock")?
     defer std.sys.Fs.Lock.release(move lock)
     let out_list = out_files_new()
     let problem = try {
-        let found = build_files_into(o, checked, mut out_list)?
+        let found = build_files_into(o, checked, prelude_env, mut out_list)?
         if found.is_empty() { if site is .Some(s) { found = site_files(o, s, o.out, mut out_list)? } }
         found
     } catch {
@@ -566,13 +576,13 @@ fn build_files(
     o: Options, checked: Vec<CheckedGraph>, mut files: Vec<driver.OutFile>,
 ) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let list = out_files_new()
-    let err = build_files_into(o, checked, mut list)?
+    let err = build_files_into(o, checked, types.Env.prelude(), mut list)?
     for f in list.files { build_push_file(mut files, f.clone()) }
     err
 }
 
 priv fn build_files_into(
-    o: Options, checked: Vec<CheckedGraph>, mut files: OutFileList,
+    o: Options, checked: Vec<CheckedGraph>, prelude_env: types.Env, mut files: OutFileList,
 ) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let adapter = parse_adapter(o.cfg.adapter) ?? AdapterKind.Node
     let static_wasm = adapter_uses_static_wasm(adapter)
@@ -644,11 +654,11 @@ priv fn build_files_into(
         }
         if !is_route {
             if target == .Browser {
-                let problem = build_app(g, env, entry, o.out, sm, false, checked[i].wasm_built, mut files)?
+                let problem = build_app(g, env, entry, o.out, sm, false, checked[i].wasm_built, checked[i].typed_defs, mut files)?
                 if !problem.is_empty() { return problem }
             }
             if target == .Server || page {
-                let made = driver.emit_all_cached_opts(g, env, "modules", "../runtime/index.js", js.Mode.Server, driver.EmitOpts { hot: false, need_maps: false, static_wasm }, checked[i].wasm_built, SOURCE_HASH, ".bls/emit-server.bin")
+                let made = driver.emit_all_cached_with_typed(g, env, "modules", "../runtime/index.js", js.Mode.Server, driver.EmitOpts { hot: false, need_maps: false, static_wasm, emit_maps: true }, checked[i].wasm_built, checked[i].typed_defs, SOURCE_HASH, ".bls/emit-server.bin")
                 for f in made.files { out_files_push(mut files, f.clone()) }
                 for x in extern_files(g)? {
                     if extern_is_js_source(x) {
@@ -679,9 +689,17 @@ priv fn build_files_into(
             }
         }
     }
+    let merged_typed: Map<str, types.TypedDef> = Map.new()
+    if has_routes {
+        for i in 0..checked.len() {
+            for (k, v) in checked[i].typed_defs.entries() {
+                if merged_typed.get_view(k).is_none() { merged_typed.insert(k.clone(), v.clone()) }
+            }
+        }
+    }
     if has_routes && !server_graph.modules.is_empty() {
-        let server_env = types.Env.build(server_graph)
-        let made = driver.emit_all_cached_opts(server_graph, server_env, "modules", "../runtime/index.js", js.Mode.Server, driver.EmitOpts { hot: false, need_maps: false, static_wasm }, driver.PrebuiltWasm.none(), SOURCE_HASH, ".bls/emit-server.bin")
+        let server_env = types.Env.build_from(prelude_env, server_graph)
+        let made = driver.emit_all_cached_with_typed(server_graph, server_env, "modules", "../runtime/index.js", js.Mode.Server, driver.EmitOpts { hot: false, need_maps: false, static_wasm, emit_maps: true }, driver.PrebuiltWasm.none(), merged_typed, SOURCE_HASH, ".bls/emit-server.bin")
         for f in made.files { out_files_push(mut files, f.clone()) }
         for x in extern_files(server_graph)? {
             if extern_is_js_source(x) {
@@ -714,7 +732,7 @@ priv fn build_files_into(
     }
     if has_routes {
         out_files_push(mut files, driver.OutFile { path: "routes.server.js", text: emit_server_route_manifest(routes, o.cfg.base_path, css_urls) })
-        build_route_client_bundles(o, routes, route_browser_graph, sm, false, mut files)?
+        build_route_client_bundles(o, routes, route_browser_graph, prelude_env, merged_typed, sm, false, mut files)?
     }
     if has_routes || has_fetch {
         let has_migrations = !o.cfg.migrations.is_empty() && std.sys.Fs.exists(o.cfg.migrations)?
@@ -804,6 +822,8 @@ priv fn build_route_client_bundles(
     o: Options,
     routes: Vec<RouteEntry>,
     browser_graph: hir.Graph,
+    prelude_env: types.Env,
+    prechecked: Map<str, types.TypedDef>,
     sourcemap: str,
     static_wasm: bool,
     mut files: OutFileList,
@@ -814,8 +834,8 @@ priv fn build_route_client_bundles(
     }
     if page_routes.is_empty() || browser_graph.modules.is_empty() { return }
     let need_sm = sourcemap != "none"
-    let env = types.Env.build(browser_graph)
-    let made = driver.emit_all_cached_opts(browser_graph, env, "modules", "../runtime/index.js", js.Mode.Browser, driver.EmitOpts { hot: false, need_maps: need_sm, static_wasm }, driver.PrebuiltWasm.none(), SOURCE_HASH, ".bls/emit-browser.bin")
+    let env = types.Env.build_from(prelude_env, browser_graph)
+    let made = driver.emit_all_cached_with_typed(browser_graph, env, "modules", "../runtime/index.js", js.Mode.Browser, driver.EmitOpts { hot: false, need_maps: need_sm, static_wasm, emit_maps: need_sm }, driver.PrebuiltWasm.none(), prechecked, SOURCE_HASH, ".bls/emit-browser.bin")
     let route_stage = ".bls/stage/routes-browser"
     let route_idx = ".bls/stage/routes-browser.idx"
     let stage_files: Vec<driver.OutFile> = []
@@ -1262,10 +1282,10 @@ fn browser_service_code(services: Option<Vec<str>>) -> (Vec<str>, str) {
 
 /// The one file of a page or program that the browser runs as a whole, and the HTML that loads it.
 priv fn build_app(
-    g: hir.Graph, env: types.Env, entry: str, out_dir: str, sourcemap: str, static_wasm: bool, prebuilt: driver.PrebuiltWasm, mut files: OutFileList,
+    g: hir.Graph, env: types.Env, entry: str, out_dir: str, sourcemap: str, static_wasm: bool, prebuilt: driver.PrebuiltWasm, prechecked: Map<str, types.TypedDef>, mut files: OutFileList,
 ) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let need_sm = sourcemap != "none"
-    let made = driver.emit_all_cached_opts(g, env, "modules", "../runtime/index.js", js.Mode.Browser, driver.EmitOpts { hot: false, need_maps: need_sm, static_wasm }, prebuilt, SOURCE_HASH, ".bls/emit-browser.bin")
+    let made = driver.emit_all_cached_with_typed(g, env, "modules", "../runtime/index.js", js.Mode.Browser, driver.EmitOpts { hot: false, need_maps: need_sm, static_wasm, emit_maps: need_sm }, prebuilt, prechecked, SOURCE_HASH, ".bls/emit-browser.bin")
     let stage_key = hash_key("app:$entry")
     let stage = ".bls/stage/$stage_key"
     let stage_idx = ".bls/stage/$stage_key.idx"
