@@ -74,6 +74,7 @@ export function startDevClient(opts = {}) {
 
   let closed = false;
   let reloading = false;
+  let unloading = false;
   // The build the page was made from, so that a save before the WebSocket opens is noticed.
   let lastBuild = opts.build ?? null;
   let delay = initialDelay;
@@ -86,8 +87,10 @@ export function startDevClient(opts = {}) {
   let queue = [];
   let processing = false;
 
+  const inactive = () => closed || reloading || unloading;
+
   function triggerReload() {
-    if (closed || reloading) return;
+    if (inactive()) return;
     reloading = true;
     cleanupConnection();
     reload();
@@ -233,15 +236,15 @@ export function startDevClient(opts = {}) {
         Promise.all(list.map((url) => importModule(url))),
         importModule(hotUrl),
       ]);
-      if (closed || reloading) return;
+      if (inactive()) return;
       hot = loadedHot;
     } else {
       await Promise.all(list.map((url) => importModule(url)));
-      if (closed || reloading) return;
+      if (inactive()) return;
     }
     if (!hot || typeof hot.apply !== "function") throw new Error("hot.apply is not available");
     const result = await hot.apply();
-    if (closed || reloading) return;
+    if (inactive()) return;
     const errs = Array.isArray(result) ? result : (result && Array.isArray(result.errors) ? result.errors : null);
     if (errs && errs.length) {
       runtimeErrors = [];
@@ -258,7 +261,7 @@ export function startDevClient(opts = {}) {
     if (processing) return;
     processing = true;
     try {
-      while (queue.length && !closed && !reloading) {
+      while (queue.length && !inactive()) {
         const msg = queue.shift();
         if (msg.type === "update") {
           try {
@@ -279,7 +282,7 @@ export function startDevClient(opts = {}) {
   }
 
   function handleMessage(raw) {
-    if (closed || reloading) return;
+    if (inactive()) return;
     let msg;
     try {
       msg = JSON.parse(raw);
@@ -314,17 +317,17 @@ export function startDevClient(opts = {}) {
   }
 
   function scheduleReconnect() {
-    if (closed || reloading || timer !== null) return;
+    if (inactive() || timer !== null) return;
     const wait = delay;
     delay = Math.min(delay * 2, maxDelay);
     timer = schedule(() => {
       timer = null;
-      if (!closed && !reloading) connect();
+      if (!inactive()) connect();
     }, wait);
   }
 
   function connect() {
-    if (closed || reloading || !WebSocketCtor) return;
+    if (inactive() || !WebSocketCtor) return;
     const url = resolveWsUrl(wsUrl, win?.location ?? globalThis.location);
     const ws = new WebSocketCtor(url);
     socket = ws;
@@ -350,7 +353,7 @@ export function startDevClient(opts = {}) {
   };
 
   const onWindowError = (e) => {
-    if (closed || reloading) return;
+    if (inactive()) return;
     const err = e && e.error;
     if (err instanceof Error) {
       showRuntimeErrors([{
@@ -374,14 +377,35 @@ export function startDevClient(opts = {}) {
   };
 
   const onUnhandledRejection = (e) => {
-    if (closed || reloading) return;
+    if (inactive()) return;
     showRuntimeErrors([e ? e.reason : "Unhandled promise rejection"]);
+  };
+
+  // Close cleanly on navigation/unload so browsers that tear down WebSockets on
+  // beforeunload (e.g. Firefox) do not schedule a reconnect that can abort the
+  // in-flight navigation if a new build arrives before the next page commits.
+  const onUnload = () => {
+    if (closed) return;
+    unloading = true;
+    cleanupConnection();
+  };
+
+  const onPageShow = (e) => {
+    if (closed || reloading) return;
+    if (e && e.persisted && unloading) {
+      unloading = false;
+      delay = initialDelay;
+      connect();
+    }
   };
 
   if (win && typeof win.addEventListener === "function") {
     win.addEventListener("keydown", onKeyDown);
     win.addEventListener("error", onWindowError);
     win.addEventListener("unhandledrejection", onUnhandledRejection);
+    win.addEventListener("beforeunload", onUnload);
+    win.addEventListener("pagehide", onUnload);
+    win.addEventListener("pageshow", onPageShow);
   }
 
   connect();
@@ -397,6 +421,9 @@ export function startDevClient(opts = {}) {
         win.removeEventListener("keydown", onKeyDown);
         win.removeEventListener("error", onWindowError);
         win.removeEventListener("unhandledrejection", onUnhandledRejection);
+        win.removeEventListener("beforeunload", onUnload);
+        win.removeEventListener("pagehide", onUnload);
+        win.removeEventListener("pageshow", onPageShow);
       }
     },
     clearOverlay,

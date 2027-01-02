@@ -687,6 +687,75 @@ test("reconnects with growing delays up to 2 s and resets delay after reconnecti
     assert.equal(window.listenerCount("keydown"), 0);
     assert.equal(window.listenerCount("error"), 0);
     assert.equal(window.listenerCount("unhandledrejection"), 0);
+    assert.equal(window.listenerCount("beforeunload"), 0);
+    assert.equal(window.listenerCount("pagehide"), 0);
+    assert.equal(window.listenerCount("pageshow"), 0);
+  }
+});
+
+test("closes cleanly on beforeunload/pagehide without scheduling a reconnect and restores on persisted pageshow", () => {
+  const { document, window } = createFakeDom();
+  const instances = [];
+  let scheduled = 0;
+  let reloadCount = 0;
+
+  class FakeWS {
+    constructor(url) {
+      this.url = url;
+      this.closed = false;
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      instances.push(this);
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  const client = startDevClient({
+    wsUrl: "ws://127.0.0.1:5173/@bls/ws",
+    build: 1,
+    document,
+    window,
+    WebSocket: FakeWS,
+    reload: () => { reloadCount += 1; },
+    setTimeout: () => { scheduled += 1; return scheduled; },
+    clearTimeout: () => {},
+  });
+
+  try {
+    assert.equal(instances.length, 1);
+    const first = instances[0];
+    assert.equal(first.closed, false);
+
+    // Navigating away (e.g. Firefox firing beforeunload before closing the WebSocket):
+    // must close the socket immediately and never schedule a reconnect or reload.
+    window.dispatchEvent({ type: "beforeunload" });
+    assert.equal(first.closed, true);
+    assert.equal(scheduled, 0);
+    assert.equal(instances.length, 1);
+
+    // Even if a late close/message arrives after beforeunload, no reconnect or reload happens.
+    first.onclose?.();
+    assert.equal(scheduled, 0);
+    assert.equal(reloadCount, 0);
+
+    // Restoring from bfcache (pageshow with persisted: true) reconnects cleanly.
+    window.dispatchEvent({ type: "pageshow", persisted: true });
+    assert.equal(instances.length, 2);
+    assert.equal(instances[1].closed, false);
+
+    // pagehide also closes cleanly without scheduling a reconnect.
+    window.dispatchEvent({ type: "pagehide", persisted: false });
+    assert.equal(instances[1].closed, true);
+    assert.equal(scheduled, 0);
+  } finally {
+    client.close();
+    assert.equal(window.listenerCount("beforeunload"), 0);
+    assert.equal(window.listenerCount("pagehide"), 0);
+    assert.equal(window.listenerCount("pageshow"), 0);
   }
 });
 
