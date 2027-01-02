@@ -263,3 +263,56 @@ test("reports startup crash, mid-run crash, and timeout cleanly and recovers on 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("restart drains in-flight tracked target leases before stopping the old app server", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bls-app-drain-"));
+  const script = join(dir, "main.mjs");
+  const submitLog = join(dir, "submits.txt");
+  await writeFile(script, makeServerScript({ submitLogPath: submitLog, version: "v1" }));
+
+  const mgr = createAppServerManager({
+    cwd: dir,
+    stdout: { write() {} },
+    stderr: { write() {} },
+  });
+
+  try {
+    const st1 = await mgr.restart(script);
+    assert.equal(st1.status, "ready");
+    const oldPid = mgr.pid;
+
+    // Acquire a tracked lease right before restart() starts stopping the old server.
+    const up = await mgr.waitForTarget({ track: true });
+    assert.equal(up.ok, true);
+
+    await writeFile(script, makeServerScript({ submitLogPath: submitLog, version: "v2" }));
+    const restartP = mgr.restart(script);
+
+    // Yield once so restart() enters stopCurrent({ drain: true }); the old server must stay alive.
+    await Promise.resolve();
+    assert.equal(isAlive(oldPid), true, "old server must stay alive while tracked request is in flight");
+
+    // Proxy the request to the old target after restart() was already requested.
+    const res = await fetch(`http://${up.target.hostname}:${up.target.port}/submit`, {
+      method: "POST",
+      body: "inflight-before-restart",
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.ok, true);
+    assert.equal(data.version, "v1");
+    assert.equal(data.body, "inflight-before-restart");
+
+    up.release();
+    const st2 = await restartP;
+    assert.equal(st2.status, "ready");
+    assert.equal(isAlive(oldPid), false, "old server must exit after in-flight request drains");
+    assert.notEqual(mgr.pid, oldPid);
+
+    const logged = (await readFile(submitLog, "utf8")).trim().split("\n");
+    assert.deepEqual(logged, ["inflight-before-restart"]);
+  } finally {
+    await mgr.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

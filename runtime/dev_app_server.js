@@ -55,6 +55,38 @@ export function createAppServerManager(options = {}) {
   let loopPromise = null;
   let restartSeq = 0;
 
+  // In-flight proxied requests holding the current child's target port, drained before stopping on restart.
+  let activeRequests = 0;
+  let drainWaiters = [];
+
+  function flushDrainWaiters() {
+    if (drainWaiters.length === 0) return;
+    const waiters = drainWaiters;
+    drainWaiters = [];
+    for (const fn of waiters) fn();
+  }
+
+  function waitForDrain(timeoutMs = stopGraceMs) {
+    if (activeRequests === 0 || closing) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      timer.unref?.();
+      drainWaiters.push(finish);
+    });
+  }
+
+  function releaseRequest() {
+    if (activeRequests > 0) activeRequests--;
+    if (activeRequests === 0) flushDrainWaiters();
+  }
+
   async function stopChild(p) {
     if (!p || p.exitCode !== null || p.signalCode !== null) return;
     await new Promise((done) => {
@@ -82,8 +114,11 @@ export function createAppServerManager(options = {}) {
     });
   }
 
-  async function stopCurrent() {
+  async function stopCurrent({ drain = false } = {}) {
     const p = proc;
+    if (drain && p && activeRequests > 0 && !closing) {
+      await waitForDrain(stopGraceMs);
+    }
     proc = null;
     port = null;
     await stopChild(p);
@@ -215,7 +250,7 @@ export function createAppServerManager(options = {}) {
         pendingScript = null;
         const mySeq = restartSeq;
         state = "starting";
-        await stopCurrent();
+        await stopCurrent({ drain: true });
         if (closing) return { status: "stopped" };
         if (pendingScript !== null) continue;
         lastResult = await startOnce(script, mySeq, 0);
@@ -253,7 +288,7 @@ export function createAppServerManager(options = {}) {
     }
   }
 
-  async function waitForTarget() {
+  async function waitForTarget({ track = false } = {}) {
     while (running && loopPromise && !closing) {
       await loopPromise;
     }
@@ -261,6 +296,17 @@ export function createAppServerManager(options = {}) {
       return { ok: false, reason: "stopped" };
     }
     if (state === "ready" && port) {
+      if (track) {
+        activeRequests++;
+        let released = false;
+        const release = () => {
+          if (!released) {
+            released = true;
+            releaseRequest();
+          }
+        };
+        return { ok: true, target: { hostname: host, port }, release };
+      }
       return { ok: true, target: { hostname: host, port } };
     }
     if (state === "idle") {
@@ -274,6 +320,7 @@ export function createAppServerManager(options = {}) {
     pendingScript = null;
     restartSeq++;
     state = "stopped";
+    flushDrainWaiters();
     if (running && loopPromise) {
       await loopPromise;
     }

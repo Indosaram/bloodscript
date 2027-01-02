@@ -1590,20 +1590,27 @@ export async function startDevServer(options = {}) {
           return;
         }
 
-        const up = await appServer.waitForTarget();
-        if (res.writableEnded || res.destroyed || req.destroyed) return;
+        const up = await appServer.waitForTarget({ track: true });
+        if (res.writableEnded || res.destroyed || req.destroyed) {
+          up.release?.();
+          return;
+        }
         if (up.ok) {
-          await proxyHttp(req, res, up.target, {
-            onError(err, _req, _res) {
-              if (!_res.headersSent) {
-                if (isApiOrMutation) {
-                  sendError(req, _res, 502, `App server unavailable: ${err.message}\n`);
-                } else {
-                  sendWithEtag(req, _res, 502, MIME[".html"], buildAppHtml(null, build));
+          try {
+            await proxyHttp(req, res, up.target, {
+              onError(err, _req, _res) {
+                if (!_res.headersSent) {
+                  if (isApiOrMutation) {
+                    sendError(req, _res, 502, `App server unavailable: ${err.message}\n`);
+                  } else {
+                    sendWithEtag(req, _res, 502, MIME[".html"], buildAppHtml(null, build));
+                  }
                 }
-              }
-            },
-          });
+              },
+            });
+          } finally {
+            up.release?.();
+          }
           return;
         }
         if (up.reason === "crashed") {
