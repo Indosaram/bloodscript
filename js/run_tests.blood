@@ -743,10 +743,16 @@ test "t8_dev_server_tests_pass" {
     provide { std.sys.SystemProcess } {
         let node = run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_server.test.js"])?
         assert run_failed(node) == ""
-        assert node.contains("# pass 29\n")
+        assert node.contains("# pass 31\n")
         let bun = run_program("bun", ["test", "runtime/dev_server.test.js"])?
         assert run_failed(bun) == ""
-        assert bun.contains(" 29 pass")
+        assert bun.contains(" 31 pass")
+        let deps_node = run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_deps.test.js"])?
+        assert run_failed(deps_node) == ""
+        assert deps_node.contains("# pass 3\n")
+        let deps_bun = run_program("bun", ["test", "runtime/dev_deps.test.js"])?
+        assert run_failed(deps_bun) == ""
+        assert deps_bun.contains(" 3 pass")
     }
 }
 

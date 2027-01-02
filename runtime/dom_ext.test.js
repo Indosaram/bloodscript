@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { adopt, dispose, effect, scope } from "./ui.js";
+import { adopt, dispose, effect, scope, signal } from "./ui.js";
 import { None } from "./core.js";
 import { BsMap } from "./collections.js";
 import {
@@ -260,6 +260,34 @@ test("mountRef schedules effect and runs cleanup on unmount", () => {
 
   if (typeof dispose === "function") dispose();
   assert.equal(cleanedUp, true);
+});
+
+test("mountRef runs untracked so signal updates do not remount or re-dispose", () => {
+  const speed = signal(1);
+  let mountCalls = 0;
+  let cleanupCalls = 0;
+  let seenInitial = null;
+  const el = { tagName: "CANVAS" };
+
+  const dispose = mountRef(el, {}, () => {
+    mountCalls++;
+    seenInitial = speed.get();
+    adopt(() => {
+      cleanupCalls++;
+    });
+  });
+
+  assert.equal(mountCalls, 1);
+  assert.equal(seenInitial, 1);
+  assert.equal(cleanupCalls, 0);
+
+  speed.set(2);
+  speed.set(3);
+  assert.equal(mountCalls, 1);
+  assert.equal(cleanupCalls, 0);
+
+  dispose();
+  assert.equal(cleanupCalls, 1);
 });
 
 test("DomNode_* helpers invoke underlying DOM methods and normalize bounding rect", () => {

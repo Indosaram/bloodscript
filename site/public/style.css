@@ -137,6 +137,12 @@ label input:checked + span::before { background: var(--blood); border-color: var
 .sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px; margin-bottom: 24px; }
 .side { display: grid; grid-template-rows: auto 1fr auto auto; }
 .side > pre { margin-top: 12px; padding: 16px; min-height: 17.5rem; overflow-x: auto; line-height: 1.6; color: var(--soft); background: var(--sheet); border-radius: 8px; }
+.stack .side { grid-template-rows: auto 1fr auto; }
+.stack .caption { margin-top: 14px; color: var(--soft); font-size: 0.9375rem; max-width: 56ch; }
+.specs { margin: 48px 0 8px; border-top: 1px solid var(--line); }
+.specs > div { display: grid; grid-template-columns: 11rem minmax(0, 1fr); gap: 12px 32px; padding: 14px 0; border-bottom: 1px solid var(--line); align-items: baseline; }
+.specs dt { font-weight: 700; }
+.specs dd { color: var(--soft); }
 .word { color: var(--ink); }
 .text { color: var(--text); }
 .trail { position: relative; margin: 20px 0 4px; }
@@ -235,6 +241,7 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
   .bugtrail fieldset .button { width: 100%; }
   .sides { gap: 56px; }
   .side > pre, .said { min-height: 0; }
+  .specs > div { grid-template-columns: minmax(0, 1fr); gap: 4px; }
 }
 @media (max-width: 359px) {
   header nav { gap: 10px; }

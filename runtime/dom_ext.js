@@ -1,4 +1,4 @@
-import { adopt, batch, dispose, effect, scope } from "./ui.js";
+import { adopt, batch, dispose, effect, scope, untrack } from "./ui.js";
 import { onTaskError, trap, None } from "./core.js";
 import { checkUrl } from "./services.js";
 import { BsMap } from "./collections.js";
@@ -70,7 +70,7 @@ function isFileLike(val) {
 
 export function mountRef(el, ctx, fn) {
   if (el == null || typeof fn !== "function") return () => {};
-  const s = scope(() => { effect(() => fn(ctx, el)); });
+  const s = scope(() => { effect(() => untrack(() => fn(ctx, el))); });
   return () => dispose(s);
 }
 

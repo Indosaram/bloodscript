@@ -66,7 +66,9 @@ priv fn emit_module_impl(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef
             if g.server { uses.insert(types.def_key(d.id), g.uses.clone()) }
         }
     }
-    for item in m.file.items { if item.kind is .Extern { source, members } { extern_module(env, mut g, source, members) } }
+    if !g.server {
+        for item in m.file.items { if item.kind is .Extern { source, members } { extern_module(env, mut g, source, members, item.exported) } }
+    }
     // Re-exports: `export { A, B as C } from "./other.bls"`
     for imp in m.file.imports {
         if !imp.is_export { continue }
@@ -83,7 +85,9 @@ priv fn emit_module_impl(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef
     }
     let consts = g.close()
     g.open()
-    for d in defs {
+    let deferred: Vec<u64> = []
+    for idx in 0..defs.len() {
+        let d = defs[idx]
         if code is .Some(c) {
             if c.built.exports.lookup(types.def_key(d.id)) is .Some(name) {
                 if env.meanings.get_view(types.def_key(d.id)) is .Some(x) { if x.to_owned() is .Fn { info } { glue_fn(env, mut g, c, gen_ident(d.id.name), info, name) } }
@@ -92,7 +96,30 @@ priv fn emit_module_impl(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef
                 continue
             }
         }
-        module_def(env, mut g, module_kind(m, d), d, mut uses)
+        let kind = module_kind(m, d)
+        if g.server && (kind == .Fn || kind == .View) && !module_exported(m, d) {
+            deferred.push(idx)
+            continue
+        }
+        if g.server { module_collect_defaults(m.path, d.defaults, mut g.local_refs) }
+        module_def(env, mut g, kind, d, mut uses)
+    }
+    if g.server && !deferred.is_empty() {
+        let emitted_def: Set<u64> = Set.new()
+        let progress = true
+        while progress {
+            progress = false
+            for idx in deferred {
+                if emitted_def.contains(idx) { continue }
+                let d = defs[idx]
+                if g.local_refs.contains(d.id.name) {
+                    let _ = emitted_def.insert(idx)
+                    module_collect_defaults(m.path, d.defaults, mut g.local_refs)
+                    module_def(env, mut g, module_kind(m, d), d, mut uses)
+                    progress = true
+                }
+            }
+        }
     }
     if g.server && emit_static {
         for d in defs {
@@ -104,6 +131,13 @@ priv fn emit_module_impl(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef
     if g.tests is .Some(list) { g.line("export const __bls_tests = [${std.text.join(list, ", ")}];") }
     if g.hot { g.line("$$hot.module(${gen_quote(m.path)}, { onlyViews: ${module_only_views(env, m)} });") }
     let functions = g.close()
+    let externs_code = if g.server {
+        g.open()
+        for item in m.file.items { if item.kind is .Extern { source, members } { extern_module(env, mut g, source, members, item.exported) } }
+        g.close()
+    } else {
+        ""
+    }
     let main = if mode == .Test { runtime.replace("index.js", "testing_index.js") } else { runtime.clone() }
     let head = "import * as $$ from ${gen_quote(module_relative(m.path, main))};\n"
     if g.hot { head.push("import * as $$hot from ${gen_quote(module_relative(m.path, runtime.replace("index.js", "hot.js")))};\n") }
@@ -121,7 +155,7 @@ priv fn emit_module_impl(env: types.Env, m: hir.Module, defs: Vec<types.TypedDef
         head.push("import * as $$m$i from ${gen_quote(module_relative(m.path, output_path(g.imports[i])))};\n")
     }
     for i in 0..g.externs.len() { head.push("import * as $$j$i from ${gen_quote(g.externs[i])};\n") }
-    JsModule { path: output_path(m.path), code: "$head${g.templates}$types_code${g.maker_code}${g.shared_code}$consts$functions", imports: g.imports.clone(), diags: g.diags.clone(), views: g.views.clone() }
+    JsModule { path: output_path(m.path), code: "$head${g.templates}$types_code${g.maker_code}${g.shared_code}$externs_code$consts$functions", imports: g.imports.clone(), diags: g.diags.clone(), views: g.views.clone() }
 }
 
 /// The mistakes in one definition that only show when it is turned into JavaScript.
@@ -137,6 +171,173 @@ pub fn check_emit(env: types.Env, m: hir.Module, d: hir.Def, typed: types.TypedD
 priv fn module_kind(m: hir.Module, d: types.TypedDef) -> hir.DefKind {
     for x in m.defs { if x.id == d.id { return x.kind } }
     .Test
+}
+
+priv fn module_exported(m: hir.Module, d: types.TypedDef) -> bool {
+    for x in m.defs { if x.id == d.id { return x.exported } }
+    false
+}
+
+/// Default expressions on exported structs, enums, functions, and views are expanded at callers'
+/// sites (including other modules), so any same-module helper/extern they reference must stay emitted.
+priv fn module_collect_defaults(module: str, defaults: Vec<types.TBody>, mut refs: Set<str>) {
+    for db in defaults { module_collect_block_refs(module, db.body, mut refs) }
+}
+
+priv fn module_collect_block_refs(module: str, b: types.TBlock, mut refs: Set<str>) {
+    for s in b.stmts { module_collect_stmt_refs(module, s, mut refs) }
+    if b.tail is .Some(t) { module_collect_expr_refs(module, t.view(), mut refs) }
+}
+
+priv fn module_collect_stmt_refs(module: str, s: types.TStmt, mut refs: Set<str>) {
+    match s.kind {
+        .Let { value, otherwise, .. } => {
+            module_collect_expr_refs(module, value, mut refs)
+            if otherwise is .Some(o) { module_collect_block_refs(module, o, mut refs) }
+        }
+        .Reactive { value, .. } => module_collect_expr_refs(module, value, mut refs),
+        .Effect { body } => module_collect_block_refs(module, body, mut refs),
+        .Assign { target, value, .. } => {
+            module_collect_expr_refs(module, target, mut refs)
+            module_collect_expr_refs(module, value, mut refs)
+        }
+        .Return { value } => { if value is .Some(v) { module_collect_expr_refs(module, v, mut refs) } }
+        .Fail { value } | .Expr { value } => module_collect_expr_refs(module, value, mut refs),
+        .For { iter, body, .. } => {
+            module_collect_expr_refs(module, iter, mut refs)
+            module_collect_block_refs(module, body, mut refs)
+        }
+        .While { cond, body } => {
+            module_collect_expr_refs(module, cond, mut refs)
+            module_collect_block_refs(module, body, mut refs)
+        }
+        .Break | .Continue | .Error => {}
+    }
+}
+
+priv fn module_collect_callee_refs(module: str, c: types.Callee, mut refs: Set<str>) {
+    match c {
+        .Fn { id, .. } | .Extern { id, .. } => {
+            if id.module == module { let _ = refs.insert(id.name.clone()) }
+        }
+        .Value { callee } => module_collect_expr_refs(module, callee.view(), mut refs),
+        _ => {}
+    }
+}
+
+priv fn module_collect_expr_refs(module: str, e: types.TExpr, mut refs: Set<str>) {
+    match e.kind {
+        .Const { id } => { if id.module == module { let _ = refs.insert(id.name.clone()) } }
+        .FnRef { callee } => module_collect_callee_refs(module, callee, mut refs),
+        .Call { callee, args, .. } => {
+            module_collect_callee_refs(module, callee, mut refs)
+            for a in args { module_collect_expr_refs(module, a, mut refs) }
+        }
+        .Interp { parts } => {
+            for p in parts { if p is .Show { value } { module_collect_expr_refs(module, value, mut refs) } }
+        }
+        .Tuple { items } | .List { items } => {
+            for x in items { module_collect_expr_refs(module, x, mut refs) }
+        }
+        .Struct { fields, base, .. } => {
+            for f in fields { module_collect_expr_refs(module, f.value, mut refs) }
+            if base is .Some(b) { module_collect_expr_refs(module, b.view(), mut refs) }
+        }
+        .Variant { fields, .. } => {
+            for f in fields { module_collect_expr_refs(module, f.value, mut refs) }
+        }
+        .Field { target, .. } => module_collect_expr_refs(module, target.view(), mut refs),
+        .Index { target, index } => {
+            module_collect_expr_refs(module, target.view(), mut refs)
+            module_collect_expr_refs(module, index.view(), mut refs)
+        }
+        .Propagate { inner, .. } | .Not { inner } | .Neg { inner } | .Await { inner } | .ToDyn { inner, .. } => {
+            module_collect_expr_refs(module, inner.view(), mut refs)
+        }
+        .Coalesce { left, right, .. } | .Binary { left, right, .. } => {
+            module_collect_expr_refs(module, left.view(), mut refs)
+            module_collect_expr_refs(module, right.view(), mut refs)
+        }
+        .If { cond, then, otherwise } => {
+            match cond.view() {
+                .Expr { value } | .Let { value, .. } => module_collect_expr_refs(module, value, mut refs),
+            }
+            module_collect_block_refs(module, then, mut refs)
+            if otherwise is .Some(o) { module_collect_expr_refs(module, o.view(), mut refs) }
+        }
+        .Match { subject, arms } => {
+            module_collect_expr_refs(module, subject.view(), mut refs)
+            for a in arms {
+                if a.guard is .Some(g) { module_collect_expr_refs(module, g, mut refs) }
+                module_collect_expr_refs(module, a.body, mut refs)
+            }
+        }
+        .Closure { body, .. } => module_collect_block_refs(module, body, mut refs),
+        .Provide { layers, body } => {
+            for l in layers {
+                for a in l.args { module_collect_expr_refs(module, a, mut refs) }
+            }
+            module_collect_block_refs(module, body, mut refs)
+        }
+        .Try { body, arms, .. } => {
+            module_collect_block_refs(module, body, mut refs)
+            for a in arms {
+                if a.guard is .Some(g) { module_collect_expr_refs(module, g, mut refs) }
+                module_collect_expr_refs(module, a.body, mut refs)
+            }
+        }
+        .Block { block: b } => module_collect_block_refs(module, b, mut refs),
+        .Markup { node } => module_collect_markup_refs(module, node.view(), mut refs),
+        .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } | .Unit | .Local { .. } | .Error => {}
+    }
+}
+
+priv fn module_collect_markup_refs(module: str, n: types.TMarkup, mut refs: Set<str>) {
+    match n {
+        .Text { .. } | .Portal { .. } => {}
+        .Fragment { children } | .Head { children } => {
+            for c in children { module_collect_markup_refs(module, c, mut refs) }
+        }
+        .Dynamic { value } => module_collect_expr_refs(module, value, mut refs),
+        .Element { attrs, children, .. } => {
+            for a in attrs { module_collect_expr_refs(module, a.value, mut refs) }
+            for c in children { module_collect_markup_refs(module, c, mut refs) }
+        }
+        .View { id, props, .. } => {
+            if id.module == module { let _ = refs.insert(id.name.clone()) }
+            for p in props { module_collect_expr_refs(module, p.value, mut refs) }
+        }
+        .For { each, key, body, row_height, fallback } => {
+            module_collect_expr_refs(module, each, mut refs)
+            module_collect_expr_refs(module, key, mut refs)
+            module_collect_expr_refs(module, body, mut refs)
+            if row_height is .Some(h) { module_collect_expr_refs(module, h, mut refs) }
+            if fallback is .Some(f) { module_collect_expr_refs(module, f, mut refs) }
+        }
+        .Show { when, fallback, children } => {
+            module_collect_expr_refs(module, when, mut refs)
+            if fallback is .Some(f) { module_collect_expr_refs(module, f, mut refs) }
+            for c in children { module_collect_markup_refs(module, c, mut refs) }
+        }
+        .Suspense { fallback, error, children } => {
+            module_collect_expr_refs(module, fallback, mut refs)
+            if error is .Some(e) { module_collect_expr_refs(module, e, mut refs) }
+            for c in children { module_collect_markup_refs(module, c, mut refs) }
+        }
+        .Island { view, .. } => module_collect_markup_refs(module, view.view(), mut refs),
+        .Key { by, children } => {
+            module_collect_expr_refs(module, by, mut refs)
+            for c in children { module_collect_markup_refs(module, c, mut refs) }
+        }
+        .ErrorBoundary { fallback, children } => {
+            module_collect_expr_refs(module, fallback, mut refs)
+            for c in children { module_collect_markup_refs(module, c, mut refs) }
+        }
+        .JsonLd { data, key } => {
+            module_collect_expr_refs(module, data, mut refs)
+            if key is .Some(k) { module_collect_expr_refs(module, k, mut refs) }
+        }
+    }
 }
 
 /// True when the module exports at least one view and nothing else that importers can call or read at run time.
