@@ -12,21 +12,27 @@ priv fn sourcemap_units(b: u8) -> u64 { if b >= 128 && b < 192 { 0 } else if b >
 
 /// Take the U+0001 offset U+0002 marks out of emitted code and turn them into mappings to source 0.
 pub fn render_marked(marked: str, source: str) -> Rendered {
+    let src_bytes: [u8] = source
     let starts: Vec<u64> = [0]
-    for i in 0..source.len() { if source.byte(i) == 10 { starts.push(i + 1) } }
-    let out = std.bytes.Bytes.with_capacity(marked.len())
+    for i in 0..src_bytes.len() { if src_bytes[i] == 10 { starts.push(i + 1) } }
+    let bytes: [u8] = marked
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
     let mappings: Vec<Mapping> = []
     let line: u64 = 0
     let column: u64 = 0
     let i: u64 = 0
-    while i < marked.len() {
-        let b = marked.byte(i)
-        i += 1
+    let run_start: u64 = 0
+    while i < n {
+        let b = bytes[i]
         if b == 1 {
-            let at: u64 = 0
-            while i < marked.len() && marked.byte(i) != 2 { at = at * 10 + (marked.byte(i) - 48).to_u64(); i += 1 }
+            if i > run_start { out.push_bytes(bytes[run_start..i]) }
             i += 1
-            let (source_line, source_column) = sourcemap_place(source, starts, at)
+            let at: u64 = 0
+            while i < n && bytes[i] != 2 { at = at * 10 + (bytes[i] - 48).to_u64(); i += 1 }
+            i += 1
+            run_start = i
+            let (source_line, source_column) = sourcemap_place_bytes(src_bytes, starts, at)
             let m = Mapping { line, column, source: 0, source_line, source_column }
             // Marks in a row describe the same token; the innermost is the most exact.
             if !mappings.is_empty() && mappings[mappings.len() - 1].line == line && mappings[mappings.len() - 1].column == column {
@@ -36,15 +42,16 @@ pub fn render_marked(marked: str, source: str) -> Rendered {
             }
             continue
         }
-        out.push_byte(b)
         if b == 10 { line += 1; column = 0 } else { column += sourcemap_units(b) }
+        i += 1
     }
+    if n > run_start { out.push_bytes(bytes[run_start..n]) }
     Rendered { code: std.text.from_utf8_lossy(out.view_of()), mappings }
 }
 
 /// Line and column of a byte offset.
-priv fn sourcemap_place(source: str, starts: Vec<u64>, offset: u64) -> (u64, u64) {
-    let at = std.num.min(offset, source.len())
+priv fn sourcemap_place_bytes(src_bytes: [u8], starts: Vec<u64>, offset: u64) -> (u64, u64) {
+    let at = std.num.min(offset, src_bytes.len())
     let low: u64 = 0
     let high = starts.len()
     while high - low > 1 {
@@ -52,19 +59,19 @@ priv fn sourcemap_place(source: str, starts: Vec<u64>, offset: u64) -> (u64, u64
         if starts[mid] <= at { low = mid } else { high = mid }
     }
     let column: u64 = 0
-    for i in starts[low]..at { column += sourcemap_units(source.byte(i)) }
+    for i in starts[low]..at { column += sourcemap_units(src_bytes[i]) }
     (low, column)
 }
 
 priv fn sourcemap_vlq(mut out: std.bytes.Bytes, from: u64, to: u64) {
     let v = if to >= from { (to - from) * 2 } else { (from - to) * 2 + 1 }
-    let digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let digits: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     let more = true
     while more {
         let d = v % 32
         v = v / 32
         more = v > 0
-        out.push_byte(digits.byte(if more { d + 32 } else { d }))
+        out.push_byte(digits[if more { d + 32 } else { d }])
     }
 }
 
@@ -96,33 +103,41 @@ pub fn write_map(file: str, sources: Vec<MapSource>, mappings: Vec<Mapping>) -> 
 
 /// Text as a JSON string.
 pub fn json_quote(text: str) -> str {
-    let digits = "0123456789abcdef"
-    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    let digits: [u8] = "0123456789abcdef"
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n + 2)
     out.push_byte(34)
-    for i in 0..text.len() {
-        let b = text.byte(i)
-        if b == 34 { out.push_str("\\\"") }
-        else if b == 92 { out.push_str("\\\\") }
-        else if b == 8 { out.push_str("\\b") }
-        else if b == 12 { out.push_str("\\f") }
-        else if b == 10 { out.push_str("\\n") }
-        else if b == 13 { out.push_str("\\r") }
-        else if b == 9 { out.push_str("\\t") }
-        else if b < 32 {
-            let n = b.to_u64()
-            let hi = n / 16
-            let lo = n % 16
-            out.push_str("\\u00${digits[hi..hi + 1]}${digits[lo..lo + 1]}")
-        } else {
-            out.push_byte(b)
+    let run_start: u64 = 0
+    for i in 0..n {
+        let b = bytes[i]
+        if b == 34 || b == 92 || b < 32 {
+            if i > run_start { out.push_bytes(bytes[run_start..i]) }
+            if b == 34 { out.push_str("\\\"") }
+            else if b == 92 { out.push_str("\\\\") }
+            else if b == 8 { out.push_str("\\b") }
+            else if b == 12 { out.push_str("\\f") }
+            else if b == 10 { out.push_str("\\n") }
+            else if b == 13 { out.push_str("\\r") }
+            else if b == 9 { out.push_str("\\t") }
+            else {
+                let v = b.to_u64()
+                out.push_str("\\u00")
+                out.push_byte(digits[v / 16])
+                out.push_byte(digits[v % 16])
+            }
+            run_start = i + 1
         }
     }
+    if n > run_start { out.push_bytes(bytes[run_start..n]) }
     out.push_byte(34)
     std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Decode the `mappings` text of a map. None when it is malformed.
 pub fn read_mappings(text: str) -> Option<Vec<Mapping>> {
+    let bytes: [u8] = text
+    let n = bytes.len()
     let out: Vec<Mapping> = []
     // Generated column, source, source line, source column.
     let state: Vec<i64> = [0, 0, 0, 0]
@@ -130,8 +145,8 @@ pub fn read_mappings(text: str) -> Option<Vec<Mapping>> {
     let field: u64 = 0
     let value: i64 = 0
     let scale: i64 = 1
-    for i in 0..text.len() + 1 {
-        let b = if i < text.len() { text.byte(i) } else { 59 }
+    for i in 0..n + 1 {
+        let b = if i < n { bytes[i] } else { 59 }
         if b == 44 || b == 59 {
             if scale != 1 { return .None }
             if field >= 4 {

@@ -4,10 +4,6 @@ priv fn defs_empty_span() -> syntax.Span {
     syntax.Span { start: 0, end: 0 }
 }
 
-priv fn defs_empty_block() -> syntax.Block {
-    syntax.Block { stmts: [], tail: .None, span: defs_empty_span() }
-}
-
 priv fn defs_slice_clamped(source: str, span: syntax.Span) -> str {
     let n = source.len()
     let s = if span.start > n { n } else { span.start }
@@ -43,135 +39,578 @@ priv fn defs_type_name(ty: syntax.Type) -> str {
     }
 }
 
-priv fn defs_kind_tag(kind: DefKind) -> str {
+priv fn defs_kind_tag(kind: DefKind) -> u8 {
     match kind {
-        .Fn => "Fn",
-        .Struct => "Struct",
-        .Enum => "Enum",
-        .Trait => "Trait",
-        .Impl => "Impl",
-        .Alias => "Alias",
-        .Const => "Const",
-        .Extern => "Extern",
-        .ExternFn => "ExternFn",
-        .ExternType => "ExternType",
-        .Layer => "Layer",
-        .View => "View",
-        .Test => "Test",
+        .Fn => 1,
+        .Struct => 2,
+        .Enum => 3,
+        .Trait => 4,
+        .Impl => 5,
+        .Alias => 6,
+        .Const => 7,
+        .Extern => 8,
+        .ExternFn => 9,
+        .ExternType => 10,
+        .Layer => 11,
+        .View => 12,
+        .Test => 13,
     }
 }
 
-priv fn defs_strip_fn_decl(decl: syntax.FnDecl) -> syntax.FnDecl {
-    let body: Option<syntax.Block> = if decl.body is .Some(_) { Option.Some(defs_empty_block()) } else { Option.None }
-    syntax.FnDecl {
-        attrs: decl.attrs.clone(),
-        is_async: decl.is_async,
-        name: decl.name.clone(),
-        generics: decl.generics.clone(),
-        params: decl.params.clone(),
-        ret: decl.ret.clone(),
-        effects: decl.effects.clone(),
-        body,
-        span: defs_empty_span(),
+priv fn defs_enc_str(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_u64(s.len())
+    buf.push_byte(58)
+    buf.push_str(s)
+}
+
+priv fn defs_enc_bool(mut buf: std.bytes.Bytes, v: bool) {
+    buf.push_byte(if v { 1 } else { 0 })
+}
+
+priv fn defs_enc_name(mut buf: std.bytes.Bytes, n: syntax.Name) {
+    defs_enc_str(mut buf, n.text)
+}
+
+priv fn defs_enc_opt_name(mut buf: std.bytes.Bytes, n: Option<syntax.Name>) {
+    match n {
+        .None => buf.push_byte(0),
+        .Some(v) => { buf.push_byte(1); defs_enc_name(mut buf, v) }
     }
 }
 
-priv fn defs_strip_methods(methods: Vec<syntax.FnDecl>) -> Vec<syntax.FnDecl> {
-    let out: Vec<syntax.FnDecl> = []
-    for m in methods {
-        out.push(defs_strip_fn_decl(m))
-    }
-    out
+priv fn defs_enc_names(mut buf: std.bytes.Bytes, ns: Vec<syntax.Name>) {
+    buf.push_u64(ns.len())
+    for n in ns { defs_enc_name(mut buf, n) }
 }
 
-priv fn defs_sig_item(item: syntax.Item) -> syntax.Item {
-    let kind: syntax.ItemKind = match item.kind {
-        .Fn { decl } => .Fn { decl: defs_strip_fn_decl(decl) },
-        .Struct { name, generics, fields } => .Struct {
-            name: name.clone(),
-            generics: generics.clone(),
-            fields: fields.clone(),
-        },
-        .Enum { name, generics, variants } => .Enum {
-            name: name.clone(),
-            generics: generics.clone(),
-            variants: variants.clone(),
-        },
-        .Trait { name, generics, methods } => .Trait {
-            name: name.clone(),
-            generics: generics.clone(),
-            methods: methods.clone(),
-        },
-        .Impl { generics, trait_ty, self_ty, methods } => .Impl {
-            generics: generics.clone(),
-            trait_ty: trait_ty.clone(),
-            self_ty: self_ty.clone(),
-            methods: defs_strip_methods(methods),
-        },
-        .Alias { name, generics, ty } => .Alias {
-            name: name.clone(),
-            generics: generics.clone(),
-            ty: ty.clone(),
-        },
-        .Const { name, ty, .. } => .Const {
-            name: name.clone(),
-            ty: ty.clone(),
-            value: syntax.Expr { kind: .Unit, span: defs_empty_span() },
-        },
-        .Extern { source, members } => .Extern {
-            source: source.clone(),
-            members: members.clone(),
-        },
-        .Layer { name, params, service, needs, methods } => .Layer {
-            name: name.clone(),
-            params: params.clone(),
-            service: service.clone(),
-            needs: needs.clone(),
-            methods: defs_strip_methods(methods),
-        },
-        .View { name, generics, params, render, client, .. } => .View {
-            name: name.clone(),
-            generics: generics.clone(),
-            params: params.clone(),
-            render: render.clone(),
-            client: client.clone(),
-            body: defs_empty_block(),
-        },
-        .Test { title, params, is_property, effects, .. } => .Test {
-            title: title.clone(),
-            params: params.clone(),
-            is_property,
-            effects: effects.clone(),
-            body: defs_empty_block(),
-        },
-        .Error => .Error,
+priv fn defs_enc_suffix(mut buf: std.bytes.Bytes, s: syntax.NumSuffix) {
+    let tag: u8 = match s {
+        .None => 0,
+        .I32 => 1,
+        .U32 => 2,
+        .I64 => 3,
+        .U64 => 4,
+        .F64 => 5,
     }
-    syntax.Item {
-        attrs: item.attrs.clone(),
-        exported: item.exported,
-        docs: [],
-        kind,
-        span: defs_empty_span(),
+    buf.push_byte(tag)
+}
+
+priv fn defs_enc_binop(mut buf: std.bytes.Bytes, op: syntax.BinOp) {
+    let tag: u8 = match op {
+        .Pipe => 0, .Coalesce => 1, .Or => 2, .And => 3, .Eq => 4, .Ne => 5,
+        .Lt => 6, .Le => 7, .Gt => 8, .Ge => 9, .Range => 10, .RangeInclusive => 11,
+        .BitOr => 12, .BitXor => 13, .BitAnd => 14, .Shl => 15, .Shr => 16,
+        .Add => 17, .Sub => 18, .Mul => 19, .Div => 20, .Rem => 21,
+    }
+    buf.push_byte(tag)
+}
+
+priv fn defs_enc_unop(mut buf: std.bytes.Bytes, op: syntax.UnOp) {
+    let tag: u8 = match op { .Not => 0, .Neg => 1, .Await => 2 }
+    buf.push_byte(tag)
+}
+
+priv fn defs_enc_assignop(mut buf: std.bytes.Bytes, op: syntax.AssignOp) {
+    let tag: u8 = match op { .Set => 0, .Add => 1, .Sub => 2, .Mul => 3, .Div => 4, .Rem => 5 }
+    buf.push_byte(tag)
+}
+
+priv fn defs_enc_type(mut buf: std.bytes.Bytes, ty: syntax.Type) {
+    match ty.kind {
+        .Named { path, args } => {
+            buf.push_byte(1)
+            defs_enc_names(mut buf, path)
+            buf.push_u64(args.len())
+            for a in args { defs_enc_type(mut buf, a) }
+        }
+        .Tuple { items } => {
+            buf.push_byte(2)
+            buf.push_u64(items.len())
+            for it in items { defs_enc_type(mut buf, it) }
+        }
+        .Optional { inner } => {
+            buf.push_byte(3)
+            defs_enc_type(mut buf, inner.view())
+        }
+        .Fn { is_async, params, ret, effects } => {
+            buf.push_byte(4)
+            defs_enc_bool(mut buf, is_async)
+            buf.push_u64(params.len())
+            for p in params { defs_enc_type(mut buf, p) }
+            defs_enc_type(mut buf, ret.view())
+            defs_enc_effects(mut buf, effects.view())
+        }
+        .Error => buf.push_byte(0),
     }
 }
 
-priv fn defs_sig_hash(source: str, file: syntax.File, kind: DefKind, item: syntax.Item) -> str {
-    let sig_item = defs_sig_item(item)
-    let printed = syntax.print_file(syntax.File { imports: [], items: [sig_item], comments: [] })
-    let exp = if item.exported { "1" } else { "0" }
-    // Imports decide what the names in a signature mean.
-    let parts: Vec<str> = [defs_kind_tag(kind), exp, printed]
-    for imp in file.imports { parts.push(defs_slice_clamped(source, imp.span)) }
-    hash_parts(parts.view_of())
+priv fn defs_enc_opt_type(mut buf: std.bytes.Bytes, ty: Option<syntax.Type>) {
+    match ty {
+        .None => buf.push_byte(0),
+        .Some(t) => { buf.push_byte(1); defs_enc_type(mut buf, t) }
+    }
 }
 
-priv fn defs_body_hash(source: str, file: syntax.File, item: syntax.Item) -> str {
-    let parts: Vec<str> = []
-    parts.push(defs_slice_clamped(source, item.span))
-    for imp in file.imports {
-        parts.push(defs_slice_clamped(source, imp.span))
+priv fn defs_enc_effect_set(mut buf: std.bytes.Bytes, es: syntax.EffectSet) {
+    match es {
+        .Empty => buf.push_byte(0),
+        .Names { names } => {
+            buf.push_byte(1)
+            buf.push_u64(names.len())
+            for ns in names { defs_enc_names(mut buf, ns) }
+        }
+        .Param { name } => {
+            buf.push_byte(2)
+            defs_enc_name(mut buf, name)
+        }
     }
-    hash_parts(parts.view_of())
+}
+
+priv fn defs_enc_effects(mut buf: std.bytes.Bytes, eff: syntax.Effects) {
+    defs_enc_effect_set(mut buf, eff.needs)
+    defs_enc_opt_type(mut buf, eff.fails)
+}
+
+priv fn defs_enc_attrs(mut buf: std.bytes.Bytes, attrs: Vec<syntax.Attribute>) {
+    buf.push_u64(attrs.len())
+    for a in attrs {
+        defs_enc_name(mut buf, a.name)
+        buf.push_u64(a.args.len())
+        for arg in a.args {
+            defs_enc_opt_name(mut buf, arg.name)
+            defs_enc_expr(mut buf, arg.value)
+        }
+    }
+}
+
+priv fn defs_enc_generics(mut buf: std.bytes.Bytes, gs: Vec<syntax.GenericParam>) {
+    buf.push_u64(gs.len())
+    for g in gs {
+        match g {
+            .Type { name, bounds } => {
+                buf.push_byte(1)
+                defs_enc_name(mut buf, name)
+                buf.push_u64(bounds.len())
+                for b in bounds { defs_enc_type(mut buf, b) }
+            }
+            .Effect { name } => {
+                buf.push_byte(2)
+                defs_enc_name(mut buf, name)
+            }
+        }
+    }
+}
+
+priv fn defs_enc_params(mut buf: std.bytes.Bytes, ps: Vec<syntax.Param>) {
+    buf.push_u64(ps.len())
+    for p in ps {
+        defs_enc_name(mut buf, p.name)
+        defs_enc_type(mut buf, p.ty)
+        defs_enc_opt_expr(mut buf, p.default)
+    }
+}
+
+priv fn defs_enc_fields(mut buf: std.bytes.Bytes, fs: Vec<syntax.FieldDef>) {
+    buf.push_u64(fs.len())
+    for f in fs {
+        defs_enc_attrs(mut buf, f.attrs)
+        defs_enc_name(mut buf, f.name)
+        defs_enc_type(mut buf, f.ty)
+        defs_enc_opt_expr(mut buf, f.default)
+    }
+}
+
+priv fn defs_enc_opt_expr(mut buf: std.bytes.Bytes, e: Option<syntax.Expr>) {
+    match e {
+        .None => buf.push_byte(0),
+        .Some(v) => { buf.push_byte(1); defs_enc_expr(mut buf, v) }
+    }
+}
+
+priv fn defs_enc_block(mut buf: std.bytes.Bytes, b: syntax.Block) {
+    buf.push_u64(b.stmts.len())
+    for s in b.stmts { defs_enc_stmt(mut buf, s) }
+    match b.tail {
+        .None => buf.push_byte(0),
+        .Some(t) => { buf.push_byte(1); defs_enc_expr(mut buf, t.view()) }
+    }
+}
+
+priv fn defs_enc_opt_block(mut buf: std.bytes.Bytes, b: Option<syntax.Block>) {
+    match b {
+        .None => buf.push_byte(0),
+        .Some(v) => { buf.push_byte(1); defs_enc_block(mut buf, v) }
+    }
+}
+
+priv fn defs_enc_pattern(mut buf: std.bytes.Bytes, p: syntax.Pattern) {
+    match p.kind {
+        .Wild => buf.push_byte(1),
+        .Bind { name } => { buf.push_byte(2); defs_enc_name(mut buf, name) }
+        .Literal { value } => { buf.push_byte(3); defs_enc_expr(mut buf, value.view()) }
+        .Tuple { items } => {
+            buf.push_byte(4)
+            buf.push_u64(items.len())
+            for it in items { defs_enc_pattern(mut buf, it) }
+        }
+        .Variant { path, args } => {
+            buf.push_byte(5)
+            defs_enc_names(mut buf, path)
+            buf.push_u64(args.len())
+            for a in args { defs_enc_pattern(mut buf, a) }
+        }
+        .Record { path, fields, rest } => {
+            buf.push_byte(6)
+            defs_enc_names(mut buf, path)
+            buf.push_u64(fields.len())
+            for f in fields {
+                defs_enc_name(mut buf, f.name)
+                match f.pattern {
+                    .None => buf.push_byte(0),
+                    .Some(fp) => { buf.push_byte(1); defs_enc_pattern(mut buf, fp) }
+                }
+            }
+            defs_enc_bool(mut buf, rest)
+        }
+        .Or { options } => {
+            buf.push_byte(7)
+            buf.push_u64(options.len())
+            for o in options { defs_enc_pattern(mut buf, o) }
+        }
+        .Error => buf.push_byte(0),
+    }
+}
+
+priv fn defs_enc_stmt(mut buf: std.bytes.Bytes, s: syntax.Stmt) {
+    match s.kind {
+        .Let { mutable, pattern, ty, value, otherwise } => {
+            buf.push_byte(1)
+            defs_enc_bool(mut buf, mutable)
+            defs_enc_pattern(mut buf, pattern)
+            defs_enc_opt_type(mut buf, ty)
+            defs_enc_expr(mut buf, value)
+            defs_enc_opt_block(mut buf, otherwise)
+        }
+        .Reactive { kind, name, ty, value } => {
+            buf.push_byte(2)
+            let kt: u8 = match kind { .Signal => 1, .Derived => 2, .Resource => 3 }
+            buf.push_byte(kt)
+            defs_enc_name(mut buf, name)
+            defs_enc_opt_type(mut buf, ty)
+            defs_enc_expr(mut buf, value)
+        }
+        .Effect { body } => { buf.push_byte(3); defs_enc_block(mut buf, body) }
+        .Assign { target, op, value } => {
+            buf.push_byte(4)
+            defs_enc_expr(mut buf, target)
+            defs_enc_assignop(mut buf, op)
+            defs_enc_expr(mut buf, value)
+        }
+        .Return { value } => { buf.push_byte(5); defs_enc_opt_expr(mut buf, value) }
+        .Fail { value } => { buf.push_byte(6); defs_enc_expr(mut buf, value) }
+        .Break => buf.push_byte(7),
+        .Continue => buf.push_byte(8),
+        .For { pattern, iter, body } => {
+            buf.push_byte(9)
+            defs_enc_pattern(mut buf, pattern)
+            defs_enc_expr(mut buf, iter)
+            defs_enc_block(mut buf, body)
+        }
+        .While { cond, body } => {
+            buf.push_byte(10)
+            defs_enc_expr(mut buf, cond)
+            defs_enc_block(mut buf, body)
+        }
+        .Expr { value } => { buf.push_byte(11); defs_enc_expr(mut buf, value) }
+        .Error => buf.push_byte(0),
+    }
+}
+
+priv fn defs_enc_element(mut buf: std.bytes.Bytes, el: syntax.Element) {
+    defs_enc_name(mut buf, el.tag)
+    defs_enc_bool(mut buf, el.self_closing)
+    buf.push_u64(el.attrs.len())
+    for a in el.attrs {
+        let sp: u8 = match a.space { .Plain => 0, .On => 1, .Bind => 2, .Class => 3, .Style => 4, .Prop => 5, .Spread => 6 }
+        buf.push_byte(sp)
+        defs_enc_name(mut buf, a.name)
+        defs_enc_names(mut buf, a.modifiers)
+        match a.value {
+            .Flag => buf.push_byte(0),
+            .Text { value } => { buf.push_byte(1); defs_enc_str(mut buf, value) }
+            .Expr { value } => { buf.push_byte(2); defs_enc_expr(mut buf, value) }
+        }
+    }
+    buf.push_u64(el.children.len())
+    for c in el.children {
+        match c {
+            .Text { value, .. } => { buf.push_byte(1); defs_enc_str(mut buf, value) }
+            .Expr { value } => { buf.push_byte(2); defs_enc_expr(mut buf, value) }
+            .Element { element } => { buf.push_byte(3); defs_enc_element(mut buf, element) }
+        }
+    }
+}
+
+priv fn defs_enc_arm(mut buf: std.bytes.Bytes, arm: syntax.MatchArm) {
+    defs_enc_pattern(mut buf, arm.pattern)
+    defs_enc_opt_expr(mut buf, arm.guard)
+    defs_enc_expr(mut buf, arm.body)
+}
+
+priv fn defs_enc_expr(mut buf: std.bytes.Bytes, e: syntax.Expr) {
+    match e.kind {
+        .Int { text, suffix } => { buf.push_byte(1); defs_enc_str(mut buf, text); defs_enc_suffix(mut buf, suffix) }
+        .Float { text, suffix } => { buf.push_byte(2); defs_enc_str(mut buf, text); defs_enc_suffix(mut buf, suffix) }
+        .Bool { value } => { buf.push_byte(3); defs_enc_bool(mut buf, value) }
+        .Str { parts } => {
+            buf.push_byte(4)
+            buf.push_u64(parts.len())
+            for p in parts {
+                match p {
+                    .Text { value } => { buf.push_byte(1); defs_enc_str(mut buf, value) }
+                    .Interp { expr } => { buf.push_byte(2); defs_enc_expr(mut buf, expr) }
+                }
+            }
+        }
+        .Unit => buf.push_byte(5),
+        .Path { segments } => { buf.push_byte(6); defs_enc_names(mut buf, segments) }
+        .Tuple { items } => {
+            buf.push_byte(7)
+            buf.push_u64(items.len())
+            for it in items { defs_enc_expr(mut buf, it) }
+        }
+        .List { items } => {
+            buf.push_byte(8)
+            buf.push_u64(items.len())
+            for it in items { defs_enc_expr(mut buf, it) }
+        }
+        .Struct { path, fields, base } => {
+            buf.push_byte(9)
+            defs_enc_names(mut buf, path)
+            buf.push_u64(fields.len())
+            for f in fields { defs_enc_name(mut buf, f.name); defs_enc_opt_expr(mut buf, f.value) }
+            match base {
+                .None => buf.push_byte(0),
+                .Some(b) => { buf.push_byte(1); defs_enc_expr(mut buf, b.view()) }
+            }
+        }
+        .Field { target, name } => { buf.push_byte(10); defs_enc_expr(mut buf, target.view()); defs_enc_name(mut buf, name) }
+        .Index { target, index } => { buf.push_byte(11); defs_enc_expr(mut buf, target.view()); defs_enc_expr(mut buf, index.view()) }
+        .Call { callee, type_args, args } => {
+            buf.push_byte(12)
+            defs_enc_expr(mut buf, callee.view())
+            buf.push_u64(type_args.len())
+            for t in type_args { defs_enc_type(mut buf, t) }
+            buf.push_u64(args.len())
+            for a in args { defs_enc_expr(mut buf, a) }
+        }
+        .Propagate { inner } => { buf.push_byte(13); defs_enc_expr(mut buf, inner.view()) }
+        .Unary { op, inner } => { buf.push_byte(14); defs_enc_unop(mut buf, op); defs_enc_expr(mut buf, inner.view()) }
+        .Binary { op, left, right } => {
+            buf.push_byte(15)
+            defs_enc_binop(mut buf, op)
+            defs_enc_expr(mut buf, left.view())
+            defs_enc_expr(mut buf, right.view())
+        }
+        .If { cond, then, otherwise } => {
+            buf.push_byte(16)
+            match cond.view() {
+                .Expr { value } => { buf.push_byte(1); defs_enc_expr(mut buf, value) }
+                .Let { pattern, value } => { buf.push_byte(2); defs_enc_pattern(mut buf, pattern); defs_enc_expr(mut buf, value) }
+            }
+            defs_enc_block(mut buf, then)
+            match otherwise {
+                .None => buf.push_byte(0),
+                .Some(o) => { buf.push_byte(1); defs_enc_expr(mut buf, o.view()) }
+            }
+        }
+        .Match { subject, arms } => {
+            buf.push_byte(17)
+            defs_enc_expr(mut buf, subject.view())
+            buf.push_u64(arms.len())
+            for a in arms { defs_enc_arm(mut buf, a) }
+        }
+        .Closure { is_async, params, ret, effects, body } => {
+            buf.push_byte(18)
+            defs_enc_bool(mut buf, is_async)
+            buf.push_u64(params.len())
+            for p in params { defs_enc_name(mut buf, p.name); defs_enc_opt_type(mut buf, p.ty) }
+            defs_enc_opt_type(mut buf, ret)
+            defs_enc_effects(mut buf, effects.view())
+            defs_enc_block(mut buf, body)
+        }
+        .Provide { layers, body } => {
+            buf.push_byte(19)
+            buf.push_u64(layers.len())
+            for l in layers {
+                defs_enc_names(mut buf, l.path)
+                buf.push_u64(l.args.len())
+                for a in l.args { defs_enc_expr(mut buf, a) }
+            }
+            defs_enc_block(mut buf, body)
+        }
+        .Try { body, arms } => {
+            buf.push_byte(20)
+            defs_enc_block(mut buf, body)
+            buf.push_u64(arms.len())
+            for a in arms { defs_enc_arm(mut buf, a) }
+        }
+        .Block { block } => { buf.push_byte(21); defs_enc_block(mut buf, block) }
+        .Markup { element } => { buf.push_byte(22); defs_enc_element(mut buf, element.view()) }
+        .Error => buf.push_byte(0),
+    }
+}
+
+priv fn defs_enc_fn_sig(mut buf: std.bytes.Bytes, decl: syntax.FnDecl) {
+    defs_enc_attrs(mut buf, decl.attrs)
+    defs_enc_bool(mut buf, decl.is_async)
+    defs_enc_name(mut buf, decl.name)
+    defs_enc_generics(mut buf, decl.generics)
+    defs_enc_params(mut buf, decl.params)
+    defs_enc_opt_type(mut buf, decl.ret)
+    defs_enc_effects(mut buf, decl.effects)
+    defs_enc_bool(mut buf, decl.body.is_some())
+}
+
+priv fn defs_enc_extern_member(mut buf: std.bytes.Bytes, mem: syntax.ExternMember) {
+    match mem {
+        .Fn { decl, kind } => {
+            buf.push_byte(1)
+            let kt: u8 = match kind { .Fn => 0, .New => 1, .Method => 2, .Prop => 3 }
+            buf.push_byte(kt)
+            defs_enc_fn_sig(mut buf, decl)
+        }
+        .Type { attrs, name, generics } => {
+            buf.push_byte(2)
+            defs_enc_attrs(mut buf, attrs)
+            defs_enc_name(mut buf, name)
+            defs_enc_generics(mut buf, generics)
+        }
+    }
+}
+
+priv fn defs_encode_sig_item(mut buf: std.bytes.Bytes, item: syntax.Item) {
+    defs_enc_attrs(mut buf, item.attrs)
+    defs_enc_bool(mut buf, item.exported)
+    match item.kind {
+        .Fn { decl } => {
+            buf.push_byte(1)
+            defs_enc_fn_sig(mut buf, decl)
+        }
+        .Struct { name, generics, fields } => {
+            buf.push_byte(2)
+            defs_enc_name(mut buf, name)
+            defs_enc_generics(mut buf, generics)
+            defs_enc_fields(mut buf, fields)
+        }
+        .Enum { name, generics, variants } => {
+            buf.push_byte(3)
+            defs_enc_name(mut buf, name)
+            defs_enc_generics(mut buf, generics)
+            buf.push_u64(variants.len())
+            for v in variants {
+                defs_enc_attrs(mut buf, v.attrs)
+                defs_enc_name(mut buf, v.name)
+                match v.body {
+                    .Unit => buf.push_byte(0),
+                    .Tuple { items } => {
+                        buf.push_byte(1)
+                        buf.push_u64(items.len())
+                        for it in items { defs_enc_type(mut buf, it) }
+                    }
+                    .Record { fields } => {
+                        buf.push_byte(2)
+                        defs_enc_fields(mut buf, fields)
+                    }
+                }
+            }
+        }
+        .Trait { name, generics, methods } => {
+            buf.push_byte(4)
+            defs_enc_name(mut buf, name)
+            defs_enc_generics(mut buf, generics)
+            buf.push_u64(methods.len())
+            for m in methods { defs_enc_fn_sig(mut buf, m) }
+        }
+        .Impl { generics, trait_ty, self_ty, methods } => {
+            buf.push_byte(5)
+            defs_enc_generics(mut buf, generics)
+            defs_enc_opt_type(mut buf, trait_ty)
+            defs_enc_type(mut buf, self_ty)
+            buf.push_u64(methods.len())
+            for m in methods { defs_enc_fn_sig(mut buf, m) }
+        }
+        .Alias { name, generics, ty } => {
+            buf.push_byte(6)
+            defs_enc_name(mut buf, name)
+            defs_enc_generics(mut buf, generics)
+            defs_enc_type(mut buf, ty)
+        }
+        .Const { name, ty, .. } => {
+            buf.push_byte(7)
+            defs_enc_name(mut buf, name)
+            defs_enc_type(mut buf, ty)
+        }
+        .Extern { source, members } => {
+            buf.push_byte(8)
+            defs_enc_str(mut buf, source)
+            buf.push_u64(members.len())
+            for mem in members { defs_enc_extern_member(mut buf, mem) }
+        }
+        .Layer { name, params, service, needs, methods } => {
+            buf.push_byte(9)
+            defs_enc_name(mut buf, name)
+            defs_enc_params(mut buf, params)
+            defs_enc_names(mut buf, service)
+            defs_enc_effect_set(mut buf, needs)
+            buf.push_u64(methods.len())
+            for m in methods { defs_enc_fn_sig(mut buf, m) }
+        }
+        .View { name, generics, params, render, client, .. } => {
+            buf.push_byte(10)
+            defs_enc_name(mut buf, name)
+            defs_enc_generics(mut buf, generics)
+            defs_enc_params(mut buf, params)
+            defs_enc_effect_set(mut buf, render)
+            defs_enc_effect_set(mut buf, client)
+        }
+        .Test { title, params, is_property, effects, .. } => {
+            buf.push_byte(11)
+            defs_enc_str(mut buf, title)
+            defs_enc_params(mut buf, params)
+            defs_enc_bool(mut buf, is_property)
+            defs_enc_effects(mut buf, effects)
+        }
+        .Error => buf.push_byte(0),
+    }
+}
+
+priv fn defs_sig_hash(imports_bytes: [u8], kind: DefKind, item: syntax.Item) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(defs_kind_tag(kind))
+    defs_encode_sig_item(mut buf, item)
+    buf.push_bytes(imports_bytes)
+    hash_bytes(buf.view_of())
+}
+
+priv fn defs_sig_hash_extern_member(imports_bytes: [u8], kind: DefKind, item: syntax.Item, ext_src: str, mem: syntax.ExternMember) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(defs_kind_tag(kind))
+    defs_enc_attrs(mut buf, item.attrs)
+    defs_enc_bool(mut buf, item.exported)
+    buf.push_byte(8)
+    defs_enc_str(mut buf, ext_src)
+    buf.push_u64(1)
+    defs_enc_extern_member(mut buf, mem)
+    buf.push_bytes(imports_bytes)
+    hash_bytes(buf.view_of())
+}
+
+priv fn defs_body_hash(source: str, imports_bytes: [u8], span: syntax.Span) -> str {
+    let buf = std.bytes.Bytes.new()
+    defs_enc_str(mut buf, defs_slice_clamped(source, span))
+    buf.push_bytes(imports_bytes)
+    hash_bytes(buf.view_of())
 }
 
 priv fn defs_item_meta(item: syntax.Item) -> Option<(DefKind, str)> {
@@ -205,6 +644,12 @@ priv fn defs_item_meta(item: syntax.Item) -> Option<(DefKind, str)> {
 pub fn module_defs(path: str, source: str, file: syntax.File, mut diags: Vec<ModuleDiag>) -> Vec<Def> {
     let out: Vec<Def> = []
     let seen = Set.new<str>()
+    let imports_buf = std.bytes.Bytes.new()
+    imports_buf.push_u64(file.imports.len())
+    for imp in file.imports {
+        defs_enc_str(mut imports_buf, defs_slice_clamped(source, imp.span))
+    }
+    let imports_bytes: [u8] = imports_buf.view_of()
     for idx in 0..file.items.len() {
         let item = file.items[idx]
         if item.kind is .Extern { source: ext_src, members } {
@@ -225,15 +670,8 @@ pub fn module_defs(path: str, source: str, file: syntax.File, mut diags: Vec<Mod
                     continue
                 }
                 let _ = seen.insert(mname.clone())
-                let single = syntax.Item {
-                    attrs: item.attrs.clone(),
-                    exported: item.exported,
-                    docs: [],
-                    kind: .Extern { source: ext_src.clone(), members: [mem.clone()] },
-                    span: item.span,
-                }
-                let sig_hash = defs_sig_hash(source, file, mkind, single)
-                let body_hash = defs_body_hash(source, file, single)
+                let sig_hash = defs_sig_hash_extern_member(imports_bytes, mkind, item, ext_src, mem)
+                let body_hash = defs_body_hash(source, imports_bytes, item.span)
                 out.push(Def {
                     id: DefId { module: path.clone(), name: mname },
                     kind: mkind,
@@ -261,8 +699,8 @@ pub fn module_defs(path: str, source: str, file: syntax.File, mut diags: Vec<Mod
             continue
         }
         let _ = seen.insert(name.clone())
-        let sig_hash = defs_sig_hash(source, file, kind, item)
-        let body_hash = defs_body_hash(source, file, item)
+        let sig_hash = defs_sig_hash(imports_bytes, kind, item)
+        let body_hash = defs_body_hash(source, imports_bytes, item.span)
         out.push(Def {
             id: DefId { module: path.clone(), name },
             kind,
