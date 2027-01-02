@@ -392,43 +392,76 @@ const clientTag = (build) => `<script type="module" src="/@bls/client.js?build=$
 const isIdentStart = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
 const isIdentPart = (c) => isIdentStart(c) || (c >= 48 && c <= 57);
 
-// Scans ES module import / export-from specifiers without being fooled by strings, comments, or templates.
+// Token kinds for single-pass streaming scanImports.
+const TOK_EOF = 0;
+const TOK_IDENT = 1;
+const TOK_STR = 2;
+const TOK_PUNCT = 3;
+const TOK_OTHER = 4;
+
+// Scans ES module import / export-from specifiers in a single streaming pass
+// without allocating a token array, while respecting strings, comments, templates, and regexes.
 export function scanImports(code) {
   const n = code.length;
   const specs = [];
-  const tokens = [];
   let i = 0;
-  let prevKind = "punct";
-  let prevVal = ";";
+  let prevKind = TOK_PUNCT;
+  let prevCode = 59; // ';'
+  let prevVal = "";
 
-  const skipString = (quote) => {
+  // Current token slots (overwritten by nextToken to avoid per-token allocations).
+  let tokKind = TOK_EOF;
+  let tokStart = 0;
+  let tokEnd = 0;
+  let tokCode = 0;
+  let tokQuote = "";
+  let tokVal = "";
+
+  const skipString = (quoteCode) => {
     const start = i++;
     while (i < n) {
-      const ch = code[i++];
-      if (ch === "\\") { i++; continue; }
-      if (ch === quote) break;
+      const c = code.charCodeAt(i++);
+      if (c === 92 /* \\ */) { i++; continue; }
+      if (c === quoteCode) break;
     }
-    return { kind: "str", start, end: i, quote, value: code.slice(start + 1, i - 1) };
+    tokKind = TOK_STR;
+    tokStart = start;
+    tokEnd = i;
+    tokCode = 0;
+    tokQuote = quoteCode === 34 ? "\"" : "'";
+    tokVal = "";
   };
 
   const skipTemplate = () => {
     i++; // opening `
     while (i < n) {
-      const ch = code[i++];
-      if (ch === "\\") { i++; continue; }
-      if (ch === "`") return;
-      if (ch === "$" && code[i] === "{") {
+      const c = code.charCodeAt(i++);
+      if (c === 92 /* \\ */) { i++; continue; }
+      if (c === 96 /* ` */) return;
+      if (c === 36 /* $ */ && i < n && code.charCodeAt(i) === 123 /* { */) {
         i++;
         let depth = 1;
         while (i < n && depth > 0) {
-          const c = code[i];
-          if (c === "'" || c === "\"") skipString(c);
-          else if (c === "`") skipTemplate();
-          else if (c === "/" && code[i + 1] === "/") { i += 2; while (i < n && code[i] !== "\n") i++; }
-          else if (c === "/" && code[i + 1] === "*") { i += 2; while (i < n && !(code[i] === "*" && code[i + 1] === "/")) i++; i += 2; }
-          else {
-            if (c === "{") depth++;
-            else if (c === "}") depth--;
+          const ch = code.charCodeAt(i);
+          if (ch === 39 /* ' */ || ch === 34 /* " */) {
+            i++;
+            while (i < n) {
+              const sc = code.charCodeAt(i++);
+              if (sc === 92 /* \\ */) { i++; continue; }
+              if (sc === ch) break;
+            }
+          } else if (ch === 96 /* ` */) {
+            skipTemplate();
+          } else if (ch === 47 /* / */ && i + 1 < n && code.charCodeAt(i + 1) === 47 /* / */) {
+            i += 2;
+            while (i < n && code.charCodeAt(i) !== 10 /* \\n */) i++;
+          } else if (ch === 47 /* / */ && i + 1 < n && code.charCodeAt(i + 1) === 42 /* * */) {
+            i += 2;
+            while (i < n && !(code.charCodeAt(i) === 42 && code.charCodeAt(i + 1) === 47)) i++;
+            i += 2;
+          } else {
+            if (ch === 123 /* { */) depth++;
+            else if (ch === 125 /* } */) depth--;
             i++;
           }
         }
@@ -437,132 +470,196 @@ export function scanImports(code) {
   };
 
   const canPrecedeRegex = () => {
-    if (prevKind === "ident") return REGEX_PREV.has(prevVal);
-    if (prevKind === "punct") return prevVal !== ")" && prevVal !== "]" && prevVal !== "++" && prevVal !== "--";
+    if (prevKind === TOK_IDENT) return prevVal !== "" && REGEX_PREV.has(prevVal);
+    if (prevKind === TOK_PUNCT) return prevCode !== 41 /* ) */ && prevCode !== 93 /* ] */ && prevCode !== -1 /* ++/-- */;
     return false;
   };
 
-  while (i < n) {
-    const ch = code[i];
-    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v") { i++; continue; }
-    if (ch === "/" && code[i + 1] === "/") { i += 2; while (i < n && code[i] !== "\n") i++; continue; }
-    if (ch === "/" && code[i + 1] === "*") { i += 2; while (i < n && !(code[i] === "*" && code[i + 1] === "/")) i++; i += 2; continue; }
-    if (ch === "'" || ch === "\"") {
-      const tok = skipString(ch);
-      tokens.push(tok);
-      prevKind = "str"; prevVal = "";
-      continue;
-    }
-    if (ch === "`") {
-      skipTemplate();
-      tokens.push({ kind: "tpl", start: i, end: i, value: "" });
-      prevKind = "str"; prevVal = "";
-      continue;
-    }
-    if (ch === "/" && canPrecedeRegex()) {
-      i++;
-      let inClass = false;
-      while (i < n) {
-        const c = code[i++];
-        if (c === "\\") { i++; continue; }
-        if (c === "[") inClass = true;
-        else if (c === "]") inClass = false;
-        else if (c === "/" && !inClass) break;
-        else if (c === "\n") break;
-      }
-      while (i < n && isIdentPart(code.charCodeAt(i))) i++;
-      tokens.push({ kind: "regex", start: i, end: i, value: "" });
-      prevKind = "str"; prevVal = "";
-      continue;
-    }
-    const cc = code.charCodeAt(i);
-    if (isIdentStart(cc)) {
-      const start = i++;
-      while (i < n && isIdentPart(code.charCodeAt(i))) i++;
-      const value = code.slice(start, i);
-      tokens.push({ kind: "ident", start, end: i, value });
-      prevKind = "ident"; prevVal = value;
-      continue;
-    }
-    if (cc >= 48 && cc <= 57) {
-      const start = i++;
-      while (i < n && (isIdentPart(code.charCodeAt(i)) || code[i] === ".")) i++;
-      tokens.push({ kind: "num", start, end: i, value: code.slice(start, i) });
-      prevKind = "num"; prevVal = "";
-      continue;
-    }
-    const two = code.slice(i, i + 2);
-    if (two === "++" || two === "--") {
-      tokens.push({ kind: "punct", start: i, end: i + 2, value: two });
-      prevKind = "punct"; prevVal = two;
-      i += 2;
-      continue;
-    }
-    tokens.push({ kind: "punct", start: i, end: i + 1, value: ch });
-    prevKind = "punct"; prevVal = ch;
-    i++;
-  }
-
-  for (let t = 0; t < tokens.length; t++) {
-    const tok = tokens[t];
-    if (tok.kind !== "ident") continue;
-    const prev = t > 0 ? tokens[t - 1] : null;
-    if (prev && prev.kind === "punct" && prev.value === ".") continue;
-
-    if (tok.value === "import") {
-      const next = tokens[t + 1];
-      if (!next) continue;
-      if (next.kind === "str") {
-        specs.push(next);
-        t++;
-      } else if (next.kind === "punct" && next.value === "(") {
-        const arg = tokens[t + 2];
-        const after = tokens[t + 3];
-        if (arg && arg.kind === "str" && after && after.kind === "punct" && (after.value === ")" || after.value === ",")) {
-          specs.push(arg);
-          t += 2;
+  const nextToken = () => {
+    while (i < n) {
+      const cc = code.charCodeAt(i);
+      if (cc === 32 || cc === 9 || cc === 10 || cc === 13 || cc === 12 || cc === 11) { i++; continue; }
+      if (cc === 47 /* / */) {
+        const nextCc = i + 1 < n ? code.charCodeAt(i + 1) : 0;
+        if (nextCc === 47 /* / */) {
+          i += 2;
+          while (i < n && code.charCodeAt(i) !== 10) i++;
+          continue;
         }
-      } else if (next.kind === "punct" && next.value === ".") {
-        continue; // import.meta
-      } else {
-        // import ... from "spec"
-        let j = t + 1;
-        let braceDepth = 0;
-        while (j < tokens.length) {
-          const cur = tokens[j];
-          if (cur.kind === "punct" && cur.value === "{") braceDepth++;
-          else if (cur.kind === "punct" && cur.value === "}") braceDepth = Math.max(0, braceDepth - 1);
-          else if (braceDepth === 0 && cur.kind === "punct" && cur.value === ";") break;
-          else if (braceDepth === 0 && cur.kind === "ident" && cur.value === "from") {
-            const spec = tokens[j + 1];
-            if (spec && spec.kind === "str") { specs.push(spec); t = j + 1; }
-            break;
+        if (nextCc === 42 /* * */) {
+          i += 2;
+          while (i < n && !(code.charCodeAt(i) === 42 && code.charCodeAt(i + 1) === 47)) i++;
+          i += 2;
+          continue;
+        }
+        if (canPrecedeRegex()) {
+          i++;
+          let inClass = false;
+          while (i < n) {
+            const c = code.charCodeAt(i++);
+            if (c === 92 /* \\ */) { i++; continue; }
+            if (c === 91 /* [ */) inClass = true;
+            else if (c === 93 /* ] */) inClass = false;
+            else if (c === 47 /* / */ && !inClass) break;
+            else if (c === 10 /* \\n */) break;
           }
-          j++;
+          while (i < n && isIdentPart(code.charCodeAt(i))) i++;
+          tokKind = TOK_OTHER; tokCode = 0; tokVal = "";
+          prevKind = TOK_STR; prevCode = 0; prevVal = "";
+          return true;
         }
       }
-    } else if (tok.value === "export") {
-      const next = tokens[t + 1];
-      if (!next) continue;
-      if (next.kind === "punct" && next.value === "*") {
-        let j = t + 2;
-        if (tokens[j]?.kind === "ident" && tokens[j].value === "as") j += 2;
-        if (tokens[j]?.kind === "ident" && tokens[j].value === "from" && tokens[j + 1]?.kind === "str") {
-          specs.push(tokens[j + 1]);
-          t = j + 1;
+      if (cc === 39 /* ' */ || cc === 34 /* " */) {
+        skipString(cc);
+        prevKind = TOK_STR; prevCode = 0; prevVal = "";
+        return true;
+      }
+      if (cc === 96 /* ` */) {
+        skipTemplate();
+        tokKind = TOK_OTHER; tokCode = 0; tokVal = "";
+        prevKind = TOK_STR; prevCode = 0; prevVal = "";
+        return true;
+      }
+      if (isIdentStart(cc)) {
+        const start = i++;
+        while (i < n && isIdentPart(code.charCodeAt(i))) i++;
+        const len = i - start;
+        const val = (len >= 2 && len <= 6) ? code.slice(start, i) : "";
+        tokKind = TOK_IDENT; tokStart = start; tokEnd = i; tokCode = 0; tokVal = val;
+        prevKind = TOK_IDENT; prevCode = 0; prevVal = val;
+        return true;
+      }
+      if (cc >= 48 && cc <= 57) {
+        i++;
+        while (i < n && (isIdentPart(code.charCodeAt(i)) || code.charCodeAt(i) === 46)) i++;
+        tokKind = TOK_OTHER; tokCode = 0; tokVal = "";
+        prevKind = TOK_OTHER; prevCode = 0; prevVal = "";
+        return true;
+      }
+      if ((cc === 43 /* + */ && code.charCodeAt(i + 1) === 43) || (cc === 45 /* - */ && code.charCodeAt(i + 1) === 45)) {
+        tokKind = TOK_PUNCT; tokCode = -1; tokVal = "";
+        prevKind = TOK_PUNCT; prevCode = -1; prevVal = "";
+        i += 2;
+        return true;
+      }
+      tokKind = TOK_PUNCT; tokCode = cc; tokVal = "";
+      prevKind = TOK_PUNCT; prevCode = cc; prevVal = "";
+      i++;
+      return true;
+    }
+    tokKind = TOK_EOF; tokCode = 0; tokVal = "";
+    return false;
+  };
+
+  const pushCurrentStr = () => {
+    specs.push({
+      kind: "str",
+      start: tokStart,
+      end: tokEnd,
+      quote: tokQuote,
+      value: code.slice(tokStart + 1, tokEnd - 1),
+    });
+  };
+
+  let prevWasDot = false;
+  while (nextToken()) {
+    const wasDot = prevWasDot;
+    prevWasDot = (tokKind === TOK_PUNCT && tokCode === 46 /* . */);
+    if (tokKind !== TOK_IDENT || wasDot) continue;
+
+    if (tokVal === "import") {
+      const savedI = i, savedPrevKind = prevKind, savedPrevCode = prevCode, savedPrevVal = prevVal;
+      if (!nextToken()) break;
+      if (tokKind === TOK_STR) {
+        pushCurrentStr();
+        prevWasDot = false;
+        continue;
+      }
+      if (tokKind === TOK_PUNCT && tokCode === 40 /* ( */) {
+        if (nextToken() && tokKind === TOK_STR) {
+          const argStart = tokStart, argEnd = tokEnd, argQuote = tokQuote;
+          if (nextToken() && tokKind === TOK_PUNCT && (tokCode === 41 /* ) */ || tokCode === 44 /* , */)) {
+            specs.push({
+              kind: "str",
+              start: argStart,
+              end: argEnd,
+              quote: argQuote,
+              value: code.slice(argStart + 1, argEnd - 1),
+            });
+            prevWasDot = false;
+            continue;
+          }
         }
-      } else if (next.kind === "punct" && next.value === "{") {
-        let j = t + 2;
+        i = savedI; prevKind = savedPrevKind; prevCode = savedPrevCode; prevVal = savedPrevVal;
+        continue;
+      }
+      if (tokKind === TOK_PUNCT && tokCode === 46 /* . */) {
+        prevWasDot = true; // import.meta
+        continue;
+      }
+      // import ... from "spec"
+      let braceDepth = 0;
+      let matched = false;
+      for (;;) {
+        if (tokKind === TOK_PUNCT && tokCode === 123 /* { */) braceDepth++;
+        else if (tokKind === TOK_PUNCT && tokCode === 125 /* } */) braceDepth = Math.max(0, braceDepth - 1);
+        else if (braceDepth === 0 && tokKind === TOK_PUNCT && tokCode === 59 /* ; */) break;
+        else if (braceDepth === 0 && tokKind === TOK_IDENT && tokVal === "from") {
+          if (nextToken() && tokKind === TOK_STR) {
+            pushCurrentStr();
+            matched = true;
+          }
+          break;
+        }
+        if (!nextToken()) break;
+      }
+      if (matched) {
+        prevWasDot = false;
+      } else {
+        i = savedI; prevKind = savedPrevKind; prevCode = savedPrevCode; prevVal = savedPrevVal;
+      }
+    } else if (tokVal === "export") {
+      const savedI = i, savedPrevKind = prevKind, savedPrevCode = prevCode, savedPrevVal = prevVal;
+      if (!nextToken()) break;
+      if (tokKind === TOK_PUNCT && tokCode === 42 /* * */) {
+        let matched = false;
+        if (nextToken()) {
+          let hasTok = true;
+          if (tokKind === TOK_IDENT && tokVal === "as") {
+            hasTok = nextToken() && nextToken();
+          }
+          if (hasTok && tokKind === TOK_IDENT && tokVal === "from") {
+            if (nextToken() && tokKind === TOK_STR) {
+              pushCurrentStr();
+              matched = true;
+            }
+          }
+        }
+        if (matched) {
+          prevWasDot = false;
+        } else {
+          i = savedI; prevKind = savedPrevKind; prevCode = savedPrevCode; prevVal = savedPrevVal;
+        }
+      } else if (tokKind === TOK_PUNCT && tokCode === 123 /* { */) {
         let depth = 1;
-        while (j < tokens.length && depth > 0) {
-          if (tokens[j].kind === "punct" && tokens[j].value === "{") depth++;
-          else if (tokens[j].kind === "punct" && tokens[j].value === "}") depth--;
-          j++;
+        let matched = false;
+        while (depth > 0 && nextToken()) {
+          if (tokKind === TOK_PUNCT && tokCode === 123 /* { */) depth++;
+          else if (tokKind === TOK_PUNCT && tokCode === 125 /* } */) depth--;
         }
-        if (tokens[j]?.kind === "ident" && tokens[j].value === "from" && tokens[j + 1]?.kind === "str") {
-          specs.push(tokens[j + 1]);
-          t = j + 1;
+        if (depth === 0 && nextToken() && tokKind === TOK_IDENT && tokVal === "from") {
+          if (nextToken() && tokKind === TOK_STR) {
+            pushCurrentStr();
+            matched = true;
+          }
         }
+        if (matched) {
+          prevWasDot = false;
+        } else {
+          i = savedI; prevKind = savedPrevKind; prevCode = savedPrevCode; prevVal = savedPrevVal;
+        }
+      } else {
+        i = savedI; prevKind = savedPrevKind; prevCode = savedPrevCode; prevVal = savedPrevVal;
       }
     }
   }
@@ -683,6 +780,7 @@ export function createModuleGraph() {
   }
 
   async function applyCompile(outDir, msg, isInitial) {
+    const prevEntry = entry;
     if (msg.entry !== undefined) entry = msg.entry ? toModuleUrl(msg.entry) : null;
     const writtenUrls = (msg.written || []).map(toModuleUrl);
     const removedUrls = (msg.removed || []).map(toModuleUrl);
@@ -702,11 +800,39 @@ export function createModuleGraph() {
       removeModule(url);
     }
 
+    // Optional inline module metadata from dev-compile (backwards-compatible: falls back to disk reads).
+    const rawInlineMeta = (msg.writtenMeta && typeof msg.writtenMeta === "object")
+      ? msg.writtenMeta
+      : ((msg.meta && typeof msg.meta === "object") ? msg.meta : null);
+    let inlineMeta = null;
+    if (rawInlineMeta) {
+      inlineMeta = new Map();
+      for (const [k, v] of Object.entries(rawInlineMeta)) {
+        if (v && typeof v === "object") inlineMeta.set(toModuleUrl(k), v);
+      }
+    }
+
     const jsWritten = browserWritten.filter((u) => u.endsWith(".js") || u.endsWith(".mjs"));
     const learn = async (url) => {
       try {
-        const code = await readFile(join(outDir, url.slice(1)), "utf8");
-        const meta = parseModuleMeta(code, url);
+        const inline = inlineMeta?.get(url);
+        let meta;
+        if (inline && typeof inline.code === "string") {
+          meta = parseModuleMeta(inline.code, url);
+        } else if (inline && typeof inline.onlyViews === "boolean" && Array.isArray(inline.imports)) {
+          const imports = new Set();
+          for (const imp of inline.imports) {
+            if (typeof imp === "string") {
+              const target = imp.startsWith("/") ? imp : (imp.startsWith("./") || imp.startsWith("../") ? resolveImportUrl(url, imp) : toModuleUrl(imp));
+              if (target && target.startsWith("/modules/")) imports.add(target);
+            }
+          }
+          const bareImports = new Set(Array.isArray(inline.bareImports) ? inline.bareImports : []);
+          meta = { onlyViews: inline.onlyViews, imports, bareImports, code: undefined, specs: [] };
+        } else {
+          const code = await readFile(join(outDir, url.slice(1)), "utf8");
+          meta = parseModuleMeta(code, url);
+        }
         setEdges(url, meta.imports);
         modules.set(url, meta);
         if (!versions.has(url)) versions.set(url, 0);
@@ -714,17 +840,51 @@ export function createModuleGraph() {
         // File might have been deleted right after compile; ignore.
       }
     };
-    await runPool(jsWritten, 32, learn);
-    // The compiler names only what it wrote; what an earlier run left on the disk is found from the entry.
+    if (jsWritten.length > 0) await runPool(jsWritten, 32, learn);
+
+    // The compiler names only what it wrote; what an earlier run left on the disk is found from the entry
+    // on initial compile or entry change. On normal incremental edits, only walk newly unseen dependencies
+    // so a 1-file edit in a 1,000-module app stays O(1) instead of O(N).
+    const needFullWalk = isInitial || entry !== prevEntry;
     let reached = [];
-    if (entry) reached.push(entry);
-    if (Array.isArray(msg.pages) && msg.pages.length > 0) reached.push("/modules/islands_start.js");
-    const seen = new Set(reached);
-    while (reached.length > 0) {
-      await runPool(reached.filter((u) => !modules.has(u)), 32, learn);
-      const next = [];
-      for (const u of reached) for (const d of modules.get(u)?.imports ?? []) if (!seen.has(d)) { seen.add(d); next.push(d); }
-      reached = next;
+    const seen = new Set();
+    const enqueue = (u) => {
+      if (!seen.has(u)) { seen.add(u); reached.push(u); }
+    };
+    if (needFullWalk) {
+      if (entry) enqueue(entry);
+      if (Array.isArray(msg.pages) && msg.pages.length > 0) enqueue("/modules/islands_start.js");
+      while (reached.length > 0) {
+        const missing = reached.filter((u) => !modules.has(u));
+        if (missing.length > 0) await runPool(missing, 32, learn);
+        const next = [];
+        for (const u of reached) {
+          for (const d of modules.get(u)?.imports ?? []) {
+            if (!seen.has(d)) { seen.add(d); next.push(d); }
+          }
+        }
+        reached = next;
+      }
+    } else {
+      if (entry && !modules.has(entry)) enqueue(entry);
+      if (Array.isArray(msg.pages) && msg.pages.length > 0 && !modules.has("/modules/islands_start.js")) {
+        enqueue("/modules/islands_start.js");
+      }
+      for (const u of jsWritten) {
+        for (const d of modules.get(u)?.imports ?? []) {
+          if (!modules.has(d)) enqueue(d);
+        }
+      }
+      while (reached.length > 0) {
+        await runPool(reached, 32, learn);
+        const next = [];
+        for (const u of reached) {
+          for (const d of modules.get(u)?.imports ?? []) {
+            if (!modules.has(d) && !seen.has(d)) { seen.add(d); next.push(d); }
+          }
+        }
+        reached = next;
+      }
     }
 
     if (isInitial) return { action: "initial", serverChanged };
@@ -801,10 +961,34 @@ export function createModuleGraph() {
     return { action: "update", modules: updateModules, serverChanged };
   }
 
-  function getRewritten(url, depMap) {
+  function getRewrittenEntry(url, depMap, needBuffer = true) {
     const meta = modules.get(url);
     if (!meta || meta.code === undefined) return null;
-    return rewriteFromSpecs(meta.code, meta.specs, versions, depMap);
+    const specs = meta.specs;
+    let key = "";
+    if (specs.length > 0) {
+      for (let i = 0; i < specs.length; i++) {
+        const s = specs[i];
+        if (i > 0) key += "\0";
+        key += s.bare ? (depMap?.get(s.bare) || "") : (versions.get(s.target) || 0);
+      }
+    }
+    let cached = meta._cache;
+    if (!cached || cached.key !== key) {
+      const code = rewriteFromSpecs(meta.code, specs, versions, depMap);
+      cached = { key, code, buf: null, etag: null };
+      meta._cache = cached;
+    }
+    if (needBuffer && cached.buf === null) {
+      cached.buf = Buffer.from(cached.code, "utf8");
+      cached.etag = makeEtag(cached.buf);
+    }
+    return cached;
+  }
+
+  function getRewritten(url, depMap) {
+    const cached = getRewrittenEntry(url, depMap, false);
+    return cached ? cached.code : null;
   }
 
   function getBareImports() {
@@ -825,6 +1009,7 @@ export function createModuleGraph() {
     set entry(v) { entry = v; },
     applyCompile,
     getRewritten,
+    getRewrittenEntry,
     getBareImports,
   };
 }
@@ -833,9 +1018,12 @@ function makeEtag(buf) {
   return `"${createHash("sha256").update(buf).digest("hex").slice(0, 16)}"`;
 }
 
-function sendWithEtag(req, res, status, contentType, body) {
+const OVERLAY_CSS_BUF = Buffer.from(OVERLAY_CSS, "utf8");
+const OVERLAY_CSS_ETAG = makeEtag(OVERLAY_CSS_BUF);
+
+function sendWithEtag(req, res, status, contentType, body, precomputedEtag = null) {
   const buf = typeof body === "string" ? Buffer.from(body, "utf8") : body;
-  const etag = makeEtag(buf);
+  const etag = precomputedEtag || makeEtag(buf);
   const headers = {
     "content-type": contentType,
     "cache-control": "no-cache",
@@ -897,7 +1085,7 @@ async function resolveSafeFile(baseDir, relPath) {
   try {
     const st = await stat(realTarget);
     if (!st.isFile()) return { status: 404 };
-    return { status: 200, path: realTarget };
+    return { status: 200, path: realTarget, mtimeMs: st.mtimeMs, size: st.size };
   } catch {
     return { status: 404 };
   }
@@ -1961,6 +2149,25 @@ export async function startDevServer(options = {}) {
     sendWithEtag(req, res, pageRes.status, MIME[".html"], html);
   }
 
+  // In-memory cache for static /runtime/, /@bls/deps/, and /@bls/client.js assets keyed by (path, mtimeMs, size).
+  const STATIC_CACHE_MAX = 256;
+  const staticAssetCache = new Map(); // absPath -> { mtimeMs, size, buf, etag }
+  async function readCachedAsset(found) {
+    const prev = staticAssetCache.get(found.path);
+    if (prev && prev.mtimeMs === found.mtimeMs && prev.size === found.size) {
+      return prev;
+    }
+    const buf = await readFile(found.path);
+    const etag = makeEtag(buf);
+    const entryObj = { mtimeMs: found.mtimeMs, size: found.size, buf, etag };
+    if (staticAssetCache.size >= STATIC_CACHE_MAX && !staticAssetCache.has(found.path)) {
+      const oldest = staticAssetCache.keys().next().value;
+      if (oldest !== undefined) staticAssetCache.delete(oldest);
+    }
+    staticAssetCache.set(found.path, entryObj);
+    return entryObj;
+  }
+
   // Requests wait for the first compile; a page from before it would have nothing to show and load twice.
   let firstDone;
   const first = new Promise((r) => { firstDone = r; });
@@ -1989,8 +2196,10 @@ export async function startDevServer(options = {}) {
         ].filter(Boolean);
         for (const p of candidates) {
           try {
-            const body = await readFile(p);
-            sendWithEtag(req, res, 200, MIME[".js"], body);
+            const st = await stat(p);
+            if (!st.isFile()) continue;
+            const asset = await readCachedAsset({ path: p, mtimeMs: st.mtimeMs, size: st.size });
+            sendWithEtag(req, res, 200, MIME[".js"], asset.buf, asset.etag);
             return;
           } catch {}
         }
@@ -2001,7 +2210,7 @@ export async function startDevServer(options = {}) {
       // Overlay stylesheet served from same origin so strict style-src 'self' CSP allows it
       if (pathname === "/@bls/overlay.css") {
         if (!isReadMethod) { sendError(req, res, 405, "method not allowed"); return; }
-        sendWithEtag(req, res, 200, MIME[".css"], OVERLAY_CSS);
+        sendWithEtag(req, res, 200, MIME[".css"], OVERLAY_CSS_BUF, OVERLAY_CSS_ETAG);
         return;
       }
 
@@ -2017,22 +2226,21 @@ export async function startDevServer(options = {}) {
         }
         const ext = extname(found.path).toLowerCase();
         const ct = MIME[ext] || "application/octet-stream";
-        const data = await readFile(found.path);
-        const etag = makeEtag(data);
+        const asset = await readCachedAsset(found);
         const headers = {
           "content-type": ct,
           "cache-control": "public, max-age=31536000, immutable",
-          etag,
+          etag: asset.etag,
         };
-        if (req.headers["if-none-match"] === etag) {
+        if (req.headers["if-none-match"] === asset.etag) {
           res.writeHead(304, headers);
           res.end();
           return;
         }
-        headers["content-length"] = data.length;
+        headers["content-length"] = asset.buf.length;
         res.writeHead(200, headers);
         if (req.method === "HEAD") res.end();
-        else res.end(data);
+        else res.end(asset.buf);
         return;
       }
 
@@ -2057,12 +2265,12 @@ export async function startDevServer(options = {}) {
         if (!rel) { sendError(req, res, 404, "not found"); return; }
         const ext = extname(pathname).toLowerCase();
         if (ext === ".js" || ext === ".mjs") {
-          const cached = graph.getRewritten(pathname, depBundler.map);
+          const cached = graph.getRewrittenEntry(pathname, depBundler.map);
           if (cached !== null) {
             const st = await lstat(join(outDir, "modules", rel)).catch(() => null);
             if (!st) { sendError(req, res, 404, "not found"); return; }
             if (st.isFile()) {
-              sendWithEtag(req, res, 200, MIME[ext], cached);
+              sendWithEtag(req, res, 200, MIME[ext], cached.buf, cached.etag);
               return;
             }
           }
@@ -2096,8 +2304,8 @@ export async function startDevServer(options = {}) {
           return;
         }
         const ext = extname(found.path).toLowerCase();
-        const data = await readFile(found.path);
-        sendWithEtag(req, res, 200, MIME[ext] || "application/octet-stream", data);
+        const asset = await readCachedAsset(found);
+        sendWithEtag(req, res, 200, MIME[ext] || "application/octet-stream", asset.buf, asset.etag);
         return;
       }
 
@@ -2404,6 +2612,7 @@ export async function startDevServer(options = {}) {
     }
     watchers.clear();
     watchedDirInos.clear();
+    staticAssetCache.clear();
 
     const closeFrame = wsFrame(0x8, Buffer.alloc(0));
     for (const socket of wsClients) {
