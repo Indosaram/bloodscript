@@ -7,25 +7,101 @@ import { Race } from "../race.blsx"
 
 export view App() {
     resource bugs = all_bugs()
-    <Layout title="BloodScript: a fast, type-safe web language" about="BloodScript is a web language that updates only what changed and stops bugs that TypeScript lets through. It compiles to JavaScript and WebAssembly." listed={true}>
+    <Layout title="BloodScript: full-stack web without TypeScript bugs or performance tax" about="Go straight to full-stack web without TypeScript bugs or performance tax. One language for reactive UI, server routes, SQL, tests, and WebAssembly." listed={true}>
         <section class="hero">
             <h1><span>Fast blood.</span> <span>No clots<i>.<svg viewBox="0 0 40 74" aria-hidden="true"><path d="M20 2a18 18 0 1 0 .1 0Z"/><path d="M20 45C20 45 12 56 12 62a8 8 0 0 0 16 0C28 56 20 45 20 45Z"/><path class="shine" d="M9 17C11 11 15 8 20 7"/></svg></i></span></h1>
             <div class="pitch">
-                <p class="lead">A web language that updates only what changed, and stops bugs that TypeScript lets through.</p>
-                <p class="actions"><a class="button main" href="#start">Get started</a><a class="button" href="#bugs">See the bugs</a></p>
+                <p class="lead">Go straight to full-stack web — without TypeScript bugs, and without giving up speed.</p>
+                <p class="actions"><a class="button main" href="#start">Get started</a><a class="button" href="#fullstack">See full-stack</a></p>
             </div>
             <Island><Cart/></Island>
             <ul class="facts">
-                <li><b>10.6×</b> <span>less script time than React to render 10,000 rows</span></li>
-                <li><b>12×</b> <span>smaller than React for the same table</span></li>
-                <li><b>67 ms</b> <span>to check an edit in a project of 500 modules</span></li>
+                <li><b>12×</b> <span>more SQLite SSR pages/s than Next.js 16 (20,767 vs 1,747)</span></li>
+                <li><b>5.2 kB</b> <span>gzip for a 10,000-row table — 11× smaller than React</span></li>
+                <li><b>64 ms</b> <span>to check 500 full-stack modules, catching bugs tsc misses</span></li>
             </ul>
+        </section>
+
+        <section class="stack" id="fullstack">
+            <div class="head">
+                <h2>Straight to full-stack</h2>
+                <p>Routes, streaming SSR, SQL migrations, WebSockets, tests, and six deploy targets live in one language. No framework glue, no schema library, no mocking setup.</p>
+            </div>
+            <div class="sides">
+                <article class="side">
+                    <h3>routes/orders.server.bls</h3>
+                    <pre tabindex="0" role="region" aria-label="routes/orders.server.bls"><code>
+                        <span class="line"><span class="word">import</span>{" { Db, Request } from "}<span class="text">"std/server"</span></span>
+                        <span class="line"><span class="word">import</span>{" { Order } from "}<span class="text">"@/orders.bls"</span></span>
+                        <span class="line"></span>
+                        <span class="line"><span class="word">export</span> <span class="word">struct</span>{" OrdersProps { orders: List<Order> }"}</span>
+                        <span class="line"></span>
+                        <span class="line"><span class="word">export</span> <span class="word">async</span> <span class="word">fn</span>{" loader(req: Request, params: Map<str, str>)"}</span>
+                        <span class="line">{"    -> OrdersProps "}<span class="word">needs</span>{" { Db } {"}</span>
+                        <span class="line">{"    "}<span class="word">let</span>{" rows = "}<span class="word">try</span>{" {"}</span>
+                        <span class="line">{"        "}<span class="word">await</span>{" Db.query("}<span class="text">"SELECT id, item, cents FROM orders"</span>{", [])?"}</span>
+                        <span class="line">{"    } "}<span class="word">catch</span>{" { _ => [] }"}</span>
+                        <span class="line">{"    "}<span class="word">let</span>{" orders: List<Order> = []"}</span>
+                        <span class="line">{"    "}<span class="word">for</span>{" row in rows {"}</span>
+                        <span class="line">{"        "}<span class="word">if</span> <span class="word">let</span>{" Ok(o) = row.decode<Order>() { orders.push(o) }"}</span>
+                        <span class="line">{"    }"}</span>
+                        <span class="line">{"    OrdersProps { orders }"}</span>
+                        <span class="line">{"}"}</span>
+                    </code></pre>
+                    <p class="caption">Runs only on the server. <code>Db</code> can never enter a browser bundle, and <code>row.decode</code> checks columns against <code>Order</code>.</p>
+                </article>
+                <article class="side">
+                    <h3>routes/orders.blsx</h3>
+                    <pre tabindex="0" role="region" aria-label="routes/orders.blsx"><code>
+                        <span class="line"><span class="word">import</span>{" { Order } from "}<span class="text">"@/orders.bls"</span></span>
+                        <span class="line"></span>
+                        <span class="line"><span class="word">export</span> <span class="word">view</span>{" App(orders: List<Order> = []) {"}</span>
+                        <span class="line">{"    "}<span class="word">signal</span>{" filter = "}<span class="text">""</span></span>
+                        <span class="line">{"    "}<span class="word">derived</span>{" shown = orders.filter("}<span class="word">fn</span>{"(o) { o.item.contains(filter) })"}</span>
+                        <span class="line">{"    <main>"}</span>
+                        <span class="line">{"        <input bind:value={filter} placeholder="}<span class="text">"Filter"</span>{"/>"}</span>
+                        <span class="line">{"        <ul>"}</span>
+                        <span class="line">{"            <For each={shown} key={"}<span class="word">fn</span>{"(o) { o.id }}>{"}<span class="word">fn</span>{"(o) {"}</span>
+                        <span class="line">{"                <li>{o.item} — {o.cents}</li>"}</span>
+                        <span class="line">{"            }}</For>"}</span>
+                        <span class="line">{"        </ul>"}</span>
+                        <span class="line">{"    </main>"}</span>
+                        <span class="line">{"}"}</span>
+                    </code></pre>
+                    <p class="caption">Receives typed loader props over auto-derived <code>Json</code>, renders on the server, and updates only changed DOM nodes in the browser.</p>
+                </article>
+            </div>
+            <dl class="specs">
+                <div><dt>Routing & SSR</dt><dd><code>routes/</code> pages, <code>.server.bls</code> loaders and actions, <code>routes/api/*.bls</code>, 2-phase streaming SSR, and <code>{"<Island>"}</code> partial hydration.</dd></div>
+                <div><dt>Data & Auth</dt><dd><code>Db</code> for SQLite (WAL multi-reader), Postgres, and Cloudflare D1, <code>bls db migrate</code>, <code>Crypto</code> password hashing, same-origin CSRF, and WebSockets.</dd></div>
+                <div><dt>Testing & Dev</dt><dd>Swap services with <code>provide FakeDb</code>, test UI headlessly via <code>{"Page.open(<App/>)"}</code>, run shrinking <code>property</code> tests, and edit live with state-preserving <code>bls dev</code>.</dd></div>
+                <div><dt>Deploy</dt><dd>One <code>bls.toml</code> adapter setting emits production output for <code>node</code>, <code>bun</code>, <code>cloudflare</code>, <code>vercel</code>, <code>deno</code>, or <code>static</code>.</dd></div>
+            </dl>
+            <div class="scroller" tabindex="0" role="region" aria-label="Full-stack Next.js comparison">
+                <table>
+                    <thead><tr><th scope="col">SQLite-backed SSR order app</th><th scope="col">BloodScript 0.2</th><th scope="col">Next.js 16.5 / React 19.2</th><th scope="col">Ratio</th></tr></thead>
+                    <tbody>
+                        <tr><th scope="row">Pages per second</th><td>20,767</td><td>1,747</td><td>12×</td></tr>
+                        <tr><th scope="row">Page JavaScript, gzip</th><td>17.9 kB</td><td>137.1 kB</td><td>7.7× smaller</td></tr>
+                    </tbody>
+                </table>
+            </div>
+            <p class="note">Same order app rendered from SQLite on every request, one Node 22 process each, 50 connections, medians of 5 rounds on an Apple M4 Max. Next.js static pages were not measured.</p>
+        </section>
+
+        <section class="bugs" id="bugs">
+            <div class="head">
+                <h2>TypeScript lets it through</h2>
+                <p>All five programs pass <code>tsc --strict</code> without a word. BloodScript stops them at check time or where data enters — alongside server-only capabilities, checked JS FFI, and HTML nesting.</p>
+            </div>
+            <Island on="visible"><BugTrail bugs={bugs.get() ?? []}/></Island>
+            <p class="note">Output of TypeScript 7.0.2, Node 22, and bls. Lint rules can find a few of these in TypeScript; BloodScript enforces them alongside JSON, FFI, markup, and server/browser boundaries by default.</p>
         </section>
 
         <section class="speed" id="speed">
             <div class="head">
-                <h2>Only what changed</h2>
-                <p>There is no virtual DOM and nothing to compare. The compiler knows which node reads which value, and writes the code that goes there.</p>
+                <h2>Without giving up speed</h2>
+                <p>All of this safety and full-stack tooling carries no virtual DOM. The compiler knows which node reads which value, writes the exact update, and checks 500 modules in 64 ms.</p>
             </div>
             <Island on="visible"><Race/></Island>
             <div class="scroller" tabindex="0" role="region" aria-label="Benchmark results">
@@ -39,38 +115,29 @@ export view App() {
                     </tbody>
                 </table>
             </div>
-            <p class="note">Medians of 40 runs in Chrome 159 on an Apple M4 Max. The race and the first number on this page count script time only. Run <code>node bench/gate.mjs</code> to repeat them.</p>
+            <p class="note">Medians of 40 runs in Chrome 159 on an Apple M4 Max. The race counts script time only (9.6× less than React). Run <code>node bench/gate.mjs</code> to repeat them.</p>
         </section>
 
-        <section class="second">
+        <section class="second" id="wasm">
             <div class="head">
                 <h2>In the blood: Wasm</h2>
-                <p>Put <code>@wasm</code> above a function and it becomes WebAssembly. These drops push and drag each other, every one against every other. Move through them.</p>
+                <p>Need native-speed math in the same full-stack app? Put <code>@wasm</code> above a function — no Rust toolchain, no glue layer. These drops push and drag each other, every one against every other. Move through them.</p>
             </div>
             <Island on="visible"><Pool/></Island>
             <p class="note">Across the six kernels in <code>bench/</code>, WebAssembly is 1.7 times as fast as JavaScript on Node 22 and 1.4 times on Bun 1.4. Small jobs gain less, and some gain nothing.</p>
         </section>
 
-        <section class="bugs" id="bugs">
-            <div class="head">
-                <h2>TypeScript lets it through</h2>
-                <p>All five programs pass <code>tsc --strict</code> without a word. Pick a bug and see how far it gets.</p>
-            </div>
-            <Island on="visible"><BugTrail bugs={bugs.get() ?? []}/></Island>
-            <p class="note">Output of TypeScript 7.0.2, Node 22, and bls. Lint rules can find some of these in TypeScript, such as the forgotten await. BloodScript needs none.</p>
-        </section>
-
         <section class="start" id="start">
             <div>
                 <h2>Draw first blood</h2>
-                <p>BloodScript is in early development. It runs on macOS arm64, Linux x64, Linux arm64, and Windows x64. Building a page also needs <a href="https://bun.sh">Bun</a>.</p>
+                <p>BloodScript is in early development. One native compiler binary runs on macOS arm64, Linux x64, Linux arm64, and Windows x64; building pages and <code>bls dev</code> also use <a href="https://bun.sh">Bun</a>. Run <code>bls guide</code> for the whole language in one page.</p>
                 <p class="actions"><a class="button main" href="https://github.com/Indosaram/bloodscript">Open on GitHub</a></p>
             </div>
             <pre tabindex="0" role="region" aria-label="Commands"><code>
                 <span class="line">npm install -g bloodscript</span>
-                <span class="line">bls new demo && cd demo</span>
-                <span class="line">bls check</span>
-                <span class="line">bls build && node out/main.js</span>
+                <span class="line">bls new app --template fullstack && cd app</span>
+                <span class="line">bls dev</span>
+                <span class="line">bls check && bls test && bls build</span>
             </code></pre>
         </section>
         <footer><p>This page is written in BloodScript. Only its four demos and the theme button send JavaScript.</p><a href="https://github.com/Indosaram/bloodscript/tree/main/site">Source of this page</a></footer>

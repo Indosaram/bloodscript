@@ -24,12 +24,13 @@ A text cursor with a drop of blood hanging from it, and together a lowercase b. 
 Schibsted Grotesk for everything, at 900 with -0.05em tracking for headings and values and 500 for text. Commit Mono at 500 for code only. Both are under the SIL Open Font License and served from `public/fonts`. The headline fills the content width.
 
 ## Layout
-Up to 1520 px wide, 32 px at the sides, 16 px on a phone. No frame, no cards. Under the headline everything stands on three columns and on lines 32 px high: subhead, code and values share their baselines, and the buttons, the status line and the steppers share a row. The values read as the formula: apples ×2 + pears ×3 = total. The three facts stand below, smaller than the values. Order: hero, speed, bugs, start.
+Up to 1520 px wide, 32 px at the sides, 16 px on a phone. No frame, no cards. Under the headline everything stands on three columns and on lines 32 px high: subhead, code and values share their baselines, and the buttons, the status line and the steppers share a row. The values read as the formula: apples ×2 + pears ×3 = total. The three facts stand below, smaller than the values. Order: hero, full-stack, bugs, speed, wasm, start.
 
 ## Sections
 - Hero. `headline.js` finds the letters, how the blood lies on them and a mask of their shapes; `blood.js` pours it on two canvases, one over the headline and one under the demo; `liquid.js` settles its surface and lights it, here and in the pool. The cart is a real BloodScript view: a click sends drops only to the values that depend on what changed, and a value is written when its drop lands. The last full stop is a drop. On a page under 960 px the drops start below the buttons. Without WebGL 2 an SVG drop takes its place, and the demo works alone.
-- Speed. The race plays measured times 30 times slower. The pool is one liquid made of drops that a BloodScript function moves in WebAssembly. Below them, one function compiled both ways is timed in the visitor's browser, whatever the result.
+- Full-stack. Zero-JS section pairing a `.server.bls` loader (`needs { Db }`) and a `.blsx` view side by side, followed by a ruled summary of built-in full-stack features and the measured SQLite SSR comparison against Next.js 16.
 - Bugs. Five programs from `examples/bugs/`, with what `tsc --strict` and `bls` really print. `bugs.json` there holds the output.
+- Speed and Wasm. The race plays measured times 30 times slower, followed by the 10,000-row table. The pool is one liquid made of drops that a BloodScript function moves in WebAssembly. Below them, one function compiled both ways is timed in the visitor's browser, whatever the result.
 - Start.
 - Left out: testimonials, logos, feature grids, gore, gothic type.
 
