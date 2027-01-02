@@ -90,7 +90,7 @@ priv fn dir_state(dir: str, track_all: bool, out_norm: str, cutoff_ns: Option<i6
 
 /// Snapshot everything the browser bundle depends on as canonical text lines.
 priv fn bundle_state(
-    stage: str, start: str, into: str, options: Vec<str>, out_dir: str, inputs: Vec<str>, bun_ver: str, cutoff_ns: Option<i64>,
+    stage: str, start: str, into: str, options: Vec<str>, out_dir: str, inputs: Vec<str>, bun_ver: str, need_sourcemap: bool, cutoff_ns: Option<i64>,
 ) -> Option<str> needs { std.sys.Fs } {
     let out_norm = std.path.normalize(out_dir)
     let input_dirs: Set<str> = Set.new()
@@ -127,7 +127,8 @@ priv fn bundle_state(
     for d in tracked.keys_view() { dir_keys.push(d.clone()) }
     configs.sort()
     dir_keys.sort()
-    let opt_parts: Vec<str> = ["bun-build-v3", start.clone(), into.clone(), "--minify", "--sourcemap=linked", "--target=browser"]
+    let sm_flag = if need_sourcemap { "--sourcemap=linked" } else { "--sourcemap=none" }
+    let opt_parts: Vec<str> = ["bun-build-v3", start.clone(), into.clone(), "--minify", sm_flag, "--target=browser"]
     for o in options { opt_parts.push(o.clone()) }
     let lines: Vec<str> = ["$BUNDLE_STATE_MAGIC\t$SOURCE_HASH\t$bun_ver\t${hir.hash_parts(opt_parts.view_of())}"]
     for p in inputs { let .Some(h) = hash_file(p, true, cutoff_ns) else { return .None }; lines.push("I\t$p\t$h") }
@@ -142,26 +143,48 @@ priv fn bundle_state(
     .Some(std.text.join(lines, "\n"))
 }
 
-priv fn bundle_state_valid(stage: str, start: str, into: str, options: Vec<str>, out_dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let saved = try { std.sys.Fs.read_text("$stage/$BUNDLE_MANIFEST_FILE")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
-    if !saved.starts_with("$BUNDLE_STATE_MAGIC\t") { return false }
+priv fn bundle_state_valid(stage: str, start: str, into: str, options: Vec<str>, out_dir: str, need_sourcemap: bool) -> (bool, Option<str>) needs { std.sys.Fs, std.sys.Process } {
+    let saved = try { std.sys.Fs.read_text("$stage/$BUNDLE_MANIFEST_FILE")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return (false, .None) }
+    if !saved.starts_with("$BUNDLE_STATE_MAGIC\t") { return (false, .None) }
     let inputs: Vec<str> = []
     for line in saved.split("\n") {
         if !line.starts_with("I\t") { continue }
         let parts = line.split("\t")
-        if parts.len() != 3 { return false }
+        if parts.len() != 3 { return (false, .None) }
         inputs.push(parts[1].clone())
     }
-    let .Some(bun_ver) = bun_version_string() else { return false }
-    bundle_state(stage, start, into, options, out_dir, inputs, bun_ver, .None) == .Some(saved)
+    let .Some(bun_ver) = bun_version_string() else { return (false, .None) }
+    let valid = bundle_state(stage, start, into, options, out_dir, inputs, bun_ver, need_sourcemap, .None) == .Some(saved)
+    (valid, .Some(bun_ver))
+}
+
+priv fn bundle_has_composed_maps(stage: str) -> bool needs { std.sys.Fs } {
+    let listed = try { std.sys.Fs.list("$stage/bundle")? } catch { std.sys.IoError { .. } => return false }
+    let saw_js = false
+    for e in listed {
+        if !e.name.ends_with(".js") { continue }
+        saw_js = true
+        let ok = try { std.sys.Fs.exists("$stage/bundle/${e.name}.composed.map")? } catch { std.sys.IoError { .. } => false }
+        if !ok { return false }
+    }
+    saw_js
 }
 
 /// Bundle and minify `start` for the browser with Bun. When `check_externs` is true, validates and records
 /// a text snapshot of external inputs, configs, resolution directories, and outputs to skip re-bundling.
 fn build_bundle(
-    stage: str, start: str, made: driver.Emitted, into: str, options: Vec<str>, force_bundle: bool, check_externs: bool, out_dir: str, mut files: Vec<driver.OutFile>,
+    stage: str, start: str, made: driver.Emitted, into: str, options: Vec<str>, force_bundle: bool, check_externs: bool, need_sourcemap: bool, out_dir: str, mut files: Vec<driver.OutFile>,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    if force_bundle || (check_externs && !bundle_state_valid(stage, start, into, options, out_dir)) {
+    let need_rebuild = force_bundle
+    let cached_bun_ver: Option<str> = .None
+    if !need_rebuild && check_externs {
+        let (ok, bv) = bundle_state_valid(stage, start, into, options, out_dir, need_sourcemap)
+        cached_bun_ver = bv
+        if !ok { need_rebuild = true }
+    } else if !need_rebuild && !check_externs && need_sourcemap {
+        if !bundle_has_composed_maps(stage) { need_rebuild = true }
+    }
+    if need_rebuild {
         let manifest_path = "$stage/$BUNDLE_MANIFEST_FILE"
         let meta_path = "$stage/bundle.meta.json"
         let stamp_path = "$stage/bundle.stamp"
@@ -171,19 +194,24 @@ fn build_bundle(
             std.sys.Fs.make_dir_all(stage)?
             try { std.sys.Fs.write_atomic(stamp_path, "s")?; let st = std.sys.Fs.lstat(stamp_path)?; .Some(if st.modified.ns < st.changed.ns { st.modified.ns } else { st.changed.ns }) } catch { std.sys.IoError { .. } => .None }
         } else { .None }
-        let bun_ver: Option<str> = if check_externs { bun_version_string() } else { .None }
+        let bun_ver: Option<str> = if check_externs {
+            if cached_bun_ver.is_some() { cached_bun_ver } else { bun_version_string() }
+        } else { .None }
+        let sm_flag = if need_sourcemap { "--sourcemap=linked" } else { "--sourcemap=none" }
         let cmd = std.sys.command("bun")
-        for a in ["build", "$stage/$start", "--outdir=$stage/bundle", "--minify", "--sourcemap=linked", "--target=browser"] { std.sys.arg(mut cmd, a) }
+        for a in ["build", "$stage/$start", "--outdir=$stage/bundle", "--minify", sm_flag, "--target=browser"] { std.sys.arg(mut cmd, a) }
         if check_externs { std.sys.arg(mut cmd, "--metafile=$meta_path") }
         for a in options { std.sys.arg(mut cmd, a) }
         let .Some(r) = (try { Option.Some(run_program(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }) else { return "$BUN_MISSING" }
         if !(r.status is std.sys.Exit.Code { code: 0 }) { return "bun build failed\n${r.stderr}${r.stdout}" }
-        let maps: Map<str, js.ModuleMap> = Map.new()
-        for (path, m) in made.maps.entries() { maps.insert("../modules/$path", m.clone()) }
-        for e in std.sys.Fs.list("$stage/bundle")? {
-            if !e.name.ends_with(".js") { continue }
-            let .Some(m) = js.compose_bundle(e.name, std.sys.Fs.read_text("$stage/bundle/${e.name}.map")?, maps) else { return "Bun wrote a source map that cannot be read" }
-            write_shared("$stage/bundle/${e.name}.composed.map", m)?
+        if need_sourcemap {
+            let maps: Map<str, js.ModuleMap> = Map.new()
+            for (path, m) in made.maps.entries() { maps.insert("../modules/$path", m.clone()) }
+            for e in std.sys.Fs.list("$stage/bundle")? {
+                if !e.name.ends_with(".js") { continue }
+                let .Some(m) = js.compose_bundle(e.name, std.sys.Fs.read_text("$stage/bundle/${e.name}.map")?, maps) else { return "Bun wrote a source map that cannot be read" }
+                write_shared("$stage/bundle/${e.name}.composed.map", m)?
+            }
         }
         if check_externs {
             if bun_ver is .Some(ver) && cutoff_ns.is_some() {
@@ -191,7 +219,7 @@ fn build_bundle(
                 if meta is .Some(text) && parse_bun_meta(text) is .Some(all_inputs) {
                     let outside: Vec<str> = []
                     for p in all_inputs { if p != stage && !p.starts_with("$stage/") { outside.push(p.clone()) } }
-                    if bundle_state(stage, start, into, options, out_dir, outside, ver, cutoff_ns) is .Some(state) { std.sys.Fs.write_atomic(manifest_path, state)? }
+                    if bundle_state(stage, start, into, options, out_dir, outside, ver, need_sourcemap, cutoff_ns) is .Some(state) { std.sys.Fs.write_atomic(manifest_path, state)? }
                 }
             }
             if std.sys.Fs.exists(stamp_path)? { std.sys.Fs.remove(stamp_path)? }
@@ -202,10 +230,12 @@ fn build_bundle(
     for e in std.sys.Fs.list("$stage/bundle")? { if e.name.ends_with(".js") { names.push(e.name.clone()) } }
     names.sort()
     for name in names {
-        let composed_path = "$stage/bundle/$name.composed.map"
-        if !std.sys.Fs.exists(composed_path)? { return "bundle cache missing composed source map" }
         files.push(driver.OutFile { path: "$into$name", text: std.sys.Fs.read_text("$stage/bundle/$name")? })
-        files.push(driver.OutFile { path: "$into$name.map", text: std.sys.Fs.read_text(composed_path)? })
+        if need_sourcemap {
+            let composed_path = "$stage/bundle/$name.composed.map"
+            if !std.sys.Fs.exists(composed_path)? { return "bundle cache missing composed source map" }
+            files.push(driver.OutFile { path: "$into$name.map", text: std.sys.Fs.read_text(composed_path)? })
+        }
     }
     ""
 }

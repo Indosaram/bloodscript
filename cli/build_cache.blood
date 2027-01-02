@@ -1,0 +1,260 @@
+/// Build pipeline caches and O(1) output file indexing:
+/// - `OutFileList`: O(1) path-indexed builder for `Vec<driver.OutFile>`
+/// - `optimize_wasm_files`: single version probe, content deduplication, `.bls/wasm-opt-cache`, parallel execution
+/// - `server_bundle_cache_key`: deterministic content-addressed key for `.bls/srvbundle-cache`
+namespace cli
+
+/// Path-indexed output file list so pushing or replacing by path is O(1).
+struct OutFileList {
+    files: Vec<driver.OutFile>,
+    idx: Map<str, u64>,
+}
+
+fn out_files_new() -> OutFileList {
+    OutFileList { files: [], idx: Map.new() }
+}
+
+fn out_files_push(mut list: OutFileList, move f: driver.OutFile) {
+    if list.idx.lookup(f.path) is .Some(i) {
+        list.files[i] = move f
+        return
+    }
+    let i = list.files.len()
+    list.idx.insert(f.path.clone(), i)
+    list.files.push(move f)
+}
+
+fn out_files_contains(list: OutFileList, path: str) -> bool {
+    list.idx.contains(path)
+}
+
+/// 128-bit wyhash rendered as 32 lowercase hex characters.
+fn hash_key128(text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_hex(std.hash.wyhash(text, 0u64), 16, .Lower)
+    buf.push_hex(std.hash.wyhash(text, 0x9e37_79b9_7f4a_7c15u64), 16, .Lower)
+    buf.into_str_lossy()
+}
+
+priv const WASM_OPT_FLAGS_TAG: str = "-O3:--always-inline-max-function-size=40:--flexible-inline-max-function-size=60:--enable-bulk-memory:--enable-mutable-globals:--enable-reference-types:--enable-gc"
+priv const WASM_OPT_CACHE_DIR: str = ".bls/wasm-opt-cache"
+
+priv fn probe_wasm_opt_version() -> Option<str> needs { std.sys.Process } {
+    let version = std.sys.command("wasm-opt")
+    std.sys.arg(mut version, "--version")
+    let found = try { run_program(version)?.stdout } catch { std.sys.IoError { .. } => return .None }
+    let .Some(ver) = build_parse_wasm_opt_ver(found) else { return .None }
+    if ver < WASM_OPT_MIN { return .None }
+    .Some(found.trim().clone())
+}
+
+priv struct WasmOptJob {
+    slot: u64,
+    group_idx: u64,
+    cache_key: str,
+    data: Vec<u8>,
+}
+
+priv struct WasmOptOutcome {
+    group_idx: u64,
+    data: Vec<u8>,
+    warn: str,
+}
+
+priv fn run_one_wasm_opt(wasm_stage: str, job: WasmOptJob) -> WasmOptOutcome needs { std.sys.Fs, std.sys.Process } {
+    let sub = "$wasm_stage/${job.slot}"
+    let res: Result<Vec<u8>, str> = try {
+        build_write(sub, driver.OutFile { path: "in.wasm", text: "", data: job.data.clone() })?
+        let cmd = std.sys.command("wasm-opt")
+        for a in [
+            "$sub/in.wasm",
+            "-O3",
+            "--always-inline-max-function-size=40",
+            "--flexible-inline-max-function-size=60",
+            "--enable-bulk-memory",
+            "--enable-mutable-globals",
+            "--enable-reference-types",
+            "--enable-gc",
+            "-o",
+            "$sub/out.wasm",
+        ] {
+            std.sys.arg(mut cmd, a)
+        }
+        let r = run_program(cmd)?
+        if !(r.status is std.sys.Exit.Code { code: 0 }) {
+            Result.Err("wasm-opt failed: ${r.stderr.trim()}")
+        } else {
+            let opt_bytes = std.sys.Fs.read("$sub/out.wasm")?
+            let cache_path = "$WASM_OPT_CACHE_DIR/${job.cache_key}.wasm"
+            let _ = try { std.sys.Fs.write_atomic(cache_path, opt_bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+            Result.Ok(opt_bytes)
+        }
+    } catch {
+        std.sys.IoError { path, .. } => Result.Err("cannot read or write `$path`"),
+    }
+    match res {
+        .Ok(opt_bytes) => WasmOptOutcome { group_idx: job.group_idx, data: opt_bytes, warn: "" },
+        .Err(warn) => WasmOptOutcome { group_idx: job.group_idx, data: job.data.clone(), warn },
+    }
+}
+
+/// Optimize all build-emitted `.wasm` files with a single `wasm-opt --version` probe,
+/// content-digest deduplication, persistent `.bls/wasm-opt-cache`, and parallel execution.
+fn optimize_wasm_files(
+    mut files: Vec<driver.OutFile>,
+    mut r: Report,
+) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let targets: Vec<u64> = []
+    for i in 0..files.len() {
+        let f = files[i]
+        // Only optimize WebAssembly modules, never arbitrary binary assets (images, fonts, CSS, public/).
+        if !f.data.is_empty() && f.path.ends_with(".wasm") && !f.path.starts_with("public/") && (!f.path.starts_with("site/") || f.path.starts_with("site/islands/")) {
+            targets.push(i)
+        }
+    }
+    if targets.is_empty() { return }
+
+    let .Some(ver_str) = probe_wasm_opt_version() else {
+        let missing = "wasm-opt >= $WASM_OPT_MIN is not installed (npm install -g binaryen@$WASM_OPT_MIN.0.0)"
+        let last_path = files[targets[targets.len() - 1]].path.clone()
+        r.warning = "$last_path is larger and slower than it could be: $missing"
+        return
+    }
+
+    // Deduplicate identical `.wasm` blobs by 128-bit digest + length.
+    let group_map: Map<str, u64> = Map.new()
+    let group_keys: Vec<str> = []
+    let group_data: Vec<Vec<u8>> = []
+    let group_indices: Vec<Vec<u64>> = []
+    for file_idx in targets {
+        let d = digest_bytes(files[file_idx].data)
+        let dkey = "${d.h1}:${d.h2}:${d.len}"
+        if group_map.lookup(dkey) is .Some(gi) {
+            group_indices[gi].push(file_idx)
+        } else {
+            let gi = group_keys.len()
+            group_map.insert(dkey.clone(), gi)
+            group_keys.push(hash_key128("wasm-opt-v1\t$ver_str\t$WASM_OPT_FLAGS_TAG\t$dkey"))
+            group_data.push(files[file_idx].data.clone())
+            group_indices.push([file_idx])
+        }
+    }
+
+    // Check `.bls/wasm-opt-cache/<key>.wasm` for each unique blob.
+    let miss_jobs: Vec<WasmOptJob> = []
+    for gi in 0..group_keys.len() {
+        let ckey = group_keys[gi].clone()
+        let cache_path = "$WASM_OPT_CACHE_DIR/$ckey.wasm"
+        let cached: Option<Vec<u8>> = if std.sys.Fs.exists(cache_path)? {
+            try {
+                let bytes = std.sys.Fs.read(cache_path)?
+                if bytes.is_empty() { Option<Vec<u8>>.None } else { Option.Some(bytes) }
+            } catch {
+                std.sys.IoError { .. } => Option<Vec<u8>>.None,
+            }
+        } else {
+            .None
+        }
+        if cached is .Some(opt_bytes) {
+            for file_idx in group_indices[gi] {
+                files[file_idx] = driver.OutFile { path: files[file_idx].path.clone(), text: "", data: opt_bytes.clone() }
+            }
+        } else {
+            miss_jobs.push(WasmOptJob {
+                slot: miss_jobs.len(),
+                group_idx: gi,
+                cache_key: ckey,
+                data: group_data[gi].clone(),
+            })
+        }
+    }
+
+    if miss_jobs.is_empty() { return }
+
+    std.sys.Fs.make_dir_all(WASM_OPT_CACHE_DIR)?
+    let (pid, nonce) = std.sys.Fs.temp_seed("wasm")
+    let wasm_stage = ".bls/wasm-$pid-$nonce"
+    let outcomes: Vec<WasmOptOutcome> = []
+    if miss_jobs.len() >= 2 {
+        scope(max_concurrency = 8) {
+            let handles: Vec<std.tasks.Task<WasmOptOutcome, std.tasks.NoError>> = []
+            for k in 0..miss_jobs.len() {
+                handles.push(fork { run_one_wasm_opt(wasm_stage, miss_jobs[k]) })
+            }
+            for h in move handles {
+                outcomes.push(std.tasks.Task.join_ok(move h))
+            }
+        }
+    } else {
+        outcomes.push(run_one_wasm_opt(wasm_stage, miss_jobs[0]))
+    }
+    if std.sys.Fs.exists(wasm_stage)? { std.sys.Fs.remove_tree(wasm_stage)? }
+
+    for out in outcomes {
+        let gi = out.group_idx
+        for file_idx in group_indices[gi] {
+            if !out.warn.is_empty() {
+                r.warning = "${files[file_idx].path} is larger and slower than it could be: ${out.warn}"
+            }
+            files[file_idx] = driver.OutFile { path: files[file_idx].path.clone(), text: "", data: out.data.clone() }
+        }
+    }
+}
+
+priv fn adapter_cache_tag(adapter: AdapterKind) -> str {
+    match adapter {
+        .Node => "node",
+        .Bun => "bun",
+        .Cloudflare => "cloudflare",
+        .Vercel => "vercel",
+        .Deno => "deno",
+        .Static => "static",
+    }
+}
+
+/// Deterministic cache key for `bundle_server_entry` covering compiler version, adapter,
+/// entry, sorted externals, all non-public server files, and project dependency manifests.
+fn server_bundle_cache_key(
+    adapter: AdapterKind,
+    entry_rel: str,
+    externals: Vec<str>,
+    files: Vec<driver.OutFile>,
+) -> str needs { std.sys.Fs } {
+    let lines: Vec<str> = [
+        "srvbundle-v1",
+        SOURCE_HASH.clone(),
+        adapter_cache_tag(adapter),
+        entry_rel.clone(),
+    ]
+    let sorted_ext: Vec<str> = []
+    for ext in externals { sorted_ext.push(ext.clone()) }
+    sorted_ext.sort()
+    for ext in sorted_ext { lines.push("E\t$ext") }
+
+    let file_lines: Vec<str> = []
+    for f in files {
+        if f.path.starts_with("public/") { continue }
+        let d = digest_file(f)
+        file_lines.push("F\t${f.path}\t${d.h1}:${d.h2}:${d.len}")
+    }
+    file_lines.sort()
+    for fl in file_lines { lines.push(fl.clone()) }
+
+    // Include package.json content digest and lockfile stats so npm dependency updates invalidate cache.
+    for dep_file in ["package.json", "package-lock.json", "bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock"] {
+        let st_opt = try { Option.Some(std.sys.Fs.stat(dep_file)?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None }
+        if st_opt is .Some(st) && (st.kind is .File) {
+            if dep_file == "package.json" {
+                let bytes_opt = try { Option.Some(std.sys.Fs.read(dep_file)?) } catch { std.sys.IoError { .. } => Option<Vec<u8>>.None }
+                if bytes_opt is .Some(b) {
+                    let d = digest_bytes(b.view_of())
+                    lines.push("P\t$dep_file\t${d.h1}:${d.h2}:${d.len}")
+                }
+            } else {
+                lines.push("L\t$dep_file\t${st.len}:${st.modified.ns}:${st.changed.ns}")
+            }
+        }
+    }
+
+    hash_key128(std.text.join(lines, "\n"))
+}

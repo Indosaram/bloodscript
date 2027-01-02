@@ -35,6 +35,17 @@ pub fn fingerprint_name(path: str, data: [u8]) -> str {
     }
 }
 
+priv const CSS_CACHE_DIR: str = ".bls/css-cache"
+
+priv fn css_is_simple_cacheable(raw: [u8]) -> bool {
+    let lower = std.bytes.Bytes.new()
+    for b in raw {
+        if b >= 65 && b <= 90 { lower.push_byte(b + 32) } else { lower.push_byte(b) }
+    }
+    let text = std.text.from_utf8_lossy(lower.view_of())
+    !text.contains("@import") && !text.contains("url(")
+}
+
 /// Bundles and minifies each CSS file via `bun build` when available, falling back to raw bytes.
 pub fn build_css_assets(
     css_files: Vec<str>,
@@ -43,12 +54,31 @@ pub fn build_css_assets(
     mut files: Vec<driver.OutFile>,
     mut manifest: AssetManifest,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let list = out_files_new()
+    let summary = build_css_assets_into(css_files, stage, base_path, mut list, mut manifest)?
+    if files.is_empty() {
+        for f in list.files { files.push(f.clone()) }
+    } else {
+        for f in list.files { build_push_file(mut files, f.clone()) }
+    }
+    summary
+}
+
+fn build_css_assets_into(
+    css_files: Vec<str>,
+    stage: str,
+    base_path: str,
+    mut files: OutFileList,
+    mut manifest: AssetManifest,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if css_files.is_empty() { return "" }
     let bp = assets_normalize_base(base_path)
     let stage_clean = assets_trim_slash(stage)
     let css_out_dir = "$stage_clean/css"
-    let bun_ok = assets_has_bun()
-    if bun_ok { std.sys.Fs.make_dir_all(css_out_dir)? }
+    let bun_checked = false
+    let bun_ok = false
+    let css_out_made = false
+    let css_cache_made = false
     // Count basenames to detect collisions (e.g. `a/style.css` vs `b/style.css`).
     let base_counts: Map<str, u64> = Map.new()
     for file in css_files {
@@ -62,9 +92,47 @@ pub fn build_css_assets(
     for idx in 0..css_files.len() {
         let file = css_files[idx].clone()
         let base_name = assets_basename(file)
-        let file_stage = "$css_out_dir/$idx"
-        if bun_ok { std.sys.Fs.make_dir_all(file_stage)? }
-        let data = read_bundled_css(file, base_name, file_stage, bun_ok)?
+        let raw = std.sys.Fs.read(file)?
+        let cacheable = css_is_simple_cacheable(raw.view_of())
+        let cache_path = if cacheable {
+            let d = digest_bytes(raw.view_of())
+            let ckey = hash_key128("css-v1\t$SOURCE_HASH\t$file\t${d.h1}:${d.h2}:${d.len}")
+            "$CSS_CACHE_DIR/$ckey.css"
+        } else {
+            ""
+        }
+        let cached_opt: Option<Vec<u8>> = if cacheable && std.sys.Fs.exists(cache_path)? {
+            try { Option.Some(std.sys.Fs.read(cache_path)?) } catch { std.sys.IoError { .. } => Option<Vec<u8>>.None }
+        } else {
+            .None
+        }
+        let data: Vec<u8> = if cached_opt is .Some(hit) {
+            hit
+        } else {
+            if !bun_checked {
+                bun_ok = assets_has_bun()
+                bun_checked = true
+            }
+            if bun_ok {
+                if !css_out_made {
+                    std.sys.Fs.make_dir_all(css_out_dir)?
+                    css_out_made = true
+                }
+                let file_stage = "$css_out_dir/$idx"
+                std.sys.Fs.make_dir_all(file_stage)?
+                let (out_bytes, ran_bun) = read_bundled_css_with_raw(file, base_name, file_stage, move raw)?
+                if ran_bun && cacheable {
+                    if !css_cache_made {
+                        std.sys.Fs.make_dir_all(CSS_CACHE_DIR)?
+                        css_cache_made = true
+                    }
+                    let _ = try { std.sys.Fs.write_atomic(cache_path, out_bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                }
+                out_bytes
+            } else {
+                raw
+            }
+        }
         let norm_base = if base_name.ends_with(".css") { base_name.clone() } else { "$base_name.css" }
         let css_name = if (base_counts.lookup(norm_base) ?? 0) > 1 {
             assets_unique_css_name(file, mut used_names)
@@ -76,7 +144,7 @@ pub fn build_css_assets(
         let out_path = "public/$hashed_rel"
         let logical_key = "/assets/$css_name"
         let public_url = "$bp/$hashed_rel"
-        build_push_file(mut files, driver.OutFile { path: move out_path, text: "", data: move data })
+        out_files_push(mut files, driver.OutFile { path: move out_path, text: "", data: move data })
         manifest.entries.insert(move logical_key, public_url.clone())
         emitted.push(move public_url)
     }
@@ -89,6 +157,23 @@ pub fn copy_public_assets(
     out_prefix: str,
     base_path: str,
     mut files: Vec<driver.OutFile>,
+    mut manifest: AssetManifest,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let list = out_files_new()
+    let summary = copy_public_assets_into(public_dir, out_prefix, base_path, mut list, mut manifest)?
+    if files.is_empty() {
+        for f in list.files { files.push(f.clone()) }
+    } else {
+        for f in list.files { build_push_file(mut files, f.clone()) }
+    }
+    summary
+}
+
+fn copy_public_assets_into(
+    public_dir: str,
+    out_prefix: str,
+    base_path: str,
+    mut files: OutFileList,
     mut manifest: AssetManifest,
 ) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let root = assets_trim_slash(public_dir)
@@ -155,26 +240,24 @@ priv fn assets_unique_css_name(file: str, mut used: Set<str>) -> str {
     disambig
 }
 
-priv fn read_bundled_css(
+priv fn read_bundled_css_with_raw(
     file: str,
     base_name: str,
     css_out_dir: str,
-    bun_ok: bool,
-) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    if bun_ok {
-        let cmd = std.sys.command("bun")
-        let safe_file = assets_safe_cli_path(file)
-        let safe_out = assets_safe_cli_path(css_out_dir)
-        for a in ["build", safe_file, "--outdir=$safe_out", "--minify"] { std.sys.arg(mut cmd, a) }
-        let ran = try { Option.Some(run_program(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
-        if ran is .Some(r) {
-            if r.status is std.sys.Exit.Code { code: 0 } {
-                let bundled = "$css_out_dir/$base_name"
-                if std.sys.Fs.exists(bundled)? { return std.sys.Fs.read(bundled)? }
-            }
+    move raw: Vec<u8>,
+) -> (Vec<u8>, bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("bun")
+    let safe_file = assets_safe_cli_path(file)
+    let safe_out = assets_safe_cli_path(css_out_dir)
+    for a in ["build", safe_file, "--outdir=$safe_out", "--minify"] { std.sys.arg(mut cmd, a) }
+    let ran = try { Option.Some(run_program(cmd)?) } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    if ran is .Some(r) {
+        if r.status is std.sys.Exit.Code { code: 0 } {
+            let bundled = "$css_out_dir/$base_name"
+            if std.sys.Fs.exists(bundled)? { return (std.sys.Fs.read(bundled)?, true) }
         }
     }
-    std.sys.Fs.read(file)?
+    (raw, false)
 }
 
 priv fn assets_path_within(root: str, target: str) -> bool {
@@ -190,7 +273,7 @@ priv fn copy_public_dir_rec(
     out_prefix: str,
     base_path: str,
     mut visited_dirs: Set<str>,
-    mut files: Vec<driver.OutFile>,
+    mut files: OutFileList,
     mut manifest: AssetManifest,
     mut emitted: Vec<str>,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -232,7 +315,7 @@ priv fn copy_public_dir_rec(
             let out_path = if out_prefix.is_empty() { child_rel.clone() } else { "$out_prefix/$child_rel" }
             let logical_key = "/$child_rel"
             let public_url = "$base_path/$child_rel"
-            build_push_file(mut files, driver.OutFile { path: move out_path, text: "", data: move data })
+            out_files_push(mut files, driver.OutFile { path: move out_path, text: "", data: move data })
             manifest.entries.insert(move logical_key, public_url.clone())
             emitted.push(move public_url)
         }
