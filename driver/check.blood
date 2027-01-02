@@ -7,33 +7,72 @@ pub struct PrebuiltWasm { priv inner: Option<wasm.Built> }
 pub fn PrebuiltWasm.none() -> PrebuiltWasm { PrebuiltWasm { inner: .None } }
 
 /// Every mistake found in the project. `reused` counts definitions answered from the cache.
-pub struct CheckResult { pub diags: Vec<hir.ModuleDiag>, pub checked: Vec<hir.DefId>, pub reused: u64, pub env: types.Env, pub wasm_built: PrebuiltWasm = PrebuiltWasm { inner: .None } }
-
-pub fn check_types(
-    g: hir.Graph, mut store: cache.Store, project: str, compiler: str, target: types.Target, entry: str,
-) -> CheckResult needs { std.sys.Fs } {
-    check_types_opts(g, mut store, project, compiler, target, entry, "")
+pub struct CheckResult {
+    pub diags: Vec<hir.ModuleDiag>,
+    pub checked: Vec<hir.DefId>,
+    pub reused: u64,
+    pub env: types.Env,
+    pub wasm_built: PrebuiltWasm = PrebuiltWasm { inner: .None },
+    pub typed_defs: Map<str, types.TypedDef> = Map.new(),
 }
 
-pub fn check_types_opts(
-    g: hir.Graph, mut store: cache.Store, project: str, compiler: str, target: types.Target, entry: str, options: str,
+priv struct CheckedMiss {
+    encoded: str,
+    reads: Vec<cache.Read>,
+    typed: types.TypedDef,
+}
+
+priv fn check_one_def(env: types.Env, facts: Facts, m: hir.Module, d: hir.Def) -> CheckedMiss {
+    let t = types.check_def(env, m, d)
+    let rec = cache.Recorder.new()
+    for q in t.asked { rec.note(q.kind, q.key, facts.answer(q.kind, q.key)) }
+    let diags = t.diags.clone()
+    // Code is only made from definitions without mistakes.
+    if diags.is_empty() { diags = js.check_emit(env, m, d, t) }
+    CheckedMiss {
+        encoded: check_encode(diags, d.start),
+        reads: rec.reads,
+        typed: t,
+    }
+}
+
+priv fn build_check_keys(g: hir.Graph, project: str, compiler: str, options: str) -> Vec<cache.Key> {
+    let keys: Vec<cache.Key> = []
+    for m in g.modules {
+        for d in m.defs {
+            keys.push(cache.Key {
+                space: "check",
+                project: project.clone(),
+                compiler: compiler.clone(),
+                target: "any",
+                options: options.clone(),
+                module: d.id.module.clone(),
+                name: d.id.name.clone(),
+                sig_hash: d.sig_hash.clone(),
+                body_hash: d.body_hash.clone(),
+            })
+        }
+    }
+    keys
+}
+
+priv fn finish_check_result(
+    g: hir.Graph,
+    env: types.Env,
+    mut store: cache.Store,
+    project: str,
+    compiler: str,
+    target: types.Target,
+    entry: str,
+    done: Vec<Checked>,
+    move typed_defs: Map<str, types.TypedDef>,
 ) -> CheckResult needs { std.sys.Fs } {
-    let env = types.Env.build(g)
-    let facts = Facts.new(g)
-    let done = check_all_opts(g, facts, mut store, project, compiler, "any", options, |m, d, rec| {
-        let t = types.check_def(env, m, d)
-        for q in t.asked { rec.note(q.kind, q.key, facts.answer(q.kind, q.key)) }
-        let diags = t.diags.clone()
-        // Code is only made from definitions without mistakes.
-        if diags.is_empty() { diags = js.check_emit(env, m, d, t) }
-        check_encode(diags, d.start)
-    })
     let starts: Map<str, u64> = Map.new()
     for m in g.modules { for d in m.defs { starts.insert(types.def_key(d.id), d.start) } }
     let diags = g.diags.clone()
     for d in env.diags { diags.push(d.clone()) }
     for d in types.check_target(g, env, target, entry) { diags.push(d.clone()) }
-    let out = CheckResult { diags, checked: [], reused: 0, env, wasm_built: PrebuiltWasm.none() }
+    let out = CheckResult { diags, checked: [], reused: 0, env: env.clone(), wasm_built: PrebuiltWasm.none(), typed_defs }
     for c in done {
         for d in check_decode(c.value, starts.get(types.def_key(c.id)) ?? 0) {
             out.diags.push(hir.ModuleDiag { module: c.id.module.clone(), diag: d.clone() })
@@ -54,7 +93,337 @@ pub fn check_types_opts(
     out
 }
 
-/// Cache per-module HTML nesting results keyed by the module's views, imports, and transitive dependency hashes.
+pub fn check_types(
+    g: hir.Graph, mut store: cache.Store, project: str, compiler: str, target: types.Target, entry: str,
+) -> CheckResult needs { std.sys.Fs } {
+    check_types_opts(g, mut store, project, compiler, target, entry, "")
+}
+
+pub fn check_types_opts(
+    g: hir.Graph, mut store: cache.Store, project: str, compiler: str, target: types.Target, entry: str, options: str,
+) -> CheckResult needs { std.sys.Fs } {
+    let env = types.Env.build(g)
+    let facts = Facts.new(g)
+    let keys = build_check_keys(g, project, compiler, options)
+    let stored = store.get_all(keys)
+    let done: Vec<Checked> = []
+    let fresh: Vec<(cache.Key, cache.Entry)> = []
+    let typed_defs: Map<str, types.TypedDef> = Map.new()
+    let at: u64 = 0
+    for m in g.modules {
+        for d in m.defs {
+            let idx = at
+            at += 1
+            if stored[idx] is .Some(entry_val) {
+                if facts.entry_valid(entry_val) {
+                    done.push(Checked { id: d.id.clone(), value: entry_val.value.clone(), reused: true })
+                    continue
+                }
+            }
+            let cm = check_one_def(env, facts, m, d)
+            fresh.push((keys[idx].clone(), cache.Entry { reads: cm.reads, value: cm.encoded.clone() }))
+            typed_defs.insert(types.def_key(d.id), cm.typed)
+            done.push(Checked { id: d.id.clone(), value: cm.encoded, reused: false })
+        }
+    }
+    if !fresh.is_empty() {
+        let _ = store.put_all(fresh)
+        store.trim(keys)
+    }
+    finish_check_result(g, env, mut store, project, compiler, target, entry, done, move typed_defs)
+}
+
+/// Like `check_types_opts`, checking cache misses in parallel across CPU cores via `std.tasks.par_map`.
+pub fn check_types_opts_par(
+    g: hir.Graph, mut store: cache.Store, project: str, compiler: str, target: types.Target, entry: str, options: str,
+) -> CheckResult needs { std.sys.Fs, std.tasks.Tasks } {
+    let env = types.Env.build(g)
+    check_types_with_env_par(g, env, mut store, project, compiler, target, entry, options)
+}
+
+/// Like `check_types_opts_par`, reusing a prebuilt `types.Env`.
+pub fn check_types_with_env_par(
+    g: hir.Graph, env: types.Env, mut store: cache.Store, project: str, compiler: str, target: types.Target, entry: str, options: str,
+) -> CheckResult needs { std.sys.Fs, std.tasks.Tasks } {
+    let facts = Facts.new(g)
+    let keys = build_check_keys(g, project, compiler, options)
+    let stored = store.get_all(keys)
+    let misses: Vec<(u64, u64, u64)> = []
+    let at: u64 = 0
+    for mi in 0..g.modules.len() {
+        let m = g.modules[mi]
+        for di in 0..m.defs.len() {
+            let idx = at
+            at += 1
+            let hit = if stored[idx] is .Some(entry_val) { facts.entry_valid(entry_val) } else { false }
+            if !hit { misses.push((mi, di, idx)) }
+        }
+    }
+    let computed: Vec<CheckedMiss> = if misses.len() >= 4 {
+        std.tasks.par_map(misses, |item| {
+            let (mi, di, _k) = item
+            check_one_def(env, facts, g.modules[mi], g.modules[mi].defs[di])
+        })
+    } else {
+        let res: Vec<CheckedMiss> = []
+        for item in misses {
+            let (mi, di, _k) = item
+            res.push(check_one_def(env, facts, g.modules[mi], g.modules[mi].defs[di]))
+        }
+        res
+    }
+    let done: Vec<Checked> = []
+    let fresh: Vec<(cache.Key, cache.Entry)> = []
+    let typed_defs: Map<str, types.TypedDef> = Map.new()
+    let miss_pos: u64 = 0
+    let idx: u64 = 0
+    for m in g.modules {
+        for d in m.defs {
+            let cur = idx
+            idx += 1
+            if miss_pos < misses.len() && misses[miss_pos].2 == cur {
+                let cm = computed[miss_pos]
+                miss_pos += 1
+                fresh.push((keys[cur].clone(), cache.Entry { reads: cm.reads.clone(), value: cm.encoded.clone() }))
+                typed_defs.insert(types.def_key(d.id), cm.typed.clone())
+                done.push(Checked { id: d.id.clone(), value: cm.encoded.clone(), reused: false })
+            } else if stored[cur] is .Some(entry_val) {
+                done.push(Checked { id: d.id.clone(), value: entry_val.value.clone(), reused: true })
+            }
+        }
+    }
+    if !fresh.is_empty() {
+        let _ = store.put_all(fresh)
+        store.trim(keys)
+    }
+    finish_check_result(g, env, mut store, project, compiler, target, entry, done, move typed_defs)
+}
+
+/// Fast O(1) dev incremental check for a subset of modules when signatures and impls did not change.
+/// Skips `Facts.new(g)` and cache key queries, checking only definitions in `only_mods` and storing their `TypedDef`s.
+pub fn check_modules_only(
+    g: hir.Graph,
+    env: types.Env,
+    only_mods: Set<str>,
+    target: types.Target,
+    entry: str,
+    check_wasm: bool,
+) -> CheckResult {
+    check_modules_only_nesting(g, env, only_mods, only_mods, target, entry, check_wasm)
+}
+
+/// Like `check_modules_only`, with an explicit `nest_mods` set for HTML nesting checks (pass an empty set to skip nesting).
+pub fn check_modules_only_nesting(
+    g: hir.Graph,
+    env: types.Env,
+    only_mods: Set<str>,
+    nest_mods: Set<str>,
+    target: types.Target,
+    entry: str,
+    check_wasm: bool,
+) -> CheckResult {
+    let diags = g.diags.clone()
+    for d in env.diags { diags.push(d.clone()) }
+    let filtered_mods: Vec<hir.Module> = []
+    let checked: Vec<hir.DefId> = []
+    let typed_defs: Map<str, types.TypedDef> = Map.new()
+    let has_views_in_nest = false
+    for m in g.modules {
+        if only_mods.contains(m.path) {
+            filtered_mods.push(m.clone())
+            for d in m.defs {
+                let t = types.check_def(env, m, d)
+                let def_diags = t.diags.clone()
+                if def_diags.is_empty() {
+                    def_diags = js.check_emit(env, m, d, t)
+                }
+                for dd in def_diags {
+                    diags.push(hir.ModuleDiag { module: d.id.module.clone(), diag: dd.clone() })
+                }
+                typed_defs.insert(types.def_key(d.id), t)
+                checked.push(d.id.clone())
+            }
+        }
+        if !has_views_in_nest && nest_mods.contains(m.path) {
+            for d in m.defs {
+                if d.kind == .View {
+                    has_views_in_nest = true
+                    break
+                }
+            }
+        }
+    }
+    if !filtered_mods.is_empty() {
+        let sub_g = hir.Graph { modules: filtered_mods, externs: [], diags: [] }
+        for d in types.check_target(sub_g, env, target, entry) {
+            diags.push(d.clone())
+        }
+    }
+    let out = CheckResult {
+        diags,
+        checked,
+        reused: 0,
+        env: env.clone(),
+        wasm_built: PrebuiltWasm.none(),
+        typed_defs,
+    }
+    if out.diags.is_empty() && has_views_in_nest {
+        for d in js.check_nesting_modules(g, nest_mods) {
+            out.diags.push(d.clone())
+        }
+    }
+    if out.diags.is_empty() && check_wasm {
+        if wasm.build_module(g, false) is .Some(built) {
+            for d in built.diags { out.diags.push(d.clone()) }
+            out.wasm_built = PrebuiltWasm { inner: .Some(built) }
+        }
+    }
+    out
+}
+
+priv fn hash_nest_block(mut buf: std.bytes.Bytes, b: syntax.Block) {
+    if b.tail is .Some(t) {
+        buf.push_byte(1)
+        hash_nest_expr(mut buf, t.view())
+    } else {
+        buf.push_byte(0)
+    }
+}
+
+priv fn hash_nest_expr(mut buf: std.bytes.Bytes, e: syntax.Expr) {
+    match e.kind {
+        .Markup { element } => {
+            buf.push_byte(10)
+            hash_nest_element(mut buf, element.view())
+        }
+        .Block { block } => {
+            buf.push_byte(11)
+            hash_nest_block(mut buf, block)
+        }
+        .Closure { body, .. } => {
+            buf.push_byte(12)
+            hash_nest_block(mut buf, body)
+        }
+        .If { then, otherwise, .. } => {
+            buf.push_byte(13)
+            hash_nest_block(mut buf, then)
+            if otherwise is .Some(o) {
+                buf.push_byte(1)
+                hash_nest_expr(mut buf, o.view())
+            } else {
+                buf.push_byte(0)
+            }
+        }
+        .Match { arms, .. } => {
+            buf.push_byte(14)
+            buf.push_u32_le(arms.len().to_u32())
+            for a in arms { hash_nest_expr(mut buf, a.body) }
+        }
+        .List { items } => {
+            buf.push_byte(15)
+            buf.push_u32_le(items.len().to_u32())
+            for x in items { hash_nest_expr(mut buf, x) }
+        }
+        .Path { segments } => {
+            if segments.len() == 1 && segments[0].text == "children" {
+                buf.push_byte(16)
+            } else {
+                buf.push_byte(19)
+            }
+        }
+        .Call { args, .. } => {
+            buf.push_byte(17)
+            buf.push_u32_le(args.len().to_u32())
+            for a in args { hash_nest_expr(mut buf, a) }
+        }
+        _ => { buf.push_byte(19) }
+    }
+}
+
+priv fn hash_nest_children(mut buf: std.bytes.Bytes, items: Vec<syntax.Child>) {
+    for c in items {
+        match c {
+            .Text { .. } => {}
+            .Expr { value } => {
+                buf.push_byte(21)
+                hash_nest_expr(mut buf, value)
+            }
+            .Element { element } => {
+                buf.push_byte(22)
+                hash_nest_element(mut buf, element)
+            }
+        }
+    }
+    buf.push_byte(20)
+}
+
+priv fn hash_nest_element(mut buf: std.bytes.Bytes, el: syntax.Element) {
+    let tag = el.tag.text
+    if tag.is_empty() {
+        buf.push_byte(30)
+        hash_nest_children(mut buf, el.children)
+        return
+    }
+    let first = tag.byte(0)
+    if first >= 65 && first <= 90 {
+        if tag is "Portal" | "Head" | "JsonLd" {
+            buf.push_byte(31)
+            return
+        }
+        if tag is "For" | "Show" | "Suspense" | "Island" | "Key" | "ErrorBoundary" {
+            buf.push_byte(32)
+            for a in el.attrs {
+                if a.name.text is "fallback" | "error" {
+                    if a.value is .Expr { value } {
+                        buf.push_byte(33)
+                        hash_nest_expr(mut buf, value)
+                    }
+                }
+            }
+            hash_nest_children(mut buf, el.children)
+            return
+        }
+        buf.push_byte(34)
+        buf.push_u32_le(tag.len().to_u32())
+        buf.push_str(tag)
+        buf.push_u32_le(el.children.len().to_u32())
+        hash_nest_children(mut buf, el.children)
+        return
+    }
+    buf.push_byte(35)
+    buf.push_u32_le(tag.len().to_u32())
+    buf.push_str(tag)
+    hash_nest_children(mut buf, el.children)
+}
+
+/// Span-independent, text-independent HTML nesting structure hash exported by a module to its callers.
+pub fn module_export_nest_hash(m: hir.Module) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("nest-export-v1")
+    buf.push_byte(0)
+    buf.push_u32_le(m.path.len().to_u32())
+    buf.push_str(m.path)
+    buf.push_u32_le(m.imports.len().to_u32())
+    for imp in m.imports {
+        buf.push_u32_le(imp.name.text.len().to_u32())
+        buf.push_str(imp.name.text)
+        buf.push_u32_le(imp.target.module.len().to_u32())
+        buf.push_str(imp.target.module)
+        buf.push_u32_le(imp.target.name.len().to_u32())
+        buf.push_str(imp.target.name)
+    }
+    for item in m.file.items {
+        if item.kind is .View { name, body, .. } {
+            buf.push_byte(40)
+            buf.push_u32_le(name.text.len().to_u32())
+            buf.push_str(name.text)
+            hash_nest_block(mut buf, body)
+        }
+    }
+    emit_fast_hash(buf.view_of())
+}
+
+/// Cache per-module HTML nesting results keyed by the module's views, imports, and transitive dependency structural hashes.
 /// Modules in or depending on import cycles are checked directly without caching.
 pub fn check_nesting_cached(
     g: hir.Graph,
@@ -62,7 +431,17 @@ pub fn check_nesting_cached(
     project: str,
     compiler: str,
 ) -> Vec<hir.ModuleDiag> needs { std.sys.Fs } {
-    let trans_by_path: Map<str, str> = Map.new()
+    let (diags, _rechecked) = check_nesting_cached_counted(g, mut store, project, compiler)
+    diags
+}
+
+priv fn check_nesting_cached_counted(
+    g: hir.Graph,
+    mut store: cache.Store,
+    project: str,
+    compiler: str,
+) -> (Vec<hir.ModuleDiag>, Vec<str>) needs { std.sys.Fs } {
+    let trans_export_by_path: Map<str, str> = Map.new()
     let cycle_mods: Set<str> = Set.new()
     let dirty: Set<str> = Set.new()
     let keys: Vec<cache.Key> = []
@@ -70,32 +449,37 @@ pub fn check_nesting_cached(
     let view_mods: Vec<str> = []
 
     for m in g.modules {
-        let self_parts: Vec<str> = [m.path.clone()]
+        let own_parts: Vec<str> = ["nest-v2", m.path.clone()]
         for imp in m.imports {
-            self_parts.push("i:${imp.name.text}:${imp.target.module}:${imp.target.name}")
+            own_parts.push("i:${imp.name.text}:${imp.target.module}:${imp.target.name}")
         }
         let has_views = false
         for d in m.defs {
             if d.kind == .View {
                 has_views = true
-                self_parts.push("v:${d.id.name}:${d.start}:${d.sig_hash}:${d.body_hash}")
+                own_parts.push("v:${d.id.name}:${d.start}:${d.sig_hash}:${d.body_hash}")
             }
         }
-        let self_hash = hir.hash_parts(self_parts)
+        let own_hash = emit_fast_hash_parts(own_parts.view_of())
+        let export_hash = module_export_nest_hash(m)
         let in_cycle = false
-        let trans_parts: Vec<str> = [self_hash.clone()]
+        let trans_parts: Vec<str> = [own_hash.clone()]
+        let trans_export_parts: Vec<str> = [export_hash]
         for imp in m.imports {
             if cycle_mods.contains(imp.target.module) {
                 in_cycle = true
-            } else if trans_by_path.get_view(imp.target.module) is .Some(h) {
-                trans_parts.push(h.to_owned())
+            } else if trans_export_by_path.get_view(imp.target.module) is .Some(h) {
+                let dep_h = h.to_owned()
+                trans_parts.push(dep_h.clone())
+                trans_export_parts.push(dep_h)
             } else {
                 in_cycle = true
             }
         }
         if in_cycle { let _ = cycle_mods.insert(m.path.clone()) }
-        let trans_hash = hir.hash_parts(trans_parts)
-        trans_by_path.insert(m.path.clone(), trans_hash.clone())
+        let trans_hash = emit_fast_hash_parts(trans_parts.view_of())
+        let trans_export_hash = emit_fast_hash_parts(trans_export_parts.view_of())
+        trans_export_by_path.insert(m.path.clone(), trans_export_hash)
         if !has_views { continue }
         view_mods.push(m.path.clone())
         if in_cycle {
@@ -109,14 +493,14 @@ pub fn check_nesting_cached(
                 options: "",
                 module: m.path.clone(),
                 name: "",
-                sig_hash: self_hash,
+                sig_hash: own_hash,
                 body_hash: trans_hash,
             })
             key_mods.push(m.path.clone())
         }
     }
 
-    if view_mods.is_empty() { return [] }
+    if view_mods.is_empty() { return ([], []) }
 
     let stored = store.get_all(keys)
     let by_mod: Map<str, Vec<syntax.Diag>> = Map.new()
@@ -132,7 +516,11 @@ pub fn check_nesting_cached(
         }
     }
 
+    let rechecked: Vec<str> = []
     if !dirty.is_empty() {
+        for mp in view_mods {
+            if dirty.contains(mp) { rechecked.push(mp.clone()) }
+        }
         let fresh_by_mod: Map<str, Vec<syntax.Diag>> = Map.new()
         for md in js.check_nesting_modules(g, dirty) {
             let list = fresh_by_mod.lookup(md.module) ?? []
@@ -165,7 +553,7 @@ pub fn check_nesting_cached(
             }
         }
     }
-    out
+    (out, rechecked)
 }
 
 /// One line per mistake, with positions relative to the definition so that moving it keeps the entry valid.

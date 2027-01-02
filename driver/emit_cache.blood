@@ -2,8 +2,39 @@
 namespace driver
 
 priv const EMIT_MAGIC: str = "BLSEMIT1"
-priv const EMIT_VERSION: u32 = 1
+priv const EMIT_VERSION: u32 = 2
 priv const EMIT_MAX_ENTRIES: u64 = 16384
+
+/// Fast 128-bit dual wyhash formatted as 32-char lowercase hex.
+priv fn emit_fast_hash(data: [u8]) -> str {
+    let h1 = std.hash.wyhash(data, 0u64)
+    let h2 = std.hash.wyhash(data, 0x9e37_79b9_7f4a_7c15u64)
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_hex(h1, 16, .Lower)
+    out.push_hex(h2, 16, .Lower)
+    out.into_str_lossy()
+}
+
+/// Fast 128-bit dual wyhash over a string, formatted as 32-char lowercase hex.
+priv fn emit_fast_hash_str(text: str) -> str {
+    let h1 = std.hash.wyhash(text, 0u64)
+    let h2 = std.hash.wyhash(text, 0x9e37_79b9_7f4a_7c15u64)
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_hex(h1, 16, .Lower)
+    out.push_hex(h2, 16, .Lower)
+    out.into_str_lossy()
+}
+
+/// Fast length-prefixed 128-bit dual wyhash over string parts.
+priv fn emit_fast_hash_parts(parts: [str]) -> str {
+    let buf = std.bytes.Bytes.new()
+    for p in parts {
+        buf.push_u64(p.len())
+        buf.push_byte(58)
+        buf.push_str(p)
+    }
+    emit_fast_hash(buf.view_of())
+}
 
 pub struct CachedModule {
     pub slot: str,
@@ -36,10 +67,15 @@ pub fn emit_mode_tag(mode: js.Mode) -> str {
 }
 
 pub fn emit_slot_key(out_path: str, mode: js.Mode, runtime: str, hot: bool, need_maps: bool) -> str {
+    emit_slot_key_opts(out_path, mode, runtime, hot, need_maps, true)
+}
+
+priv fn emit_slot_key_opts(out_path: str, mode: js.Mode, runtime: str, hot: bool, need_maps: bool, emit_maps: bool) -> str {
     let m = emit_mode_tag(mode)
     let h = if hot { "1" } else { "0" }
     let nm = if need_maps { "1" } else { "0" }
-    "$out_path\n$m\n$runtime\n$h\n$nm"
+    let em = if emit_maps || need_maps { "1" } else { "0" }
+    "$out_path\n$m\n$runtime\n$h\n$nm\n$em"
 }
 
 /// Unique direct imported module paths of `m`, sorted.
@@ -75,14 +111,14 @@ pub fn emit_transitive_sig_hashes(g: hir.Graph) -> (Map<str, u64>, Vec<str>, Vec
                 dep_parts.push("missing")
             }
         }
-        let dep_h = hir.hash_parts(dep_parts.view_of())
+        let dep_h = emit_fast_hash_parts(dep_parts.view_of())
         dep_sigs.push(dep_h.clone())
         let self_parts: Vec<str> = [m.path.clone(), dep_h]
         for d in m.defs {
             self_parts.push(d.id.name.clone())
             self_parts.push(d.sig_hash.clone())
         }
-        trans_sigs.push(hir.hash_parts(self_parts.view_of()))
+        trans_sigs.push(emit_fast_hash_parts(self_parts.view_of()))
     }
     (mod_idx, trans_sigs, dep_sigs)
 }
@@ -110,7 +146,7 @@ pub fn emit_wasm_hash(code: Option<js.WasmCode>) -> str {
         buf.push_u64_le(k.len())
         buf.push_str(k)
     }
-    std.enc.hex_str(std.crypto.sha256(buf.view_of()))
+    emit_fast_hash(buf.view_of())
 }
 
 /// Deterministic hash of a module's server `ViewUse` entries.
@@ -121,7 +157,7 @@ pub fn emit_uses_entries_hash(entries: Vec<(str, js.ViewUse)>) -> str {
         encode_str(mut buf, k)
         encode_view_use(mut buf, u)
     }
-    std.enc.hex_str(std.crypto.sha256(buf.view_of()))
+    emit_fast_hash(buf.view_of())
 }
 
 /// Hash of `m`'s direct imports' transitive server `ViewUse` hashes.
@@ -136,7 +172,7 @@ pub fn emit_dep_uses_hash(m: hir.Module, mod_idx: Map<str, u64>, trans_uses: Vec
             parts.push("missing")
         }
     }
-    hir.hash_parts(parts.view_of())
+    emit_fast_hash_parts(parts.view_of())
 }
 
 /// Hash of everything `m`'s codegen depends on except `dep_uses_hash` (which only applies in Server/Test mode).
@@ -150,15 +186,31 @@ pub fn emit_base_key_hash(
     dep_sig_hash: str,
     wasm_hash: str,
 ) -> str {
-    let src_h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(m.source)))
+    emit_base_key_hash_opts(compiler, mode, hot, need_maps, true, runtime, m, dep_sig_hash, wasm_hash)
+}
+
+priv fn emit_base_key_hash_opts(
+    compiler: str,
+    mode: js.Mode,
+    hot: bool,
+    need_maps: bool,
+    emit_maps: bool,
+    runtime: str,
+    m: hir.Module,
+    dep_sig_hash: str,
+    wasm_hash: str,
+) -> str {
+    let src_h = emit_fast_hash_str(m.source)
     let h = if hot { "1" } else { "0" }
     let nm = if need_maps { "1" } else { "0" }
-    hir.hash_parts([
-        "emit-v2",
+    let em = if emit_maps || need_maps { "1" } else { "0" }
+    emit_fast_hash_parts([
+        "emit-v3",
         compiler.clone(),
         emit_mode_tag(mode),
         h,
         nm,
+        em,
         runtime.clone(),
         m.path.clone(),
         src_h,
@@ -171,7 +223,7 @@ pub fn emit_full_key_hash(base_key: str, mode: js.Mode, dep_uses_hash: str) -> s
     if mode == .Browser {
         base_key.clone()
     } else {
-        hir.hash_parts([base_key.clone(), dep_uses_hash.clone()])
+        emit_fast_hash_parts([base_key.clone(), dep_uses_hash.clone()])
     }
 }
 
