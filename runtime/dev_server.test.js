@@ -1496,7 +1496,7 @@ test("dev server attaches stdin error handler so compiler EPIPE exit does not cr
   }
 });
 
-test("createDarwinFileWatcher detects in-place writes, atomic renames, and respects maxFiles without sleeps", async () => {
+test("createDarwinFileWatcher detects in-place writes, atomic renames, >200 files, and LRU promotion without sleeps", async () => {
   if (process.platform !== "darwin") {
     assert.equal(createDarwinFileWatcher({ realRoot: tmpdir(), onEvents: () => {} }), null);
     return;
@@ -1506,51 +1506,78 @@ test("createDarwinFileWatcher detects in-place writes, atomic renames, and respe
   const file = join(realRoot, "leaf.blsx");
   await writeFile(file, "v0\n");
 
-  const waiters = [];
-  const nextEvent = (rel, timeoutMs = 2000) => new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`timed out waiting for vnode event on ${rel}`)), timeoutMs);
-    waiters.push({ rel, resolve, timer });
-  });
-
-  const watcher = createDarwinFileWatcher({
-    realRoot,
-    maxFiles: 2,
-    onEvents(files) {
-      for (const f of files) {
-        for (let i = waiters.length - 1; i >= 0; i--) {
-          if (waiters[i].rel === f) {
-            clearTimeout(waiters[i].timer);
-            const w = waiters.splice(i, 1)[0];
-            w.resolve(f);
+  const makeWaiterHub = () => {
+    const waiters = [];
+    return {
+      onEvents(files) {
+        for (const f of files) {
+          for (let i = waiters.length - 1; i >= 0; i--) {
+            if (waiters[i].rel === f) {
+              clearTimeout(waiters[i].timer);
+              const w = waiters.splice(i, 1)[0];
+              w.resolve(f);
+            }
           }
         }
-      }
-    },
-  });
+      },
+      nextEvent(rel, timeoutMs = 2000) {
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`timed out waiting for vnode event on ${rel}`)), timeoutMs);
+          waiters.push({ rel, resolve, timer });
+        });
+      },
+    };
+  };
+
+  const hub = makeWaiterHub();
+  const watcher = createDarwinFileWatcher({ realRoot, onEvents: hub.onEvents });
   assert.ok(watcher, "expected darwin vnode watcher on macOS");
+
+  const lruHub = makeWaiterHub();
+  const lruWatcher = createDarwinFileWatcher({ realRoot, maxFiles: 2, onEvents: lruHub.onEvents });
+  assert.ok(lruWatcher, "expected LRU darwin vnode watcher on macOS");
+
   try {
     await watcher.sync(new Set(["leaf.blsx"]));
 
     // 1. In-place write triggers immediate vnode event
-    const p1 = nextEvent("leaf.blsx");
+    const p1 = hub.nextEvent("leaf.blsx");
     await writeFile(file, "v1\n");
     assert.equal(await p1, "leaf.blsx");
 
     // 2. Atomic rename (temp file -> target) triggers event and re-attaches to the new inode
     const tmp = join(realRoot, "leaf.blsx.tmp");
     await writeFile(tmp, "v2\n");
-    const p2 = nextEvent("leaf.blsx");
+    const p2 = hub.nextEvent("leaf.blsx");
     await rename(tmp, file);
     assert.equal(await p2, "leaf.blsx");
 
     // 3. Subsequent write on the renamed inode still triggers an event
-    const p3 = nextEvent("leaf.blsx");
+    const p3 = hub.nextEvent("leaf.blsx");
     await writeFile(file, "v3\n");
     assert.equal(await p3, "leaf.blsx");
 
-    // 4. Exceeding maxFiles cleanly clears watched fds without throwing
-    await watcher.sync(new Set(["a.blsx", "b.blsx", "c.blsx"]));
+    // 4. Watching >200 files succeeds without dropping back to zero
+    const manyNames = Array.from({ length: 300 }, (_, i) => `c${i}.blsx`);
+    await Promise.all(manyNames.map((n) => writeFile(join(realRoot, n), "init\n")));
+    await watcher.sync(new Set(manyNames));
+    assert.equal(watcher.stats.activeCount, 300);
+    const leafRel = manyNames[299];
+    const pLeaf = hub.nextEvent(leafRel);
+    await writeFile(join(realRoot, leafRel), "updated\n");
+    assert.equal(await pLeaf, leafRel);
+
+    // 5. Exceeding maxFiles caps active fds cleanly, and touch() promotes an uncovered file
+    await Promise.all(["a.blsx", "b.blsx", "c.blsx"].map((n) => writeFile(join(realRoot, n), "v0\n")));
+    await lruWatcher.sync(new Set(["a.blsx", "b.blsx", "c.blsx"]));
+    assert.equal(lruWatcher.stats.activeCount, 2);
+    await lruWatcher.touch("c.blsx");
+    assert.equal(lruWatcher.stats.activeCount, 2);
+    const pPromoted = lruHub.nextEvent("c.blsx");
+    await writeFile(join(realRoot, "c.blsx"), "v1\n");
+    assert.equal(await pPromoted, "c.blsx");
   } finally {
+    lruWatcher.close();
     watcher.close();
     await rm(dir, { recursive: true, force: true });
   }

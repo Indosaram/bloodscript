@@ -86,12 +86,13 @@ function rejectUpgrade(socket, status, reason) {
 }
 
 const IGNORED_DIRS = new Set([".bls", ".git", "node_modules"]);
-const MAX_VNODE_FILES = 200;
+const MAX_VNODE_FILES = 4096;
 
 // macOS EVFILT_VNODE accelerator for watched source files (cuts ~10 ms FSEvents coalescing to ~0.1-0.2 ms).
-// Runs alongside the recursive FSEvents watcher, which stays active for new files, directories, and >MAX_VNODE_FILES projects.
+// Runs alongside the recursive FSEvents watcher, which stays active for new files, directories, and LRU overflow.
 export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, onEvents }) {
   if (process.platform !== "darwin") return null;
+  const requestedMax = Number.isFinite(maxFiles) ? Math.max(0, Math.floor(maxFiles)) : MAX_VNODE_FILES;
 
   if (typeof Bun !== "undefined" && typeof Worker === "function") {
     let closed = false;
@@ -99,7 +100,10 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
     let kqFd = -1;
     let wakeFn = null;
     let pendingFiles = null;
+    const pendingTouches = new Map(); // rel -> seq
     let lastKey = "";
+    let activeCount = 0;
+    let effectiveMaxFiles = requestedMax;
     let terminateTimer = null;
     let syncSeq = 0;
     const syncWaiters = [];
@@ -118,11 +122,21 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
     const flushPending = () => {
       if (closed || !worker || kqFd < 0 || !wakeFn) return;
       resolveReady();
-      if (pendingFiles === null) return;
-      const { files, seq } = pendingFiles;
-      pendingFiles = null;
-      worker.postMessage({ type: "sync", files, seq });
-      wakeFn(kqFd);
+      let sent = false;
+      if (pendingFiles !== null) {
+        const { files, seq } = pendingFiles;
+        pendingFiles = null;
+        worker.postMessage({ type: "sync", files, maxFiles: requestedMax, seq });
+        sent = true;
+      }
+      if (pendingTouches.size > 0) {
+        for (const [rel, seq] of pendingTouches) {
+          worker.postMessage({ type: "touch", rel, absPath: join(realRoot, rel), seq });
+        }
+        pendingTouches.clear();
+        sent = true;
+      }
+      if (sent) wakeFn(kqFd);
     };
 
     try {
@@ -134,8 +148,11 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
         if (!msg || typeof msg !== "object") return;
         if (msg.type === "ready" && typeof msg.kq === "number" && msg.kq >= 0) {
           kqFd = msg.kq;
+          if (typeof msg.maxFiles === "number") effectiveMaxFiles = Math.min(requestedMax, msg.maxFiles);
           flushPending();
-        } else if (msg.type === "synced") {
+        } else if (msg.type === "synced" || msg.type === "touched") {
+          if (typeof msg.activeCount === "number") activeCount = msg.activeCount;
+          if (typeof msg.maxFiles === "number") effectiveMaxFiles = msg.maxFiles;
           resolveSyncWaiters(typeof msg.seq === "number" ? msg.seq : syncSeq);
         } else if (msg.type === "events" && Array.isArray(msg.files)) {
           onEvents(msg.files);
@@ -187,12 +204,15 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
 
     return {
       ready,
+      get stats() {
+        return { activeCount, maxFiles: effectiveMaxFiles };
+      },
       sync(sourcesSet) {
         if (closed || !worker) return Promise.resolve();
-        const files = sourcesSet.size > 0 && sourcesSet.size <= maxFiles
+        const files = sourcesSet.size > 0
           ? [...sourcesSet].sort().map((rel) => [rel, join(realRoot, rel)])
           : [];
-        const key = files.map((f) => f[0]).join("\0");
+        const key = `${requestedMax}\n${files.map((f) => f[0]).join("\0")}`;
         if (key === lastKey) return Promise.resolve();
         lastKey = key;
         const seq = ++syncSeq;
@@ -201,10 +221,20 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
         flushPending();
         return done;
       },
+      touch(rel) {
+        if (closed || !worker || !rel) return Promise.resolve();
+        const seq = ++syncSeq;
+        pendingTouches.set(rel, seq);
+        const done = new Promise((resolve) => { syncWaiters.push({ seq, resolve }); });
+        flushPending();
+        return done;
+      },
       close() {
         if (closed) return;
         closed = true;
         pendingFiles = null;
+        pendingTouches.clear();
+        activeCount = 0;
         resolveReady();
         resolveSyncWaiters(Infinity);
         const w = worker;
@@ -228,15 +258,32 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
   }
 
   // Node.js on macOS: fs.watch on individual files uses libuv kqueue EVFILT_VNODE (~0.2 ms).
-  const fileWatchers = new Map(); // rel -> FSWatcher
+  const fileWatchers = new Map(); // rel -> FSWatcher in LRU (oldest first) -> MRU (newest last) order
   let closed = false;
 
+  const markUsed = (rel) => {
+    const cur = fileWatchers.get(rel);
+    if (!cur) return;
+    fileWatchers.delete(rel);
+    fileWatchers.set(rel, cur);
+  };
+
+  const evictOne = () => {
+    const first = fileWatchers.entries().next();
+    if (first.done) return false;
+    const [rel, w] = first.value;
+    fileWatchers.delete(rel);
+    try { w.close(); } catch {}
+    return true;
+  };
+
   const attachFile = (rel) => {
-    if (closed || fileWatchers.has(rel)) return;
+    if (closed || fileWatchers.has(rel) || requestedMax <= 0) return true;
     const absPath = join(realRoot, rel);
     try {
       const w = watch(absPath, { recursive: false }, (ev) => {
         if (closed) return;
+        markUsed(rel);
         if (ev === "rename") {
           const cur = fileWatchers.get(rel);
           if (cur === w) {
@@ -252,29 +299,46 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
         try { w.close(); } catch {}
       });
       fileWatchers.set(rel, w);
-    } catch {
+      return true;
+    } catch (err) {
+      if (err?.code === "EMFILE" || err?.code === "ENFILE") return false;
       // File may not exist yet; FSEvents covers it.
+      return true;
     }
   };
 
   return {
     ready: Promise.resolve(),
+    get stats() {
+      return { activeCount: fileWatchers.size, maxFiles: requestedMax };
+    },
     sync(sourcesSet) {
       if (closed) return Promise.resolve();
-      if (sourcesSet.size === 0 || sourcesSet.size > maxFiles) {
-        for (const w of fileWatchers.values()) { try { w.close(); } catch {} }
-        fileWatchers.clear();
-        return Promise.resolve();
-      }
       for (const [rel, w] of [...fileWatchers.entries()]) {
         if (!sourcesSet.has(rel)) {
           fileWatchers.delete(rel);
           try { w.close(); } catch {}
         }
       }
-      for (const rel of sourcesSet) {
-        if (!fileWatchers.has(rel)) attachFile(rel);
+      while (fileWatchers.size > requestedMax) {
+        if (!evictOne()) break;
       }
+      for (const rel of sourcesSet) {
+        if (fileWatchers.size >= requestedMax) break;
+        if (!fileWatchers.has(rel) && !attachFile(rel)) break;
+      }
+      return Promise.resolve();
+    },
+    touch(rel) {
+      if (closed || !rel || requestedMax <= 0) return Promise.resolve();
+      if (fileWatchers.has(rel)) {
+        markUsed(rel);
+        return Promise.resolve();
+      }
+      while (fileWatchers.size >= requestedMax) {
+        if (!evictOne()) break;
+      }
+      if (fileWatchers.size < requestedMax) attachFile(rel);
       return Promise.resolve();
     },
     close() {
@@ -936,7 +1000,7 @@ export async function startDevServer(options = {}) {
     realRoot,
     onEvents(files) {
       if (closing) return;
-      for (const rel of files) handleFsEvent("", rel);
+      for (const rel of files) handleFsEvent("", rel, true);
     },
   });
 
@@ -1518,7 +1582,7 @@ export async function startDevServer(options = {}) {
     return false;
   }
 
-  function handleFsEvent(baseRel, filename) {
+  function handleFsEvent(baseRel, filename, fromFastWatcher = false) {
     if (closing) return;
     if (!filename) {
       scheduleCompile(null);
@@ -1542,6 +1606,7 @@ export async function startDevServer(options = {}) {
     }
 
     if (watchedSources.has(rel)) {
+      if (!fromFastWatcher) fastWatcher?.touch(rel);
       scheduleCompile(rel);
       return;
     }

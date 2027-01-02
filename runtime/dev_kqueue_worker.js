@@ -1,12 +1,20 @@
 // macOS kqueue (EVFILT_VNODE) worker for sub-millisecond file-save detection under Bun.
 // Bun's fs.watch uses FSEvents (~10-15 ms coalescing latency); EVFILT_VNODE fires in ~0.13 ms.
-import { dlopen, FFIType, ptr } from "bun:ffi";
+import { dlopen, FFIType, ptr, read } from "bun:ffi";
 
 // 64-bit Darwin struct kevent (32 bytes, verified against <sys/event.h>):
 // 0: uintptr_t ident (u64), 8: int16_t filter (i16), 10: uint16_t flags (u16),
 // 12: uint32_t fflags (u32), 16: intptr_t data (i64), 24: void *udata (u64)
 const KEVENT_SIZE = 32;
 const MAX_EVENTS = 64;
+const MAX_REGISTER_BATCH = 128;
+
+// 64-bit Darwin <sys/resource.h>: RLIMIT_NOFILE = 8, struct rlimit { uint64_t rlim_cur, rlim_max }.
+const RLIMIT_NOFILE = 8;
+const FD_HEADROOM = 256;
+const DEFAULT_MAX_FILES = 4096;
+const EMFILE = 24;
+const ENFILE = 23;
 
 const EVFILT_VNODE = -4;
 const EVFILT_USER = -10;
@@ -32,12 +40,41 @@ const libc = dlopen("libSystem.B.dylib", {
   kevent: { args: [FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
   open: { args: [FFIType.cstring, FFIType.i32], returns: FFIType.i32 },
   close: { args: [FFIType.i32], returns: FFIType.i32 },
+  getrlimit: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
+  __error: { args: [], returns: FFIType.ptr },
 });
 
+const rlimitBuf = new ArrayBuffer(16);
+const rlimitView = new DataView(rlimitBuf);
 const evIn = new ArrayBuffer(KEVENT_SIZE);
 const evInView = new DataView(evIn);
+const evBatch = new ArrayBuffer(KEVENT_SIZE * MAX_REGISTER_BATCH);
+const evBatchView = new DataView(evBatch);
 const evOut = new ArrayBuffer(KEVENT_SIZE * MAX_EVENTS);
 const evOutView = new DataView(evOut);
+
+function getErrno() {
+  try {
+    const errPtr = libc.symbols.__error();
+    return errPtr ? read.i32(errPtr, 0) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function computeMaxVnodeFiles(requestedMax = DEFAULT_MAX_FILES) {
+  const cap = Number.isFinite(requestedMax) ? Math.max(0, Math.floor(requestedMax)) : DEFAULT_MAX_FILES;
+  if (cap === 0) return 0;
+  if (libc.symbols.getrlimit(RLIMIT_NOFILE, ptr(rlimitBuf)) !== 0) {
+    return Math.min(cap, 256);
+  }
+  const softLimit = rlimitView.getBigUint64(0, true);
+  const headroom = BigInt(FD_HEADROOM);
+  if (softLimit <= headroom) return 0;
+  const available = softLimit - headroom;
+  const bigCap = BigInt(cap);
+  return Number(available < bigCap ? available : bigCap);
+}
 
 const kq = libc.symbols.kqueue();
 if (kq < 0) {
@@ -61,20 +98,70 @@ if (libc.symbols.kevent(kq, ptr(evIn), 1, null, 0, null) < 0) {
 }
 
 const fdToEntry = new Map(); // fd -> { rel, absPath }
-const relToEntry = new Map(); // rel -> { fd, absPath }
+const relToEntry = new Map(); // rel -> { fd, absPath } in LRU (oldest first) -> MRU (newest last) order
+let maxFiles = computeMaxVnodeFiles(DEFAULT_MAX_FILES);
 let stopped = false;
 let pollScheduled = false;
+
+function writeVnodeEvent(view, offset, fd) {
+  view.setBigUint64(offset, BigInt(fd), true);
+  view.setInt16(offset + 8, EVFILT_VNODE, true);
+  view.setUint16(offset + 10, EV_ADD | EV_CLEAR, true);
+  view.setUint32(offset + 12, VNODE_NOTES, true);
+  view.setBigInt64(offset + 16, 0n, true);
+  view.setBigUint64(offset + 24, 0n, true);
+}
+
+function markUsed(rel) {
+  const cur = relToEntry.get(rel);
+  if (!cur) return;
+  relToEntry.delete(rel);
+  relToEntry.set(rel, cur);
+}
+
+function evictOne() {
+  const first = relToEntry.entries().next();
+  if (first.done) return false;
+  const [rel, cur] = first.value;
+  relToEntry.delete(rel);
+  fdToEntry.delete(cur.fd);
+  libc.symbols.close(cur.fd);
+  return true;
+}
+
+function registerBatch(pending) {
+  if (pending.length === 0) return;
+  let count = 0;
+  for (let i = 0; i < pending.length; i++) {
+    writeVnodeEvent(evBatchView, count * KEVENT_SIZE, pending[i].fd);
+    count++;
+  }
+  if (libc.symbols.kevent(kq, ptr(evBatch), count, null, 0, null) >= 0) {
+    for (let i = 0; i < pending.length; i++) {
+      const { fd, rel, absPath } = pending[i];
+      fdToEntry.set(fd, { rel, absPath });
+      relToEntry.set(rel, { fd, absPath });
+    }
+    return;
+  }
+  // Batch failed (e.g. a single invalid fd): register individually so valid fds survive.
+  for (let i = 0; i < pending.length; i++) {
+    const { fd, rel, absPath } = pending[i];
+    writeVnodeEvent(evInView, 0, fd);
+    if (libc.symbols.kevent(kq, ptr(evIn), 1, null, 0, null) < 0) {
+      libc.symbols.close(fd);
+    } else {
+      fdToEntry.set(fd, { rel, absPath });
+      relToEntry.set(rel, { fd, absPath });
+    }
+  }
+}
 
 function openAndWatch(rel, absPath) {
   const cstr = Buffer.from(absPath + "\0");
   const fd = libc.symbols.open(cstr, O_EVTONLY | O_CLOEXEC);
   if (fd < 0) return false;
-  evInView.setBigUint64(0, BigInt(fd), true);
-  evInView.setInt16(8, EVFILT_VNODE, true);
-  evInView.setUint16(10, EV_ADD | EV_CLEAR, true);
-  evInView.setUint32(12, VNODE_NOTES, true);
-  evInView.setBigInt64(16, 0n, true);
-  evInView.setBigUint64(24, 0n, true);
+  writeVnodeEvent(evInView, 0, fd);
   if (libc.symbols.kevent(kq, ptr(evIn), 1, null, 0, null) < 0) {
     libc.symbols.close(fd);
     return false;
@@ -82,6 +169,28 @@ function openAndWatch(rel, absPath) {
   fdToEntry.set(fd, { rel, absPath });
   relToEntry.set(rel, { fd, absPath });
   return true;
+}
+
+function openAndBatchWatch(items) {
+  let pending = [];
+  for (let i = 0; i < items.length; i++) {
+    if (relToEntry.size + pending.length >= maxFiles) break;
+    const [rel, absPath] = items[i];
+    if (relToEntry.has(rel)) continue;
+    const cstr = Buffer.from(absPath + "\0");
+    const fd = libc.symbols.open(cstr, O_EVTONLY | O_CLOEXEC);
+    if (fd < 0) {
+      const err = getErrno();
+      if (err === EMFILE || err === ENFILE) break;
+      continue;
+    }
+    pending.push({ fd, rel, absPath });
+    if (pending.length >= MAX_REGISTER_BATCH) {
+      registerBatch(pending);
+      pending = [];
+    }
+  }
+  if (pending.length > 0) registerBatch(pending);
 }
 
 function unwatchRel(rel) {
@@ -92,15 +201,41 @@ function unwatchRel(rel) {
   libc.symbols.close(cur.fd);
 }
 
-function syncFiles(files) {
+function syncFiles(files, requestedMax) {
+  maxFiles = computeMaxVnodeFiles(typeof requestedMax === "number" ? requestedMax : DEFAULT_MAX_FILES);
   const next = new Map();
   for (const [rel, absPath] of files) next.set(rel, absPath);
 
   for (const [rel, cur] of [...relToEntry.entries()]) {
     if (next.get(rel) !== cur.absPath) unwatchRel(rel);
   }
+  while (relToEntry.size > maxFiles) {
+    if (!evictOne()) break;
+  }
+  if (relToEntry.size >= maxFiles) return;
+
+  const toAdd = [];
   for (const [rel, absPath] of next) {
-    if (!relToEntry.has(rel)) openAndWatch(rel, absPath);
+    if (!relToEntry.has(rel)) toAdd.push([rel, absPath]);
+  }
+  if (toAdd.length > 0) openAndBatchWatch(toAdd);
+}
+
+function touchRel(rel, absPath) {
+  if (maxFiles <= 0 || !rel || !absPath) return;
+  const cur = relToEntry.get(rel);
+  if (cur) {
+    if (cur.absPath === absPath) {
+      markUsed(rel);
+      return;
+    }
+    unwatchRel(rel);
+  }
+  while (relToEntry.size >= maxFiles) {
+    if (!evictOne()) break;
+  }
+  if (relToEntry.size < maxFiles) {
+    openAndWatch(rel, absPath);
   }
 }
 
@@ -143,6 +278,7 @@ function pollLoop() {
       const fflags = evOutView.getUint32(off + 12, true);
       const entry = fdToEntry.get(fd);
       if (!entry) continue;
+      markUsed(entry.rel);
       changed.add(entry.rel);
       if (fflags & REOPEN_NOTES) {
         // Atomic save (rename over target) or unlink: close old vnode fd and re-attach to the new inode.
@@ -158,7 +294,7 @@ function pollLoop() {
       self.postMessage({ type: "events", files: [...changed] });
     }
     if (woken) {
-      // Yield to the worker event loop so pending sync/close messages run immediately.
+      // Yield to the worker event loop so pending sync/touch/close messages run immediately.
       schedulePoll();
       return;
     }
@@ -170,13 +306,17 @@ self.onmessage = (e) => {
   const msg = e.data;
   if (!msg || typeof msg !== "object") return;
   if (msg.type === "sync" && Array.isArray(msg.files)) {
-    syncFiles(msg.files);
-    self.postMessage({ type: "synced", seq: msg.seq ?? 0 });
+    syncFiles(msg.files, msg.maxFiles);
+    self.postMessage({ type: "synced", seq: msg.seq ?? 0, activeCount: relToEntry.size, maxFiles });
+    schedulePoll();
+  } else if (msg.type === "touch" && typeof msg.rel === "string" && typeof msg.absPath === "string") {
+    touchRel(msg.rel, msg.absPath);
+    self.postMessage({ type: "touched", seq: msg.seq ?? 0, activeCount: relToEntry.size, maxFiles });
     schedulePoll();
   } else if (msg.type === "close") {
     shutdown();
   }
 };
 
-self.postMessage({ type: "ready", kq });
+self.postMessage({ type: "ready", kq, maxFiles });
 schedulePoll();
