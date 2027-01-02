@@ -1578,8 +1578,9 @@ test("createDarwinFileWatcher detects in-place writes, atomic renames, >200 file
     await writeFile(join(realRoot, leafRel), "updated\n");
     assert.equal(await pLeaf, leafRel);
 
-    // 5. Exceeding maxFiles caps active fds cleanly, and touch() promotes an uncovered file
+    // 5. Exceeding maxFiles caps active fds cleanly, survives GC, and touch() promotes an uncovered file
     await Promise.all(["a.blsx", "b.blsx", "c.blsx"].map((n) => writeFile(join(realRoot, n), "v0\n")));
+    globalThis.Bun?.gc?.(true);
     await lruWatcher.sync(new Set(["a.blsx", "b.blsx", "c.blsx"]));
     assert.equal(lruWatcher.stats.activeCount, 2);
     await lruWatcher.touch("c.blsx");

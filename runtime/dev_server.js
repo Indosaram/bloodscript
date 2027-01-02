@@ -88,6 +88,29 @@ function rejectUpgrade(socket, status, reason) {
 const IGNORED_DIRS = new Set([".bls", ".git", "node_modules"]);
 const MAX_VNODE_FILES = 4096;
 
+let darwinWakePromise = null;
+let darwinWakeBuf = null; // rooted at module scope so Bun GC never frees the EVFILT_USER struct kevent
+function getDarwinWakeFn() {
+  if (!darwinWakePromise) {
+    darwinWakePromise = import("bun:ffi").then(({ dlopen, FFIType, ptr }) => {
+      const libc = dlopen("libSystem.B.dylib", {
+        kevent: { args: [FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
+      });
+      // EVFILT_USER (-10) with NOTE_TRIGGER (0x01000000), ident = 1
+      darwinWakeBuf = new ArrayBuffer(32);
+      const v = new DataView(darwinWakeBuf);
+      v.setBigUint64(0, 1n, true);
+      v.setInt16(8, -10, true);
+      v.setUint16(10, 0, true);
+      v.setUint32(12, 0x01000000, true);
+      v.setBigInt64(16, 0n, true);
+      v.setBigUint64(24, 0n, true);
+      return (fd) => { libc.symbols.kevent(fd, ptr(darwinWakeBuf), 1, null, 0, null); };
+    });
+  }
+  return darwinWakePromise;
+}
+
 // macOS EVFILT_VNODE accelerator for watched source files (cuts ~10 ms FSEvents coalescing to ~0.1-0.2 ms).
 // Runs alongside the recursive FSEvents watcher, which stays active for new files, directories, and LRU overflow.
 export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, onEvents }) {
@@ -187,22 +210,9 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
       return null;
     }
 
-    import("bun:ffi").then(({ dlopen, FFIType, ptr }) => {
+    getDarwinWakeFn().then((fn) => {
       if (closed) return;
-      const libc = dlopen("libSystem.B.dylib", {
-        kevent: { args: [FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
-      });
-      // EVFILT_USER (-10) with NOTE_TRIGGER (0x01000000), ident = 1
-      const wakeBuf = new ArrayBuffer(32);
-      const v = new DataView(wakeBuf);
-      v.setBigUint64(0, 1n, true);
-      v.setInt16(8, -10, true);
-      v.setUint16(10, 0, true);
-      v.setUint32(12, 0x01000000, true);
-      v.setBigInt64(16, 0n, true);
-      v.setBigUint64(24, 0n, true);
-      const wakePtr = ptr(wakeBuf);
-      wakeFn = (fd) => { libc.symbols.kevent(fd, wakePtr, 1, null, 0, null); };
+      wakeFn = fn;
       flushPending();
     }).catch(() => {
       if (!closed) {
@@ -1021,6 +1031,7 @@ export async function startDevServer(options = {}) {
 
   // Watcher state
   const watchers = new Map(); // dirPath -> { watcher, ino, dev }
+  const watchedDirInos = new Map(); // dirPath -> { ino, dev } when recursiveWatch is active
   let recursiveWatch = false;
   const fastWatcher = createDarwinFileWatcher({
     realRoot,
@@ -1425,7 +1436,7 @@ export async function startDevServer(options = {}) {
         const { changed: sourcesChanged } = updateWatchedSources(msg.sources);
         const needWatcherSync = isInitial || useFull || sourcesChanged;
         const syncWatchers = async () => {
-          if (!needWatcherSync || recursiveWatch) return;
+          if (!needWatcherSync) return;
           await syncWatchedDirWatchers();
         };
         const digestTargets = useFull ? [...fileDigests.keys()] : changed;
@@ -1643,7 +1654,7 @@ export async function startDevServer(options = {}) {
   }
 
   async function syncWatchedDirWatchers() {
-    if (closing || recursiveWatch) return;
+    if (closing) return;
     const needed = new Set([realRoot]);
     for (const rel of watchedSources) {
       let dir = posix.dirname(rel);
@@ -1653,6 +1664,22 @@ export async function startDevServer(options = {}) {
         }
         dir = posix.dirname(dir);
       }
+    }
+    if (recursiveWatch) {
+      for (const dirPath of [...watchedDirInos.keys()]) {
+        if (!needed.has(dirPath)) watchedDirInos.delete(dirPath);
+      }
+      const dirs = [...needed].filter((p) => p !== realRoot);
+      await runPool(dirs, 32, async (absDir) => {
+        try {
+          const st = await stat(absDir);
+          if (st.isDirectory()) watchedDirInos.set(absDir, { ino: st.ino, dev: st.dev });
+          else watchedDirInos.delete(absDir);
+        } catch {
+          watchedDirInos.delete(absDir);
+        }
+      });
+      return;
     }
     const existingEntries = [...watchers.entries()].filter(([p]) => p !== realRoot);
     await runPool(existingEntries, 32, async ([dirPath, entry]) => {
@@ -1713,23 +1740,31 @@ export async function startDevServer(options = {}) {
 
     const abs = join(realRoot, rel);
     if (isAncestorOfWatched(rel) || rel === "routes" || rel.startsWith("routes/")) {
-      const existing = !recursiveWatch ? watchers.get(abs) : null;
+      const existing = !recursiveWatch ? watchers.get(abs) : watchedDirInos.get(abs);
       if (eventType === "change" || existing) {
-        // On Windows (ReadDirectoryChangesW) and POSIX (dir mtime/attrib updates), child writes/renames
-        // or metadata touches emit an event on the ancestor directory itself; only trigger a full compile
-        // if the directory actually vanished, changed inode, or is not a directory.
+        // On Windows (ReadDirectoryChangesW) and macOS/POSIX (FSEvents/dir mtime updates), child writes
+        // or metadata touches emit an event on the ancestor directory itself (often "rename" on macOS);
+        // only trigger a full compile if the directory actually vanished, changed inode, or is not a directory.
         stat(abs).then((st) => {
           if (closing) return;
           if (!st.isDirectory() || (existing && (existing.ino !== st.ino || existing.dev !== st.dev))) {
             if (!recursiveWatch) {
               if (existing && watchers.get(abs) === existing) detachDirWatcherTree(abs);
               if (st.isDirectory()) attachDirWatcher(abs);
+            } else if (st.isDirectory()) {
+              watchedDirInos.set(abs, { ino: st.ino, dev: st.dev });
+            } else {
+              watchedDirInos.delete(abs);
             }
             scheduleCompile(null);
           }
         }).catch(() => {
           if (closing) return;
-          if (!recursiveWatch && existing && watchers.get(abs) === existing) detachDirWatcherTree(abs);
+          if (!recursiveWatch) {
+            if (existing && watchers.get(abs) === existing) detachDirWatcherTree(abs);
+          } else {
+            watchedDirInos.delete(abs);
+          }
           scheduleCompile(null);
         });
         return;
@@ -2252,6 +2287,7 @@ export async function startDevServer(options = {}) {
       try { entry.watcher.close(); } catch {}
     }
     watchers.clear();
+    watchedDirInos.clear();
 
     const closeFrame = wsFrame(0x8, Buffer.alloc(0));
     for (const socket of wsClients) {
