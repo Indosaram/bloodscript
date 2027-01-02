@@ -281,3 +281,149 @@ test "t3_store_trims_old_entries" {
         assert s.get(keys[1]).is_some()
     }
 }
+
+test "t3_store_header_and_checksum_corruption_recovery" {
+    provide { std.sys.MemFs } {
+        let path = "/cache/corrupt.db"
+        let s0 = Store.open(path)?
+        assert s0.warning.is_none()
+        let key = store_test_base_key()
+        let orig = Entry { reads: [Read { kind: "sig", key: "m#f", answer: "a1" }], value: "valid" }
+        assert s0.put(key, orig)
+
+        // 1. Corrupt header version field (bytes 8..12).
+        let raw_ver = std.sys.Fs.read(path)?
+        assert raw_ver.len() > 28
+        raw_ver[8] = 99
+        std.sys.Fs.write(path, raw_ver)?
+        let s_ver = Store.open(path)?
+        assert s_ver.warning.is_some()
+        assert s_ver.get(key).is_none()
+        let after_ver = Entry { reads: [], value: "after-ver" }
+        assert s_ver.put(key, after_ver)
+        assert s_ver.get(key) == .Some(after_ver)
+
+        // 2. Corrupt payload byte (checksum mismatch) and verify SQLite sidecars are cleaned up.
+        let raw_body = std.sys.Fs.read(path)?
+        let last_idx = raw_body.len() - 1
+        raw_body[last_idx] = raw_body[last_idx] ^ 0xFFu8
+        std.sys.Fs.write(path, raw_body)?
+        std.sys.Fs.write("$path-wal", std.bytes.of_str("leftover-wal"))?
+        std.sys.Fs.write("$path-shm", std.bytes.of_str("leftover-shm"))?
+        std.sys.Fs.write("$path-journal", std.bytes.of_str("leftover-journal"))?
+        let s_chk = Store.open(path)?
+        assert s_chk.warning.is_some()
+        assert !std.sys.Fs.exists("$path-wal")?
+        assert !std.sys.Fs.exists("$path-shm")?
+        assert !std.sys.Fs.exists("$path-journal")?
+        assert s_chk.get(key).is_none()
+        let after_chk = Entry { reads: [], value: "after-chk" }
+        assert s_chk.put(key, after_chk)
+        assert s_chk.get(key) == .Some(after_chk)
+
+        // 3. Truncated file (< 28 bytes).
+        std.sys.Fs.write(path, std.bytes.of_str("BLSCACH2"))?
+        let s_trunc = Store.open(path)?
+        assert s_trunc.warning.is_some()
+        let after_trunc = Entry { reads: [], value: "after-trunc" }
+        assert s_trunc.put(key, after_trunc)
+        assert s_trunc.get(key) == .Some(after_trunc)
+    }
+}
+
+test "t3_store_binary_round_trip_empty_unicode_many_reads" {
+    provide { std.sys.MemFs } {
+        let path = "/cache/binary_rt.db"
+        let s1 = Store.open(path)?
+        assert s1.warning.is_none()
+
+        let base = store_test_base_key()
+        let k_empty = Key { name: "empty", ..base.clone() }
+        let e_empty = Entry { reads: [], value: "" }
+
+        let k_uni = Key { module: "앱/컴포넌트/日本語.blsx", name: "렌더_🚀", ..base.clone() }
+        let e_uni = Entry {
+            reads: [
+                Read { kind: "모듈", key: "경로/한글#심볼", answer: "값: café 日本語 🧪" },
+                Read { kind: "", key: "empty-answer", answer: "" },
+            ],
+            value: "결과\n줄바꿈\t탭 🚀✨",
+        }
+
+        let k_many = Key { name: "many_reads", ..base.clone() }
+        let many_reads: Vec<Read> = []
+        for i in 0..250 {
+            many_reads.push(Read { kind: "sig", key: "mod_$i.bls#fn_$i", answer: "hash_$i" })
+        }
+        let e_many = Entry { reads: many_reads, value: "ok-250-reads" }
+
+        assert s1.put_all([
+            (k_empty.clone(), e_empty.clone()),
+            (k_uni.clone(), e_uni.clone()),
+            (k_many.clone(), e_many.clone()),
+        ])
+
+        // Reopen to force full binary decode from disk.
+        let s2 = Store.open(path)?
+        assert s2.warning.is_none()
+        let got = s2.get_all([k_empty, k_uni, k_many])
+        assert got.len() == 3
+        assert got[0] == .Some(e_empty)
+        assert got[1] == .Some(e_uni)
+        assert got[2] == .Some(e_many)
+    }
+}
+
+test "t3_store_concurrent_open_and_put_all_merge_integrity" {
+    provide { std.sys.MemFs } {
+        let path = "/cache/merge.db"
+        let s1 = Store.open(path)?
+        let s2 = Store.open(path)?
+        assert s1.warning.is_none()
+        assert s2.warning.is_none()
+
+        let base = store_test_base_key()
+        let shared_k = Key { name: "shared", ..base.clone() }
+        let batch1: Vec<(Key, Entry)> = [(shared_k.clone(), Entry { reads: [], value: "from-s1" })]
+        let batch2: Vec<(Key, Entry)> = [(shared_k.clone(), Entry { reads: [], value: "from-s2" })]
+        let all_keys: Vec<Key> = [shared_k.clone()]
+
+        for i in 0..20 {
+            let k1 = Key { name: "s1_$i", ..base.clone() }
+            batch1.push((k1.clone(), Entry { reads: [Read { kind: "dep", key: "k1_$i", answer: "a1_$i" }], value: "v1_$i" }))
+            all_keys.push(k1)
+        }
+        for i in 0..20 {
+            let k2 = Key { name: "s2_$i", ..base.clone() }
+            batch2.push((k2.clone(), Entry { reads: [Read { kind: "dep", key: "k2_$i", answer: "a2_$i" }], value: "v2_$i" }))
+            all_keys.push(k2)
+        }
+
+        assert s1.put_all(batch1)
+        assert s2.put_all(batch2)
+
+        // s1 must detect s2's write and observe all merged entries including shared_k's latest value.
+        let got1 = s1.get_all(all_keys)
+        let got2 = s2.get_all(all_keys)
+        let s3 = Store.open(path)?
+        assert s3.warning.is_none()
+        let got3 = s3.get_all(all_keys)
+
+        assert got1.len() == 41
+        assert got2.len() == 41
+        assert got3.len() == 41
+        assert got1[0] == .Some(Entry { reads: [], value: "from-s2" })
+        assert got2[0] == .Some(Entry { reads: [], value: "from-s2" })
+        assert got3[0] == .Some(Entry { reads: [], value: "from-s2" })
+        for i in 0..20 {
+            let exp1 = Option.Some(Entry { reads: [Read { kind: "dep", key: "k1_$i", answer: "a1_$i" }], value: "v1_$i" })
+            let exp2 = Option.Some(Entry { reads: [Read { kind: "dep", key: "k2_$i", answer: "a2_$i" }], value: "v2_$i" })
+            assert got1[1 + i] == exp1
+            assert got2[1 + i] == exp1
+            assert got3[1 + i] == exp1
+            assert got1[21 + i] == exp2
+            assert got2[21 + i] == exp2
+            assert got3[21 + i] == exp2
+        }
+    }
+}
