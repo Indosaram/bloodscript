@@ -1556,5 +1556,66 @@ test("createDarwinFileWatcher detects in-place writes, atomic renames, and respe
   }
 });
 
+test("Windows save resilience: transient EBUSY/EPERM defers without error and ancestor dir change does not trigger full recompile", async () => {
+  await withProject({
+    "app.blsx": `// IMPORT: ./src/leaf.js\nexport const App = 1;`,
+    "src/leaf.blsx": `export const Leaf = "v0";`,
+  }, async (dir, compilerPath) => {
+    const leafAbs = join(dir, "src", "leaf.blsx");
+    let injectBusy = 0;
+    let busyHits = 0;
+    const srv = await startTestServer(dir, compilerPath, {
+      debounceMs: 0,
+      missingGraceMs: 80,
+      readFile: async (p, ...args) => {
+        if (p === leafAbs && injectBusy > 0) {
+          injectBusy--;
+          busyHits++;
+          const err = new Error("resource busy or locked");
+          err.code = busyHits === 1 ? "EBUSY" : "EPERM";
+          throw err;
+        }
+        return readFile(p, ...args);
+      },
+    });
+    const sse = openSSE(srv.url);
+    try {
+      await sse.ready;
+      let cursor = (await sse.nextEvent((e) => e.type === "hello")).index + 1;
+
+      // 1. Simulate Windows sharing violation (EBUSY then EPERM) on the first two read attempts after save.
+      injectBusy = 2;
+      await writeFile(leafAbs, `export const Leaf = "v1-after-busy";`);
+      const ev1 = await sse.nextEvent((e) => e.type === "update" || e.type === "error", { from: cursor });
+      cursor = ev1.index + 1;
+      assert.equal(ev1.event.type, "update", "transient EBUSY/EPERM must defer and succeed without flashing error");
+      assert.equal(busyHits, 2, "expected both injected EBUSY/EPERM attempts to be retried");
+      const code1 = await (await fetch(`${srv.url}/modules/src/leaf.js`)).text();
+      assert.match(code1, /v1-after-busy/);
+
+      // 2. Touch ancestor directory mtime (simulates Windows ReadDirectoryChangesW FILE_ACTION_MODIFIED on parent dir)
+      //    then perform a normal leaf edit; verify no spurious full recompile (changed: []) was triggered.
+      const beforeReqs = (await readFile(join(dir, ".compiler-requests.jsonl"), "utf8"))
+        .trim().split("\n").length;
+      const nowSec = Date.now() / 1000 + 1;
+      await utimes(join(dir, "src"), nowSec, nowSec);
+      await writeFile(leafAbs, `export const Leaf = "v2-incremental";`);
+      const ev2 = await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor });
+      assert.equal(ev2.event.type, "update");
+      const code2 = await (await fetch(`${srv.url}/modules/src/leaf.js`)).text();
+      assert.match(code2, /v2-incremental/);
+
+      const reqs = (await readFile(join(dir, ".compiler-requests.jsonl"), "utf8"))
+        .trim().split("\n").map((l) => JSON.parse(l));
+      const fullAfterTouch = reqs.slice(beforeReqs).filter((r) => !r.changed || r.changed.length === 0);
+      assert.deepEqual(fullAfterTouch, [], `unexpected full compile after ancestor dir mtime change: ${JSON.stringify(reqs)}`);
+    } finally {
+      sse.close();
+      await srv.close();
+    }
+  });
+});
+
+
 
 

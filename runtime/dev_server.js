@@ -882,6 +882,7 @@ export async function startDevServer(options = {}) {
   const serverRuntimeCmd = options.serverRuntimeCmd || process.execPath;
   const stdoutStream = options.stdout || process.stdout;
   const stderrStream = options.stderr || process.stderr;
+  const readSourceFile = options.readFile || readFile;
 
   const graph = createModuleGraph();
   const wsClients = new Set();
@@ -1120,10 +1121,10 @@ export async function startDevServer(options = {}) {
       try {
         const path = join(realRoot, rel);
         let st = await stat(path);
-        let buf = await readFile(path);
+        let buf = await readSourceFile(path);
         if (st.size !== buf.length) {
           st = await stat(path);
-          buf = await readFile(path);
+          buf = await readSourceFile(path);
         }
         const { ctimeMs } = st;
         // The clock of the file system can be some milliseconds behind.
@@ -1209,10 +1210,10 @@ export async function startDevServer(options = {}) {
       try {
         const path = join(realRoot, rel);
         let st = await stat(path);
-        let buf = await readFile(path);
+        let buf = await readSourceFile(path);
         if (st.size !== buf.length) {
           st = await stat(path);
-          buf = await readFile(path);
+          buf = await readSourceFile(path);
         }
         const { ctimeMs } = st;
         deferredMissing.delete(rel);
@@ -1234,9 +1235,11 @@ export async function startDevServer(options = {}) {
         fileDigests.set(rel, { size: buf.length, hash, ctimeMs });
         effective.push(rel);
       } catch (e) {
-        if (e?.code === "ENOENT" || e?.code === "ENOTDIR") {
+        const code = e?.code;
+        if (code === "ENOENT" || code === "ENOTDIR" || code === "EBUSY" || code === "EPERM" || code === "EACCES") {
+          const isMissing = code === "ENOENT" || code === "ENOTDIR";
           const wasKnown = watchedSources.has(rel) || fileDigests.has(rel);
-          if (!wasKnown) {
+          if (isMissing && !wasKnown) {
             deferredEmpty.delete(rel);
             deferredMissing.delete(rel);
             return;
@@ -1248,13 +1251,13 @@ export async function startDevServer(options = {}) {
               deferredMissing.set(rel, deadline);
             }
             if (now < deadline) {
-              nextRecheck = Math.min(nextRecheck, deadline - now);
+              nextRecheck = Math.min(nextRecheck, isMissing ? deadline - now : Math.min(10, deadline - now));
               return;
             }
           }
           deferredMissing.delete(rel);
           deferredEmpty.delete(rel);
-          fileDigests.delete(rel);
+          if (isMissing) fileDigests.delete(rel);
           effective.push(rel);
         } else {
           effective.push(rel);
@@ -1518,7 +1521,7 @@ export async function startDevServer(options = {}) {
     return false;
   }
 
-  function handleFsEvent(baseRel, filename) {
+  function handleFsEvent(baseRel, filename, eventType = "") {
     if (closing) return;
     if (!filename) {
       scheduleCompile(null);
@@ -1555,6 +1558,27 @@ export async function startDevServer(options = {}) {
 
     const abs = join(realRoot, rel);
     if (isAncestorOfWatched(rel) || rel === "routes" || rel.startsWith("routes/")) {
+      const existing = !recursiveWatch ? watchers.get(abs) : null;
+      if (eventType === "change" || existing) {
+        // On Windows (ReadDirectoryChangesW) and POSIX (dir mtime/attrib updates), child writes/renames
+        // or metadata touches emit an event on the ancestor directory itself; only trigger a full compile
+        // if the directory actually vanished, changed inode, or is not a directory.
+        stat(abs).then((st) => {
+          if (closing) return;
+          if (!st.isDirectory() || (existing && (existing.ino !== st.ino || existing.dev !== st.dev))) {
+            if (!recursiveWatch) {
+              detachDirWatcherTree(abs);
+              if (st.isDirectory()) attachDirWatcher(abs);
+            }
+            scheduleCompile(null);
+          }
+        }).catch(() => {
+          if (closing) return;
+          if (!recursiveWatch) detachDirWatcherTree(abs);
+          scheduleCompile(null);
+        });
+        return;
+      }
       scheduleCompile(null);
       if (!recursiveWatch) {
         stat(abs).then((st) => {
@@ -1604,7 +1628,7 @@ export async function startDevServer(options = {}) {
       detachDirWatcherTree(absDir);
     }
     try {
-      const w = watch(absDir, { recursive: false }, (_ev, fname) => handleFsEvent(relDir, fname));
+      const w = watch(absDir, { recursive: false }, (ev, fname) => handleFsEvent(relDir, fname, ev));
       w.on("error", () => {
         const cur = watchers.get(absDir);
         if (cur && cur.watcher === w) watchers.delete(absDir);
@@ -1638,7 +1662,7 @@ export async function startDevServer(options = {}) {
     if (wantRecursive) {
       try {
         const st = await stat(realRoot);
-        const w = watch(realRoot, { recursive: true }, (_ev, fname) => handleFsEvent("", fname));
+        const w = watch(realRoot, { recursive: true }, (ev, fname) => handleFsEvent("", fname, ev));
         w.on("error", () => {});
         watchers.set(realRoot, { watcher: w, ino: st.ino, dev: st.dev });
         recursiveWatch = true;
@@ -2145,7 +2169,13 @@ function parseCliArgs(argv) {
   return opts;
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const mainEntry = process.argv[1] ? resolve(process.argv[1]) : "";
+const selfPath = fileURLToPath(import.meta.url);
+const isMain = Boolean(mainEntry) && (
+  process.platform === "win32"
+    ? mainEntry.toLowerCase() === selfPath.toLowerCase()
+    : mainEntry === selfPath
+);
 if (isMain) {
   let srv = null;
   let stopping = false;
