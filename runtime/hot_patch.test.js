@@ -710,3 +710,316 @@ test("8. 200 consecutive in-place parent edits with reused child leak zero effec
       restore();
   }
 });
+
+test("9. rollback removes DOM and restores $hotMount for empty comment slot populated by mount/insert/show/each/textAt/mountVal", () => {
+  const { host, restore } = setupDom();
+  const errors = [];
+  $hot.setErrorHandler((e) => errors.push(e));
+  try {
+    const slotNodes = (slot) => {
+      const end = $hot.end(slot);
+      const out = [];
+      for (let n = slot.nextSibling; n && n !== end; n = n.nextSibling) out.push(n);
+      return out;
+    };
+
+    let childCleanups = 0;
+    let keptCleanups = 0;
+    const KeptChild = $hot.view("p9.blsx#Kept", () => {
+      const n = $hot.signal("n", () => 7, "i32");
+      $.effect(() => { $.adopt(() => { keptCleanups++; }); });
+      const tpl = $.template(`<b id="kept"> </b>`, true);
+      return (parent, before) => {
+        const el = $hot.open(tpl);
+        const t = $.textIn(el);
+        $.render(() => $.text(t, String(n.get())));
+        return $hot.close(el, el, parent, before);
+      };
+    });
+
+    const NewChild = $hot.view("p9.blsx#New", (_ctx, props) => {
+      $.effect(() => { $.adopt(() => { childCleanups++; }); });
+      const tpl = $.template(`<em id="new">new</em>`, true);
+      return (parent, before) => {
+        const el = $hot.open(tpl);
+        if (props.boom) throw new Error("boom inside mounted child");
+        return $hot.close(el, el, parent, before);
+      };
+    });
+
+    const modes = [
+      { name: "mount-later", throwIn: false, kind: "mount" },
+      { name: "mount-inside", throwIn: true, kind: "mount" },
+      { name: "insert-later", throwIn: false, kind: "insert" },
+      { name: "insert-inside", throwIn: true, kind: "insert" },
+      { name: "show-later", throwIn: false, kind: "show" },
+      { name: "show-inside", throwIn: true, kind: "show" },
+      { name: "each-later", throwIn: false, kind: "each" },
+      { name: "each-inside", throwIn: true, kind: "each" },
+      { name: "textAt-later", throwIn: false, kind: "textAt" },
+      { name: "textAt-inside", throwIn: true, kind: "textAt" },
+      { name: "mountVal-later", throwIn: false, kind: "mountVal" },
+      { name: "mountVal-inside", throwIn: true, kind: "mountVal" },
+    ];
+
+    const itemTpl = $.template(`<i>item</i>`, true);
+    const makeParent = (mode, validText = null) =>
+      $hot.view("p9.blsx#Parent", (ctx) => {
+        const tpl = $.template(`<section class="${mode ? "bad" : "ok"}"><h3>${mode ? mode.name : (validText ?? "v1")}</h3><!--[--><!--]--><!--[--><!--]--></section>`, true);
+        return (parent, before) => {
+          const el = $hot.open(tpl);
+          const slot1 = el.firstChild.nextSibling;
+          const slot2 = $hot.end(slot1).nextSibling;
+          $hot.mount(null, slot2, () => $.partFn(() => KeptChild(ctx, {})), "p9.blsx#Kept");
+          if (mode) {
+            if (mode.kind === "mount") {
+              $hot.mount(null, slot1, () => $.partFn(() => NewChild(ctx, { boom: mode.throwIn })), "p9.blsx#New");
+            } else if (mode.kind === "insert") {
+              $hot.insert(null, slot1, () => (p, b) => {
+                const n = $hot.open(itemTpl);
+                $hot.close(n, n, p, b);
+                if (mode.throwIn) throw new Error("boom in insert");
+                return n;
+              });
+            } else if (mode.kind === "show") {
+              $hot.show(null, slot1, () => true, (p, b) => {
+                const n = $hot.open(itemTpl);
+                $hot.close(n, n, p, b);
+                if (mode.throwIn) throw new Error("boom in show");
+                return n;
+              });
+            } else if (mode.kind === "each") {
+              $hot.each(null, slot1, () => [1, 2], (x) => x, (x) => (p, b) => {
+                const n = $hot.open(itemTpl);
+                $hot.close(n, n, p, b);
+                if (mode.throwIn && x === 2) throw new Error("boom in each");
+                return n;
+              }, false);
+            } else if (mode.kind === "textAt") {
+              const t = $hot.textAt(slot1);
+              $.render(() => {
+                $.text(t, "dyn");
+                if (mode.throwIn) throw new Error("boom in textAt");
+              });
+            } else if (mode.kind === "mountVal") {
+              $hot.mountVal(null, slot1, (p, b) => {
+                const n = $hot.open(itemTpl);
+                $hot.close(n, n, p, b);
+                if (mode.throwIn) throw new Error("boom in mountVal");
+                return n;
+              });
+            }
+            if (!mode.throwIn) throw new Error("boom later in view");
+          } else if (validText) {
+            const t = $hot.textAt(slot1);
+            $.text(t, validText);
+          }
+          return $hot.close(el, el, parent, before);
+        };
+      });
+
+    const stop = mount(makeParent(null), host);
+    const root = host.childNodes.find((n) => n.nodeType === 1);
+    const slot1 = root.firstChild.nextSibling;
+    const keptEl = root.childNodes.find((n) => n.id === "kept");
+    root.scrollTop = 45;
+    assert.deepEqual(slotNodes(slot1), []);
+    assert.equal(Boolean(slot1.$hotMount), false);
+
+    let expectedErrors = 0;
+    for (const mode of modes) {
+      const cleanupsBefore = childCleanups;
+      makeParent(mode);
+      const res = $hot.apply();
+      expectedErrors++;
+      assert.equal(res.ok, false, mode.name);
+      assert.equal(errors.length, expectedErrors, mode.name);
+      assert.deepEqual(slotNodes(slot1), [], `no leftover DOM after rollback for ${mode.name}`);
+      assert.equal(Boolean(slot1.$hotMount), false, `$hotMount restored to false for ${mode.name}`);
+      assert.equal(root.getAttribute("class"), "ok", `attr restored for ${mode.name}`);
+      assert.equal(root.firstChild.textContent, "v1", `text restored for ${mode.name}`);
+      assert.equal(root.scrollTop, 45, `scroll restored for ${mode.name}`);
+      assert.strictEqual(root.childNodes.find((n) => n.id === "kept"), keptEl, `reused child intact for ${mode.name}`);
+      assert.equal(keptCleanups, 0, `reused child not unmounted for ${mode.name}`);
+      if (mode.kind === "mount" && !mode.throwIn) {
+        assert.equal(childCleanups, cleanupsBefore + 1, "newly mounted child cleaned up on later throw");
+      }
+    }
+
+    // Subsequent valid apply recovers cleanly
+    makeParent(null, "recovered");
+    const okRes = $hot.apply();
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.applied, 1);
+    assert.equal(slotNodes(slot1).length, 1);
+    assert.equal(slotNodes(slot1)[0].data, "recovered");
+    assert.strictEqual(root.childNodes.find((n) => n.id === "kept"), keptEl);
+    assert.equal(keptCleanups, 0);
+
+    stop();
+    assert.equal(keptCleanups, 1);
+  } finally {
+    restore();
+  }
+});
+
+test("10. rollback removes DOM and restores $hotMount for empty element populated by textIn/mount/insert", () => {
+  const { host, restore } = setupDom();
+  const errors = [];
+  $hot.setErrorHandler((e) => errors.push(e));
+  try {
+    let childCleanups = 0;
+    const Child = $hot.view("p10.blsx#Child", (_ctx, props) => {
+      $.effect(() => { $.adopt(() => { childCleanups++; }); });
+      const tpl = $.template(`<span>child</span>`, true);
+      return (parent, before) => {
+        const el = $hot.open(tpl);
+        if (props.boom) throw new Error("boom in child");
+        return $hot.close(el, el, parent, before);
+      };
+    });
+
+    const boxTpl = $.template(`<i>inserted</i>`, true);
+    const makeParent = (mode) =>
+      $hot.view("p10.blsx#Parent", (ctx) => {
+        const tpl = $.template(`<section><div id="box"></div></section>`, true);
+        return (parent, before) => {
+          const el = $hot.open(tpl);
+          const box = el.firstChild;
+          if (mode === "textIn-later") {
+            const t = $.textIn(box);
+            $.text(t, "hello");
+            throw new Error("boom after textIn");
+          } else if (mode === "textIn-render") {
+            const t = $.textIn(box);
+            $.render(() => { $.text(t, "hi"); throw new Error("boom in textIn render"); });
+          } else if (mode === "mount-later") {
+            $hot.mount(box, null, () => $.partFn(() => Child(ctx, { boom: false })), "p10.blsx#Child");
+            throw new Error("boom after mount");
+          } else if (mode === "mount-inside") {
+            $hot.mount(box, null, () => $.partFn(() => Child(ctx, { boom: true })), "p10.blsx#Child");
+          } else if (mode === "insert-later") {
+            $hot.insert(box, null, () => (p, b) => {
+              const n = $hot.open(boxTpl);
+              return $hot.close(n, n, p, b);
+            });
+            throw new Error("boom after insert");
+          } else if (mode === "insert-inside") {
+            $hot.insert(box, null, () => (p, b) => {
+              const n = $hot.open(boxTpl);
+              $hot.close(n, n, p, b);
+              throw new Error("boom in insert");
+            });
+          } else if (mode === "valid-mount") {
+            $hot.mount(box, null, () => $.partFn(() => Child(ctx, { boom: false })), "p10.blsx#Child");
+          }
+          return $hot.close(el, el, parent, before);
+        };
+      });
+
+    const stop = mount(makeParent("empty"), host);
+    const root = host.childNodes.find((n) => n.nodeType === 1);
+    const box = root.firstChild;
+    assert.equal(box.childNodes.length, 0);
+    assert.equal(Boolean(box.$hotMount), false);
+
+    for (const mode of ["textIn-later", "textIn-render", "mount-later", "mount-inside", "insert-later", "insert-inside"]) {
+      makeParent(mode);
+      const res = $hot.apply();
+      assert.equal(res.ok, false, mode);
+      assert.equal(box.childNodes.length, 0, `box must stay empty after rollback for ${mode}`);
+      assert.equal(Boolean(box.$hotMount), false, `box.$hotMount must stay false for ${mode}`);
+    }
+    assert.equal(childCleanups, 1, "child mounted in mount-later was cleaned up on rollback");
+
+    // Subsequent valid apply succeeds
+    makeParent("valid-mount");
+    const okRes = $hot.apply();
+    assert.equal(okRes.ok, true);
+    assert.equal(box.textContent, "child");
+    assert.equal(box.$hotMount, true);
+
+    stop();
+    assert.equal(childCleanups, 2);
+  } finally {
+    restore();
+  }
+});
+
+test("11. rollback removes partial DOM inserted mid-mount into empty slot and restores cleared empty $hotMount slot", () => {
+  const { host, restore } = setupDom();
+  const errors = [];
+  $hot.setErrorHandler((e) => errors.push(e));
+  try {
+    const partialTpl = $.template(`<span>part1</span>`, true);
+    const PartialChild = $hot.view("p11.blsx#Partial", () => {
+      return (parent, before) => {
+        // Insert partial DOM into the parent slot before throwing mid-mount
+        const n = $hot.open(partialTpl);
+        $hot.close(n, n, parent, before);
+        throw new Error("mid-mount failure");
+      };
+    });
+
+    const makeParent = (mode) =>
+      $hot.view("p11.blsx#Parent", (ctx) => {
+        const tpl = $.template(`<section><!--[--><!--]--><div></div></section>`, true);
+        return (parent, before) => {
+          const el = $hot.open(tpl);
+          const commentSlot = el.firstChild;
+          const emptyDiv = $hot.end(commentSlot).nextSibling;
+          if (mode === "partial-comment") {
+            $hot.mount(null, commentSlot, () => $.partFn(() => PartialChild(ctx, {})), "p11.blsx#Partial");
+          } else if (mode === "partial-el") {
+            $hot.mount(emptyDiv, null, () => $.partFn(() => PartialChild(ctx, {})), "p11.blsx#Partial");
+          } else if (mode === "clear-empty-hotmount") {
+            $hot.insert(emptyDiv, null, () => (p, b) => {
+              const n = $hot.open(partialTpl);
+              return $hot.close(n, n, p, b);
+            });
+            throw new Error("boom after clearing empty $hotMount");
+          } else if (mode === "recover") {
+            const t = $hot.textAt(commentSlot);
+            $.text(t, "ok-comment");
+            const dt = $.textIn(emptyDiv);
+            $.text(dt, "ok-div");
+          }
+          return $hot.close(el, el, parent, before);
+        };
+      });
+
+    const stop = mount(makeParent("empty"), host);
+    const root = host.childNodes.find((n) => n.nodeType === 1);
+    const commentSlot = root.firstChild;
+    const commentEnd = $hot.end(commentSlot);
+    const emptyDiv = commentEnd.nextSibling;
+
+    makeParent("partial-comment");
+    assert.equal($hot.apply().ok, false);
+    assert.strictEqual(commentSlot.nextSibling, commentEnd, "partial DOM removed from empty comment slot");
+    assert.equal(Boolean(commentSlot.$hotMount), false);
+
+    makeParent("partial-el");
+    assert.equal($hot.apply().ok, false);
+    assert.equal(emptyDiv.childNodes.length, 0, "partial DOM removed from empty element");
+    assert.equal(Boolean(emptyDiv.$hotMount), false);
+
+    // Simulate a $hotMount slot that is currently empty, then cleared and populated before throwing
+    emptyDiv.$hotMount = true;
+    makeParent("clear-empty-hotmount");
+    assert.equal($hot.apply().ok, false);
+    assert.equal(emptyDiv.childNodes.length, 0, "DOM inserted after clearing empty $hotMount slot must be removed");
+    assert.equal(emptyDiv.$hotMount, true, "$hotMount flag restored to true");
+
+    // Reset flag and verify valid recovery
+    emptyDiv.$hotMount = false;
+    makeParent("recover");
+    const okRes = $hot.apply();
+    assert.equal(okRes.ok, true);
+    assert.equal(root.textContent, "ok-commentok-div");
+
+    stop();
+  } finally {
+    restore();
+  }
+});
