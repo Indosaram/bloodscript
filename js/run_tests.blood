@@ -407,8 +407,8 @@ test "t8_dev_pages_tests_pass" {
 
 test "t8_dev_client_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_client.test.js"])?.contains("# pass 10\n")
-        assert run_program("bun", ["test", "runtime/dev_client.test.js"])?.contains(" 10 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_client.test.js"])?.contains("# pass 11\n")
+        assert run_program("bun", ["test", "runtime/dev_client.test.js"])?.contains(" 11 pass")
     }
 }
 
@@ -729,8 +729,8 @@ test "t8_serve_tests_pass" {
 
 test "t8_dev_server_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_server.test.js"])?.contains("# pass 27\n")
-        assert run_program("bun", ["test", "runtime/dev_server.test.js"])?.contains(" 27 pass")
+        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_server.test.js"])?.contains("# pass 28\n")
+        assert run_program("bun", ["test", "runtime/dev_server.test.js"])?.contains(" 28 pass")
     }
 }
 
