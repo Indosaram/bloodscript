@@ -507,14 +507,14 @@ test("atomic save via temp file and rename", async () => {
       const { index: hIdx } = await sse.nextEvent((e) => e.type === "hello");
 
       // Simulate editor atomic save twice (proving watcher survives inode replacement).
+      let cursor = hIdx + 1;
       for (const label of ["atomic-1", "atomic-2"]) {
         const tmp = join(dir, `.app.blsx.tmp.${label}`);
         await writeFile(tmp, `export const App = "${label}";`);
         await rename(tmp, join(dir, "app.blsx"));
-        await sse.nextEvent((e) => e.type === "update", { from: hIdx + 1 });
-        let code = await (await fetch(`${srv.url}/modules/app.js`)).text();
+        let code = "";
         while (!code.includes(label)) {
-          await sse.nextEvent((e) => e.type === "update", { from: sse.events.length });
+          cursor = (await sse.nextEvent((e) => e.type === "update", { from: cursor })).index + 1;
           code = await (await fetch(`${srv.url}/modules/app.js`)).text();
         }
         assert.match(code, new RegExp(label));
@@ -1286,7 +1286,7 @@ test("default debounceMs (0) handles truncate-then-write, atomic rename, and cac
     const sse = openSSE(srv.url);
     try {
       await sse.ready;
-      await sse.nextEvent((e) => e.type === "hello");
+      let cursor = (await sse.nextEvent((e) => e.type === "hello")).index + 1;
       const errors = [];
 
       // 1. Multi-step truncate-then-write
@@ -1296,7 +1296,8 @@ test("default debounceMs (0) handles truncate-then-write, atomic rename, and cac
       const ev1 = await sse.nextEvent((e) => {
         if (e.type === "error") errors.push(e);
         return e.type === "update";
-      }, { from: sse.events.length });
+      }, { from: cursor });
+      cursor = ev1.index + 1;
       assert.deepEqual(ev1.event.modules, ["/modules/app.js?v=1"]);
 
       // 2. Atomic temp + rename
@@ -1306,7 +1307,7 @@ test("default debounceMs (0) handles truncate-then-write, atomic rename, and cac
       const ev2 = await sse.nextEvent((e) => {
         if (e.type === "error") errors.push(e);
         return e.type === "update";
-      }, { from: ev1.index + 1 });
+      }, { from: cursor });
       assert.deepEqual(ev2.event.modules, ["/modules/leaf.js?v=1"]);
 
       // 3. Cached getRewritten reflects updated dependency versions
@@ -1605,7 +1606,7 @@ test("Windows save resilience: transient EBUSY/EPERM defers without error and an
     let busyHits = 0;
     const srv = await startTestServer(dir, compilerPath, {
       debounceMs: 0,
-      missingGraceMs: 80,
+      missingGraceMs: 400,
       readFile: async (p, ...args) => {
         if (p === leafAbs && injectBusy > 0) {
           injectBusy--;

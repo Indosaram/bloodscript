@@ -485,4 +485,62 @@ describe("trait Json interop, defaults, legacy compat, and edge cases", () => {
     const decodedFlat = unwrapOk(Json_decode(jsonList(jsonI32), flat));
     assert.equal(decodedFlat.length, 1000);
   });
+
+  it("matches JSON.stringify across escapes/control chars/Unicode/surrogates, memoizes field thunks, and preserves nested lazy error paths", () => {
+    const samples = [
+      "",
+      "plain-ascii-123",
+      'quote"and\\backslash',
+      "ctrl\x00\x01\x08\t\n\r\x1f",
+      "한국어 café naïve — €",
+      "emoji 😀🚀🇺🇸",
+      "lone-hi-\ud800-and-lo-\udfff",
+    ];
+    for (const s of samples) {
+      assert.equal(Json_encode(jsonStr, s), JSON.stringify(s));
+    }
+    assert.equal(Json_encode(jsonList(jsonStr), samples), JSON.stringify(samples));
+
+    let structThunkCalls = 0;
+    let enumThunkCalls = 0;
+    const Row = jsonStruct("Row", [
+      ["k", "k", () => { structThunkCalls++; return jsonStr; }],
+      ["xs", "xs", () => jsonList(jsonI32)],
+    ]);
+    const rows = Array.from({ length: 10 }, (_, i) => ({ k: `r${i}`, xs: [i, i + 1] }));
+    const encRows = Json_encode(jsonList(Row), rows);
+    assert.deepEqual(unwrapOk(Json_decode(jsonList(Row), encRows)), rows);
+    assert.equal(structThunkCalls, 1, "jsonStruct must resolve field thunks lazily once");
+
+    const Msg = jsonEnum("Msg", [
+      ["Data", [["vals", "vals", () => { enumThunkCalls++; return jsonList(jsonStr); }]]],
+    ]);
+    for (let i = 0; i < 5; i++) {
+      const enc = Json_encode(Msg, { tag: 0, vals: ["a", "b"] });
+      assert.deepEqual(unwrapOk(Json_decode(Msg, enc)), { tag: 0, vals: ["a", "b"] });
+    }
+    assert.equal(enumThunkCalls, 1, "jsonEnum must resolve variant field thunks lazily once");
+
+    // Nested error path across struct -> list -> enum -> tuple -> map -> custom codec returning sub-path
+    const customSub = {
+      json_write(v, buf) { jsonStr.json_write(v, buf); },
+      json_read(raw, path) {
+        if (raw !== "ok") return { tag: 1, _0: { path: path + ".inner", message: "bad inner" } };
+        return { tag: 0, _0: raw };
+      },
+    };
+    const Nested = jsonStruct("Nested", [
+      ["items", "items", () => jsonList(jsonEnum("E", [
+        ["Wrap", [["pair", "pair", () => jsonTuple([jsonI32, jsonMapStr(customSub)])]]],
+      ]))],
+    ]);
+    const badJson = '{"items":[{"tag":"Wrap","pair":[1,{"k":"ok"}]},{"tag":"Wrap","pair":[2,{"m":"nope"}]}]}';
+    const err = unwrapErr(Json_decode(Nested, badJson));
+    assert.equal(err.path, "$.items[1].pair[1].m.inner");
+    assert.equal(err.message, "bad inner");
+
+    // List primitive fast-path errors report exact index
+    assert.equal(unwrapErr(Json_decode(jsonList(jsonStr), '["ok", 42]')).path, "$[1]");
+    assert.equal(unwrapErr(Json_decode(jsonList(jsonI32), '[1, 2, 1.5]')).path, "$[2]");
+  });
 });

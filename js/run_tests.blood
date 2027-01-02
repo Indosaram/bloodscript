@@ -400,15 +400,23 @@ test "t8_site_tests_pass" {
 
 test "t8_dev_pages_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_pages.test.js"])?.contains("# pass 10\n")
-        assert run_program("bun", ["test", "runtime/dev_pages.test.js"])?.contains(" 10 pass")
+        let node = run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_pages.test.js"])?
+        assert run_failed(node) == ""
+        assert node.contains("# pass 10\n")
+        let bun = run_program("bun", ["test", "runtime/dev_pages.test.js"])?
+        assert run_failed(bun) == ""
+        assert bun.contains(" 10 pass")
     }
 }
 
 test "t8_dev_client_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_client.test.js"])?.contains("# pass 11\n")
-        assert run_program("bun", ["test", "runtime/dev_client.test.js"])?.contains(" 11 pass")
+        let node = run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_client.test.js"])?
+        assert run_failed(node) == ""
+        assert node.contains("# pass 11\n")
+        let bun = run_program("bun", ["test", "runtime/dev_client.test.js"])?
+        assert run_failed(bun) == ""
+        assert bun.contains(" 11 pass")
     }
 }
 
@@ -722,22 +730,34 @@ test "t10_hot_mode_codegen" {
 
 test "t8_serve_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/serve.test.js"])?.contains("# pass 16\n")
-        assert run_program("bun", ["test", "runtime/serve.test.js"])?.contains(" 16 pass")
+        let node = run_program("node", ["--test", "--test-reporter=tap", "runtime/serve.test.js"])?
+        assert run_failed(node) == ""
+        assert node.contains("# pass 16\n")
+        let bun = run_program("bun", ["test", "runtime/serve.test.js"])?
+        assert run_failed(bun) == ""
+        assert bun.contains(" 16 pass")
     }
 }
 
 test "t8_dev_server_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_server.test.js"])?.contains("# pass 29\n")
-        assert run_program("bun", ["test", "runtime/dev_server.test.js"])?.contains(" 29 pass")
+        let node = run_program("node", ["--test", "--test-reporter=tap", "runtime/dev_server.test.js"])?
+        assert run_failed(node) == ""
+        assert node.contains("# pass 29\n")
+        let bun = run_program("bun", ["test", "runtime/dev_server.test.js"])?
+        assert run_failed(bun) == ""
+        assert bun.contains(" 29 pass")
     }
 }
 
 test "t8_hot_tests_pass" {
     provide { std.sys.SystemProcess } {
-        assert run_program("node", ["--test", "--test-reporter=tap", "runtime/hot.test.js"])?.contains("# pass 12\n")
-        assert run_program("bun", ["test", "runtime/hot.test.js"])?.contains(" 12 pass")
+        let node = run_program("node", ["--test", "--test-reporter=tap", "runtime/hot.test.js"])?
+        assert run_failed(node) == ""
+        assert node.contains("# pass 12\n")
+        let bun = run_program("bun", ["test", "runtime/hot.test.js"])?
+        assert run_failed(bun) == ""
+        assert bun.contains(" 12 pass")
     }
 }
 priv fn hot_signal_type_of(js_code: str, sig_name: str) -> str {

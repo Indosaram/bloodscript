@@ -1484,14 +1484,9 @@ export async function startDevServer(options = {}) {
               lastServerEntry = "";
               await appServer.stop();
             }
-            if (needWatcherSync) {
-              await syncWatchers();
-              await finishDigests();
-              tellBrowsers();
-            } else {
-              tellBrowsers();
-              await finishDigests();
-            }
+            if (needWatcherSync) await syncWatchers();
+            await finishDigests();
+            tellBrowsers();
           } else {
             lastServerEntry = nextServerEntry;
             const serverChanged = msg.serverChanged !== undefined ? Boolean(msg.serverChanged) : res.serverChanged;
@@ -1500,14 +1495,11 @@ export async function startDevServer(options = {}) {
               const scriptPath = join(outDir, nextServerEntry);
               if (!isInitial && res.action === "update" && appServer.state === "ready") {
                 // View-only edit: hot-refresh browser now and restart app server in the background for fresh SSR.
-                if (needWatcherSync) {
-                  await syncWatchers();
-                  await finishDigests();
-                }
+                if (needWatcherSync) await syncWatchers();
+                await finishDigests();
                 hasCompletedInitial = true;
                 build++;
                 broadcast({ type: "update", build, modules: res.modules });
-                if (!needWatcherSync) await finishDigests();
                 appServer.restart(scriptPath).then((st) => {
                   if (st.status === "crashed" && !closing && appServer.state === "crashed") {
                     build++;
@@ -1537,14 +1529,9 @@ export async function startDevServer(options = {}) {
                 }
               }
             } else {
-              if (needWatcherSync) {
-                await syncWatchers();
-                await finishDigests();
-                tellBrowsers();
-              } else {
-                tellBrowsers();
-                await finishDigests();
-              }
+              if (needWatcherSync) await syncWatchers();
+              await finishDigests();
+              tellBrowsers();
             }
           }
         } else {
