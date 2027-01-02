@@ -99,9 +99,12 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
     let worker = null;
     let kqFd = -1;
     let wakeFn = null;
+    const wakeCtrl = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
     let pendingFiles = null;
     const pendingTouches = new Map(); // rel -> seq
+    const droppedRels = new Set();
     let lastKey = "";
+    let lastSourceCount = 0;
     let activeCount = 0;
     let effectiveMaxFiles = requestedMax;
     let terminateTimer = null;
@@ -109,6 +112,11 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
     const syncWaiters = [];
     let resolveReady;
     const ready = new Promise((r) => { resolveReady = r; });
+
+    const postToWorker = (w, msg) => {
+      if (wakeCtrl) Atomics.add(wakeCtrl, 0, 1);
+      w.postMessage(msg);
+    };
 
     const resolveSyncWaiters = (seq) => {
       for (let i = syncWaiters.length - 1; i >= 0; i--) {
@@ -126,12 +134,12 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
       if (pendingFiles !== null) {
         const { files, seq } = pendingFiles;
         pendingFiles = null;
-        worker.postMessage({ type: "sync", files, maxFiles: requestedMax, seq });
+        postToWorker(worker, { type: "sync", files, maxFiles: requestedMax, seq });
         sent = true;
       }
       if (pendingTouches.size > 0) {
         for (const [rel, seq] of pendingTouches) {
-          worker.postMessage({ type: "touch", rel, absPath: join(realRoot, rel), seq });
+          postToWorker(worker, { type: "touch", rel, absPath: join(realRoot, rel), seq });
         }
         pendingTouches.clear();
         sent = true;
@@ -158,6 +166,7 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
           onEvents(msg.files);
         } else if (msg.type === "dropped") {
           lastKey = "";
+          if (typeof msg.rel === "string") droppedRels.add(msg.rel);
         } else if (msg.type === "error") {
           closed = true;
           resolveReady();
@@ -173,6 +182,7 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
         try { worker?.terminate(); } catch {}
         worker = null;
       };
+      worker.postMessage({ type: "init", ctrl: wakeCtrl });
     } catch {
       return null;
     }
@@ -197,6 +207,8 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
     }).catch(() => {
       if (!closed) {
         closed = true;
+        resolveReady();
+        resolveSyncWaiters(Infinity);
         try { worker?.terminate(); } catch {}
         worker = null;
       }
@@ -215,6 +227,8 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
         const key = `${requestedMax}\n${files.map((f) => f[0]).join("\0")}`;
         if (key === lastKey) return Promise.resolve();
         lastKey = key;
+        lastSourceCount = files.length;
+        droppedRels.clear();
         const seq = ++syncSeq;
         pendingFiles = { files, seq };
         const done = new Promise((resolve) => { syncWaiters.push({ seq, resolve }); });
@@ -223,6 +237,16 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
       },
       touch(rel) {
         if (closed || !worker || !rel) return Promise.resolve();
+        if (
+          pendingFiles === null &&
+          lastSourceCount > 0 &&
+          lastSourceCount <= effectiveMaxFiles &&
+          activeCount >= lastSourceCount &&
+          !droppedRels.has(rel)
+        ) {
+          return Promise.resolve();
+        }
+        droppedRels.delete(rel);
         const seq = ++syncSeq;
         pendingTouches.set(rel, seq);
         const done = new Promise((resolve) => { syncWaiters.push({ seq, resolve }); });
@@ -234,6 +258,7 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
         closed = true;
         pendingFiles = null;
         pendingTouches.clear();
+        droppedRels.clear();
         activeCount = 0;
         resolveReady();
         resolveSyncWaiters(Infinity);
@@ -242,7 +267,7 @@ export function createDarwinFileWatcher({ realRoot, maxFiles = MAX_VNODE_FILES, 
         if (!w) return;
         if (kqFd >= 0 && wakeFn) {
           try {
-            w.postMessage({ type: "close" });
+            postToWorker(w, { type: "close" });
             wakeFn(kqFd);
           } catch {}
           terminateTimer = setTimeout(() => {

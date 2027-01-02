@@ -100,6 +100,7 @@ if (libc.symbols.kevent(kq, ptr(evIn), 1, null, 0, null) < 0) {
 const fdToEntry = new Map(); // fd -> { rel, absPath }
 const relToEntry = new Map(); // rel -> { fd, absPath } in LRU (oldest first) -> MRU (newest last) order
 let maxFiles = computeMaxVnodeFiles(DEFAULT_MAX_FILES);
+let wakeCtrl = null;
 let stopped = false;
 let pollScheduled = false;
 
@@ -251,6 +252,7 @@ function shutdown() {
 
 function schedulePoll() {
   if (stopped || pollScheduled) return;
+  if (wakeCtrl && Atomics.load(wakeCtrl, 0) > 0) return;
   pollScheduled = true;
   setTimeout(pollLoop, 0);
 }
@@ -258,6 +260,7 @@ function schedulePoll() {
 function pollLoop() {
   pollScheduled = false;
   while (!stopped) {
+    if (wakeCtrl && Atomics.load(wakeCtrl, 0) > 0) return;
     const n = libc.symbols.kevent(kq, null, 0, ptr(evOut), MAX_EVENTS, null);
     if (n < 0) {
       // EINTR or closed kq: yield so onmessage (e.g. close) can run before retrying.
@@ -295,7 +298,7 @@ function pollLoop() {
     }
     if (woken) {
       // Yield to the worker event loop so pending sync/touch/close messages run immediately.
-      schedulePoll();
+      if (!wakeCtrl || Atomics.load(wakeCtrl, 0) === 0) schedulePoll();
       return;
     }
   }
@@ -305,18 +308,24 @@ self.onmessage = (e) => {
   if (stopped) return;
   const msg = e.data;
   if (!msg || typeof msg !== "object") return;
-  if (msg.type === "sync" && Array.isArray(msg.files)) {
-    syncFiles(msg.files, msg.maxFiles);
-    self.postMessage({ type: "synced", seq: msg.seq ?? 0, activeCount: relToEntry.size, maxFiles });
+  if (msg.type === "init") {
+    wakeCtrl = msg.ctrl instanceof Int32Array ? msg.ctrl : null;
+    self.postMessage({ type: "ready", kq, maxFiles });
     schedulePoll();
-  } else if (msg.type === "touch" && typeof msg.rel === "string" && typeof msg.absPath === "string") {
-    touchRel(msg.rel, msg.absPath);
-    self.postMessage({ type: "touched", seq: msg.seq ?? 0, activeCount: relToEntry.size, maxFiles });
-    schedulePoll();
-  } else if (msg.type === "close") {
-    shutdown();
+    return;
   }
+  try {
+    if (msg.type === "sync" && Array.isArray(msg.files)) {
+      syncFiles(msg.files, msg.maxFiles);
+      self.postMessage({ type: "synced", seq: msg.seq ?? 0, activeCount: relToEntry.size, maxFiles });
+    } else if (msg.type === "touch" && typeof msg.rel === "string" && typeof msg.absPath === "string") {
+      touchRel(msg.rel, msg.absPath);
+      self.postMessage({ type: "touched", seq: msg.seq ?? 0, activeCount: relToEntry.size, maxFiles });
+    } else if (msg.type === "close") {
+      shutdown();
+    }
+  } finally {
+    if (wakeCtrl) Atomics.sub(wakeCtrl, 0, 1);
+  }
+  if (!stopped) schedulePoll();
 };
-
-self.postMessage({ type: "ready", kq, maxFiles });
-schedulePoll();
