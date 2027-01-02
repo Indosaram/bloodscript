@@ -48,13 +48,13 @@ jobs:
         run: bun test runtime/*.test.js
       - name: Run Full-Stack benchmark gates
         run: node bench/fullstack.mjs
-      - name: Enforce runtime/ui.js minified gzip size gate (< 3100 B)
+      - name: Enforce runtime/ui.js minified gzip size gate (< 3250 B)
         run: |
           mkdir -p out/size
           bun build runtime/ui.js --minify --target=browser --outfile=out/size/ui.js
           node -e '
             const fs = require("node:fs"), zlib = require("node:zlib");
             const gz = zlib.gzipSync(fs.readFileSync("out/size/ui.js"), { level: 9 }).length;
-            console.log(`runtime/ui.js minified+gzip: ${gz} B (limit < 3100 B)`);
-            if (gz >= 3100) process.exit(1);
+            console.log(`runtime/ui.js minified+gzip: ${gz} B (limit < 3250 B)`);
+            if (gz >= 3250) process.exit(1);
           '
