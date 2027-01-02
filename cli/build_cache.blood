@@ -221,7 +221,7 @@ fn server_bundle_cache_key(
     files: Vec<driver.OutFile>,
 ) -> str needs { std.sys.Fs } {
     let lines: Vec<str> = [
-        "srvbundle-v1",
+        "srvbundle-v2",
         SOURCE_HASH.clone(),
         adapter_cache_tag(adapter),
         entry_rel.clone(),
@@ -257,4 +257,76 @@ fn server_bundle_cache_key(
     }
 
     hash_key128(std.text.join(lines, "\n"))
+}
+
+priv fn srvbundle_path_ok(p: str) -> bool {
+    !p.is_empty() && !p.contains("\n") && !p.contains("\r") && !p.contains("\t")
+}
+
+/// Extract sorted unique resolved input paths from an esbuild/bun `--metafile` JSON (allowing declared `--external` imports).
+fn parse_srvbundle_meta_inputs(text: str) -> Option<Vec<str>> {
+    try {
+        let root = std.json.Cursor.new(std.bytes.of_str(text))
+        if !(root.kind()? is .Object) { return .None }
+        let .Some(inputs_cur) = root.opt_field("inputs")? else { return .None }
+        if !(inputs_cur.kind()? is .Object) { return .None }
+        let cur = inputs_cur
+        let inputs: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        while cur.next_field()? is .Some(f) {
+            let p = f.key_str()?
+            if !srvbundle_path_ok(p) || !(f.value.kind()? is .Object) { return .None }
+            if seen.insert(p.clone()) { inputs.push(p) }
+        }
+        if inputs.is_empty() { return .None }
+        inputs.sort()
+        .Some(inputs)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn srvbundle_hash_file(path: str, required: bool) -> Option<str> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind, .. } => return if !required && (kind is .NotFound) { .Some("-") } else { .None }
+    }
+    if !(st.kind is .File) { return .None }
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    let d = digest_bytes(data.view_of())
+    .Some("${d.h1}:${d.h2}:${d.len}")
+}
+
+/// Build canonical validation manifest for `.bls/srvbundle-cache` covering every non-stage bundler input and JS/TS config.
+fn srvbundle_meta_state(outside_inputs: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let sorted: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for p in outside_inputs {
+        if !srvbundle_path_ok(p) { return .None }
+        if seen.insert(p.clone()) { sorted.push(p.clone()) }
+    }
+    sorted.sort()
+    let lines: Vec<str> = ["srvmeta-v2"]
+    for p in sorted {
+        let .Some(h) = srvbundle_hash_file(p, true) else { return .None }
+        lines.push("I\t$p\t$h")
+    }
+    for cp in ["package.json", "tsconfig.json", "jsconfig.json", "bunfig.toml"] {
+        let .Some(h) = srvbundle_hash_file(cp, false) else { return .None }
+        lines.push("C\t$cp\t$h")
+    }
+    .Some(std.text.join(lines, "\n"))
+}
+
+/// Verify a cached `.bls/srvbundle-cache/<key>.meta` manifest against current files on disk.
+fn srvbundle_meta_valid(meta_path: str) -> bool needs { std.sys.Fs } {
+    let saved = try { std.sys.Fs.read_text(meta_path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return false
+    }
+    if !saved.starts_with("srvmeta-v2\n") && saved != "srvmeta-v2" { return false }
+    let inputs: Vec<str> = []
+    for line in saved.split("\n") {
+        if !line.starts_with("I\t") { continue }
+        let parts = line.split("\t")
+        if parts.len() != 3 { return false }
+        inputs.push(parts[1].clone())
+    }
+    srvbundle_meta_state(inputs) == .Some(saved)
 }

@@ -66,9 +66,18 @@ priv fn valid_port(s: str) -> bool {
     n >= 1 && n <= 65535
 }
 
+priv fn dev_tool_files_stamp() -> str {
+    let parts: Vec<str> = ["stamp-v2", SOURCE_HASH.clone()]
+    for (name, text) in tool_files() {
+        let d = digest_bytes(text)
+        parts.push("$name:${d.h1}:${d.h2}:${d.len}")
+    }
+    "${hash_key128(std.text.join(parts, "\n"))}\n"
+}
+
 priv fn write_dev_server_files() needs { std.sys.Fs } fails { std.sys.IoError } {
-    let stamp = "$SOURCE_HASH\ndev_server.js\n"
-    if std.sys.Fs.exists(DEV_SERVER_STAMP)? {
+    let stamp = dev_tool_files_stamp()
+    if std.sys.Fs.exists(DEV_SERVER_STAMP)? && std.sys.Fs.exists("$DEV_SERVER_DIR/dev_server.js")? {
         let same = try { std.sys.Fs.read_text(DEV_SERVER_STAMP)? == stamp } catch {
             std.sys.IoError { .. } => false,
             std.Malformed { .. } => false,
@@ -128,7 +137,8 @@ fn run_inherited(cmd: std.sys.Command) -> u8 needs { std.sys.Stdio, std.sys.Proc
         }
         let .Some(child) = move started else {
             watcher.close()?
-            return main_failed(if not_found { BUN_MISSING } else { "cannot start bun" })
+            let msg = if not_found && cmd.program == "bun" { BUN_MISSING.clone() } else { "cannot start ${cmd.program}" }
+            return main_failed(msg)
         }
         let exit: Option<std.sys.Exit> = .None
         let signaled: Option<std.sys.Signal> = .None

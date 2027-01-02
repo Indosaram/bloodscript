@@ -43,7 +43,7 @@ priv fn css_is_simple_cacheable(raw: [u8]) -> bool {
         if b >= 65 && b <= 90 { lower.push_byte(b + 32) } else { lower.push_byte(b) }
     }
     let text = std.text.from_utf8_lossy(lower.view_of())
-    !text.contains("@import") && !text.contains("url(")
+    !text.contains("@import") && !text.contains("url(") && !text.contains("composes") && !text.contains("image-set(")
 }
 
 /// Bundles and minifies each CSS file via `bun build` when available, falling back to raw bytes.
@@ -89,6 +89,11 @@ fn build_css_assets_into(
     }
     let used_names: Set<str> = Set.new()
     let emitted: Vec<str> = []
+    let bunfig_tag = try {
+        let bytes = std.sys.Fs.read("bunfig.toml")?
+        let d = digest_bytes(bytes.view_of())
+        "${d.h1}:${d.h2}:${d.len}"
+    } catch { std.sys.IoError { .. } => "-" }
     for idx in 0..css_files.len() {
         let file = css_files[idx].clone()
         let base_name = assets_basename(file)
@@ -96,7 +101,7 @@ fn build_css_assets_into(
         let cacheable = css_is_simple_cacheable(raw.view_of())
         let cache_path = if cacheable {
             let d = digest_bytes(raw.view_of())
-            let ckey = hash_key128("css-v1\t$SOURCE_HASH\t$file\t${d.h1}:${d.h2}:${d.len}")
+            let ckey = hash_key128("css-v2\t$SOURCE_HASH\t$bunfig_tag\t$file\t${d.h1}:${d.h2}:${d.len}")
             "$CSS_CACHE_DIR/$ckey.css"
         } else {
             ""

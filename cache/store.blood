@@ -383,6 +383,9 @@ pub fn Store.put_all(mut s: Store, items: Vec<(Key, Entry)>) -> bool needs { std
             true
         } catch {
             e => {
+                s.loaded = Map.new()
+                s.next_seq = 1
+                s.stamp = .None
                 s.warning = .Some("cache write failed: $e")
                 false
             }
@@ -400,7 +403,9 @@ pub fn Store.put_all(mut s: Store, items: Vec<(Key, Entry)>) -> bool needs { std
 pub fn Store.trim(mut s: Store, current: Vec<Key>) needs { std.sys.Fs } {
     if s.memory.is_some() { return }
     let spare: u64 = if current.len() > 1000 { current.len() } else { 1000 }
-    if s.stamp.is_some() && s.loaded.len() <= current.len() + spare * 2 { return }
+    if s.stamp is .Some(cached) && s.loaded.len() <= current.len() + spare * 2 {
+        if store_read_header_stamp(s.path) == .Some(cached) { return }
+    }
     try {
         let lock = std.sys.Fs.lock_path("${s.path}.lock")?
         defer std.sys.Fs.Lock.release(move lock)

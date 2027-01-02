@@ -1085,7 +1085,7 @@ async function resolveSafeFile(baseDir, relPath) {
   try {
     const st = await stat(realTarget);
     if (!st.isFile()) return { status: 404 };
-    return { status: 200, path: realTarget, mtimeMs: st.mtimeMs, size: st.size };
+    return { status: 200, path: realTarget, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, ino: st.ino };
   } catch {
     return { status: 404 };
   }
@@ -2149,17 +2149,23 @@ export async function startDevServer(options = {}) {
     sendWithEtag(req, res, pageRes.status, MIME[".html"], html);
   }
 
-  // In-memory cache for static /runtime/, /@bls/deps/, and /@bls/client.js assets keyed by (path, mtimeMs, size).
+  // In-memory cache for static /runtime/, /@bls/deps/, and /@bls/client.js assets keyed by (path, mtimeMs, ctimeMs, size, ino).
   const STATIC_CACHE_MAX = 256;
-  const staticAssetCache = new Map(); // absPath -> { mtimeMs, size, buf, etag }
+  const staticAssetCache = new Map(); // absPath -> { mtimeMs, ctimeMs, size, ino, buf, etag }
   async function readCachedAsset(found) {
     const prev = staticAssetCache.get(found.path);
-    if (prev && prev.mtimeMs === found.mtimeMs && prev.size === found.size) {
+    if (
+      prev &&
+      prev.mtimeMs === found.mtimeMs &&
+      prev.ctimeMs === found.ctimeMs &&
+      prev.size === found.size &&
+      prev.ino === found.ino
+    ) {
       return prev;
     }
     const buf = await readFile(found.path);
     const etag = makeEtag(buf);
-    const entryObj = { mtimeMs: found.mtimeMs, size: found.size, buf, etag };
+    const entryObj = { mtimeMs: found.mtimeMs, ctimeMs: found.ctimeMs, size: found.size, ino: found.ino, buf, etag };
     if (staticAssetCache.size >= STATIC_CACHE_MAX && !staticAssetCache.has(found.path)) {
       const oldest = staticAssetCache.keys().next().value;
       if (oldest !== undefined) staticAssetCache.delete(oldest);
@@ -2198,7 +2204,7 @@ export async function startDevServer(options = {}) {
           try {
             const st = await stat(p);
             if (!st.isFile()) continue;
-            const asset = await readCachedAsset({ path: p, mtimeMs: st.mtimeMs, size: st.size });
+            const asset = await readCachedAsset({ path: p, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, ino: st.ino });
             sendWithEtag(req, res, 200, MIME[".js"], asset.buf, asset.etag);
             return;
           } catch {}

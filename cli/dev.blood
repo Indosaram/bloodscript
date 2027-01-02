@@ -67,7 +67,7 @@ struct DevState {
     server: DevUnit,
     written_text: Map<str, str>,
     written_data: Map<str, Vec<u8>>,
-    out_idx: Map<str, str>,
+    out_idx: Map<str, IndexEntry>,
     out_idx_dirty: bool,
     made_dirs: Set<str>,
     out_dir_known_empty: bool,
@@ -118,39 +118,47 @@ priv fn dev_plan_empty() -> DevEmitPlan {
     }
 }
 
-priv fn dev_text_hash(text: str) -> str {
-    let bytes = std.bytes.of_str(text).view_of()
-    let buf = std.bytes.Bytes.with_capacity(32)
-    buf.push_hex(std.hash.wyhash(bytes, 0u64), 16, .Lower)
-    buf.push_hex(std.hash.wyhash(bytes, 0x9e37_79b9_7f4a_7c15u64), 16, .Lower)
-    buf.into_str_lossy()
-}
-
-priv fn dev_read_out_idx() -> Map<str, str> needs { std.sys.Fs } {
-    let out: Map<str, str> = Map.new()
+priv fn dev_read_out_idx() -> Map<str, IndexEntry> needs { std.sys.Fs } {
+    let out: Map<str, IndexEntry> = Map.new()
     let .Some(text) = dev_read_text_opt(DEV_OUT_IDX) else { return out }
     let lines = text.split("\n")
     if lines.is_empty() { return out }
     let head = lines[0].split("\t")
-    if head.len() != 2 || head[0] != "v2" || head[1] != SOURCE_HASH { return out }
+    if head.len() != 2 || head[0] != "v3" || head[1] != SOURCE_HASH { return out }
     for i in 1..lines.len() {
         let line = lines[i]
         if line.is_empty() { continue }
         let parts = line.split("\t")
-        if parts.len() != 2 { continue }
-        out.insert(parts[1].clone(), parts[0].clone())
+        if parts.len() != 7 { return Map.new() }
+        let h1 = try { std.num.parse_u64(parts[0])? } catch { std.Malformed { .. } | std.Overflow { .. } => return Map.new() }
+        let h2 = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => return Map.new() }
+        let len = try { std.num.parse_u64(parts[2])? } catch { std.Malformed { .. } | std.Overflow { .. } => return Map.new() }
+        let mtime_ns = try { std.num.parse_i64(parts[3])? } catch { std.Malformed { .. } | std.Overflow { .. } => return Map.new() }
+        let ctime_ns = try { std.num.parse_i64(parts[4])? } catch { std.Malformed { .. } | std.Overflow { .. } => return Map.new() }
+        let inode = try { std.num.parse_u64(parts[5])? } catch { std.Malformed { .. } | std.Overflow { .. } => return Map.new() }
+        out.insert(parts[6].clone(), IndexEntry { h1, h2, len, mtime_ns, ctime_ns, inode })
     }
     out
 }
 
-priv fn dev_write_out_idx(idx: Map<str, str>) needs { std.sys.Fs } {
+priv fn dev_write_out_idx(idx: Map<str, IndexEntry>) needs { std.sys.Fs } {
     let buf = std.bytes.Bytes.new()
-    buf.push_str("v2\t")
+    buf.push_str("v3\t")
     buf.push_str(SOURCE_HASH)
     buf.push_byte(10)
     for k in idx.keys_view() {
-        if idx.lookup(k) is .Some(h) {
-            buf.push_str(h)
+        if idx.lookup(k) is .Some(e) {
+            buf.push_u64(e.h1)
+            buf.push_byte(9)
+            buf.push_u64(e.h2)
+            buf.push_byte(9)
+            buf.push_u64(e.len)
+            buf.push_byte(9)
+            buf.push_i64(e.mtime_ns)
+            buf.push_byte(9)
+            buf.push_i64(e.ctime_ns)
+            buf.push_byte(9)
+            buf.push_u64(e.inode)
             buf.push_byte(9)
             buf.push_str(k)
             buf.push_byte(10)
@@ -803,34 +811,56 @@ priv fn dev_check_unit_fast(
     .Some((env, diags, checked_mods, prechecked, pending_msigs))
 }
 
+priv fn dev_write_shared_safe(mut s: DevState, full: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    dev_ensure_dir(mut s, full)?
+    let missing_dir = try {
+        write_shared(full, data)?
+        false
+    } catch {
+        err => {
+            if err.kind is .NotFound { true } else { fail err }
+        }
+    }
+    if missing_dir {
+        s.made_dirs = Set.new()
+        dev_ensure_dir(mut s, full)?
+        write_shared(full, data)?
+    }
+}
+
 /// Write `text` to `.bls/dev/out/$rel` only if its content changed. Returns true if written.
 priv fn dev_write_text_if_changed(mut s: DevState, rel: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     if s.written_text.get_view(rel) is .Some(prev) {
         if prev == text { return false }
     } else if !s.out_dir_known_empty {
-        if s.out_idx.get_view(rel) is .Some(saved_hash) {
-            if dev_text_hash(text) == saved_hash {
-                s.written_text.insert(rel.clone(), text.clone())
-                return false
-            }
-        }
         let full = "$DEV_OUT/$rel"
+        let d = digest_bytes(text)
+        if s.out_idx.lookup(rel) is .Some(oe) && oe.h1 == d.h1 && oe.h2 == d.h2 && oe.len == d.len && stat_matches(full, oe) {
+            s.written_text.insert(rel.clone(), text.clone())
+            return false
+        }
         if dev_read_text_opt(full) is .Some(disk) {
             if disk == text {
                 s.written_text.insert(rel.clone(), text.clone())
-                s.out_idx.insert(rel.clone(), dev_text_hash(text))
-                s.out_idx_dirty = true
+                if (try { Option.Some(stat_entry(full, d)?) } catch { std.sys.IoError { .. } => Option<IndexEntry>.None }) is .Some(se) {
+                    s.out_idx.insert(rel.clone(), se)
+                    s.out_idx_dirty = true
+                }
                 return false
             }
         }
     }
     let full = "$DEV_OUT/$rel"
-    dev_ensure_dir(mut s, full)?
-    write_shared(full, std.bytes.of_str(text))?
+    dev_write_shared_safe(mut s, full, std.bytes.of_str(text))?
     s.out_dir_known_empty = false
     s.written_text.insert(rel.clone(), text.clone())
-    s.out_idx.insert(rel.clone(), dev_text_hash(text))
-    s.out_idx_dirty = true
+    let d = digest_bytes(text)
+    if (try { Option.Some(stat_entry(full, d)?) } catch { std.sys.IoError { .. } => Option<IndexEntry>.None }) is .Some(se) {
+        s.out_idx.insert(rel.clone(), se)
+        s.out_idx_dirty = true
+    } else if s.out_idx.remove(rel).is_some() {
+        s.out_idx_dirty = true
+    }
     true
 }
 
@@ -848,8 +878,7 @@ priv fn dev_write_data_if_changed(mut s: DevState, rel: str, data: Vec<u8>) -> b
         }
     }
     let full = "$DEV_OUT/$rel"
-    dev_ensure_dir(mut s, full)?
-    write_shared(full, data)?
+    dev_write_shared_safe(mut s, full, data)?
     s.out_dir_known_empty = false
     s.written_data.insert(rel.clone(), data.clone())
     true
@@ -1227,6 +1256,13 @@ priv fn dev_sync_runtime(
     was_ready
 }
 
+@derive(Copy) priv enum DevBatchCheck {
+    SkipMem,
+    SkipIdx,
+    SkipDisk { entry: IndexEntry },
+    Write { digest: Digest },
+}
+
 priv fn dev_write_unit_outputs(
     mut s: DevState,
     prev_outputs: Set<str>,
@@ -1242,57 +1278,101 @@ priv fn dev_write_unit_outputs(
     mut removed: Vec<str>,
 ) -> Option<Set<str>> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     if plan.pending_text.len() >= 8 {
-        let to_write: Vec<(str, str, str)> = []
+        let to_write: Vec<(str, str, Digest)> = []
         let dir_paths: Vec<str> = []
-        for (rel, text) in plan.pending_text {
-            let h = if s.out_dir_known_empty { "" } else { dev_text_hash(text) }
-            if s.written_text.get_view(rel) is .Some(prev) {
-                if prev == text { continue }
-            } else if !s.out_dir_known_empty {
-                if s.out_idx.get_view(rel) is .Some(saved_hash) {
-                    if h == saved_hash {
-                        s.written_text.insert(rel.clone(), text.clone())
-                        continue
-                    }
+        if s.out_dir_known_empty {
+            for (rel, text) in plan.pending_text {
+                if s.written_text.get_view(rel) is .Some(prev) && prev == text { continue }
+                dir_paths.push(rel.clone())
+                to_write.push((rel.clone(), text.clone(), Digest { h1: 0, h2: 0, len: 0 }))
+            }
+        } else {
+            let checks = std.tasks.par_map(plan.pending_text, |item| {
+                let (rel, text) = item
+                if s.written_text.get_view(rel) is .Some(prev) && prev == text {
+                    return DevBatchCheck.SkipMem
                 }
                 let full = "$DEV_OUT/$rel"
-                if dev_read_text_opt(full) is .Some(disk) {
-                    if disk == text {
+                let d = digest_bytes(text)
+                if s.out_idx.lookup(rel) is .Some(oe) && oe.h1 == d.h1 && oe.h2 == d.h2 && oe.len == d.len && stat_matches(full, oe) {
+                    return DevBatchCheck.SkipIdx
+                }
+                if dev_read_text_opt(full) is .Some(disk) && disk == text {
+                    if (try { Option.Some(stat_entry(full, d)?) } catch { std.sys.IoError { .. } => Option<IndexEntry>.None }) is .Some(se) {
+                        return DevBatchCheck.SkipDisk { entry: se }
+                    }
+                    return DevBatchCheck.SkipIdx
+                }
+                DevBatchCheck.Write { digest: d }
+            })
+            for i in 0..plan.pending_text.len() {
+                let (rel, text) = plan.pending_text[i]
+                match checks[i] {
+                    .SkipMem => {}
+                    .SkipIdx => {
                         s.written_text.insert(rel.clone(), text.clone())
-                        s.out_idx.insert(rel.clone(), h)
+                    }
+                    .SkipDisk { entry } => {
+                        s.written_text.insert(rel.clone(), text.clone())
+                        s.out_idx.insert(rel.clone(), entry)
                         s.out_idx_dirty = true
-                        continue
+                    }
+                    .Write { digest } => {
+                        dir_paths.push(rel.clone())
+                        to_write.push((rel.clone(), text.clone(), digest))
                     }
                 }
             }
-            dir_paths.push(rel.clone())
-            to_write.push((rel.clone(), text.clone(), h))
         }
         if !to_write.is_empty() {
             dev_ensure_dirs_batch(mut s, dir_paths)?
             let write_err: std.sync.Mutex<Option<std.sys.IoError>> = std.sync.Mutex.new(.None)
-            let hashes = std.tasks.par_map(to_write, |item| {
-                let (rel, text, h) = item
+            let stats = std.tasks.par_map(to_write, |item| {
+                let (rel, text, d0) = item
                 let full = "$DEV_OUT/$rel"
-                let _ = try {
+                let d = if d0.h1 == 0 && d0.h2 == 0 && d0.len == 0 { digest_bytes(text) } else { d0 }
+                let wrote = try {
                     write_shared(full, std.bytes.of_str(text))?
                     true
                 } catch {
                     e => {
-                        write_err.with { mut slot => if slot.is_none() { slot = .Some(e) } }
-                        false
+                        if e.kind is .NotFound {
+                            let retry_ok = try {
+                                let parent = std.path.parent(full) ?? ""
+                                if !parent.is_empty() && parent != "." { std.sys.Fs.make_dir_all(parent)? }
+                                write_shared(full, std.bytes.of_str(text))?
+                                true
+                            } catch {
+                                e2 => {
+                                    write_err.with { mut slot => if slot.is_none() { slot = .Some(e2) } }
+                                    false
+                                }
+                            }
+                            retry_ok
+                        } else {
+                            write_err.with { mut slot => if slot.is_none() { slot = .Some(e) } }
+                            false
+                        }
                     }
                 }
-                if h.is_empty() { dev_text_hash(text) } else { h.clone() }
+                if wrote {
+                    try { Option.Some(stat_entry(full, d)?) } catch { std.sys.IoError { .. } => Option<IndexEntry>.None }
+                } else {
+                    Option<IndexEntry>.None
+                }
             })
             let err_opt = std.sync.Mutex.into_inner(move write_err)
             if err_opt is .Some(e) { fail e }
             s.out_dir_known_empty = false
             for idx in 0..to_write.len() {
-                let (rel, text, _h) = to_write[idx]
+                let (rel, text, _d) = to_write[idx]
                 s.written_text.insert(rel.clone(), text.clone())
-                s.out_idx.insert(rel.clone(), hashes[idx].clone())
-                s.out_idx_dirty = true
+                if stats[idx] is .Some(se) {
+                    s.out_idx.insert(rel.clone(), se)
+                    s.out_idx_dirty = true
+                } else if s.out_idx.remove(rel).is_some() {
+                    s.out_idx_dirty = true
+                }
                 if !rel.ends_with(".map") { written.push(rel.clone()) }
             }
         }
@@ -1349,17 +1429,21 @@ priv fn dev_commit_unit(
     mut g: hir.Graph,
     move env_opt: Option<types.Env>,
     pending_msigs: Vec<(str, str)>,
+    pending_all_sigs: Vec<(str, str)>,
     prune_caches: bool,
 ) {
     for (p, sig) in plan.pending_mod_sigs { u.last_mod_sigs.insert(p.clone(), sig.clone()) }
     for (p, isig) in plan.pending_impl_sigs { u.last_impl_sigs.insert(p.clone(), isig.clone()) }
     for (p, msig) in pending_msigs { u.last_markup_sigs.insert(p.clone(), msig.clone()) }
+    for (p, asig) in pending_all_sigs { u.last_all_sigs.insert(p.clone(), asig.clone()) }
     for (p, mu) in plan.pending_server_uses { u.server_uses.insert(p.clone(), mu.clone()) }
     if prune_caches {
         let active: Set<str> = Set.new()
         for m in g.modules {
             let _ = active.insert(m.path.clone())
-            u.last_all_sigs.insert(m.path.clone(), dev_module_all_sig(m))
+            if u.last_all_sigs.get_view(m.path).is_none() {
+                u.last_all_sigs.insert(m.path.clone(), dev_module_all_sig(m))
+            }
         }
         let drop_keys: Vec<str> = []
         for k in u.last_mod_sigs.keys_view() { if !active.contains(k) { drop_keys.push(k.clone()) } }
@@ -1592,6 +1676,9 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     let app_pending_msigs: Vec<(str, str)> = []
     let page_pending_msigs: Vec<(str, str)> = []
     let server_pending_msigs: Vec<(str, str)> = []
+    let app_pending_all_sigs: Vec<(str, str)> = []
+    let page_pending_all_sigs: Vec<(str, str)> = []
+    let server_pending_all_sigs: Vec<(str, str)> = []
     let app_env: Option<types.Env> = .None
     let page_env: Option<types.Env> = .None
     let server_env: Option<types.Env> = .None
@@ -1623,7 +1710,10 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
                             for d in types.check_target(single, checked.env, .Browser, route_browser_entries[i]) { diags.push(d.clone()) }
                         }
                     }
-                    for m in ag.modules { app_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m))) }
+                    for m in ag.modules {
+                        app_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m)))
+                        app_pending_all_sigs.push((m.path.clone(), dev_module_all_sig(m)))
+                    }
                     app_prechecked = move checked.typed_defs
                     app_env = .Some(move checked.env)
                 }
@@ -1659,7 +1749,10 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
                     if r.diags.is_empty() { build_check_app_props(checked.env, ag, mut r) }
                     for d in r.diags { diags.push(d.clone()) }
                 }
-                for m in ag.modules { app_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m))) }
+                for m in ag.modules {
+                    app_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m)))
+                    app_pending_all_sigs.push((m.path.clone(), dev_module_all_sig(m)))
+                }
                 app_prechecked = move checked.typed_defs
                 app_env = .Some(move checked.env)
             }
@@ -1695,7 +1788,10 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
             if diags.is_empty() {
                 site_check_starts(checked.env, pg, pages, mut diags)
             }
-            for m in pg.modules { page_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m))) }
+            for m in pg.modules {
+                page_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m)))
+                page_pending_all_sigs.push((m.path.clone(), dev_module_all_sig(m)))
+            }
             page_prechecked = move checked.typed_defs
             page_env = .Some(move checked.env)
         }
@@ -1727,7 +1823,10 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
                         for d in types.check_target(single, checked.env, .Server, route_server_entries[i]) { diags.push(d.clone()) }
                     }
                 }
-                for m in sg.modules { server_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m))) }
+                for m in sg.modules {
+                    server_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m)))
+                    server_pending_all_sigs.push((m.path.clone(), dev_module_all_sig(m)))
+                }
                 server_prechecked = move checked.typed_defs
                 server_env = .Some(move checked.env)
             }
@@ -1766,11 +1865,17 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
                     let up_checked = driver.check_types_with_env_par(sg, up_env, mut s.store, "", SOURCE_HASH, .Server, "main.bls", s.cfg.raw_hash)
                     for d in up_checked.diags { diags.push(d.clone()) }
                     for def_id in up_checked.checked { let _ = checked_mods.insert(def_id.module.clone()) }
-                    for m in sg.modules { server_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m))) }
+                    for m in sg.modules {
+                        server_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m)))
+                        server_pending_all_sigs.push((m.path.clone(), dev_module_all_sig(m)))
+                    }
                     server_prechecked = move up_checked.typed_defs
                     server_env = .Some(move up_checked.env)
                 } else {
-                    for m in sg.modules { server_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m))) }
+                    for m in sg.modules {
+                        server_pending_msigs.push((m.path.clone(), dev_module_markup_sig(m)))
+                        server_pending_all_sigs.push((m.path.clone(), dev_module_all_sig(m)))
+                    }
                     server_prechecked = move checked.typed_defs
                     server_env = .Some(move checked.env)
                 }
@@ -2128,7 +2233,7 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
             server_changed = true
         }
         let server_prune = !fast_server || s.server.graph_dirty
-        dev_commit_unit(mut s.server, server_plan, mut s.cache, mut sg, move server_env, server_pending_msigs, server_prune)
+        dev_commit_unit(mut s.server, server_plan, mut s.cache, mut sg, move server_env, server_pending_msigs, server_pending_all_sigs, server_prune)
     } else if s.server_active {
         for old_css in s.routes_css_files {
             dev_remove_output_file(mut s, old_css, mut removed)?
@@ -2157,11 +2262,11 @@ priv fn dev_compile_request(mut s: DevState, id: u64, changed: Vec<str>, t0: u64
     let app_prune = !browser_fast || s.app.graph_dirty
     let page_prune = !fast_page || s.page.graph_dirty
     if use_merged_browser {
-        dev_commit_unit(mut s.app, app_plan, mut s.cache, mut merged_browser, move app_env, app_pending_msigs, app_prune)
+        dev_commit_unit(mut s.app, app_plan, mut s.cache, mut merged_browser, move app_env, app_pending_msigs, app_pending_all_sigs, app_prune)
     } else {
-        dev_commit_unit(mut s.app, app_plan, mut s.cache, mut ag, move app_env, app_pending_msigs, app_prune)
+        dev_commit_unit(mut s.app, app_plan, mut s.cache, mut ag, move app_env, app_pending_msigs, app_pending_all_sigs, app_prune)
     }
-    dev_commit_unit(mut s.page, page_plan, mut s.cache, mut pg, move page_env, page_pending_msigs, page_prune)
+    dev_commit_unit(mut s.page, page_plan, mut s.cache, mut pg, move page_env, page_pending_msigs, page_pending_all_sigs, page_prune)
     s.app.graph = if has_ag { .Some(move ag) } else { .None }
     s.page.graph = if has_pg { .Some(move pg) } else { .None }
     s.server.graph = if has_sg { .Some(move sg) } else { .None }
@@ -2307,6 +2412,28 @@ test "t10_dev_compile_routes_hot_reload" {
         std.sys.Fs.write("routes/api/[].bls", std.bytes.of_str(""))?
         let r2 = dev_handle_line(mut st, "{\"id\":2,\"changed\":[\"routes/api/[].bls\"]}")?
         assert r2.contains("\"ok\":false") && r2.contains("\"code\":\"E_ROUTES\"") && r2.contains("\"serverEntry\":\"server/server.js\"")
+    }
+
+    // Private signature change followed by revert must not reuse stale last_env.
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("app.blsx", std.bytes.of_str("fn helper(x: i32) -> i32 { x + 1 }\nexport view App() { <div>{helper(1)}</div> }\n"))?
+        let st = dev_test_state()
+        let r1 = dev_handle_line(mut st, "{\"id\":1,\"changed\":[]}")?
+        assert r1.contains("\"ok\":true")
+        std.sys.Fs.write("app.blsx", std.bytes.of_str("fn helper(x: str) -> str { x }\nexport view App() { <div>{helper(\"hi\")}</div> }\n"))?
+        let r2 = dev_handle_line(mut st, "{\"id\":2,\"changed\":[\"app.blsx\"]}")?
+        assert r2.contains("\"ok\":true")
+        std.sys.Fs.write("app.blsx", std.bytes.of_str("fn helper(x: i32) -> i32 { x + 2 }\nexport view App() { <div>{helper(2)}</div> }\n"))?
+        let r3 = dev_handle_line(mut st, "{\"id\":3,\"changed\":[\"app.blsx\"]}")?
+        assert r3.contains("\"ok\":true")
+
+        // External deletion of .bls/dev/out file must be detected by warm restart stat check.
+        std.sys.Fs.remove(".bls/dev/out/modules/app.js")?
+        let st2 = dev_test_state()
+        st2.out_idx = dev_read_out_idx()
+        let r4 = dev_handle_line(mut st2, "{\"id\":1,\"changed\":[]}")?
+        assert r4.contains("\"ok\":true")
+        assert std.sys.Fs.exists(".bls/dev/out/modules/app.js")?
     }
     }
 }
