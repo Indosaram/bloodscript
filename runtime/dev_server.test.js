@@ -1125,34 +1125,45 @@ test("copied nested folder, folder rename, and recreating old folder name", asyn
       try {
         await sse.ready;
         let cursor = (await sse.nextEvent((e) => e.type === "hello")).index + 1;
+        // A save empties the file first (O_TRUNC before write), and a tree copy/rename can span multiple events;
+        // wait across update/reload events until the expected module state arrives (bounded by nextEvent's timeout).
+        const moduleBecomes = async (modPath, re) => {
+          let text = "";
+          while (!re.test(text)) {
+            cursor = (await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor })).index + 1;
+            const res = await fetch(`${srv.url}${modPath}`);
+            text = res.status === 200 ? await res.text() : "";
+          }
+          assert.match(text, re);
+        };
 
         // Copy a nested folder tree in, then edit a file inside it
         await cp(join(copySrc, "tree"), join(dir, "tree"), { recursive: true });
-        cursor = (await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor })).index + 1;
-        assert.match(await (await fetch(`${srv.url}/modules/tree/a/b/leaf.js`)).text(), /copied/);
+        await moduleBecomes("/modules/tree/a/b/leaf.js", /copied/);
 
         await writeFile(join(dir, "tree", "a", "b", "leaf.blsx"), `export const Leaf = "edited";`);
-        cursor = (await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor })).index + 1;
-        assert.match(await (await fetch(`${srv.url}/modules/tree/a/b/leaf.js`)).text(), /edited/);
+        await moduleBecomes("/modules/tree/a/b/leaf.js", /edited/);
 
         // Rename sub -> renamed, edit renamed/mod.blsx, then recreate sub/ and edit inside it
         await rename(join(dir, "sub"), join(dir, "renamed"));
-        cursor = (await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor })).index + 1;
+        while (true) {
+          cursor = (await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor })).index + 1;
+          const oldRes = await fetch(`${srv.url}/modules/sub/mod.js`);
+          const newRes = await fetch(`${srv.url}/modules/renamed/mod.js`);
+          if (oldRes.status === 404 && newRes.status === 200) break;
+        }
         assert.equal((await fetch(`${srv.url}/modules/sub/mod.js`)).status, 404);
         assert.equal((await fetch(`${srv.url}/modules/renamed/mod.js`)).status, 200);
 
         await writeFile(join(dir, "renamed", "mod.blsx"), `export const Mod = "v2";`);
-        cursor = (await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor })).index + 1;
-        assert.match(await (await fetch(`${srv.url}/modules/renamed/mod.js`)).text(), /v2/);
+        await moduleBecomes("/modules/renamed/mod.js", /v2/);
 
         await mkdir(join(dir, "sub"));
         await writeFile(join(dir, "sub", "fresh.blsx"), `export const Fresh = "f1";`);
-        cursor = (await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor })).index + 1;
-        assert.match(await (await fetch(`${srv.url}/modules/sub/fresh.js`)).text(), /f1/);
+        await moduleBecomes("/modules/sub/fresh.js", /f1/);
 
         await writeFile(join(dir, "sub", "fresh.blsx"), `export const Fresh = "f2";`);
-        await sse.nextEvent((e) => e.type === "update" || e.type === "reload", { from: cursor });
-        assert.match(await (await fetch(`${srv.url}/modules/sub/fresh.js`)).text(), /f2/);
+        await moduleBecomes("/modules/sub/fresh.js", /f2/);
       } finally {
         sse.close();
         await srv.close();
