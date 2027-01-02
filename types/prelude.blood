@@ -45,6 +45,16 @@ pub fn prelude_names() -> Vec<str> {
      "print", "panic", "assert", "assert_eq", "spawn"]
 }
 
+/// Zero-allocation check for whether `name` is in the implicit prelude.
+pub fn is_prelude_name(name: str) -> bool {
+    match name {
+        "Option" | "Result" | "List" | "Map" | "Set" | "Bytes" | "F64Array" | "Promise" | "Signal" | "Derived" | "Resource" | "ViewNode"
+        | "Json" | "JsonError" | "FromRow" | "Page" | "Range" | "Url" | "Eq" | "Ord" | "Show" | "Key" | "ResourceError" | "TrapInfo"
+        | "print" | "panic" | "assert" | "assert_eq" | "spawn" => true,
+        _ => false,
+    }
+}
+
 /// Structs marked @builtin have no literal and no fields. `Never` is the type of an expression that does not finish.
 pub fn prelude_source() -> str {
     """

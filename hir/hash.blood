@@ -1,6 +1,16 @@
 namespace hir
 
-/// SHA-256 of the parts as lowercase hex. Lengths are included, so moving text between parts changes the hash.
+/// Fast 256-bit digest of raw bytes as 64-char lowercase hex using 4 seeded wyhash lanes.
+pub fn hash_bytes(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_hex(std.hash.wyhash(data, 0u64), 16, .Lower)
+    out.push_hex(std.hash.wyhash(data, 0x9e37_79b9_7f4a_7c15u64), 16, .Lower)
+    out.push_hex(std.hash.wyhash(data, 0xbf58_476d_1ce4_e5b9u64), 16, .Lower)
+    out.push_hex(std.hash.wyhash(data, 0x94d0_49bb_1331_11ebu64), 16, .Lower)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Fast 256-bit hash of the parts as lowercase hex. Lengths are included, so moving text between parts changes the hash.
 pub fn hash_parts(parts: [str]) -> str {
     let buf = std.bytes.Bytes.new()
     for p in parts {
@@ -8,10 +18,11 @@ pub fn hash_parts(parts: [str]) -> str {
         buf.push_byte(58)
         buf.push_str(p)
     }
-    std.enc.hex_str(std.crypto.sha256(buf.view_of()))
+    hash_bytes(buf.view_of())
 }
 
 test "t3_hash_separates_parts" {
     assert hash_parts(["ab", "c"]) != hash_parts(["a", "bc"])
     assert hash_parts(["ab"]).len() == 64
+    assert hash_bytes(std.bytes.of_str("hello").view_of()).len() == 64
 }

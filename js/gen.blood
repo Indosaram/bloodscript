@@ -242,14 +242,14 @@ fn Gen.item(mut g: Gen, module: str, name: str) -> str {
 }
 
 fn gen_ident(name: str) -> str {
-    let reserved: Vec<str> = [
-        "arguments", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
-        "else", "enum", "eval", "export", "extends", "false", "finally", "for", "function", "if", "implements", "import", "in",
-        "instanceof", "interface", "let", "new", "null", "package", "private", "protected", "public", "return", "static",
-        "super", "switch", "this", "throw", "true", "try", "typeof", "undefined", "var", "void", "while", "with", "yield",
-        "NaN", "Infinity", "Object", "BigInt",
-    ]
-    if reserved.contains(name) { "$name$$" } else { name.clone() }
+    match name {
+        "arguments" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" | "delete" | "do"
+        | "else" | "enum" | "eval" | "export" | "extends" | "false" | "finally" | "for" | "function" | "if" | "implements" | "import" | "in"
+        | "instanceof" | "interface" | "let" | "new" | "null" | "package" | "private" | "protected" | "public" | "return" | "static"
+        | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof" | "undefined" | "var" | "void" | "while" | "with" | "yield"
+        | "NaN" | "Infinity" | "Object" | "BigInt" => "$name$$",
+        _ => name.clone(),
+    }
 }
 
 /// A field as a property name. `tag` belongs to enums, and `__proto__` would set the prototype.

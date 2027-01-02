@@ -33,7 +33,7 @@ pub fn new_cache() -> GraphCache {
 
 /// Parse one module and compute its source hash, definitions, and parse diagnostics.
 pub fn parse_cached(mod_path: str, source: str) -> CachedFile {
-    let source_hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(source).view_of()))
+    let source_hash = hash_bytes(std.bytes.of_str(source).view_of())
     let is_blsx = mod_path.ends_with(".blsx")
     let parsed = syntax.parse(source, is_blsx)
     let parse_diags: Vec<ModuleDiag> = []
@@ -328,7 +328,7 @@ priv fn graph_handle_externs(mut state: GraphState, mut cache: GraphCache, mod_p
                         } else {
                             let full = graph_full_path(state.root, path)
                             if graph_read_bytes_opt(full) is .Some(bytes) {
-                                let digest = std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+                                let digest = hash_bytes(bytes.view_of())
                                 if state.use_cache {
                                     cache.extern_hashes.insert(path.clone(), digest.clone())
                                     cache.extern_texts.insert(path.clone(), std.text.from_utf8_lossy(bytes.view_of()))
@@ -649,6 +649,109 @@ pub fn load_cached_many_with_paths(root: str, entries: Vec<str>, mut cache: Grap
 /// Like `load`, reusing and updating `cache` for unchanged files and returning every watched path (including missing ones).
 pub fn load_cached(root: str, entry: str, mut cache: GraphCache, full_scan: bool, dirty: Set<str>) -> LoadedGraph needs { std.sys.Fs } {
     load_cached_many(root, [entry.clone()], mut cache, full_scan, dirty, true)
+}
+
+priv fn graph_discover_rel_imports(mod_path: str, file: syntax.File, paths: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for imp in file.imports {
+        if imp.source.starts_with("std/") { continue }
+        if graph_resolve_specifier(mod_path, imp.source, paths) is .Ok { path } {
+            out.push(path)
+        }
+    }
+    out
+}
+
+priv fn graph_par_preload_waves(root: str, entries: Vec<str>, mut cache: GraphCache, full_scan: bool, dirty: Set<str>, paths: Map<str, str>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let root_s = slash_path(root)
+    let seen: Set<str> = Set.new()
+    let wave: Vec<str> = []
+    let empty_open: Map<str, str> = Map.new()
+    let state = GraphState {
+        root: root_s.clone(),
+        open: empty_open,
+        paths: paths.clone(),
+        use_cache: true,
+        full_scan,
+        dirty: dirty.clone(),
+        visited: Set.new(),
+        visiting: [],
+        modules: [],
+        defs_by_mod: Map.new(),
+        reexports_by_mod: Map.new(),
+        externs: [],
+        seen_externs: Set.new(),
+        diags: [],
+        watched: Set.new(),
+    }
+    for entry in entries {
+        if graph_resolve_entry(std.path.host_flavor(), entry) is .Ok { path } {
+            if graph_resolve_with_ext(state, cache, path) is .Some(resolved) {
+                if seen.insert(resolved.clone()) { wave.push(resolved) }
+            }
+        }
+    }
+    while !wave.is_empty() {
+        let to_load: Vec<str> = []
+        let parsed_paths: Vec<str> = []
+        let parsed_files: Vec<syntax.File> = []
+        for p in wave {
+            let need_load = full_scan || dirty.contains(p) || cache.files.get_view(p).is_none()
+            if need_load {
+                to_load.push(p.clone())
+            } else if cache.files.get_view(p) is .Some(cf) {
+                parsed_paths.push(p.clone())
+                parsed_files.push(cf.file.clone())
+            }
+        }
+        if to_load.len() >= 4 {
+            let loaded: Vec<Option<CachedFile>> = std.tasks.par_map(to_load.view_of(), |p| {
+                let full = graph_full_path(root_s, p)
+                let .Some(src) = graph_read_text_opt(full) else { return Option<CachedFile>.None }
+                Option.Some(parse_cached(p, src))
+            })
+            for i in 0..to_load.len() {
+                if loaded[i] is .Some(cf) {
+                    parsed_paths.push(to_load[i].clone())
+                    parsed_files.push(cf.file.clone())
+                    cache.files.insert(to_load[i].clone(), cf.clone())
+                }
+            }
+        } else {
+            for p in to_load {
+                let full = graph_full_path(root_s, p)
+                if graph_read_text_opt(full) is .Some(src) {
+                    let cf = parse_cached(p, src)
+                    parsed_paths.push(p.clone())
+                    parsed_files.push(cf.file.clone())
+                    cache.files.insert(p.clone(), cf)
+                }
+            }
+        }
+        let next_wave: Vec<str> = []
+        for i in 0..parsed_paths.len() {
+            let rels = graph_discover_rel_imports(parsed_paths[i], parsed_files[i], paths)
+            for rel in rels {
+                if graph_resolve_with_ext(state, cache, rel) is .Some(resolved) {
+                    if seen.insert(resolved.clone()) { next_wave.push(resolved) }
+                }
+            }
+        }
+        wave = next_wave
+    }
+}
+
+/// Like `load_cached_many_with_paths`, pre-reading and pre-parsing uncached BFS waves in parallel when a wave has >= 4 files,
+/// then running the deterministic DFS graph assembly so ordering and diagnostics match serial loading bit-for-bit.
+pub fn load_many_par_with_paths(root: str, entries: Vec<str>, mut cache: GraphCache, full_scan: bool, dirty: Set<str>, prune: bool, paths: Map<str, str>) -> LoadedGraph needs { std.sys.Fs, std.tasks.Tasks } {
+    graph_par_preload_waves(root, entries, mut cache, full_scan, dirty, paths)
+    load_cached_many_with_paths(root, entries, mut cache, false, Set.new(), prune, paths)
+}
+
+/// Like `load`, pre-loading uncached BFS waves in parallel with `std.tasks.par_map`.
+pub fn load_par_with_paths(root: str, entry: str, paths: Map<str, str>) -> Graph needs { std.sys.Fs, std.tasks.Tasks } {
+    let cache = new_cache()
+    load_many_par_with_paths(root, [entry.clone()], mut cache, false, Set.new(), false, paths).graph
 }
 
 test "t3_graph_paths_longest_prefix_and_exact" {
